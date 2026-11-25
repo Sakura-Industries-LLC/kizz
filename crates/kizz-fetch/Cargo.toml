@@ -1,7 +1,7 @@
 [package]
 name = "kizz-fetch"
 version = "0.0.1"
-description = "The kizz fetch interface: source URLs, canonical forms, load fragment options and entry path rules."
+description = "The kizz fetch interface: source URLs, load fragment options, the fetcher contract, the scheme registry and a fake fetcher."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,4 +12,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
+kizz-trace = { path = "../kizz-trace", version = "0.0.2" }
 thiserror = "2.0.21"

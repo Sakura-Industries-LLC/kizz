@@ -1399,6 +1399,8 @@ dependencies = [
 name = "kizz-fetch"
 version = "0.0.1"
 dependencies = [
+ "kizz-threads",
+ "kizz-trace",
  "thiserror",
 ]
 
