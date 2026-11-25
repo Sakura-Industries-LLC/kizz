@@ -28,8 +28,8 @@ use std::{
 
 use kizz_core::{WorkerPool, clean as clean_cache, plan_reset};
 use kizz_store::{
-    CacheIdentity, CacheLock, EntryCounts, LockDetails, SCHEMA_VERSION, Store, StoreError,
-    cache_dir_from_env, identity_differences_text,
+    CacheIdentity, CacheLock, EntryCounts, FETCH_DIR, LockDetails, SCHEMA_VERSION, Store,
+    StoreError, cache_dir_from_env, identity_differences_text,
 };
 
 use crate::{cli::USAGE_ERROR, ui};
@@ -49,7 +49,9 @@ const CLEAN_KEEPS: &str = "kept without the tasks whose kizz.md no longer exists
 
 /// Remove the cache entries about files and dependencies that no longer exist,
 /// and take the tasks whose `kizz.md` no longer exists out of the owners of the
-/// step records it keeps, without asking; return the exit status.
+/// step records it keeps, without asking; then remove the fetch store's content
+/// files that no source record references and its leftover temporary files; return
+/// the exit status.
 ///
 /// A cache that cannot be located, locked, opened, or cleaned exits with
 /// [`USAGE_ERROR`], and so does a clean whose worker pool, which checks the recorded
@@ -66,15 +68,17 @@ pub(crate) fn clean() -> ExitCode {
             cleaned.gone,
             if cleaned.gone == 1 { "exists" } else { "exist" }
         ));
-        if cleaned.removed.is_empty() {
+        if cleaned.removed.is_empty() && cleaned.content_files == 0 && cleaned.temporary_files == 0
+        {
             ui::print_line(
                 "nothing to remove: no cache entry is about a file that no longer exists",
             );
         } else {
             ui::print_line(&format!(
-                "removed {}{}",
+                "removed {}{}{}",
                 entries(&cleaned.removed),
-                kept(&cleaned.removed, CLEAN_KEEPS)
+                kept(&cleaned.removed, CLEAN_KEEPS),
+                fetch_files(cleaned.content_files, cleaned.temporary_files)
             ));
         }
         Ok(())
@@ -133,6 +137,7 @@ fn reset_all(
         && other_version.is_none()
         && differences.is_empty()
         && !missing_identity
+        && !inventory.fetch_dir
     {
         ui::print_line(&format!(
             "the cache at `{}` is empty; nothing to remove",
@@ -163,14 +168,25 @@ fn reset_all(
              belongs to",
         );
     }
+    if inventory.fetch_dir {
+        ui::print_line(&format!(
+            "the reset also removes the fetched content in `{}`",
+            cache.join(FETCH_DIR).display()
+        ));
+    }
     if !confirm(yes)? {
         ui::print_line("reset declined; nothing was removed");
         return Ok(());
     }
     Store::wipe(cache).map_err(|error| cannot("wipe", &error))?;
     ui::print_line(&format!(
-        "wiped the whole cache: removed {}",
-        entries(&inventory.entries)
+        "wiped the whole cache: removed {}{}",
+        entries(&inventory.entries),
+        if inventory.fetch_dir {
+            ", and the fetched content"
+        } else {
+            ""
+        }
     ));
     Ok(())
 }
@@ -251,9 +267,11 @@ fn tasks_and_entries(counts: &EntryCounts) -> String {
     format!("{}; {}", ui::count(counts.tasks, "task"), entries(counts))
 }
 
-/// The entries of `counts`, family by family.
+/// The entries of `counts`, family by family; the families of the fetch store only
+/// when there are any of them, so a cache that never fetched anything reads as it
+/// did before the fetch store.
 fn entries(counts: &EntryCounts) -> String {
-    [
+    let mut families = vec![
         ui::count(counts.steps, "step record"),
         ui::count(counts.positions, "step position"),
         ui::count(counts.task_records, "task record"),
@@ -263,8 +281,31 @@ fn entries(counts: &EntryCounts) -> String {
             "learned-order entries",
         ),
         ui::count_as(counts.writers, "last-writer entry", "last-writer entries"),
-    ]
-    .join(", ")
+    ];
+    if counts.sources != 0 {
+        families.push(ui::count(counts.sources, "source record"));
+    }
+    if counts.destinations != 0 {
+        families.push(ui::count(counts.destinations, "destination record"));
+    }
+    families.join(", ")
+}
+
+/// The content files and temporary files of the fetch store that `kizz cache clean`
+/// removed, after a semicolon; nothing when there are none.
+fn fetch_files(
+    content_files: usize,
+    temporary_files: usize,
+) -> String {
+    if content_files == 0 && temporary_files == 0 {
+        String::new()
+    } else {
+        format!(
+            "; {} that no source record references and {} from the fetch store",
+            ui::count(content_files, "content file"),
+            ui::count(temporary_files, "temporary file")
+        )
+    }
 }
 
 /// The step records of `counts` that are kept but lose owners, as `what` says what
@@ -325,7 +366,7 @@ fn failure(message: &str) -> ExitCode {
 mod tests {
     use kizz_store::EntryCounts;
 
-    use super::{CLEAN_KEEPS, RESET_KEEPS, entries, is_yes, kept, tasks_and_entries};
+    use super::{CLEAN_KEEPS, RESET_KEEPS, entries, fetch_files, is_yes, kept, tasks_and_entries};
 
     /// `y` and `yes` in any case confirm; anything else, an empty answer included,
     /// declines.
@@ -351,6 +392,8 @@ mod tests {
             task_records: 2,
             orders: 1,
             writers: 0,
+            sources: 0,
+            destinations: 0,
         };
         assert_eq!(
             tasks_and_entries(&counts),
@@ -388,6 +431,42 @@ mod tests {
                 CLEAN_KEEPS
             ),
             "; 2 step records kept without the tasks whose kizz.md no longer exists"
+        );
+    }
+
+    /// The families of the fetch store are counted only when there are any, singular
+    /// and plural, and so are the fetch store's files that a clean removed.
+    #[test]
+    fn fetch_store_entries_and_files_are_counted_when_there_are_any() {
+        let one = EntryCounts {
+            sources: 1,
+            destinations: 1,
+            ..EntryCounts::default()
+        };
+        assert!(!one.is_empty());
+        assert_eq!(
+            entries(&one),
+            "0 step records, 0 step positions, 0 task records, 0 learned-order entries, 0 \
+             last-writer entries, 1 source record, 1 destination record"
+        );
+        assert_eq!(
+            entries(&EntryCounts {
+                destinations: 2,
+                ..EntryCounts::default()
+            }),
+            "0 step records, 0 step positions, 0 task records, 0 learned-order entries, 0 \
+             last-writer entries, 2 destination records"
+        );
+        assert_eq!(fetch_files(0, 0), "");
+        assert_eq!(
+            fetch_files(1, 0),
+            "; 1 content file that no source record references and 0 temporary files from the \
+             fetch store"
+        );
+        assert_eq!(
+            fetch_files(2, 1),
+            "; 2 content files that no source record references and 1 temporary file from the \
+             fetch store"
         );
     }
 }

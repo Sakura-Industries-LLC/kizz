@@ -54,6 +54,7 @@ use surrealkv::{
 };
 
 use crate::{
+    content::{ContentError, FETCH_DIR},
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
     records::{
         Family, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, TaskId, database_key,
@@ -65,6 +66,9 @@ pub const DATABASE_DIR: &str = "db";
 
 /// The name a wiped database directory has while [`Store::wipe`] removes it.
 const WIPED_DIR: &str = "db.wiped";
+
+/// The name the fetch store's directory has while [`Store::wipe`] removes it.
+const WIPED_FETCH_DIR: &str = "fetch.wiped";
 
 /// The number of immutable memory tables, and of level-0 files, at which `SurrealKV`
 /// would stall writes, as the store sets it: the largest number there is.
@@ -137,8 +141,12 @@ fn tree_options(path: PathBuf) -> Options {
 /// to the explanations of step positions. Version 19 adds the reason of a command
 /// that runs because `kizz run --no-cache` was given, to step records and to the
 /// explanations of step positions. Version 20 records explicit untraced execution
-/// and its explanation, with a distinct key and no reuse across builds.
-pub const SCHEMA_VERSION: u32 = 20;
+/// and its explanation, with a distinct key and no reuse across builds. Version 21 adds
+/// the fetch store: source records, by canonical URL, with the validator, the revision,
+/// the time of the last successful check, and the hashes of a file or the entries of
+/// a tree, and destination records, by the destination directory of a mirror, with
+/// its source, the files it wrote with their hashes, and the directories it created.
+pub const SCHEMA_VERSION: u32 = 21;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -232,8 +240,8 @@ pub enum StoreError {
         /// The database directory.
         path: PathBuf,
     },
-    /// The database directory could not be removed.
-    #[error("cannot remove the cache database `{}`", path.display())]
+    /// The database directory, or the fetch store's directory, could not be removed.
+    #[error("cannot remove `{}` from the cache", path.display())]
     Wipe {
         /// The directory that could not be removed.
         path: PathBuf,
@@ -241,6 +249,9 @@ pub enum StoreError {
         #[source]
         source: io::Error,
     },
+    /// The fetch store's content files could not be used.
+    #[error(transparent)]
+    Content(#[from] ContentError),
 }
 
 /// How many entries of each family a set of cache entries holds, and how many tasks
@@ -263,6 +274,10 @@ pub struct EntryCounts {
     pub orders: usize,
     /// Last-writer entries.
     pub writers: usize,
+    /// Source records of the fetch store.
+    pub sources: usize,
+    /// Destination records of the fetch store.
+    pub destinations: usize,
 }
 
 impl EntryCounts {
@@ -275,6 +290,8 @@ impl EntryCounts {
             && self.task_records == 0
             && self.orders == 0
             && self.writers == 0
+            && self.sources == 0
+            && self.destinations == 0
     }
 }
 
@@ -290,6 +307,9 @@ pub struct Inventory {
     /// The cache identity stored in the database, or `None` when there is no
     /// database or it holds no readable identity.
     pub identity: Option<CacheIdentity>,
+    /// Whether the cache holds the fetch store's directory, `<cache>/fetch`, with its
+    /// content files, which a wipe removes with the database.
+    pub fetch_dir: bool,
 }
 
 /// The cache database, shared by the threads of one process.
@@ -300,6 +320,8 @@ pub struct Store {
     runtime: StoreRuntime,
     /// The database directory.
     path: PathBuf,
+    /// The cache directory, which holds the database directory.
+    cache_dir: PathBuf,
     /// Whether the tree has been closed.
     closed: bool,
 }
@@ -343,8 +365,12 @@ impl Store {
     ///
     /// A [`StoreError`] when the database cannot be opened or read.
     pub fn inventory(cache_dir: &Path) -> Result<Inventory, StoreError> {
+        let fetch_dir = fs::symlink_metadata(cache_dir.join(FETCH_DIR)).is_ok();
         if !cache_dir.join(DATABASE_DIR).is_dir() {
-            return Ok(Inventory::default());
+            return Ok(Inventory {
+                fetch_dir,
+                ..Inventory::default()
+            });
         }
         let store = Self::open_tree(cache_dir)?;
         let inventory = {
@@ -381,9 +407,12 @@ impl Store {
                     task_records: task_keys.len(),
                     orders: order_keys.len(),
                     writers: txn.raw_keys(Family::Writer)?.len(),
+                    sources: txn.raw_keys(Family::Source)?.len(),
+                    destinations: txn.raw_keys(Family::Destination)?.len(),
                 },
                 schema_version,
                 identity,
+                fetch_dir,
             }
         };
         store.close()?;
@@ -391,42 +420,22 @@ impl Store {
     }
 
     /// Wipes the whole cache database in the `db` directory of `cache_dir`, whatever
-    /// its schema version and identity; the next [`Store::open`] creates an empty one,
-    /// stamped with the current identity. The caller holds the cache lock, so no
-    /// process has the database open.
+    /// its schema version and identity, and then the fetch store's directory,
+    /// `fetch`, with its content files and git repositories; the next
+    /// [`Store::open`] creates an empty database, stamped with the current identity.
+    /// The caller holds the cache lock, so no process has the database or the fetch
+    /// store open.
     ///
-    /// The directory is first renamed, in one step, so a crash during the removal
-    /// leaves no partial database behind, only a directory that the next wipe
-    /// removes.
+    /// Each directory is first renamed, in one step, so a crash during the removal
+    /// leaves no partial database or fetch store behind, only a directory that the
+    /// next wipe removes.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Wipe`] when the directory cannot be renamed or removed.
+    /// [`StoreError::Wipe`] when a directory cannot be renamed or removed.
     pub fn wipe(cache_dir: &Path) -> Result<(), StoreError> {
-        let path = cache_dir.join(DATABASE_DIR);
-        let wiped = cache_dir.join(WIPED_DIR);
-        let remove = |dir: &Path| {
-            match fs::remove_dir_all(dir) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    Err(StoreError::Wipe {
-                        path: dir.to_path_buf(),
-                        source: error,
-                    })
-                },
-                _ => Ok(()),
-            }
-        };
-        remove(&wiped)?;
-        match fs::rename(&path, &wiped) {
-            Ok(()) => remove(&wiped),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => {
-                Err(StoreError::Wipe {
-                    path,
-                    source: error,
-                })
-            },
-        }
+        wipe_dir(&cache_dir.join(DATABASE_DIR), &cache_dir.join(WIPED_DIR))?;
+        wipe_dir(&cache_dir.join(FETCH_DIR), &cache_dir.join(WIPED_FETCH_DIR))
     }
 
     /// Opens the database in the `db` directory of `cache_dir`, creating it if it does
@@ -454,6 +463,7 @@ impl Store {
             tree,
             runtime: StoreRuntime(Some(runtime)),
             path,
+            cache_dir: cache_dir.to_path_buf(),
             closed: false,
         })
     }
@@ -462,6 +472,13 @@ impl Store {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The cache directory, which holds the database directory and the fetch
+    /// store's directory.
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
     }
 
     /// Begins a read-only transaction.
@@ -552,6 +569,36 @@ impl Store {
                 differences,
             })
         }
+    }
+}
+
+/// Removes the directory `path`, after renaming it to `wiped`, and first removes
+/// what an earlier wipe left at `wiped`. A missing directory is already wiped.
+fn wipe_dir(
+    path: &Path,
+    wiped: &Path,
+) -> Result<(), StoreError> {
+    let remove = |dir: &Path| {
+        match fs::remove_dir_all(dir) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(StoreError::Wipe {
+                    path: dir.to_path_buf(),
+                    source: error,
+                })
+            },
+            _ => Ok(()),
+        }
+    };
+    remove(wiped)?;
+    match fs::rename(path, wiped) {
+        Ok(()) => remove(wiped),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(StoreError::Wipe {
+                path: path.to_path_buf(),
+                source: error,
+            })
+        },
     }
 }
 
@@ -971,11 +1018,11 @@ mod tests {
         }
     }
 
-    /// Version 20 adds explicit untraced execution to step specifications and
-    /// explanations.
+    /// Version 21 adds the records of the fetch store, after version 20 added
+    /// explicit untraced execution to step specifications and explanations.
     #[test]
-    fn schema_version_20_records_untraced_execution() {
-        assert_eq!(SCHEMA_VERSION, 20);
+    fn schema_version_21_adds_the_fetch_store() {
+        assert_eq!(SCHEMA_VERSION, 21);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

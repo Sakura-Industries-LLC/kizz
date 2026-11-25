@@ -44,9 +44,11 @@ use std::{
 };
 
 use kizz_store::{
-    CacheIdentity, DATABASE_DIR, IdentityKey, IdentityPart, LOCK_FILE_NAME, LastWriter,
-    LearnedOrder, PathKey, PositionKey, SCHEMA_VERSION, SchemaKey, SchemaVersion, StepKey,
-    StepPosition, StepRecord, Store, StoreError, TaskId, TaskRecord, identity_differences_text,
+    CacheIdentity, DATABASE_DIR, DestinationRecord, FETCH_DIR, FileContent, IdentityKey,
+    IdentityPart, LOCK_FILE_NAME, LastWriter, LearnedOrder, PathKey, PositionKey, RelativePath,
+    SCHEMA_VERSION, SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord, StepKey,
+    StepPosition, StepRecord, Store, StoreError, StoredContent, TaskId, TaskRecord, Validator,
+    ValidatorKind, identity_differences_text,
 };
 use tempfile::TempDir;
 
@@ -999,6 +1001,181 @@ fn reset_all_empties_a_cache_with_another_schema_version() -> TestResult {
         )
     );
     assert!(project.entries()?.is_empty());
+    Ok(())
+}
+
+/// A file source record of the stored content `stored`, with one validator.
+fn file_source(stored: &StoredContent) -> SourceRecord {
+    SourceRecord {
+        validator: Validator::new([(ValidatorKind::ETag, "\"1\"".to_owned())]),
+        revision: Some("\"1\"".to_owned()),
+        checked_at_nanos: 1,
+        content: SourceContent::File {
+            file: FileContent {
+                hashes: stored.hashes,
+                size: stored.size,
+                executable: false,
+            },
+        },
+    }
+}
+
+/// The destination record of a mirror of `source` that wrote one file of `stored`.
+fn mirror_of(
+    source: &str,
+    stored: &StoredContent,
+) -> DestinationRecord {
+    DestinationRecord {
+        source: source.to_owned(),
+        files: [(RelativePath::new("a.md"), stored.hashes)].into(),
+        created_dirs: [RelativePath::new("")].into(),
+    }
+}
+
+/// `kizz cache reset --all --yes` on a cache with a `fetch/` directory wipes the
+/// fetch store with the database, says so, and counts its records; it leaves no
+/// `fetch/` directory. A cache whose only content is a `fetch/` directory is not
+/// empty, and the reset removes it too.
+#[test]
+fn reset_all_leaves_no_fetch_directory() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.build("")?;
+    let before = project.entries()?;
+    let cache = project.cache.path();
+    let fetch = cache.join(FETCH_DIR);
+    {
+        let store = Store::open(cache)?;
+        let files = store.fetch_files();
+        let stored = files.write(&mut &b"fetched\n"[..])?;
+        fs::create_dir_all(files.git_dir().join("remote.git"))?;
+        fs::write(files.temporary_dir().join("left"), "partial")?;
+        let url = "git+https://example.com/docs.git//a.md?ref=main";
+        let mut txn = store.write()?;
+        txn.put(&SourceKey(url.to_owned()), &file_source(&stored))?;
+        txn.put(
+            &PathKey(project.path("vendor/docs")),
+            &mirror_of(url, &stored),
+        )?;
+        txn.commit()?;
+        store.close()?;
+    }
+    assert!(fetch.is_dir());
+    let files = project.files()?;
+
+    let run = project.run("", &["cache", "reset", "--all", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "kizz cache reset --all wipes the whole cache at `{}`: {}, 1 source record, 1 \
+             destination record\nthe reset also removes the fetched content in `{}`\nwiped the \
+             whole cache: removed {}, 1 source record, 1 destination record, and the fetched \
+             content\n",
+            cache.display(),
+            before.description(),
+            fetch.display(),
+            before.counts()
+        )
+    );
+    assert!(!fetch.exists());
+    assert!(!cache.join("fetch.wiped").exists());
+    assert!(project.entries()?.is_empty());
+    assert_eq!(project.files()?, files);
+
+    // The cache now holds an empty database and, again, a fetch directory.
+    fs::create_dir_all(fetch.join("tmp"))?;
+    fs::write(fetch.join("tmp/left"), "partial")?;
+    let run = project.run("", &["cache", "reset", "--all", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let empty = Entries::default();
+    assert_eq!(
+        run.stdout,
+        format!(
+            "kizz cache reset --all wipes the whole cache at `{}`: {}\nthe reset also removes \
+             the fetched content in `{}`\nwiped the whole cache: removed {}, and the fetched \
+             content\n",
+            cache.display(),
+            empty.description(),
+            fetch.display(),
+            empty.counts()
+        )
+    );
+    assert!(!fetch.exists());
+    Ok(())
+}
+
+/// `kizz cache clean` cleans the fetch store without asking: with two content files
+/// of which a source record references one, it removes the other; it removes the
+/// destination record of a mirror whose directory is gone and keeps the one whose
+/// directory exists; it removes a leftover temporary file; it says how many of each
+/// it removed; and it changes no project file. A second clean finds nothing more.
+#[test]
+fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> TestResult {
+    let project = Project::new()?;
+    project.write("vendor/docs/a.md", "a\n")?;
+    project.write("old/docs/a.md", "a\n")?;
+    let mirror = project.path("vendor/docs");
+    let gone_mirror = project.path("old/docs");
+    let cache = project.cache.path();
+    let url = "git+https://example.com/docs.git//?ref=main";
+    let (referenced, unreferenced) = {
+        let store = Store::open(cache)?;
+        let files = store.fetch_files();
+        let referenced = files.write(&mut &b"referenced\n"[..])?;
+        let unreferenced = files.write(&mut &b"unreferenced\n"[..])?;
+        fs::write(files.temporary_dir().join("left"), "partial")?;
+        let mut txn = store.write()?;
+        txn.put(&SourceKey(url.to_owned()), &file_source(&referenced))?;
+        txn.put(&PathKey(mirror.clone()), &mirror_of(url, &referenced))?;
+        txn.put(&PathKey(gone_mirror.clone()), &mirror_of(url, &referenced))?;
+        txn.commit()?;
+        store.close()?;
+        (referenced, unreferenced)
+    };
+    fs::remove_dir_all(project.path("old"))?;
+    let files = project.files()?;
+
+    let run = project.run("", &["cache", "clean"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(
+        run.stdout,
+        "checked 2 recorded paths; 1 no longer exists\nremoved 0 step records, 0 step \
+         positions, 0 task records, 0 learned-order entries, 0 last-writer entries, 1 \
+         destination record; 1 content file that no source record references and 1 temporary \
+         file from the fetch store\n"
+    );
+    assert_eq!(project.files()?, files);
+    {
+        let store = Store::open(cache)?;
+        let fetch_files = store.fetch_files();
+        assert!(fetch_files.contains(&referenced.hashes.blake3));
+        assert!(!fetch_files.contains(&unreferenced.hashes.blake3));
+        assert_eq!(fs::read_dir(fetch_files.temporary_dir())?.count(), 0);
+        let txn = store.read()?;
+        assert_eq!(txn.scan::<SourceRecord>(&[])?.len(), 1);
+        let mirrors: Vec<PathBuf> = txn
+            .scan::<DestinationRecord>(&[])?
+            .into_iter()
+            .map(|(key, _)| key.0)
+            .collect();
+        assert_eq!(mirrors, [mirror]);
+        drop(txn);
+        store.close()?;
+    }
+
+    let again = project.run("", &["cache", "clean"])?;
+    assert_eq!(again.status, Some(0), "{again:?}");
+    assert_eq!(
+        again.stdout,
+        "checked 1 recorded path; 0 no longer exist\nnothing to remove: no cache entry is \
+         about a file that no longer exists\n"
+    );
     Ok(())
 }
 

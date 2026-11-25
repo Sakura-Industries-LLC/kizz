@@ -1408,9 +1408,12 @@ dependencies = [
 name = "kizz-store"
 version = "0.0.2"
 dependencies = [
+ "blake3",
+ "kizz-fetch",
  "kizz-threads",
  "libc",
  "minicbor",
+ "sha2",
  "surrealkv",
  "tempfile",
  "thiserror",

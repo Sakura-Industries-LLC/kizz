@@ -29,10 +29,11 @@ use std::{
 
 use kizz_core::{WorkerPool, clean, plan_reset};
 use kizz_store::{
-    AccessBits, BuildId, Capture, ContentHash, EntryCounts, FileMeta, LastWriter, LearnedOrder,
-    Observation, Owner, PathKey, PathState, PositionKey, RecordedOutput, RunReason, StepExit,
-    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, Verdict,
-    WrittenBy,
+    AccessBits, BuildId, Capture, ContentHash, DestinationRecord, EntryCounts, FileContent,
+    FileMeta, LastWriter, LearnedOrder, Observation, Owner, PathKey, PathState, PositionKey,
+    RecordedOutput, RelativePath, RunReason, SourceContent, SourceKey, SourceRecord, StepExit,
+    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, TreeEntry,
+    Validator, Verdict, WrittenBy,
 };
 
 /// The result of a test.
@@ -341,6 +342,8 @@ fn clean_removes_entries_about_gone_paths_and_keeps_the_rest() -> TestResult {
         task_records: 1,
         orders: 1,
         writers: 2,
+        sources: 0,
+        destinations: 0,
     });
     // `gone/in.txt`, `gone/kizz.md`, `gone`, and `keep/deleted.txt`.
     assert_eq!(cleaned.gone, 4);
@@ -378,6 +381,119 @@ fn clean_removes_entries_about_gone_paths_and_keeps_the_rest() -> TestResult {
         clean(&store, &WorkerPool::new()?)?.removed,
         EntryCounts::default()
     );
+    store.close()?;
+    Ok(())
+}
+
+/// `clean` cleans the fetch store: of two content files it removes the one that no
+/// source record references and keeps the one that a source record does, the content
+/// of a tree's stored entry included; it removes the destination record of a mirror
+/// whose directory is gone and keeps the one whose directory exists; it removes a
+/// leftover temporary file; and it keeps every source record and the git
+/// repositories.
+#[test]
+fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> TestResult {
+    let root_dir = tempfile::tempdir()?;
+    let root = root_dir.path().canonicalize()?;
+    let mirror = root.join("vendor/docs");
+    let gone_mirror = root.join("old/docs");
+    for dir in [&mirror, &gone_mirror] {
+        fs::create_dir_all(dir)?;
+    }
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let files = store.fetch_files();
+    let referenced = files.write(&mut &b"referenced"[..])?;
+    let in_tree = files.write(&mut &b"in a tree"[..])?;
+    let unreferenced = files.write(&mut &b"unreferenced"[..])?;
+    let leftover = files.writer()?;
+    let temporary = leftover.temporary().to_path_buf();
+    std::mem::forget(leftover);
+    let repository = files.git_dir().join("remote.git");
+    fs::create_dir_all(&repository)?;
+
+    let file_source = SourceRecord {
+        validator: Validator::none(),
+        revision: None,
+        checked_at_nanos: 1,
+        content: SourceContent::File {
+            file: FileContent {
+                hashes: referenced.hashes,
+                size: referenced.size,
+                executable: false,
+            },
+        },
+    };
+    let entry = |stored| {
+        TreeEntry {
+            upstream_id: "blob".to_owned(),
+            size: 1,
+            executable: false,
+            stored,
+        }
+    };
+    let tree_source = SourceRecord {
+        validator: Validator::none(),
+        revision: Some("1234abcd".to_owned()),
+        checked_at_nanos: 1,
+        content: SourceContent::Tree {
+            entries: [
+                (RelativePath::new("a.md"), entry(Some(in_tree.hashes))),
+                (RelativePath::new("b.md"), entry(None)),
+            ]
+            .into(),
+        },
+    };
+    let destination = |source: &str| {
+        DestinationRecord {
+            source: source.to_owned(),
+            files: [(RelativePath::new("a.md"), in_tree.hashes)].into(),
+            created_dirs: [RelativePath::new("")].into(),
+        }
+    };
+    let file_url = SourceKey("https://example.com/file.txt".to_owned());
+    let tree_url = SourceKey("git+https://example.com/docs.git//?ref=main".to_owned());
+    let mut txn = store.write()?;
+    txn.put(&file_url, &file_source)?;
+    txn.put(&tree_url, &tree_source)?;
+    txn.put(&PathKey(mirror.clone()), &destination(&tree_url.0))?;
+    txn.put(&PathKey(gone_mirror.clone()), &destination(&tree_url.0))?;
+    txn.commit()?;
+    fs::remove_dir_all(&gone_mirror)?;
+
+    let cleaned = clean(&store, &WorkerPool::new()?)?;
+    assert_eq!(cleaned.removed, EntryCounts {
+        destinations: 1,
+        ..EntryCounts::default()
+    });
+    assert_eq!(cleaned.content_files, 1);
+    assert_eq!(cleaned.temporary_files, 1);
+    // The two destination directories; one is gone.
+    assert_eq!((cleaned.checked, cleaned.gone), (2, 1));
+    assert!(files.contains(&referenced.hashes.blake3));
+    assert!(files.contains(&in_tree.hashes.blake3));
+    assert!(!files.contains(&unreferenced.hashes.blake3));
+    assert!(!temporary.exists());
+    assert!(repository.is_dir());
+    let txn = store.read()?;
+    let sources: Vec<SourceKey> = txn
+        .scan::<SourceRecord>(&[])?
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(sources, [tree_url, file_url]);
+    let destinations: Vec<PathBuf> = txn
+        .scan::<DestinationRecord>(&[])?
+        .into_iter()
+        .map(|(key, _)| key.0)
+        .collect();
+    assert_eq!(destinations, [mirror]);
+    drop(txn);
+
+    // Nothing is left to clean.
+    let again = clean(&store, &WorkerPool::new()?)?;
+    assert!(again.removed.is_empty());
+    assert_eq!((again.content_files, again.temporary_files), (0, 0));
     store.close()?;
     Ok(())
 }
@@ -486,6 +602,8 @@ fn a_reset_plan_selects_exactly_the_entries_for_tasks_under_the_directory() -> T
         task_records: 1,
         orders: 1,
         writers: 1,
+        sources: 0,
+        destinations: 0,
     });
     // Planning changes nothing.
     assert_eq!(keys(&store)?.steps.len(), 8);

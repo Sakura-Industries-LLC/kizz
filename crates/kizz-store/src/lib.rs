@@ -19,8 +19,15 @@
 //!   step names are compared and shown.
 //! * [`explanation`]: the contents of explanations: why a step ran, or that it was
 //!   cached, as the step-position records keep them for `kizz why`.
+//! * [`fetched`]: the records of the fetch store: one per fetched source, by its
+//!   canonical URL, and one per mirror that is not vendored, by its destination
+//!   directory.
+//! * [`content`]: the content files of the fetch store under `<cache>/fetch/`, named by
+//!   their BLAKE3 hash and written through a temporary file.
 
+pub mod content;
 pub mod explanation;
+pub mod fetched;
 pub mod identity;
 pub mod location;
 pub mod lock;
@@ -29,13 +36,23 @@ pub mod records;
 pub mod step;
 pub mod store;
 
+pub use content::{
+    COPY_BUFFER_SIZE, ContentError, ContentWriter, FETCH_DIR, FetchFiles, StoredContent,
+};
 pub use explanation::{
     BuildId, ChangedInput, EnvChange, Explanation, ModuleChange, ModuleChangeKind, Reason,
     SelfInflicted, TaskLabel, Verdict, Writer,
 };
+pub use fetched::{
+    ContentHashes, DestinationRecord, FileContent, RelativePath, Sha256Hash, SourceContent,
+    SourceKey, SourceKind, SourceRecord, TreeEntry,
+};
 pub use identity::{
     CacheIdentity, IdentityDifference, IdentityKey, IdentityPart, identity_differences_text,
 };
+/// The validator that a source record keeps, from the fetch interface, so the users
+/// of the records need no second import.
+pub use kizz_fetch::{Validator, ValidatorKind};
 pub use location::{LocationError, cache_dir, cache_dir_from_env};
 pub use lock::{CacheLock, LOCK_FILE_NAME, LockDetails, LockError, LockOptions};
 pub use machine::{

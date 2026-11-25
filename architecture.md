@@ -1767,6 +1767,7 @@ Fetching follows the tracer's pattern:
   vendoring and explanations.
   Its tests use the fake fetcher of `kizz-fetch` and never touch the network.
 * `kizz-store` holds the source and destination records and the content files of the fetch store.
+  It depends on `kizz-fetch` for the validator that a source record keeps, and on nothing else of the fetch crates.
 * A fetcher has two operations.
   `resolve(source, previous validator)` is the cheap check: it answers "unchanged", or a new validator and resolved revision,
   such as an ETag, a Last-Modified time, a commit ID, a blob or tree ID, or an S3 ETag or listing.
@@ -1804,7 +1805,7 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | Signals | `signal-hook` | 0.4.5 |
 | Test fixtures | `tempfile` | 3.27.0 |
 | URL percent-decoding | `percent-encoding` or similar | to be chosen in phase 11 |
-| SHA-256, for `sha256=`, `.kizz.vendor` and SigV4 | `sha2` | to be chosen in phase 12 |
+| SHA-256, for `sha256=`, `.kizz.vendor` and SigV4 | `sha2`, without default features | 0.11.1 |
 | HTTP client | `ureq` 3 with `rustls`, preferred | to be chosen in phase 14 |
 | TLS trust store | `rustls-native-certs` or similar, honoring `SSL_CERT_FILE` and `SSL_CERT_DIR` | to be chosen in phase 14 |
 | HMAC, for SigV4 | `hmac` | to be chosen in phase 14 |

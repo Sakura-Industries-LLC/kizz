@@ -17,6 +17,8 @@
 //! | task records | `task/` | the [`TaskId`] | [`TaskRecord`] |
 //! | last writers | `writer/` | the absolute path, as a [`PathKey`] | [`LastWriter`] |
 //! | learned order | `order/` | the [`TaskId`] | [`LearnedOrder`] |
+//! | fetched sources | `source/` | the canonical URL, as a [`SourceKey`](crate::fetched::SourceKey) | [`SourceRecord`](crate::fetched::SourceRecord) |
+//! | mirror destinations | `destination/` | the absolute destination directory, as a [`PathKey`] | [`DestinationRecord`](crate::fetched::DestinationRecord) |
 //!
 //! A [`TaskId`] is the bytes of the absolute path of the task's `kizz.md`, a zero
 //! byte, which no path contains, and the task's index in the file as four big-endian
@@ -62,17 +64,25 @@ pub enum Family {
     Writer,
     /// Learned order: for each task, the tasks whose outputs it consumed.
     Order,
+    /// Fetched sources: what the fetch store knows about each source, by its
+    /// canonical URL.
+    Source,
+    /// Mirror destinations: the files and directories of each mirror that is not
+    /// vendored, by its destination directory.
+    Destination,
 }
 
 impl Family {
     /// Every family.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Meta,
         Self::Step,
         Self::Position,
         Self::Task,
         Self::Writer,
         Self::Order,
+        Self::Source,
+        Self::Destination,
     ];
 
     /// The prefix of every key of this family. No prefix is a prefix of another.
@@ -85,6 +95,8 @@ impl Family {
             Self::Task => b"task/",
             Self::Writer => b"writer/",
             Self::Order => b"order/",
+            Self::Source => b"source/",
+            Self::Destination => b"destination/",
         }
     }
 
@@ -98,6 +110,8 @@ impl Family {
             Self::Task => "task record",
             Self::Writer => "last writer",
             Self::Order => "learned order",
+            Self::Source => "source record",
+            Self::Destination => "destination record",
         }
     }
 }
@@ -142,7 +156,8 @@ pub fn database_key<R: Record>(key: &R::Key) -> Vec<u8> {
 
 /// The key prefix that selects every entry for the paths and tasks under `dir`, for
 /// the families keyed by absolute paths: step positions, task records, last writers,
-/// and learned order. The entry for `dir` itself is not under it.
+/// learned order, and mirror destinations. The entry for `dir` itself is not under
+/// it.
 #[must_use]
 pub fn path_prefix(dir: &Path) -> Vec<u8> {
     let mut out = dir.as_os_str().as_bytes().to_vec();
@@ -285,7 +300,7 @@ impl RecordKey for PositionKey {
     }
 }
 
-/// The key of a last-writer entry: an absolute path.
+/// The key of a last-writer entry or of a destination record: an absolute path.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathKey(pub PathBuf);
 

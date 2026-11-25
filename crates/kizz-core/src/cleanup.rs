@@ -23,7 +23,11 @@
 //!   positions, and learned order for `kizz.md` files that no longer exist are removed,
 //!   as are last-writer entries for paths that no longer exist. A dependency on a path
 //!   that did not exist when it was recorded is still valid and is kept, and so are
-//!   untracked `/proc` and `/sys` accesses, which are never dependencies.
+//!   untracked `/proc` and `/sys` accesses, which are never dependencies. In the fetch
+//!   store, it removes the destination records of mirrors whose directory no longer
+//!   exists, and then the content files that no source record references and the
+//!   temporary files left by writes that did not finish; it keeps source records, which
+//!   builds share by URL, their content, and the git repositories.
 //! * [`plan_reset`] selects every entry for the tasks under a directory: their task
 //!   records, step positions, and learned order, the last-writer entries for paths under
 //!   it, and the step records they own. A step record is removed when it has an owner and
@@ -41,8 +45,9 @@ use std::{
 };
 
 use kizz_store::{
-    EntryCounts, LastWriter, LearnedOrder, PathKey, PathState, PositionKey, StepKey, StepPosition,
-    StepRecord, Store, StoreError, TaskId, TaskRecord, Txn, path_prefix,
+    ContentHash, DestinationRecord, EntryCounts, LastWriter, LearnedOrder, PathKey, PathState,
+    PositionKey, SourceRecord, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId,
+    TaskRecord, Txn, path_prefix,
 };
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 
@@ -57,17 +62,30 @@ pub struct Cleaned {
     pub gone: usize,
     /// The entries it removed, and the step records it kept that lost owners.
     pub removed: EntryCounts,
+    /// How many content files of the fetch store it removed because no source
+    /// record references them.
+    pub content_files: usize,
+    /// How many temporary files of the fetch store it removed, which writes that did
+    /// not finish left behind.
+    pub temporary_files: usize,
 }
 
 /// Removes the cache entries about files and dependencies that existed when kizz
 /// recorded them but no longer exist, and takes the tasks whose `kizz.md` no longer
 /// exists out of the owners of the step records it keeps, after checking every
-/// recorded path concurrently on `pool`, in one transaction.
+/// recorded path concurrently on `pool`, in one transaction. The destination records
+/// of mirrors whose directory no longer exists go with them.
+///
+/// After the transaction commits, it cleans the fetch store's files: it removes the
+/// content files that no source record references and the temporary files that
+/// writes which did not finish left behind. Source records, the content they
+/// reference, and the git repositories are kept.
 ///
 /// # Errors
 ///
 /// A [`StoreError`] when the cache cannot be read or the removal cannot be
-/// committed; then nothing is removed.
+/// committed, and then nothing is removed; or when the fetch store's files cannot
+/// be read or removed, after the entries were removed.
 pub fn clean(
     store: &Store,
     pool: &WorkerPool,
@@ -78,6 +96,12 @@ pub fn clean(
     let tasks: Vec<TaskId> = keys(txn.scan::<TaskRecord>(&[])?);
     let orders: Vec<TaskId> = keys(txn.scan::<LearnedOrder>(&[])?);
     let writers: Vec<PathKey> = keys(txn.scan::<LastWriter>(&[])?);
+    let destinations: Vec<PathKey> = keys(txn.scan::<DestinationRecord>(&[])?);
+    let referenced: HashSet<ContentHash> = txn
+        .scan::<SourceRecord>(&[])?
+        .iter()
+        .flat_map(|(_, record)| record.content.content_hashes().copied())
+        .collect();
 
     let mut paths: BTreeSet<&Path> = BTreeSet::new();
     for (_, record) in &steps {
@@ -87,6 +111,7 @@ pub fn clean(
     paths.extend(positions.iter().map(|key| key.task.file.as_path()));
     paths.extend(tasks.iter().chain(&orders).map(|id| id.file.as_path()));
     paths.extend(writers.iter().map(|key| key.0.as_path()));
+    paths.extend(destinations.iter().map(|key| key.0.as_path()));
     let checked = paths.len();
     let gone: HashSet<PathBuf> = pool.install(|| {
         paths
@@ -128,13 +153,22 @@ pub fn clean(
         .into_iter()
         .filter(|key| gone.contains(key.0.as_path()))
         .collect();
+    removed.destinations = destinations
+        .into_iter()
+        .filter(|key| gone.contains(key.0.as_path()))
+        .collect();
     let gone = gone.len();
     removed.delete(&mut txn)?;
     txn.commit()?;
+    let files = store.fetch_files();
+    let content_files = files.remove_unreferenced(|hash| referenced.contains(hash))?;
+    let temporary_files = files.remove_temporary()?;
     Ok(Cleaned {
         checked,
         gone,
         removed: removed.counts(),
+        content_files,
+        temporary_files,
     })
 }
 
@@ -291,6 +325,8 @@ struct Removal {
     orders: Vec<TaskId>,
     /// Last-writer entries.
     writers: Vec<PathKey>,
+    /// Destination records of the fetch store, by their directories.
+    destinations: Vec<PathKey>,
 }
 
 impl Removal {
@@ -314,6 +350,8 @@ impl Removal {
             task_records: self.tasks.len(),
             orders: self.orders.len(),
             writers: self.writers.len(),
+            sources: 0,
+            destinations: self.destinations.len(),
         }
     }
 
@@ -343,6 +381,9 @@ impl Removal {
         }
         for key in &self.writers {
             txn.delete::<LastWriter>(key)?;
+        }
+        for key in &self.destinations {
+            txn.delete::<DestinationRecord>(key)?;
         }
         Ok(())
     }
