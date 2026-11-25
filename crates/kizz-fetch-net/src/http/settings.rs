@@ -58,21 +58,6 @@ pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
 /// `:`, which replace the system trust store.
 pub const SSL_CERT_DIR: &str = "SSL_CERT_DIR";
 
-/// The names that the HTTP fetcher reads in the caller environment that it is
-/// built from.
-pub const VARIABLES: [&str; 10] = [
-    HTTPS_PROXY_LOWER,
-    HTTPS_PROXY,
-    HTTP_PROXY_LOWER,
-    HTTP_PROXY,
-    ALL_PROXY_LOWER,
-    ALL_PROXY,
-    NO_PROXY_LOWER,
-    NO_PROXY,
-    SSL_CERT_FILE,
-    SSL_CERT_DIR,
-];
-
 /// The names that give the proxy of `https` URLs, in the order they are tried.
 const HTTPS_PROXY_ORDER: [&str; 4] = [HTTPS_PROXY_LOWER, HTTPS_PROXY, ALL_PROXY_LOWER, ALL_PROXY];
 

@@ -12,13 +12,19 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use kizz_fetch::{Fetcher, Registry, Scheme};
-use kizz_fetch_net::HttpFetcher;
+use kizz_fetch_net::{GithubFetcher, HttpFetcher};
 
 /// The registry of every fetcher that kizz is compiled with, each built from the
-/// caller environment `environment`: the HTTP fetcher serves `https` and `http`.
+/// caller environment `environment`: the HTTP fetcher serves `https` and `http`,
+/// and the GitHub fetcher `github`.
 pub(crate) fn registry(environment: &BTreeMap<String, String>) -> Registry {
     let http: Arc<dyn Fetcher> = Arc::new(HttpFetcher::new(environment));
-    Registry::from_pairs([(Scheme::Https, Arc::clone(&http)), (Scheme::Http, http)])
+    let github: Arc<dyn Fetcher> = Arc::new(GithubFetcher::new(environment));
+    Registry::from_pairs([
+        (Scheme::Https, Arc::clone(&http)),
+        (Scheme::Http, http),
+        (Scheme::Github, github),
+    ])
 }
 
 /// Unit tests for the registry.
@@ -32,10 +38,11 @@ mod tests {
     use super::registry;
 
     /// The registry holds exactly the schemes of the fetchers built so far:
-    /// `http` and `https`.
+    /// `github`, `http` and `https`.
     #[test]
-    fn the_registry_holds_http_and_https() {
+    fn the_registry_holds_github_http_and_https() {
         assert_eq!(registry(&BTreeMap::new()).schemes(), [
+            Scheme::Github,
             Scheme::Http,
             Scheme::Https
         ]);

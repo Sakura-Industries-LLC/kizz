@@ -1390,6 +1390,9 @@ fetch(
   The environment reference lists every variable that a fetcher, or a library that it uses, reads.
 * GitHub: the token is `GITHUB_TOKEN`, then `GH_TOKEN`, and without either the requests are anonymous.
   The API base is `https://api.github.com`, and `KIZZ_GITHUB_API` overrides it, for GitHub Enterprise and for tests.
+  A token is sent over `https` only: when a token is set and `KIZZ_GITHUB_API` is an `http` URL,
+  every request is a usage error that names `KIZZ_GITHUB_API`, and nothing is sent;
+  an `http` API with no token set is used anonymously.
   A `ref` is resolved with the commits endpoint, the `application/vnd.github.sha` media type and a conditional request,
   and content is read with the contents endpoint and the raw media type at the resolved commit.
   A rate-limit refusal says when the limit resets and suggests a token.

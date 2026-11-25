@@ -51,7 +51,7 @@ use kizz_fetch::{
 use rustls::crypto::CryptoProvider;
 pub use settings::{
     ALL_PROXY, ALL_PROXY_LOWER, HTTP_PROXY, HTTP_PROXY_LOWER, HTTPS_PROXY, HTTPS_PROXY_LOWER,
-    NO_PROXY, NO_PROXY_LOWER, SSL_CERT_DIR, SSL_CERT_FILE, VARIABLES,
+    NO_PROXY, NO_PROXY_LOWER, SSL_CERT_DIR, SSL_CERT_FILE,
 };
 use settings::{Settings, load_certificates};
 use target::{Target, is_redirect, redirect_allowed};
@@ -123,8 +123,9 @@ pub struct HttpFetcher {
 
 impl HttpFetcher {
     /// The fetcher of the caller environment `environment`, with the time limits
-    /// [`CONNECT_TIMEOUT`] and [`INACTIVITY_TIMEOUT`]. It reads [`VARIABLES`] there, and
-    /// never the process environment.
+    /// [`CONNECT_TIMEOUT`] and [`INACTIVITY_TIMEOUT`]. It reads the proxy and
+    /// certificate names of [`VARIABLES`](crate::VARIABLES) there, and never the
+    /// process environment.
     #[must_use]
     pub fn new(environment: &BTreeMap<String, String>) -> Self {
         Self::with_limits(environment, Timeouts::default())
@@ -226,16 +227,55 @@ impl HttpFetcher {
         }
         let original = Target::parse(source.written())
             .ok_or_else(|| usage("the URL is not an `https` or `http` URL that kizz can send"))?;
+        self.follow(source, &original, request.headers(), conditional, request)
+    }
+
+    /// The answer to a `GET` of `url`, an operation on `source`, after the
+    /// redirects; any status but a redirect is returned. `origin_headers`, such as
+    /// an authorization header, go to the origin of `url` only, and `headers` to
+    /// every request of the chain. For the fetchers whose requests go to a URL of
+    /// their own, such as the GitHub fetcher's API requests.
+    pub(crate) fn open_url(
+        &self,
+        source: &Source,
+        url: &str,
+        origin_headers: &[(String, String)],
+        headers: &[(&'static str, String)],
+        request: &Request,
+    ) -> Result<Response<Body>, FetchError> {
+        let original = Target::parse(url).ok_or_else(|| {
+            FetchError::new(
+                source,
+                FetchProblem::Usage(
+                    "the request's URL is not an `https` or `http` URL that kizz can send"
+                        .to_owned(),
+                ),
+            )
+        })?;
+        self.follow(source, &original, origin_headers, headers, request)
+    }
+
+    /// The answer to a `GET` of `original` for an operation on `source`, after the
+    /// redirects, with `origin_headers` on the requests to the origin of `original`
+    /// and `headers` on every request; any status but a redirect is returned.
+    fn follow(
+        &self,
+        source: &Source,
+        original: &Target,
+        origin_headers: &[(String, String)],
+        headers: &[(&'static str, String)],
+        request: &Request,
+    ) -> Result<Response<Body>, FetchError> {
         let mut current = original.clone();
         let mut followed: u32 = 0;
         loop {
             request.check_cancelled(source)?;
-            let headers = if current.same_origin(&original) {
-                request.headers()
+            let own = if current.same_origin(original) {
+                origin_headers
             } else {
                 &[]
             };
-            let response = self.send(source, &current, headers, conditional, request)?;
+            let response = self.send(source, &current, own, headers, request)?;
             let status = response.status().as_u16();
             if !is_redirect(status) {
                 return Ok(response);
@@ -263,6 +303,11 @@ impl HttpFetcher {
         }
     }
 
+    /// Whether `url` is an `https` or `http` URL that the fetcher can send.
+    pub(crate) fn can_send(url: &str) -> bool {
+        Target::parse(url).is_some()
+    }
+
     /// The answer to one `GET` of `target`, with `headers` and the conditional
     /// headers `conditional`.
     fn send(
@@ -288,7 +333,7 @@ impl HttpFetcher {
 
     /// Stream the body of `response` to `sink`, in parts of at most
     /// [`BUFFER_SIZE`] bytes, checking the cancellation of `request` before each.
-    fn copy(
+    pub(crate) fn copy(
         &self,
         source: &Source,
         response: Response<Body>,
@@ -537,7 +582,7 @@ fn validator_of(headers: &HeaderMap) -> Validator {
 
 /// The value of the header `name` of `headers` as text, trimmed, or `None` when
 /// it is missing, empty or not text.
-fn header_text(
+pub(crate) fn header_text(
     headers: &HeaderMap,
     name: &str,
 ) -> Option<String> {
@@ -568,7 +613,7 @@ fn refusal(
 
 /// When to ask again, in seconds since the Unix epoch, from a `Retry-After` that
 /// gives a number of seconds.
-fn retry_after(headers: &HeaderMap) -> Option<u64> {
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
     let seconds: u64 = header_text(headers, "retry-after")?.parse().ok()?;
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
