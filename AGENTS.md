@@ -6,10 +6,15 @@ Implement it as written, and raise anything it leaves open instead of guessing.
 
 ## Quality gate
 
-[kizz.md](kizz.md) defines the build tasks.
+Kizz has no Justfile: it builds itself with the build tasks that [kizz.md](kizz.md) defines.
 Run `kizz build fix+ci` from the worktree after your last edit.
 It must pass.
+It is the only gate, and no other command stands in for it.
 Use `./bootstrap.sh` to build and install kizz and its pinned tools on a new checkout.
+Kizz builds with itself, so the gate runs the installed kizz.
+When a change to kizz is needed for the gate to pass,
+because the build tasks use a new feature or the installed kizz is otherwise too old for the worktree,
+run `./bootstrap.sh` from the worktree first, so that the installed kizz is built from the worktree, and then run the gate.
 
 * `kizz run sort-dictionary` sorts `.config/dictionaries/project.dic` case-insensitively and removes duplicates.
 * `kizz build fix` runs the automated fixers.
