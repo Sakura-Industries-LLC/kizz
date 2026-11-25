@@ -19,10 +19,10 @@
 //!   crates' sources checks: every variable that their production code reads through
 //!   `std::env::var` or `var_os` must be in it or among the developer variables, and
 //!   every other route to the environment that the scan knows is reported with its file
-//!   and line, but three known collections of the whole environment and two known lookups
-//!   in it; `read_variables` lists what the scan finds and reports, and what remains
-//!   outside it: reads that dependencies make, lookups through a renamed binding of a
-//!   collected environment, and names that a macro pastes together.
+//!   and line, but three known collections of the whole environment and three known
+//!   lookups in it; `read_variables` lists what the scan finds and reports, and what
+//!   remains outside it: reads that dependencies make, lookups through a renamed binding
+//!   of a collected environment, and names that a macro pastes together.
 //!
 //! The entries follow the headings of the reference pages: a level 2 heading for
 //! each command, global and variable, with a level 3 heading for each option,
@@ -994,9 +994,9 @@ const KNOWN_COLLECTIONS: [KnownLine; 3] = [
     },
 ];
 
-/// The two lookups in a collected `caller` environment that the scan knows, each
+/// The three lookups in a collected `caller` environment that the scan knows, each
 /// allowed once in its file.
-const KNOWN_LOOKUPS: [KnownLine; 2] = [
+const KNOWN_LOOKUPS: [KnownLine; 3] = [
     KnownLine {
         file: "kizz-core/src/runtime.rs",
         line: "Ok(state.caller.get(name).cloned())",
@@ -1006,6 +1006,12 @@ const KNOWN_LOOKUPS: [KnownLine; 2] = [
         file: "kizz-core/src/runtime.rs",
         line: "if let Some(value) = state.caller.get(name) {",
         reason: "`env.inherit`, which looks up the names that the task program gives",
+    },
+    KnownLine {
+        file: "kizz-fetch/src/fragment.rs",
+        line: "let value = caller.get(name).filter(|value| !value.is_empty());",
+        reason: "the `${VAR}` expansion of a remote `load()` URL's fragment, which looks up \
+                 the names that the task program gives",
     },
 ];
 
@@ -1459,7 +1465,7 @@ fn kizz_reads_only_listed_variables() -> io::Result<()> {
 }
 
 /// Each line that the scan knows, the three collections of the whole environment
-/// and the two lookups in a collected one, stands exactly once among the
+/// and the three lookups in a collected one, stands exactly once among the
 /// production lines of its file, so the lists name only lines that exist, each
 /// with its reason.
 #[test]

@@ -117,7 +117,7 @@ Quoted sentences are the user's own words.
 | Fetcher contract | Two operations: `resolve`, the cheap check against the previous validator, which answers "unchanged" or a new validator and revision, and `get`, which streams one file to a sink. A tree also lists its entries. A fetcher is stateless and decides no policy: the caller supplies the previous validator, and the store keeps the bytes. |
 | Schemes | `https` and `http`; `github`, for single files through the GitHub API; `git+https`, `git+ssh` and `git+file`, with `git` as an alias of `git+https`; and `s3`. A registry fixed at compile time maps each scheme to its fetcher, and an unknown scheme is an error that lists the supported ones. |
 | URL grammar | `//` separates a repository from the path inside it. `?ref=` names a branch, a tag or a full commit ID, and `github` and `git+` URLs require it: there is no implicit default branch. A short name resolves as a tag first, then as a branch. |
-| Trees | A source whose path ends in `/` is a tree, for `git+` and `s3` URLs only, and anything else is one file. Asking for a file where upstream has a tree, or the reverse, is an error that says to add or remove the `/`. |
+| Trees | A `git+` or `s3` source whose path ends in `/` is a tree, and any other `git+` or `s3` source is one file. An `https` or `http` URL is always one file, whatever its path ends with. Asking for a file where upstream has a tree, or the reverse, is an error that says to add or remove the `/`. |
 | Immutable sources | A `ref` that is a full commit ID, and a `fetch()` with `sha256=`. Once stored, they are never checked again. Everything else, tags included, is mutable. |
 | Canonical URL | The URL without its fragment, with the scheme and host lower-cased and `git://` rewritten to `git+https://`, is a source's cache identity. Credentials are never part of an identity. For `git+ssh` the user name is part of the address, not a credential (`git+ssh://git@host/org/repo.git` and `git+ssh://host/org/repo.git` log in as different users and are different sources), so the canonical URL keeps the user name and never holds a password. For every other scheme (`https`, `http`, `git+https`, `git`, `git+file`, `github`, `s3`) the canonical URL holds no userinfo at all, neither user name nor password, because either can be a token. The fetcher still connects with the URL as written. Wherever kizz prints a URL or stores one for display, a password is redacted, and for the schemes other than `git+ssh` the whole userinfo is redacted. The fragment is never sent anywhere. |
 | Fetch store | "Fetch and load cache in the cache like everything else. That way if multiple runs pull the same file, it's pulled once and reused everywhere, as long as it's the exact same URL/tag/etc. If it changes, it changes once and then is used everywhere." The fetch store shares the cache's lock and identity, so it cannot be seeded from another machine, and `--offline` works only where the content was fetched before. |
@@ -1061,7 +1061,7 @@ A source is named by a URL in one of these forms:
 
 | Form | Meaning |
 | --- | --- |
-| `https://host/path/file`, `http://host/path/file` | One file. The URL, query included, is sent verbatim. |
+| `https://host/path/file`, `http://host/path/file` | One file, whatever the path ends with. The URL, query included, is sent verbatim. |
 | `github://owner/repo//path/in/repo?ref=<ref>` | One file, through the GitHub REST API. Single files only. |
 | `git+https://host/any/depth/repo.git//path/in/repo?ref=<ref>` | Git over https, using the `git` binary. |
 | `git://...` | An alias of `git+https://...`. It is not git's legacy unauthenticated protocol. |
@@ -1078,11 +1078,13 @@ A source is named by a URL in one of these forms:
 * On `github` and `git+` URLs, `ref` is the only query parameter, and any other is an error that names it.
 * An `https` or `http` URL sends its query verbatim.
 * An `s3` URL takes no query: its key is the percent-decoded path, and a `?` in it is an error that says to percent-encode it.
-* A source whose path ends in `/` is a tree, for `git+` and `s3` URLs only.
+* A `git+` or `s3` source whose path ends in `/` is a tree; the rule is for `git+` and `s3` URLs only.
   `git+https://host/org/repo.git//?ref=main` is the whole repository.
-  Anything else is a single file.
-* A tree URL on `github` is an error that points at `git+https://github.com/owner/repo.git//path/`,
-  and a tree URL on `https` or `http` is an error.
+  Any other `git+` or `s3` source is a single file.
+* An `https` or `http` URL is always exactly one file, whatever its path ends with.
+  `https://host/download/latest/` names one resource, and kizz fetches it as one file.
+  A trailing `/` is part of the path, and it is sent as written.
+* A tree URL on `github` is an error that points at `git+https://github.com/owner/repo.git//path/`.
 * Asking for a file where upstream has a tree, or for a tree where upstream has a file,
   is an error that says to add or remove the trailing `/`.
 * A source is immutable when its `ref` is a full commit ID, of 40 or 64 hexadecimal digits, or when a `fetch()` gives its `sha256`.
@@ -1182,6 +1184,7 @@ load(
   so remote modules are resolved before any statement of the program runs.
 * A module is identified by its local absolute path or by its canonical URL.
 * A tree URL in `load` is an error, because a module is one file.
+  An `https` or `http` URL is always one module file, whatever its path ends with.
 * A remote module is fetched through the fetch store,
   with the rules of [When a source is checked](#when-a-source-is-checked) and [Failure policy](#failure-policy).
   Offline, it comes from the store, or the task fails.
@@ -1246,6 +1249,7 @@ got = fetch(url, to, ttl=0, on_failure="fail", sha256=None, headers=None)
   percent-decoded, or for `git+`, `github` and `s3` sources the last segment of the path in the repository or of the key.
   It is never a redirect's target or a name that the server supplies.
   A URL with no usable last segment is an error that asks for a file name.
+  For `https` and `http`, that is an empty path or a path that ends in `/`, and such a URL works with a `to` that names the file.
 * A `to` that does not end in `/` is the file's path, so the file can take another name.
   If that path is an existing directory, the task fails.
 * The write goes through the machinery of `fs.write`.
@@ -2115,6 +2119,7 @@ Acceptance, with unit tests:
 * A missing `ref` on `github` and `git+` URLs, an unknown query parameter,
   a `?` in an `s3` URL and a tree URL on `github` are errors that name the problem;
   the last one names the `git+https://github.com/...` form.
+* An `https` or `http` URL whose path ends in `/` parses as one file and has no destination file name.
 * A 40-digit and a 64-digit hexadecimal `ref` are immutable, and a tag name and a short hexadecimal string are not.
 * Each fragment error and each expansion rule of [Fragment options](#fragment-options) has a test.
 * Relative module paths resolve inside a repository and against a URL path, and leaving the repository's root fails.

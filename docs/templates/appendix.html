@@ -2,7 +2,7 @@
 
 {% block content %}
 {{ super() }}
-{% set crates = ["kizz", "kizz-core", "kizz-store", "kizz-threads", "kizz-trace", "kizz-trace-linux"] %}
+{% set crates = ["kizz", "kizz-core", "kizz-fetch", "kizz-store", "kizz-threads", "kizz-trace", "kizz-trace-linux"] %}
 <ul>
     {% for crate in crates %}
     <li><a href="{{ root.permalink }}rustdoc/{{ crate | replace(from="-", to="_") }}/">{{ crate }}</a></li>

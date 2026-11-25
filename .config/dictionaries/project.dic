@@ -18,6 +18,7 @@ codegen
 cowextsize
 cpus
 creat
+cret
 dashmap
 datagram
 debugserver
@@ -231,6 +232,7 @@ gotoolchain
 grantpt
 hasattr
 hermeticity
+hexdigit
 HMAC
 idents
 idtype
