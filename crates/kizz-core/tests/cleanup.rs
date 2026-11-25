@@ -427,7 +427,7 @@ fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> T
     let entry = |stored| {
         TreeEntry {
             upstream_id: "blob".to_owned(),
-            size: 1,
+            size: Some(1),
             executable: false,
             stored,
             kind: TreeEntryKind::File,

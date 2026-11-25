@@ -365,8 +365,9 @@ fn http_and_s3_files_have_no_executable_bit() {
     }
 }
 
-/// A tree lists its entries, sorted, with their kinds and executable bits, and
-/// each file is read by its entry, one by one through the default batch.
+/// A tree lists its entries, sorted, with their kinds, executable bits and sizes,
+/// known or, for an entry scripted with an unknown size, `None`, and each file is
+/// read by its entry, one by one through the default batch.
 #[test]
 fn trees_list_entries_with_kinds() {
     for url in [
@@ -376,7 +377,7 @@ fn trees_list_entries_with_kinds() {
         let fake = FakeFetcher::new();
         fake.set_tree(url, [
             FakeEntry::file("guide/intro.md", "intro"),
-            FakeEntry::executable("run.sh", "#!/bin/sh\n"),
+            FakeEntry::executable("run.sh", "#!/bin/sh\n").with_unknown_size(),
             FakeEntry::symbolic_link("latest", "guide/intro.md"),
             FakeEntry::submodule("vendor/lib", "0123"),
         ])
@@ -384,7 +385,7 @@ fn trees_list_entries_with_kinds() {
         let tree = Source::parse(url).unwrap();
         let at = resolved(&fake, &tree).unwrap();
         let entries = fake.list(&tree, &at, &request()).unwrap();
-        let summary: Vec<(&str, EntryKind, bool, u64)> = entries
+        let summary: Vec<(&str, EntryKind, bool, Option<u64>)> = entries
             .iter()
             .map(|entry| {
                 (
@@ -396,10 +397,10 @@ fn trees_list_entries_with_kinds() {
             })
             .collect();
         assert_eq!(summary, [
-            ("guide/intro.md", EntryKind::File, false, 5),
-            ("latest", EntryKind::SymbolicLink, false, 14),
-            ("run.sh", EntryKind::File, true, 10),
-            ("vendor/lib", EntryKind::Submodule, false, 4),
+            ("guide/intro.md", EntryKind::File, false, Some(5)),
+            ("latest", EntryKind::SymbolicLink, false, Some(14)),
+            ("run.sh", EntryKind::File, true, None),
+            ("vendor/lib", EntryKind::Submodule, false, Some(4)),
         ]);
         assert!(entries.iter().all(|entry| !entry.id.is_empty()));
 
@@ -680,7 +681,7 @@ fn tree_operations_default_to_a_usage_error() {
             &Entry {
                 path: "a".to_owned(),
                 id: "1".to_owned(),
-                size: 0,
+                size: None,
                 executable: false,
                 kind: EntryKind::File,
             },

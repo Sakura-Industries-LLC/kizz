@@ -275,7 +275,7 @@ fn run_named(
     .with_echo_every_step(true)
     .with_command_name("kizz run")
     .with_report(destination.is_some())
-    .with_fetchers(fetchers::registry(&caller));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let render = Render {
         base: cwd.to_path_buf(),
         home,

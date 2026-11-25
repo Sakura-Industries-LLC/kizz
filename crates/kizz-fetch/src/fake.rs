@@ -86,6 +86,10 @@ pub struct FakeEntry {
     pub executable: bool,
     /// The content: a file's bytes, a link's target or a submodule's commit.
     pub content: Vec<u8>,
+    /// Whether the listing gives the entry's size, its content's length, as an S3
+    /// listing does; `false` lists it with no size, as git does. `true` unless
+    /// [`FakeEntry::with_unknown_size`] made it.
+    pub size_listed: bool,
 }
 
 impl FakeEntry {
@@ -99,6 +103,7 @@ impl FakeEntry {
             kind: EntryKind::File,
             executable: false,
             content: content.into(),
+            size_listed: true,
         }
     }
 
@@ -135,6 +140,15 @@ impl FakeEntry {
         }
     }
 
+    /// This entry, listed with no size, as git lists every entry.
+    #[must_use]
+    pub fn with_unknown_size(self) -> Self {
+        Self {
+            size_listed: false,
+            ..self
+        }
+    }
+
     /// The entry as a fetcher lists it, with its path relative to a tree's root.
     fn listed(
         &self,
@@ -143,7 +157,9 @@ impl FakeEntry {
         Entry {
             path,
             id: digest(&[self.content.as_slice()]),
-            size: u64::try_from(self.content.len()).unwrap_or(u64::MAX),
+            size: self
+                .size_listed
+                .then(|| u64::try_from(self.content.len()).unwrap_or(u64::MAX)),
             executable: self.executable,
             kind: self.kind,
         }
@@ -430,6 +446,7 @@ impl State {
                             kind: EntryKind::File,
                             executable: *executable,
                             content: content.clone(),
+                            size_listed: true,
                         });
                     },
                     Change::Tree(entries) => {

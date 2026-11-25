@@ -1117,8 +1117,10 @@ If it changes, it changes once and then is used everywhere."
 * A source record, keyed by the canonical URL, holds the source's kind, file or tree, its validator,
   its resolved revision for display, the wall-clock time of its last successful check, and its content.
   For a file, the content is its BLAKE3 hash, SHA-256 hash, size and executable bit.
-  For a tree, it is the list of entries, each with its relative path, upstream ID, size, executable bit and kind
+  For a tree, it is the list of entries, each with its relative path, upstream ID, optional size, executable bit and kind
   (file, symbolic link or submodule), and the hashes of the entries whose content is stored.
+  An entry's size is known when the upstream listing gives it, as an S3 listing does, or once its content is stored;
+  a git listing gives none.
   Only a file's content is stored; the other kinds are kept so that a mirror can name them.
   There is one source record per URL, with the latest content only and no history.
 * A validator is what a fetcher's cheap check compares: an ETag, a Last-Modified time, a commit ID, a blob or tree ID,
@@ -1399,10 +1401,13 @@ fetch(
 * Git: kizz runs the `git` binary from the caller's `PATH` as an untraced helper, with the caller environment, so ssh agents,
   credential helpers and proxies work.
   Without `git`, a `git+` URL is an error that says `git` is needed only by builds that use `git+` URLs.
-  The helper runs with `GIT_TERMINAL_PROMPT=0` and with standard input from `/dev/null`,
-  and with `GIT_SSH_COMMAND=ssh -o BatchMode=yes` unless the caller environment sets `GIT_SSH_COMMAND` or `GIT_SSH`,
-  so it never waits for a prompt.
-  It runs in a process group of its own, which is killed when the build is cancelled.
+  The helper runs in a new session with no controlling terminal,
+  with `GIT_TERMINAL_PROMPT=0` and with standard input from `/dev/null`,
+  so neither git nor ssh can wait for an answer on the terminal.
+  Kizz sets neither `GIT_SSH_COMMAND` nor `GIT_SSH`: the caller's own `GIT_SSH_COMMAND`, `GIT_SSH` and git configuration,
+  `core.sshCommand` included, are passed through untouched.
+  The process group of that session is killed when the build is cancelled.
+  A `git+ssh` or `git+https` URL whose host or user name begins with `-` is refused before `git` runs.
   Each remote has one bare, partial (`blob:none`) repository in the cache.
   `git ls-remote` is the cheap check, and a moved commit whose blob or tree ID at the path is unchanged is "unchanged".
 * HTTPS: checks are conditional requests with `If-None-Match` and `If-Modified-Since`, and 304 means "unchanged".
@@ -1778,8 +1783,9 @@ Fetching follows the tracer's pattern:
   `resolve(source, previous validator)` is the cheap check: it answers "unchanged", or a new validator and resolved revision,
   such as an ETag, a Last-Modified time, a commit ID, a blob or tree ID, or an S3 ETag or listing.
   `get` streams the content of one file at a resolved revision to a sink, and never needs the whole file in memory.
-  For trees, `list` returns the entries, each with its relative path, upstream ID, size, executable bit and kind,
-  and their files are fetched one by one or in one batch.
+  For trees, `list` returns the entries, each with its relative path, upstream ID, optional size, executable bit and kind;
+  the size is known only when the upstream listing gives it, and no caller requires it.
+  Listing a tree downloads no file content, so only the files a caller asks for are downloaded, one by one or in one batch.
 * A fetcher is stateless and decides no policy.
   The caller supplies the previous validator, and the store keeps the bytes,
   because `fetch()` must restore a deleted destination and `--offline` must serve content.
@@ -2211,9 +2217,11 @@ Acceptance, against loopback servers and local repositories:
   a name that is both a tag and a branch resolves to the tag; a rate-limit refusal names its reset time and suggests a token;
   a directory points at the `git+https://github.com/...` form.
 * Git: a branch, a tag and a full commit ID resolve; a commit that does not touch the path answers "unchanged";
-  a tree lists files with their sizes and executable bits, and symbolic links and submodules with their kinds; one bare,
-  partial repository serves each remote, and a changed file transfers one blob;
-  the helper's environment and input hold the settings that prevent prompts;
+  a tree lists files with their executable bits, and symbolic links and submodules with their kinds,
+  and listing it transfers no blob; one bare, partial repository serves each remote, fetching entries transfers only their blobs,
+  and a changed file transfers one blob; the helper runs in a new session with no controlling terminal,
+  and its environment and input hold the settings that prevent prompts, with no ssh setting of kizz's;
+  a host or user name that begins with `-` is refused before `git` runs;
   a missing `git` gives the message that it is needed only for `git+` URLs; and a cancelled fetch leaves no process behind.
 * S3: anonymous requests carry no signature, and a signed request matches a known SigV4 test vector;
   the region and endpoint follow their precedence; a prefix is listed across pages without directory markers;

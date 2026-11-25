@@ -694,6 +694,7 @@ impl<'a> FetchCache<'a> {
         for (path, content) in sink.done {
             if let Some(entry) = entries.get_mut(&RelativePath::new(path)) {
                 entry.stored = Some(content.hashes);
+                entry.size = Some(content.size);
             }
         }
         let mut txn = self.store.write()?;
@@ -1026,7 +1027,9 @@ const fn kind_name(kind: TreeEntryKind) -> &'static str {
 
 /// The entries of the tree source `source` that upstream listed as `listed`, with
 /// the stored content of each entry that `previous` holds with the same upstream
-/// ID, when its content file is still stored.
+/// ID, when its content file is still stored. An entry's size is the listed one;
+/// when the listing gives none and the stored content is carried over, it is the
+/// size known from the previous record.
 fn tree_entries(
     source: &Source,
     listed: Vec<Entry>,
@@ -1045,18 +1048,21 @@ fn tree_entries(
             EntryKind::SymbolicLink => TreeEntryKind::SymbolicLink,
             EntryKind::Submodule => TreeEntryKind::Submodule,
         };
-        let stored = previous
+        let kept = previous
             .and_then(|entries| entries.get(&path))
             .filter(|known| {
                 kind == TreeEntryKind::File
                     && known.kind == TreeEntryKind::File
                     && known.upstream_id == entry.id
-            })
-            .and_then(|known| known.stored)
-            .filter(|hashes| files.contains(&hashes.blake3));
+                    && known
+                        .stored
+                        .is_some_and(|hashes| files.contains(&hashes.blake3))
+            });
+        let stored = kept.and_then(|known| known.stored);
+        let size = entry.size.or_else(|| kept.and_then(|known| known.size));
         let tree_entry = TreeEntry {
             upstream_id: entry.id,
-            size: entry.size,
+            size,
             executable: entry.executable,
             stored,
             kind,

@@ -835,6 +835,88 @@ fn a_tree_keeps_the_kinds_of_its_entries() -> TestResult {
     Ok(())
 }
 
+/// Decision 13: the size of a tree entry is optional. A tree listed with unknown
+/// sizes is recorded with `size: None`; after `fetch_entries` each fetched entry
+/// has the size of its stored content and the others still `None`; a relisting
+/// with an unchanged upstream ID keeps the known size; an entry listed with a size
+/// keeps the listed one.
+#[test]
+fn the_size_of_a_tree_entry_is_known_once_listed_or_stored() -> TestResult {
+    let harness = Harness::new()?;
+    let url = "git+https://example.com/org/repo.git//docs/?ref=main";
+    harness.fake.set_tree(url, [
+        FakeEntry::file("a.md", "alpha").with_unknown_size(),
+        FakeEntry::file("b.md", "beta").with_unknown_size(),
+        FakeEntry::file("c.md", "gamma").with_unknown_size(),
+        FakeEntry::file("d.md", "delta!"),
+    ])?;
+    let sizes = |record: &SourceRecord| -> Vec<(String, Option<u64>)> {
+        match &record.content {
+            SourceContent::Tree { entries } => {
+                entries
+                    .iter()
+                    .map(|(path, entry)| {
+                        (path.as_path().to_string_lossy().into_owned(), entry.size)
+                    })
+                    .collect()
+            },
+            SourceContent::File { .. } => Vec::new(),
+        }
+    };
+    let named = |pairs: &[(&str, Option<u64>)]| -> Vec<(String, Option<u64>)> {
+        pairs
+            .iter()
+            .map(|(path, size)| ((*path).to_owned(), *size))
+            .collect()
+    };
+    let build = harness.engine();
+    let listed = fetch(&build, url, &FetchOptions::default())?;
+    assert_eq!(
+        sizes(&listed.record),
+        named(&[
+            ("a.md", None),
+            ("b.md", None),
+            ("c.md", None),
+            ("d.md", Some(6))
+        ])
+    );
+
+    let source = Source::parse(url)?;
+    let record = build
+        .fetch_cache()
+        .fetch_entries(&source, &[RelativePath::new("a.md")])?;
+    assert_eq!(
+        sizes(&record),
+        named(&[
+            ("a.md", Some(5)),
+            ("b.md", None),
+            ("c.md", None),
+            ("d.md", Some(6))
+        ])
+    );
+    assert_eq!(harness.record(url)?.as_ref(), Some(&record));
+
+    harness.fake.set_tree(url, [
+        FakeEntry::file("a.md", "alpha").with_unknown_size(),
+        FakeEntry::file("b.md", "beta").with_unknown_size(),
+        FakeEntry::file("c.md", "gamma, changed").with_unknown_size(),
+        FakeEntry::file("d.md", "delta!"),
+    ])?;
+    let next = harness.engine();
+    let relisted = fetch(&next, url, &FetchOptions::default())?;
+    assert_eq!(relisted.decision, Decision::CheckedChanged);
+    assert_eq!(
+        sizes(&relisted.record),
+        named(&[
+            ("a.md", Some(5)),
+            ("b.md", None),
+            ("c.md", None),
+            ("d.md", Some(6))
+        ])
+    );
+    Ok(())
+}
+
 /// Step 6's advisory: an entry path with a `.` segment, a trailing `/` or an empty
 /// segment compares equal to another path but encodes differently, so it is
 /// rejected before it reaches a record.

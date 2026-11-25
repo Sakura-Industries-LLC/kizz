@@ -354,7 +354,7 @@ fn build_selected(
     )
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
-    .with_fetchers(fetchers::registry(&caller));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),

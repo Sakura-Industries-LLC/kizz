@@ -147,8 +147,9 @@ fn tree_options(path: PathBuf) -> Options {
 /// a tree, and destination records, by the destination directory of a mirror, with
 /// its source, the files it wrote with their hashes, and the directories it created.
 /// Version 22 adds the kind of each entry of a tree source: file, symbolic link or
-/// submodule.
-pub const SCHEMA_VERSION: u32 = 22;
+/// submodule. Version 23 makes the size of an entry of a tree source optional: it
+/// is absent until the upstream listing gives it or the entry's content is stored.
+pub const SCHEMA_VERSION: u32 = 23;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1020,11 +1021,11 @@ mod tests {
         }
     }
 
-    /// Version 22 adds the kind of each entry of a tree source, after version 21
-    /// added the records of the fetch store.
+    /// Version 23 makes the size of the entries of a tree source optional, after
+    /// version 22 added their kind and version 21 the records of the fetch store.
     #[test]
-    fn schema_version_22_keeps_the_kind_of_tree_entries() {
-        assert_eq!(SCHEMA_VERSION, 22);
+    fn schema_version_23_makes_the_size_of_tree_entries_optional() {
+        assert_eq!(SCHEMA_VERSION, 23);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

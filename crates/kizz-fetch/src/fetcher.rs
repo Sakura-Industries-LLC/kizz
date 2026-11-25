@@ -145,8 +145,10 @@ pub struct Entry {
     /// The entry's upstream ID, such as a git blob ID or an S3 `ETag`, which changes
     /// when its content changes.
     pub id: String,
-    /// The size of its content in bytes.
-    pub size: u64,
+    /// The size of its content in bytes when the upstream listing gives it, as an
+    /// S3 listing does, and `None` when it is not known before the content is
+    /// fetched, as for git, whose trees name no size. No caller may require it.
+    pub size: Option<u64>,
     /// Whether the file is executable.
     pub executable: bool,
     /// File, symbolic link or submodule.

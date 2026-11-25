@@ -19,6 +19,15 @@
 //!   and the contents endpoint gives the file at that commit. It sends its requests
 //!   through the transport of the HTTP fetcher, with the token of [`GITHUB_TOKEN`] or
 //!   [`GH_TOKEN`], to [`GITHUB_API`] or the URL that [`KIZZ_GITHUB_API`] names.
+//! * [`GitFetcher`] serves `git+https` URLs (and their alias `git`), `git+ssh` URLs and
+//!   `git+file` URLs through the `git` binary on the caller's [`PATH`], an untraced
+//!   helper that runs in a new session with no controlling terminal, with
+//!   `GIT_TERMINAL_PROMPT=0` and standard input from `/dev/null`, so that neither git nor
+//!   ssh can prompt; kizz sets neither `GIT_SSH_COMMAND` nor `GIT_SSH`, and the caller's
+//!   own ssh settings pass through. Each remote has one bare, partial repository in the
+//!   directory that the fetcher is given, `<cache>/fetch/git`: `git ls-remote` is the
+//!   cheap check, listing a tree transfers no blob, and only the blobs of the file or
+//!   entries asked for that the repository lacks are fetched.
 //!
 //! A fetcher is built from the caller environment, a map that the binary collects
 //! once; it never reads the process environment itself. [`VARIABLES`] names what the
@@ -29,11 +38,14 @@
 //! on the calling thread (the resolver of `ureq` starts a thread for each lookup
 //! that has a time limit), and its own connector, which connects without blocking
 //! and waits for input in short slices, so that the request's cancellation ends a
-//! transfer within a fraction of a second.
+//! transfer within a fraction of a second. The git fetcher reads the output of its
+//! helper on the calling thread too, waiting for it in short slices.
 
+mod git;
 mod github;
 mod http;
 
+pub use git::{GitFetcher, PATH};
 pub use github::{
     GH_TOKEN, GITHUB_API, GITHUB_TOKEN, GithubFetcher, KIZZ_GITHUB_API, RAW_MEDIA_TYPE,
     SHA_MEDIA_TYPE,
@@ -46,8 +58,9 @@ pub use http::{
 
 /// The names that the fetchers read in the caller environment that they are
 /// built from: the proxies and the trusted certificates of the HTTP transport,
-/// and the GitHub fetcher's token and API.
-pub const VARIABLES: [&str; 13] = [
+/// the GitHub fetcher's token and API, and where the git fetcher finds `git`. The
+/// git helper gets the whole caller environment besides.
+pub const VARIABLES: [&str; 14] = [
     HTTPS_PROXY_LOWER,
     HTTPS_PROXY,
     HTTP_PROXY_LOWER,
@@ -61,4 +74,5 @@ pub const VARIABLES: [&str; 13] = [
     GITHUB_TOKEN,
     GH_TOKEN,
     KIZZ_GITHUB_API,
+    PATH,
 ];

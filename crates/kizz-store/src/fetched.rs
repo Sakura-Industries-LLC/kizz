@@ -185,9 +185,10 @@ pub struct TreeEntry {
     /// The upstream ID of the entry, such as a git blob ID or an S3 `ETag`.
     #[n(0)]
     pub upstream_id: String,
-    /// The size in bytes.
+    /// The size in bytes, known from the upstream listing or once the content is
+    /// stored, and `None` otherwise.
     #[n(1)]
-    pub size: u64,
+    pub size: Option<u64>,
     /// Whether upstream marks the entry executable.
     #[n(2)]
     pub executable: bool,
@@ -453,7 +454,7 @@ mod tests {
         let entry = |n: u8, stored: bool| {
             TreeEntry {
                 upstream_id: format!("blob-{n}"),
-                size: u64::from(n),
+                size: (n != 3).then_some(u64::from(n)),
                 executable: n.is_multiple_of(2),
                 stored: stored.then(|| hashes(n)),
                 kind: if stored {
