@@ -1,7 +1,8 @@
 # Kizz architecture and version 1 plan
 
 License: AGPL-3.0-only.
-Status: working plan for the first version, revised on 2026-10-23 from the original outline.
+Status: working plan for the first version, revised on 2026-10-23 from the original outline,
+and amended on 2026-11-25 with [network assets](#network-assets).
 
 This plan turns the original outline into a design for the first version of kizz.
 It records every decision made so far and fills in the remaining design.
@@ -21,6 +22,15 @@ Anything marked *Proposed* has not been decided yet;
 * Observation: one path a step touched, how it touched it, and the path's state when the step finished.
 * Caller environment: the environment kizz itself was started with.
 * Task environment: the environment a task builds explicitly and passes to the commands it runs.
+* Source: a file, or a tree of files, that kizz itself reads over the network, named by a URL.
+  Remote modules and `fetch()` read sources.
+* Canonical URL: a source's URL without its fragment, normalized; it identifies the source in the cache.
+* Fetch store: the part of the cache that holds what kizz fetched: source records, destination records and content files.
+* Mirror: a directory that a `fetch()` of a tree keeps equal to the upstream tree, after its filter.
+* Destination record: the cache's record of a mirror that is not vendored: its source, the files it wrote with their hashes,
+  and the directories it created.
+* Vendored tree: a mirror that the project commits,
+  whose record is the `.kizz.vendor` file in its root instead of a destination record.
 
 ## Decision record
 
@@ -45,17 +55,17 @@ These decisions came out of the review of the original outline.
 | Database | SurrealKV. |
 | Record encoding | CBOR, which suits binary data such as hashes and captured output, encoded with the `minicbor` library. |
 | Lock file | Two builds cannot use the cache together: the first wins and the other waits. The waiting build is told who and what it is waiting for. The lock cleans itself up when a build stops, even if the build does not stop cleanly. |
-| No git | No dependency on git or on any idea of a repository. A build starts in the current directory and collects every `kizz.md` below it. |
+| No git | No git for discovery or build identity, and no idea of a repository there. A build starts in the current directory and collects every `kizz.md` below it. Git is one fetch transport, needed only by builds that use `git+` URLs. |
 | Ignored `kizz.md` | Discovery uses every `kizz.md`, including ones git ignores. The helper warning for those files is deferred; see the answers below. |
 | Other Markdown | Only `kizz.md` files are read. Every other Markdown file is documentation. |
-| Dependency management | None. The only inputs users manage are environment variables, which cannot be handled automatically. |
+| Dependency management | No dependency resolution. Remote modules and fetched files are explicit network inputs that a task program declares by URL, and kizz fetches exactly what is named, without resolving versions or transitive dependencies. The other inputs users manage are environment variables, which cannot be handled automatically. |
 | Task program in the key | The task's Starlark source is part of every step key, because it decides which commands run and in what order. Editing it re-runs the task's commands. |
 | No sandbox | Task programs do I/O and run any command. Paths such as `../../../../common-file.txt` are allowed and are never treated as security violations. Users who want isolation run kizz in a container. |
 | Missing files | A lookup that finds nothing (`ENOENT`) is a dependency, both so builds stay correct and so unexpected configuration-file lookups are visible. |
 | Directory listings | Directory listings are dependencies, including the order in which the file system returns the entries. |
 | Explanations | Kizz says exactly why it ran each command and which things changed. |
 | Hermeticity | Not a goal. The goal is fast, cacheable, reliable builds without hand-written dependency lists, which nobody can maintain accurately. |
-| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Kizz warns unless the step sets `network = True`, and the result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. |
+| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Kizz warns unless the step sets `network = True`, and the result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
 | Tool awareness | None. Tool caches are tracked at file level like any other files. A tool that makes itself uncacheable is uncacheable, and kizz reports exactly why, for example that a command keeps writing a file and consuming it as an input. Users may ignore a file, glob, or regular expression, or a set of them; kizz never adds such exceptions itself. Users drive exceptions, not dependencies. |
 | Inputs | Anything read during the build is an input. To exclude a file, stop the tool from reading it, or add an exception. Kizz itself stays oblivious. |
 | Change detection | Different size: changed. Same size and same metadata: unchanged. Same size but different metadata: maybe changed, so compare hashes. A different type, permission bits or owner is always a change, whatever the content. A command run with `timestamps = True` also counts a different timestamp as a change. |
@@ -80,7 +90,7 @@ The open questions of earlier drafts were answered as follows:
 | Symbolic links | Discovery follows symbolic links to directories. A link that would make it recurse is skipped with a warning, and a `kizz.md` reached through several paths runs once, under the first path in sorted order. |
 | Git ignore rules | Not consulted for now. Discovery finds every `kizz.md` and uses it. |
 | Target names | Letters, digits, `_`, `.` and `-`; task names use the same characters. |
-| Dotenv files | No `${VAR}` expansion. |
+| Dotenv files | No `${VAR}` expansion. The URL fragment of a remote `load()` differs: its options are runtime options of the caller, like a command-line flag, and never change a cache identity. |
 | Writes from task programs | Only when the content differs. |
 | Output decoding | Task programs get output with invalid UTF-8 replaced; the cache keeps the raw bytes. |
 | Recent modification times | A recorded modification time within two seconds of when the record was written forces hashing. |
@@ -98,6 +108,32 @@ The open questions of earlier drafts were answered as follows:
 | Container layers | Layer reuse is keyed on what each layer step read. |
 | Cache cleanup | `kizz cache clean` removes entries for files and dependencies that existed but no longer exist, without asking, because the worst case is a rebuild. `kizz cache reset --all` wipes the whole cache, and `kizz cache reset [path]` wipes everything recorded under a path or the current directory. Both resets ask for confirmation, which `--yes` skips, and refuse to run without a terminal unless `--yes` is given. There is no separate `kizz clean`. |
 
+Network assets were decided on 2026-11-25, and [Network assets](#network-assets) describes them.
+Quoted sentences are the user's own words.
+
+| Topic | Decision |
+| --- | --- |
+| Fetch crates | The tracer's pattern again: `kizz-fetch` is the interface and has no network dependency; `kizz-fetch-net` holds the real fetchers, and only the binary depends on it and registers them; `kizz-core` depends on `kizz-fetch` only, and its tests use the fake fetcher of `kizz-fetch`. |
+| Fetcher contract | Two operations: `resolve`, the cheap check against the previous validator, which answers "unchanged" or a new validator and revision, and `get`, which streams one file to a sink. A tree also lists its entries. A fetcher is stateless and decides no policy: the caller supplies the previous validator, and the store keeps the bytes. |
+| Schemes | `https` and `http`; `github`, for single files through the GitHub API; `git+https`, `git+ssh` and `git+file`, with `git` as an alias of `git+https`; and `s3`. A registry fixed at compile time maps each scheme to its fetcher, and an unknown scheme is an error that lists the supported ones. |
+| URL grammar | `//` separates a repository from the path inside it. `?ref=` names a branch, a tag or a full commit ID, and `github` and `git+` URLs require it: there is no implicit default branch. A short name resolves as a tag first, then as a branch. |
+| Trees | A source whose path ends in `/` is a tree, for `git+` and `s3` URLs only, and anything else is one file. Asking for a file where upstream has a tree, or the reverse, is an error that says to add or remove the `/`. |
+| Immutable sources | A `ref` that is a full commit ID, and a `fetch()` with `sha256=`. Once stored, they are never checked again. Everything else, tags included, is mutable. |
+| Canonical URL | The URL without its fragment, with the scheme and host lower-cased and `git://` rewritten to `git+https://`, is a source's cache identity. Credentials are never part of an identity. For `git+ssh` the user name is part of the address, not a credential (`git+ssh://git@host/org/repo.git` and `git+ssh://host/org/repo.git` log in as different users and are different sources), so the canonical URL keeps the user name and never holds a password. For every other scheme (`https`, `http`, `git+https`, `git`, `git+file`, `github`, `s3`) the canonical URL holds no userinfo at all, neither user name nor password, because either can be a token. The fetcher still connects with the URL as written. Wherever kizz prints a URL or stores one for display, a password is redacted, and for the schemes other than `git+ssh` the whole userinfo is redacted. The fragment is never sent anywhere. |
+| Fetch store | "Fetch and load cache in the cache like everything else. That way if multiple runs pull the same file, it's pulled once and reused everywhere, as long as it's the exact same URL/tag/etc. If it changes, it changes once and then is used everywhere." The fetch store shares the cache's lock and identity, so it cannot be seeded from another machine, and `--offline` works only where the content was fetched before. |
+| Once per build | The first use of a mutable source in a kizz process checks upstream, and every later use in that process reuses the result. One build sees one snapshot of each source, and the files taken from one repository and `ref` in a build come from one commit. |
+| `ttl` | An argument in the script only: an integer of 0 or more seconds, by default 0. A source checked successfully at most `ttl` seconds ago is not checked again. Kizz has no TTL option or environment variable of its own. |
+| `on_failure` | `"fail"`, the default, `"warn"` or `"reuse"`: "their build, their policy". It applies only when the store holds a copy and upstream gave no answer. A definite answer, such as not found, always fails the task. |
+| Remote `load()` | A `load` target with a scheme is a remote module, fetched through the fetch store before the program runs. Its canonical URL and source are part of the task program hash, as a local module's path and source are. Relative loads inside it resolve against its own location. |
+| Fragment options | The URL fragment of a remote `load()` carries `ttl` and `on_failure`, with `${VAR}` and `${VAR:-default}` expanded from the caller environment, "like any other env var kizz recognizes". "load fragments don't impact the cache, they are runtime options, like `--offline` is; changing the URL outside the fragment affects the cache." Expansion exists in that fragment and nowhere else. |
+| `fetch()` | "For fetch it should be told where to store it. The cache then can track that as an output. This doesn't need any strace." `fetch()` writes through the machinery of `fs.write`, is not a step, and is not traced. |
+| Mirroring | "The only place a set of files works is s3 or git, where you could say get the whole tree under this path, and put it HERE." "Tree fetch SHOULD mirror the upstream. We should discourage pollution by mixing extra files with tree fetched ones." "If mirroring would delete an UNTRACKED file that didn't come from the fetch, we should immediately stop and complain so the user can fix it." |
+| Vendoring | `vendor=True` keeps a committed mirror, with `.kizz.vendor` in its root: "a list of all files which should be in this vendored tree now, synced with the last vendor operation", with one SHA-256 hash per file. The file is the mirror's record, in place of the cache's. |
+| `--offline` | On `kizz build` and `kizz run` only: kizz checks no source upstream and uses what the store holds. "--offline doesn't mean block any commands that do network from doing network access." Without a stored copy, an existing destination is used unverified, with a warning, and nothing is recorded. |
+| Reset and mirrors | "If they cache-reset which would leave dangling mirrored files they should opt in and say yes leave dangling mirrored files": `kizz cache reset` asks, or takes `--remove-mirrors` or `--keep-mirrors`. "`--yes` is opt in no prompting, you get what you asked for." It is the one case in which a cache command changes project files. |
+| Credentials and transport | Ambient, from the caller environment, and never stored, printed or part of an identity: GitHub tokens, static AWS keys, the `git` binary with the caller's ssh agent and credential helpers, the system trust store, and the usual proxy variables. No AWS profiles, SSO, instance roles or assumed roles. |
+| Explanations | Each task's fetches are recorded with the task, with how kizz decided each, and `kizz why` and the report of `kizz run --output` show them. A changed remote module gets a loud notice. |
+
 ## Purpose and principles
 
 Kizz is a build engine for Linux.
@@ -114,10 +150,12 @@ Nobody declares dependencies; kizz observes them.
   Tools that make themselves uncacheable are reported, not special-cased.
 * The user drives exceptions, never dependencies.
 * Every decision is explainable: kizz can say exactly what changed and why it ran a command.
-* Nothing depends on git or on a repository.
+* Discovery and build identity never depend on git or on a repository.
   The build starts in the current directory.
+  Git is one transport for [fetched sources](#network-assets), needed only by builds that use `git+` URLs.
 * Behavior kizz cannot observe (time, randomness, network, anything that is not a file access) is assumed absent.
   The user marks the commands that break that assumption.
+  Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception.
 
 ## Scope
 
@@ -128,6 +166,8 @@ caches the results, and explains every decision.
 It ships as one command, `kizz`, with subcommands; commands planned for later are present as stubs.
 `kizz execute` runs any command and reports what it touched, without a `kizz.md` and without the cache.
 `kizz run` runs one task by its name, as a command runner, with the same cache.
+[Network assets](#network-assets) extend it: remote Starlark modules, `fetch()` of files and mirrored trees, vendoring, `--offline`,
+and the cache options that go with them, built in phases 11 through 21.
 
 ### Later extensions
 
@@ -142,6 +182,8 @@ These build on the core and come after it:
 * A loud helper warning for `kizz.md` files that git might ignore.
 * A `graph.json` of the learned task order, kept with the project, so kizz in CI, possibly running without a cache,
   runs tasks in the right order from the start instead of iterating through extra passes and failing.
+* A local override for remote URLs, which would let a build use a local copy in place of a source.
+* AWS credentials beyond static keys: profiles, SSO, instance roles and assumed roles.
 
 ### Non-goals
 
@@ -153,6 +195,9 @@ These build on the core and come after it:
 * Sandboxing, hermeticity, or restrictions on which paths a build may use.
 * Built-in knowledge of any tool.
 * A shared remote cache, which is more trouble than it is worth.
+* Trees from plain HTTP, through WebDAV or HTTP directory listings: a tree comes from git or S3 only.
+* Trees over `github://`, which serves single files; `git+https://github.com/owner/repo.git//path/` serves a GitHub tree.
+* A `--ttl` option or a TTL environment variable of kizz itself: `ttl` is an argument in the script only.
 
 ## Command line
 
@@ -172,18 +217,23 @@ Version 1 implements these commands:
   (see [Exit codes and failure](#exit-codes-and-failure)).
   `--cache-unknown-syscalls` caches the results of commands that made a system call that the tracer does not know,
   which are not cached by default; kizz warns about them either way (see [The Linux tracer](#the-linux-tracer)).
+  `--offline` stops kizz's own fetches from checking upstream: remote modules and `fetch()` use what the cache holds.
+  It never blocks the network access of commands (see [Working offline](#working-offline)).
 * `kizz why [--cached=<true|false>] [path]` prints why each command ran or was cached in the most recent build,
-  for tasks under `path`, which defaults to the current directory.
+  and what each task fetched, for tasks under `path`, which defaults to the current directory.
   `--cached=true` selects tasks whose commands were all cached, and `--cached=false` selects tasks with any command that ran.
   Tasks with no commands are shown when the filter is omitted.
 * `kizz list [targets]` lists discovered tasks with their file, line, heading, targets and options, plus any discovery warnings.
 * `kizz cache clean` removes stale entries from the shared cache, and `kizz cache reset` wipes the entries under a path,
   or the whole cache with `--all`, after confirmation (see [Cleaning up the cache](#cleaning-up-the-cache)).
+  When a reset would leave mirrored files without a record, `--remove-mirrors` deletes them and `--keep-mirrors` keeps them.
 * `kizz execute --output=<file> -- <program> [arguments...]` runs any program and reports what it touched in `<file>`.
   `--compact` combines the observations of every process, and `--json` writes JSON instead of text.
   It needs no `kizz.md` and no cache; see [Observing any command](#observing-any-command-with-kizz-execute).
+  It has no `--offline`, because it runs no task program and fetches nothing.
 * `kizz run <name> [-- <arguments>...]` runs the task named `<name>` once, showing each command and its output live.
-  `--no-cache` runs every command, and `--explain`, `--fail-unchecked` and `--cache-unknown-syscalls` work as for `kizz build`.
+  `--no-cache` runs every command, and `--explain`, `--fail-unchecked`,
+  `--cache-unknown-syscalls` and `--offline` work as for `kizz build`.
   See [Running one task with kizz run](#running-one-task-with-kizz-run).
 
 Parsed but stubbed, in the same style as the cbork CLI stubs: `kizz graph` and `kizz image` (container images).
@@ -388,6 +438,8 @@ The exact environment passed to each command is part of that step's cache key, s
 Dotenv files use `NAME=value` lines, `#` comments, an optional `export` prefix, and single or double quotes;
 double quotes support `\n`, `\t`, `\"` and `\\`.
 There is no `${VAR}` expansion, because expansion would silently pull values from elsewhere.
+The URL fragment of a remote `load()` is the one place with expansion,
+because its options are runtime options of the caller that never change a cache identity; see [Fragment options](#fragment-options).
 
 ### Files and JSON
 
@@ -408,14 +460,42 @@ and uses those records for task ordering, the dependency graph and explanations.
 Whatever the program derives from its reads reaches commands through arguments, `stdin`, the environment or files,
 and is tracked there.
 
+### Fetching files
+
+```starlark
+got = fetch(
+    "https://example.com/tools/schema.json",  # the source URL
+    "build/schema.json",  # the destination, relative to the task directory
+    ttl=0,  # seconds after a successful check during which kizz does not check again
+    on_failure="fail",  # "fail", "warn" or "reuse" when upstream gives no answer
+    sha256=None,  # the SHA-256 hash that a single file must have; makes the source immutable
+    headers=None,  # extra request headers, for https and http only
+    match=None,  # for a tree: the patterns of the files to mirror
+    vendor=False,  # for a tree: keep the mirror's record in .kizz.vendor, for a committed mirror
+)
+```
+
+* `fetch()` copies one file, or mirrors a tree of files, from a [source](#sources-and-urls) into the project,
+  through the [fetch store](#the-fetch-store).
+* It works in a task and while a module loads, as `fs` does.
+* It writes as `fs.write` does: only when the content differs, and the task becomes the last writer of what it writes.
+* It is not a step: it has no step key and is not traced.
+  Commands see its results through the files that it writes.
+* Its options are Starlark values, such as `env.caller()` gives; `${VAR}` in its URL is not expanded.
+* [Fetching a file](#fetching-a-file), [Mirroring a tree](#mirroring-a-tree) and [Vendoring](#vendoring) give its rules
+  and its result, a `fetch_result`.
+
 ### Shared code
 
 * Common build sequences are ordinary Starlark functions, parameterized however their authors want.
 * `load("path/to/lib.star", "name")` imports from a Starlark module file.
   The path is relative to the loading file, and absolute paths are allowed.
+* A `load` target with a scheme, such as `git+https://host/org/lib.git//build/common.star?ref=v3`,
+  is a [remote module](#remote-modules): kizz fetches it through the [fetch store](#the-fetch-store) before the program runs.
+  Its URL fragment can carry the options `ttl` and `on_failure`, as [Fragment options](#fragment-options) says.
 * Functions from modules act on the task that calls them: their `run()`, `env` and `fs` calls belong to that task.
 * Calling `run()` while a module is being loaded, outside any task, is an error.
-* Every module a task loads, directly or indirectly, is part of the task program hash,
+* Every module a task loads, directly or indirectly, local or remote, is part of the task program hash,
   so editing a shared function re-runs the commands of every task that loads it.
 
 ### Task information
@@ -489,6 +569,9 @@ and the machine and process state that a command starts with.
 The core also asks it for the name of an error number, such as `ENOENT`, to report a failed check of its own.
 Version 1 has one tracer, for Linux, and tests use a fake one.
 Nothing in the core changes when the tracer does.
+Fetching keeps the same boundary.
+The core never opens a connection and never starts a process to fetch: it asks a fetcher, through the interface of `kizz-fetch`.
+The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
 
 ### The Linux tracer
 
@@ -705,6 +788,9 @@ they mark it with `always = True`.
 The command then runs on every build, and its dependencies are still recorded.
 If it does not change anything another step depends on, the cost is time, not correctness: dependent steps compare content hashes,
 find nothing changed, and stay cached.
+This assumption is about commands.
+Kizz's own network access, for remote modules and `fetch()`, is no such behavior: kizz performs it,
+checks it and stores what it gets, as [Network assets](#network-assets) says.
 
 Kizz detects connections to the network and to Unix sockets, because what comes back is an input it cannot see.
 It warns once per step when it sees unexpected socket activity, naming the destinations supplied to the system calls.
@@ -761,9 +847,12 @@ The store holds these records:
   the exit status, the captured output, the duration, when the step ran and why it ran
 * step positions: the step key each task used last time at each step position,
   so kizz can explain what changed when the key itself changed
-* task records: the task program hash and a summary of the task's last run
+* task records: the task program hash, a summary of the task's last run, and the fetches of that run, for explanations
 * last writers: for each path, the step or the task program that wrote it most recently
 * learned order: for each task, the tasks whose outputs it consumed
+* source records, by canonical URL: what the fetch store holds for each source, as [The fetch store](#the-fetch-store) says
+* destination records, by the absolute directory of a mirror that is not vendored: its source, the files it wrote with their hashes,
+  and the directories it created
 * a schema version
 * the cache identity: the stamp of the machine and user that the cache belongs to
 
@@ -775,6 +864,21 @@ That clock reads the system clock directly on every reading, and each reading is
 SurrealKV's write pacing is turned off, with its write stalls, and the patched pacing starts no thread.
 To replay several log segments, SurrealKV starts a thread when it can, and otherwise replays them on the calling thread.
 `vendor/surrealkv/KIZZ-PATCHES.md` lists each change against SurrealKV 1.4.0, with its reason, to offer upstream.
+
+### Fetched content
+
+The records of the [fetch store](#the-fetch-store) are in the database, and its content is in files under `<cache>/fetch/`:
+
+* `<cache>/fetch/content/<first 2 hexadecimal digits>/<other 62 hexadecimal digits>`: each content file,
+  named by the BLAKE3 hash of its content.
+* `<cache>/fetch/tmp/`: content being written.
+  Kizz streams it into a temporary file there while it computes its BLAKE3 hash, SHA-256 hash and size,
+  then renames the file into place, so a content file only ever appears complete.
+  The directory is on the same file system, so the rename is atomic.
+  An existing content file with the same hash is kept.
+* `<cache>/fetch/git/<hexadecimal BLAKE3 hash of the canonical remote URL>.git`: the bare, partial repository of each git remote.
+
+Everything under `fetch/` is used under the cache lock, as the database is.
 
 ### Lock file
 
@@ -894,7 +998,8 @@ Nothing makes such a command cached.
 
 The shared cache only grows during builds.
 These commands clean it up.
-They change cache entries only, never project files.
+They change cache entries only, never project files, with one exception:
+`kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 
 * `kizz cache clean` removes entries about files and dependencies that existed when kizz recorded them but no longer exist.
   It scans every recorded path concurrently.
@@ -908,13 +1013,409 @@ They change cache entries only, never project files.
   as are last-writer entries for paths that no longer exist.
   Dependencies on files that did not exist when they were recorded are kept, because they are still valid.
   It asks for no confirmation, because it removes only entries for files that are gone; the worst case is a rebuild.
-* `kizz cache reset --all` wipes the whole cache, also one that kizz refuses to use because of its identity.
+* `kizz cache clean` also cleans the [fetched content](#fetched-content): it removes content files that no source record references,
+  temporary files left in `<cache>/fetch/tmp/`, and destination records whose directory no longer exists.
+  It keeps source records and their content, which builds share by URL, and the git repositories.
+* `kizz cache reset --all` wipes the whole cache, the fetch store and `<cache>/fetch/` included,
+  also one that kizz refuses to use because of its identity.
 * `kizz cache reset [path]` wipes every entry for tasks under the path, which defaults to the current directory: their step records,
-  step positions, task records and learned order, and the last-writer entries for paths under it.
+  step positions, task records and learned order, the last-writer entries for paths under it,
+  and the destination records of mirrors under it.
+  It keeps source records and content, which are shared by URL and belong to no path.
 * Both resets show what they will remove, such as the number of tasks and records, and ask for confirmation first.
   `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.
 * Every cache command takes the cache lock, so none runs during a build, and a waiting command says what it is waiting for,
   as a waiting build does.
+
+A reset that removes destination records would leave the files of those mirrors without a record.
+"If they cache-reset which would leave dangling mirrored files they should opt in and say yes leave dangling mirrored files":
+
+* `--remove-mirrors` also deletes the files of the mirrors whose destination records the reset removes.
+  It deletes only recorded files, and the directories that the fetch created that end up empty; stray files stay.
+  Recorded files that were edited locally are deleted too, and listed separately as "changed since fetched".
+  Files are deleted first, then the records, so a deletion that fails leaves the record, and kizz says what remains.
+* `--keep-mirrors` leaves those files in place, untracked.
+  The next build treats them by the "No record" column of [Mirroring a tree](#mirroring-a-tree).
+* With a terminal and neither option, the confirmation lists the mirrors and asks explicitly whether to leave them untracked.
+  "No" aborts the whole reset, and nothing is removed.
+* Without a terminal, or with `--yes`, exactly one of the two options is required when mirrors would be left,
+  and otherwise kizz exits with status 2 and names both options.
+  "`--yes` is opt in no prompting, you get what you asked for": `--yes --remove-mirrors` deletes without a question.
+* Both options together are a usage error, and either option with no affected mirror changes nothing.
+* Vendored directories and single-file fetches have no destination record, so a reset never touches their files.
+* The same rules apply to `kizz cache reset --all`, which removes every destination record.
+* A cache that kizz cannot read as its own, because its identity or its schema version differs, needs no mirror option to be wiped,
+  and `--remove-mirrors` is refused for it, because its paths describe another machine.
+
+## Network assets
+
+Kizz reads two kinds of asset over the network itself: Starlark modules, through a remote `load()`, and files or trees of files,
+through `fetch()`.
+The network access of commands is only recorded; these assets are explicit inputs that a task program names by URL.
+Kizz fetches them, stores them in its cache, checks them upstream as the program asks, and validates what it gets.
+`--offline` stops those checks, and it never blocks or changes the network access of commands.
+
+### Sources and URLs
+
+A source is named by a URL in one of these forms:
+
+| Form | Meaning |
+| --- | --- |
+| `https://host/path/file`, `http://host/path/file` | One file. The URL, query included, is sent verbatim. |
+| `github://owner/repo//path/in/repo?ref=<ref>` | One file, through the GitHub REST API. Single files only. |
+| `git+https://host/any/depth/repo.git//path/in/repo?ref=<ref>` | Git over https, using the `git` binary. |
+| `git://...` | An alias of `git+https://...`. It is not git's legacy unauthenticated protocol. |
+| `git+ssh://git@host/org/repo.git//path?ref=<ref>` | Git over ssh. |
+| `git+file:///abs/path/repo.git//path?ref=<ref>` | Git from a local repository, for hermetic tests and local mirrors. |
+| `s3://bucket/key` | One object. |
+| `s3://bucket/prefix/` | Every object under the prefix: a tree. |
+
+* `//` separates the repository from the path inside it, because repository URLs have any depth and branch names contain `/`.
+* `?ref=` names a branch, a tag or a full commit ID.
+  `github` and `git+` URLs require it, because there is no implicit default branch.
+  A short name resolves as git resolves it: tags first, then branches.
+  A full `refs/...` name is accepted.
+* On `github` and `git+` URLs, `ref` is the only query parameter, and any other is an error that names it.
+* An `https` or `http` URL sends its query verbatim.
+* An `s3` URL takes no query: its key is the percent-decoded path, and a `?` in it is an error that says to percent-encode it.
+* A source whose path ends in `/` is a tree, for `git+` and `s3` URLs only.
+  `git+https://host/org/repo.git//?ref=main` is the whole repository.
+  Anything else is a single file.
+* A tree URL on `github` is an error that points at `git+https://github.com/owner/repo.git//path/`,
+  and a tree URL on `https` or `http` is an error.
+* Asking for a file where upstream has a tree, or for a tree where upstream has a file,
+  is an error that says to add or remove the trailing `/`.
+* A source is immutable when its `ref` is a full commit ID, of 40 or 64 hexadecimal digits, or when a `fetch()` gives its `sha256`.
+  Once stored, an immutable source is never checked again.
+  Every other source is mutable, tags included.
+* The canonical URL is the URL without its fragment,
+  with the scheme and the host lower-cased and `git://` rewritten to `git+https://`.
+  The path, the query and the `ref` keep their case.
+  It is the source's identity in the cache.
+* Credentials are never part of an identity.
+  For `git+ssh` the user name is part of the address, not a credential:
+  `git+ssh://git@host/org/repo.git` and `git+ssh://host/org/repo.git` log in as different users and are different sources.
+  So the canonical URL of a `git+ssh` source keeps the user name and never holds a password.
+  For every other scheme (`https`, `http`, `git+https`, `git`, `git+file`, `github` and `s3`),
+  the canonical URL holds no userinfo at all, neither user name nor password, because either can be a token.
+  The fetcher still connects with the URL as written, userinfo included.
+  Wherever kizz prints a URL or stores one for display, a password is redacted,
+  and for the schemes other than `git+ssh` the whole userinfo is redacted.
+* The fragment, after `#`, is never sent anywhere and is never part of the canonical URL.
+  It carries options for `load()` only, as [Fragment options](#fragment-options) says.
+
+### The fetch store
+
+What kizz fetches is cached like everything else: "Fetch and load cache in the cache like everything else.
+That way if multiple runs pull the same file, it's pulled once and reused everywhere, as long as it's the exact same URL/tag/etc.
+If it changes, it changes once and then is used everywhere."
+
+* The fetch store is part of the cache: the same directory, the same lock file and the same cache identity as every other record.
+  So it cannot be seeded from another machine, and `--offline` works only where the content was fetched before.
+* A source record, keyed by the canonical URL, holds the source's kind, file or tree, its validator,
+  its resolved revision for display, the wall-clock time of its last successful check, and its content.
+  For a file, the content is its BLAKE3 hash, SHA-256 hash, size and executable bit.
+  For a tree, it is the list of entries, each with its relative path, upstream ID, size and executable bit,
+  and the hashes of the entries whose content is stored.
+  There is one source record per URL, with the latest content only and no history.
+* A validator is what a fetcher's cheap check compares: an ETag, a Last-Modified time, a commit ID, a blob or tree ID,
+  or an S3 ETag or listing digest.
+* A destination record, keyed by the absolute directory of a mirror that is not vendored, holds the source URL,
+  the files that the fetch wrote with their hashes, and the directories it created.
+* A single-file `fetch()` has no destination record: its file is restored and compared through the source record's hashes.
+* Content files are named by their BLAKE3 hash and written through a temporary file;
+  [Fetched content](#fetched-content) gives the layout.
+* Each kizz process also keeps a memo in memory only: the outcome of each source's check in that process.
+
+### When a source is checked
+
+* By default, once per build.
+  The first use of a mutable source in a kizz process checks upstream, and every later use in that process,
+  by other tasks or in later passes, reuses the result.
+  This is also a correctness rule: one build sees one snapshot of each source.
+* Every file taken from one repository and `ref` in a build comes from the same commit.
+  For `git+` and `github` sources, the memo also keeps the commit that each repository and `ref` resolved to in the build.
+  Once any source of that repository and `ref` is checked,
+  every later use of any of its sources in the build is brought to that commit.
+  A source that was fresh by `ttl` and served from the store earlier in the build is updated at its next use, which counts as work,
+  so the passes converge.
+* `ttl` is an integer of 0 or more seconds, by default 0.
+  With a `ttl` above 0, a source whose last successful check is at most that many seconds old is not checked,
+  and the stored content is used.
+  A check that answers "unchanged" is successful and renews the time.
+  A recorded time in the future counts as expired.
+* `ttl` is an argument in the script only, of a `fetch()` call or in a `load()` fragment.
+  Kizz has no TTL option and no TTL environment variable of its own.
+* When two uses of one source in a build have different `ttl` values, the stricter one triggers the check,
+  and the checked result then holds for the rest of the build.
+* An immutable source that the store holds is never checked.
+* `--offline` ignores `ttl` and never checks, as [Working offline](#working-offline) says.
+
+### Failure policy
+
+`on_failure` is `"fail"`, the default, `"warn"` or `"reuse"`: "their build, their policy".
+
+* It applies only when the store holds a copy and upstream gave no answer: a connection, name resolution, TLS or timeout error,
+  an HTTP 5xx or 429 status, a rate-limit refusal, or a git transport failure.
+* `"warn"` uses the stored copy with a loud warning, in kizz's usual style, which the summary repeats.
+  `"reuse"` uses the stored copy with nothing on the terminal.
+  Kizz records both, and `kizz why` shows them.
+* A failed check is remembered for the rest of the build, and is not retried in every pass.
+* A definite answer fails the task whatever the policy: not found, gone, access denied other than a rate limit,
+  a `ref` that does not exist, or a path that is not in the tree.
+* With no stored copy, every failure fails the task.
+* A failed fetch fails only its task, and the other tasks still run.
+* An interrupted fetch stores nothing partial, and it is not remembered as a failed check.
+
+### Remote modules
+
+```starlark
+load(
+    "github://owner/build-lib//rust/common.star?ref=v3#ttl=${LIB_TTL:-0}&on_failure=${LIB_ON_FAILURE:-fail}",
+    "cargo_ignores",
+)
+```
+
+* A `load` target that starts with a scheme, matching `^[a-z][a-z0-9+.-]*://`, is a remote module.
+  Any other target is a local path, exactly as before, so a local name such as `lib#1.star` is never parsed for a fragment.
+* Load targets are string literals that kizz collects before the program runs,
+  so remote modules are resolved before any statement of the program runs.
+* A module is identified by its local absolute path or by its canonical URL.
+* A tree URL in `load` is an error, because a module is one file.
+* A remote module is fetched through the fetch store,
+  with the rules of [When a source is checked](#when-a-source-is-checked) and [Failure policy](#failure-policy).
+  Offline, it comes from the store, or the task fails.
+* A remote module contributes its canonical URL, without the fragment, and its source to the task program hash,
+  as a local module contributes its path and source.
+  A changed remote module therefore gives the task's steps new keys.
+  A literal fragment is part of the block's text, so editing it runs the task again like any edit of the block,
+  while an option changed through a variable runs nothing again.
+* Relative loads inside a remote module resolve against that module's own location.
+  For `git+` and `github` sources, they stay in the same repository at the same resolved commit,
+  and leaving the repository's root is an error.
+  For `https`, `http` and `s3` sources, they resolve against the URL path.
+  They inherit the parent's `ttl` and `on_failure`.
+* A remote module may load relative paths and full URLs only; a local absolute path there is an error.
+* Errors and Starlark tracebacks in a remote module name its canonical URL and its resolved revision.
+* When a remote module's content differs from what the previous build used,
+  kizz prints a loud notice once per build that names the URL and the old and new revision, and the summary repeats it.
+  The reason "the task program changed" names the module.
+
+### Fragment options
+
+"load fragments don't impact the cache, they are runtime options, like `--offline` is;
+changing the URL outside the fragment affects the cache."
+
+* The fragment of a remote `load()` URL is a list of `name=value` pairs separated by `&`.
+  Its options are `ttl` and `on_failure`, with the meanings and built-in defaults above: 0 and `"fail"`.
+* An unknown option, a repeated option or a malformed fragment, such as a pair without `=` or a `#` with nothing after it,
+  fails the task and says what is expected.
+  A bad value fails the task and names the option, the value, where it came from, the literal text or the variable's name,
+  and what is accepted.
+* `${VAR}` and `${VAR:-default}` are expanded, with the shell's meaning of `:-`:
+  the default replaces a variable that is unset or empty.
+  Only the braced form is expanded, and a `$` that `{` does not follow is literal text.
+  A `${` without a closing `}`, with a name that is not letters, digits and `_` starting with a letter or `_`,
+  or with any operator other than `:-` makes the fragment malformed.
+  The fragment is split into options before expansion, so an expanded value never adds an option,
+  and a default holds neither `}` nor `&`.
+* Values come from the caller environment only, "like any other env var kizz recognizes": never from `.env` files,
+  and never from the task environment.
+* A variable that is unset or empty, without a `:-default`, gives its option the built-in default,
+  exactly as if the option were not given.
+  Kizz warns about it, once per build for each load site, and the summary repeats the warning, because it may be a mistake.
+* Expansion exists only in the URL fragment of a `load` statement.
+  Outside the fragment, `${` is literal text and part of the canonical URL.
+  It does not work in functions, in task code or in `fetch()`, where the environment functions, such as `env.caller()`, give values.
+* A fragment on a `fetch()` URL is an error that points at its keyword arguments `ttl` and `on_failure`.
+
+### Fetching a file
+
+```starlark
+got = fetch(url, to, ttl=0, on_failure="fail", sha256=None, headers=None)
+```
+
+* `fetch()` is a global that works in a task and while a module loads, as `fs` does: "For fetch it should be told where to store it.
+  The cache then can track that as an output.
+  This doesn't need any strace."
+  A file that it writes while a module loads belongs to the loading task.
+  Called with no task and no loading module, it is an error, as `run()` is outside a task.
+* `env.caller()` needs a running task, so a `fetch()` at the top level of a module cannot take its `ttl` or `headers` from it.
+* `to` is relative to the task directory unless it is absolute.
+* A `to` that ends in `/` is a directory, and the file keeps its name: the last segment of the URL's path as written,
+  percent-decoded, or for `git+`, `github` and `s3` sources the last segment of the path in the repository or of the key.
+  It is never a redirect's target or a name that the server supplies.
+  A URL with no usable last segment is an error that asks for a file name.
+* A `to` that does not end in `/` is the file's path, so the file can take another name.
+  If that path is an existing directory, the task fails.
+* The write goes through the machinery of `fs.write`.
+  It happens only when the content differs, so timestamps are kept and dependent steps stay cached.
+  It creates parent directories and records a write access, the task becomes the file's last writer,
+  and a changed file counts as work in the pass.
+* A deleted or locally changed destination is restored from the store, without a network check when no check is due.
+* Large files are copied from the store without loading them into memory, and the file gets the source's executable bit.
+* `sha256="<64 hexadecimal digits>"`, for single files only, is the hash that the content must have, or the task fails.
+  A mismatch names both hashes and leaves the destination untouched, and a malformed value fails before any request.
+  With it, the source is immutable.
+* `headers={name: value}`, for `https` and `http` only, adds request headers,
+  such as an authorization header read with `env.caller()`.
+  Header values are never stored, never printed and never part of an identity.
+  `headers` on another scheme is an error.
+* Two `fetch()` calls in one build that write the same destination file from different sources are an error that names both,
+  so a build cannot flip a file between two sources in every pass.
+  The same source fetched to the same file twice is fine.
+* `fetch()` is not a step: it has no step key and is not traced.
+  Its results reach commands through the files that it writes and through what the program does with its result.
+
+`fetch()` returns a `fetch_result`:
+
+* `path`: the destination
+* `files`: the sorted relative paths of the files that the destination holds; for a single file, a list of its name
+* `changed`: whether this call created, changed or removed a destination file
+* `revision`: the commit ID for git and GitHub sources, the ETag for `https`, `http` and `s3` sources, or `None`
+* `checked`: whether upstream was checked in this build
+* `stale`: whether a stored or on-disk copy was used after a failed check, or unverified offline
+
+### Mirroring a tree
+
+```starlark
+fetch(
+    "git+https://host/org/arch.git//docs/?ref=main",
+    "vendor/arch-docs/",
+    match=["**/*.md", "**/*.svg"],
+    ttl=int(env.caller("DOCS_TTL", "0")),
+)
+```
+
+"The only place a set of files works is s3 or git, where you could say get the whole tree under this path, and put it HERE."
+
+* The destination of a tree is a directory, with or without a trailing `/`.
+  A missing directory is created, and a `to` that exists as a file fails the task.
+* `match` is a list of patterns of the forms that `ignore` takes: a literal path, a glob, or a regular expression after `re:`.
+  They are anchored at the root of the fetched tree and matched against each entry's relative path,
+  which is also what a `re:` pattern sees.
+  `*` and `?` stay within one path component, and `**` crosses components.
+  A pattern that is absolute or starts with `~/` is an error that says patterns are relative to the fetched tree.
+  Files that match no pattern are skipped, which is not a failure.
+  An omitted `match`, or `None`, matches everything, and an empty list is an error.
+* `match` and `vendor` on a single-file source are errors.
+* "Tree fetch SHOULD mirror the upstream.
+  We should discourage pollution by mixing extra files with tree fetched ones."
+  The whole plan is computed and checked before anything is written, on every call, not only when upstream changed:
+
+| File in the destination | Recorded by an earlier fetch | No record |
+| --- | --- | --- |
+| Same content as upstream | Nothing to do | Adopt it into the record |
+| In upstream, content differs | Overwrite (loud warning if it was edited locally since fetched) | Overwrite |
+| Not in upstream, or filtered out | Delete | Stop and complain |
+| Recorded file is missing locally | Restore | n/a |
+
+* A file is recorded when the mirror's record lists it: the destination record, or `.kizz.vendor` for a vendored tree.
+  A recorded file was edited locally when its hash differs from the recorded one.
+* "If mirroring would delete an UNTRACKED file that didn't come from the fetch,
+  we should immediately stop and complain so the user can fix it."
+  The task fails at that call, nothing is written or deleted, and every offending path is named.
+  Other tasks still run.
+* Deletions are recorded as write accesses and count as work in the pass, and the destination record is written after the files.
+* Directories that the fetch created are removed when its last file in them is gone.
+  A directory that existed before, or that holds another file, is kept.
+* A changed `match` or `ref` continues the same mirror: recorded files that no longer belong are deleted,
+  and the record names the new source.
+* Overlap is an error that names both fetches: a mirror's destination inside another mirror's,
+  whether in this build or recorded by an earlier one,
+  or two `fetch()` calls in one build into the same directory from different sources.
+  A single-file `fetch()` into a mirrored directory is an untracked file there.
+* An upstream entry that passes the filter and is a symbolic link or a submodule fails the task,
+  with an error that names it and its kind.
+  Git's executable bit is kept, and a change of that bit alone is applied.
+* An entry path with a `..` component, an absolute path, an empty segment, a NUL,
+  a newline or a backslash is rejected before anything is written.
+* A tree's cheap check is the git tree ID at the path, or the S3 listing, and only changed files are downloaded.
+* For a tree, `files` of the `fetch_result` is the sorted relative paths that the mirror now holds,
+  and `changed` is true when any file was created, changed or removed.
+* In normal use the mirrored directory is ignored by Git and its record lives in the cache,
+  so the "No record" column covers a fresh cache.
+  Mirrors stay out of Git unless they are vendored, and other files stay out of a mirrored directory.
+
+### Vendoring
+
+* `fetch(..., vendor=True)`, for trees only, keeps a mirror that the project commits.
+  It creates and maintains `.kizz.vendor` in the destination's root: "a list of all files which should be in this vendored tree now,
+  synced with the last vendor operation", with one SHA-256 hash per file.
+* `.kizz.vendor` has one line per file: the 64 lowercase hexadecimal digits of the file's SHA-256 hash, two spaces,
+  and the file's path relative to the root.
+  Lines are sorted by path, in byte order, and the file ends with a newline.
+  So `sha256sum --check .kizz.vendor` verifies the tree.
+  It holds no URL, no revision and no timestamp, so it changes only when the vendored content changes.
+  No path needs the escapes of `sha256sum`, because the entry path rules reject newlines and backslashes.
+* With `vendor=True`, the file is the mirror's record and wins over the cache.
+  The cache's destination record for the directory is neither read nor written.
+  Without the file yet, the "No record" column applies, and the file is then created.
+* The file is written only when its content changes, through the same write machinery, after the tree's files.
+* `.kizz.vendor` is never mirrored, never deleted by the mirror, never matched by `match`, and never in `files`.
+  An upstream file of that name at the tree's root is an error, and one deeper in the tree is an ordinary file.
+* A malformed `.kizz.vendor` is an error that names the line: a hash that is not 64 lowercase hexadecimal digits,
+  a separator other than two spaces, a path that the entry path rules reject, a path given twice, or lines out of order.
+  Reading accepts only the lowercase digits that kizz writes, so a hash with an uppercase digit is malformed,
+  although `sha256sum --check` would accept it.
+* A `.kizz.vendor` that a mirror without `vendor=True` finds is an untracked file and stops the task,
+  with a message that suggests `vendor=True`.
+* A vendoring `fetch()` belongs in a task with a name and no targets, run with `kizz run <name>` and then committed,
+  so that `kizz build` in CI never rewrites committed files.
+
+### Working offline
+
+* `--offline` is an option of `kizz build` and `kizz run` only.
+  `kizz execute` has no task program and no cache, and the option would read as blocking its program's network, which it never does:
+  "--offline doesn't mean block any commands that do network from doing network access."
+* Offline, kizz never checks upstream and ignores `ttl`, and it uses the content that the store holds.
+* Without a store entry, offline use is read-only.
+  An existing destination is used as it is, with a warning that it cannot be verified, and nothing is recorded.
+  A missing destination fails the task, and so does a remote `load()`.
+  With `vendor=True`, the directory is verified against `.kizz.vendor`, and only mismatches are warned about.
+* The next online build applies the mirror table as usual.
+* After the cache is flushed, the user removes the fetched files and fetches them again.
+
+### Credentials and transport
+
+* Credentials are ambient: they come from the caller environment, for `load()` and `fetch()` alike.
+  They are never stored, never printed and never part of an identity or a hash.
+* The binary gives the fetchers the caller environment as a map when it builds them,
+  and the fetchers never read kizz's process environment themselves.
+  The environment reference lists every variable that a fetcher, or a library that it uses, reads.
+* GitHub: the token is `GITHUB_TOKEN`, then `GH_TOKEN`, and without either the requests are anonymous.
+  The API base is `https://api.github.com`, and `KIZZ_GITHUB_API` overrides it, for GitHub Enterprise and for tests.
+  A `ref` is resolved with the commits endpoint, the `application/vnd.github.sha` media type and a conditional request,
+  and content is read with the contents endpoint and the raw media type at the resolved commit.
+  A rate-limit refusal says when the limit resets and suggests a token.
+* Git: kizz runs the `git` binary from the caller's `PATH` as an untraced helper, with the caller environment, so ssh agents,
+  credential helpers and proxies work.
+  Without `git`, a `git+` URL is an error that says `git` is needed only by builds that use `git+` URLs.
+  The helper runs with `GIT_TERMINAL_PROMPT=0` and with standard input from `/dev/null`,
+  and with `GIT_SSH_COMMAND=ssh -o BatchMode=yes` unless the caller environment sets `GIT_SSH_COMMAND` or `GIT_SSH`,
+  so it never waits for a prompt.
+  It runs in a process group of its own, which is killed when the build is cancelled.
+  Each remote has one bare, partial (`blob:none`) repository in the cache.
+  `git ls-remote` is the cheap check, and a moved commit whose blob or tree ID at the path is unchanged is "unchanged".
+* HTTPS: checks are conditional requests with `If-None-Match` and `If-Modified-Since`, and 304 means "unchanged".
+  A server that sends no validator is downloaded at every check and compared by hash.
+  Redirects are followed, at most 10, and never from https to http.
+  Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+  Certificates are checked against the system trust store, honoring `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+* S3: requests are anonymous when no key is set, and otherwise signed with SigV4, using `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY` and the optional `AWS_SESSION_TOKEN`.
+  An access key without its secret is an error that names the missing variable.
+  The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, else `us-east-1`.
+  The endpoint is `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the AWS endpoint of the region,
+  and a custom endpoint uses path-style addressing.
+  A tree is listed with `ListObjectsV2` under its prefix, following continuation tokens;
+  its validator is a digest of the listing's keys, ETags and sizes, keys that end in `/` are skipped, and no entry is executable.
+  Kizz uses no profiles, SSO, instance roles or assumed roles: it reads no file under `~/.aws` and contacts no metadata endpoint.
+* Timeouts: 30 seconds to connect, and 60 seconds without a byte received or sent; a transfer has no limit on its total time.
+  The `git` helper's inactivity has the same bound where git offers the setting,
+  through `http.lowSpeedLimit` and `http.lowSpeedTime`.
+* The HTTP client is blocking, and it and its name resolver start no thread of their own.
+  Ctrl-C aborts a transfer within kizz's interruption grace of 2 seconds.
 
 ## Explaining decisions
 
@@ -923,7 +1424,8 @@ Kizz records why every command ran and prints it, so nobody has to guess why som
 These are the reasons:
 
 * never run: there is no record for this step
-* the task program changed: its block, or a named loaded module
+* the task program changed: its block, or a named loaded module; a remote module is named by its canonical URL,
+  with its old and new revision
 * the arguments changed: old and new, word by word
 * the environment changed: which variables were added, removed or changed, with values shown only with `--verbose`,
   because values can be secrets
@@ -949,6 +1451,25 @@ and the user can decide whether to add an ignore pattern.
 It also lists each step's connections to the network and to Unix sockets.
 It also lists the system calls that a step made and that the tracer does not know, when there are any.
 
+Kizz also records the fetches of each task's last run, remote modules included, with the task.
+`kizz why` shows them, and so does the report of `kizz run --output`.
+Each names the source's canonical URL, its kind, its old and new revision, the counts of files written, removed and adopted,
+and how kizz decided:
+
+* checked and changed
+* checked and unchanged
+* fresh by `ttl`, with the age of its last successful check
+* reused from this build
+* immutable
+* offline
+* reused after a failure, with the error
+
+`--explain` prints the full decision for every fetch, and the one-line output of `kizz build` says when a fetch changed files,
+with the count.
+A fetch reused under `on_failure="reuse"` prints nothing during the build, but `kizz why` shows it with its error,
+as it shows one reused under `"warn"`.
+When a remote module changed since the previous build, kizz prints the notice that [Remote modules](#remote-modules) describes.
+
 ## Order of execution
 
 * Within a task, commands run in program order.
@@ -957,10 +1478,10 @@ It also lists the system calls that a step made and that the tracer does not kno
 * By default, parent directories come before their subdirectories, sibling directories come in sorted order,
   and task blocks come in file order.
 * After each build, kizz records which tasks consumed paths that another task wrote, including directories another task wrote into.
-  A task writes a path through its commands and through its program's `fs.write` and `fs.write_json`.
+  A task writes a path through its commands and through its program's `fs.write`, `fs.write_json` and `fetch()`.
   The next build runs those producers before their consumers and keeps the default order where there is no such edge.
 * Every pass tries every selected task; a failed task does not stop the pass.
-* If any command ran during a pass, or a task program changed a file with `fs.write` or `fs.write_json`,
+* If any command ran during a pass, or a task program changed a file with `fs.write`, `fs.write_json` or `fetch()`,
   kizz checks every selected task again in another pass.
   A task whose recorded inputs changed runs again: one whose inputs a later task wrote,
   or one that failed and whose looked-for dependencies have since appeared.
@@ -983,6 +1504,7 @@ This is the first version of the rule, to be refined later.
 
 * A task fails when its program calls `fail()`, raises an error, calls `run()` with `expect` and gets an unexpected exit,
   or runs a command whose program cannot be found or started.
+  It also fails when a remote module or a `fetch()` fails, as [Failure policy](#failure-policy) says.
   With `--fail-unchecked`, a task also fails when it leaves a non-zero exit unchecked.
   Kizz prints the error, the Starlark stack and the captured output of the failing command.
 * A failed task does not stop the build: the pass continues with every other task, including tasks that may consume its outputs.
@@ -1001,6 +1523,7 @@ This is the first version of the rule, to be refined later.
 * Steps that finished before a failure keep their cache entries.
 * On Ctrl-C, kizz starts nothing new, the running command receives the interrupt, and its result is not cached.
   Kizz kills every process of the command that is still running 2 seconds after the interrupt.
+  A fetch in progress is aborted within the same 2 seconds, and nothing partial is stored.
   Kizz then releases and deletes the lock file, closes the database, and exits with status 130.
 
 ### Kizz never panics
@@ -1017,6 +1540,8 @@ The workspace lints forbid code that panics, and `clippy.toml` bans the library 
 * A command's parallel work, hashing included, runs on one worker pool of at most 4 threads, never on a global pool.
 * SurrealKV, built from kizz's patched copy, never panics when a thread cannot start, as [Database](#database) says.
 * Discovery walks on the worker pool, and the store's runtime starts no thread of its own.
+* The fetchers start no thread of their own: their HTTP client and its name resolver start none,
+  and any thread that a fetcher needs goes through `kizz-threads`.
 * A write to standard output or standard error that fails, such as one to a closed pipe, is dropped, and kizz goes on.
   It fails no step, task or command, and it changes no exit status.
 * Every other call that can panic, such as a `RefCell` borrow or `split_at`, uses a form that cannot.
@@ -1081,7 +1606,7 @@ Exit status:
 * It takes the cache lock, and it uses and updates the cache as a build does.
 * `--no-cache` runs every command of the task, as if each had `always = True`, and still records each result.
 * No option forces caching: a command marked `always`, or of a task marked `cache=never`, always runs.
-* `--explain`, `--fail-unchecked` and `--cache-unknown-syscalls` work as they do for `kizz build`.
+* `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls` and `--offline` work as they do for `kizz build`.
 * A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build.
 * Kizz prints each command as it starts, then its output as it comes, as if every `run()` had `stream = True`.
 * A cache hit prints its command marked as cached, then replays its stored output.
@@ -1112,6 +1637,8 @@ It aggregates what the tracer saw: each path appears once in its scope, with eve
 * Every observation is reported, `/proc` and `/sys` included; ignore patterns and other rules of builds do not apply.
 * The totals count the commands, the cached commands, the processes, the programs that are not inherited and the paths.
   They also count the paths of each access kind and the connections.
+* For `kizz run`, the report also lists the task's fetches, with how kizz decided each,
+  as [Explaining decisions](#explaining-decisions) says.
 
 A report is hierarchical unless `--compact` is given, and both forms come from the same observations.
 
@@ -1151,6 +1678,7 @@ The top-level object has these fields, in this order:
 * `totals`: the totals, an object
 * `commands`: the commands, in the order they ran
 * `task_program`: for `kizz run`, the task program's own accesses; otherwise `null`
+* `fetches`: for `kizz run`, the task's fetches; otherwise `null`
 * `observations`: in a compact report only, every observation of the report
 * `connections`: in a compact report only, every connection of the report
 
@@ -1185,15 +1713,32 @@ An observation has `path` and `access`, an object that maps each access kind of 
 An outcome is `ok`, an error name such as `ENOENT`, `errno` followed by a number, or `unknown`, and `ok` comes first.
 A connection has a `kind`, `ip`, `unix` or `abstract`, and an `address`, a `path` or a `name` to match.
 `task_program` has `task`, the task as output names it, and, in a hierarchical report, `observations`.
+`fetches` lists the task's fetches, remote modules included, in the order its program made them, and is the same in both forms.
+A fetch has these fields, in this order:
+
+* `url`: the canonical URL, which never holds a password, and holds a user name only for `git+ssh`
+* `kind`: `file`, `tree` or `module`
+* `decision`: how kizz decided, one of `changed`, `unchanged`, `fresh`, `reused`, `immutable`, `offline` and `reused_after_failure`
+* `old_revision` and `new_revision`: each a revision, or `null`
+* `age`: for `fresh`, the seconds since the last successful check; otherwise `null`
+* `error`: for `reused_after_failure`, the error of the failed check; otherwise `null`
+* `stale`: whether a stored or on-disk copy was used after a failed check, or unverified offline
+* `written`, `removed` and `adopted`: the counts of files that the fetch wrote, removed and adopted
 
 ## Crates and module boundaries
 
 ```text
 crates/
-  kizz/              the binary: command line (bpaf), terminal output (console), banner (build-info)
+  kizz/              the binary: command line (bpaf), terminal output (console), banner (build-info),
+                     and the scheme registry of the fetchers
   kizz-core/         the engine, with no Linux code: discovery, Markdown, Starlark runtime, step keys,
-                     cache checks, explanations, ordering, observation reports and running kizz execute
-  kizz-store/        the cache location, the lock file, and the SurrealKV store of typed records
+                     cache checks, explanations, ordering, observation reports and running kizz execute,
+                     and the fetch policy: remote load(), fetch(), mirroring and vendoring
+  kizz-fetch/        the fetch interface: the URL grammar and canonical form, fragment options and their expansion,
+                     the fetcher trait, the scheme registry, validators, error classes and a fake fetcher
+  kizz-fetch-net/    the fetchers for https and http, github, git and s3
+  kizz-store/        the cache location, the lock file, the SurrealKV store of typed records,
+                     and the content files of the fetch store
   kizz-threads/      the one place that starts threads, waiting and retrying while the system cannot start one
   kizz-trace/        the tracer interface: the run request, the result, the process tree, access kinds,
                      the tracer trait and the platform queries of the core: extended attributes, machine state
@@ -1207,6 +1752,28 @@ crates/
 * `kizz-threads` also holds kizz's handler of stack overflows, because it sets up every thread that kizz starts.
 * `kizz-core` names the task that it evaluates, and `kizz-store` the lock file that it holds, through `kizz-threads`.
 * Tests of `kizz-core` use a fake tracer.
+
+Fetching follows the tracer's pattern:
+
+* `kizz-fetch` is the interface and has no network dependency.
+* `kizz-fetch-net` holds the real fetchers.
+  Only the binary depends on it: it registers the fetchers and gives the registry to the engine.
+* `kizz-core` depends on `kizz-fetch`, never on `kizz-fetch-net`.
+  It owns the fetch policy: the memo of each build, `ttl`, offline use, the failure policy, remote `load()`, `fetch()`, mirroring,
+  vendoring and explanations.
+  Its tests use the fake fetcher of `kizz-fetch` and never touch the network.
+* `kizz-store` holds the source and destination records and the content files of the fetch store.
+* A fetcher has two operations.
+  `resolve(source, previous validator)` is the cheap check: it answers "unchanged", or a new validator and resolved revision,
+  such as an ETag, a Last-Modified time, a commit ID, a blob or tree ID, or an S3 ETag or listing.
+  `get` streams the content of one file at a resolved revision to a sink, and never needs the whole file in memory.
+  For trees, `list` returns the entries, each with its relative path, upstream ID, size, executable bit and kind,
+  and their files are fetched one by one or in one batch.
+* A fetcher is stateless and decides no policy.
+  The caller supplies the previous validator, and the store keeps the bytes,
+  because `fetch()` must restore a deleted destination and `--offline` must serve content.
+* The scheme registry, fixed when kizz is compiled, maps each scheme to its fetcher.
+  An unknown scheme is an error that lists the supported schemes.
 
 ## Technology
 
@@ -1232,8 +1799,17 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | Linux system calls | `libc` | 0.2.191 |
 | Signals | `signal-hook` | 0.4.5 |
 | Test fixtures | `tempfile` | 3.27.0 |
+| URL percent-decoding | `percent-encoding` or similar | to be chosen in phase 11 |
+| SHA-256, for `sha256=`, `.kizz.vendor` and SigV4 | `sha2` | to be chosen in phase 12 |
+| HTTP client | `ureq` 3 with `rustls`, preferred | to be chosen in phase 14 |
+| TLS trust store | `rustls-native-certs` or similar, honoring `SSL_CERT_FILE` and `SSL_CERT_DIR` | to be chosen in phase 14 |
+| HMAC, for SigV4 | `hmac` | to be chosen in phase 14 |
+| S3 listings | an XML parser such as `quick-xml` | to be chosen in phase 14 |
 
 File locking uses `std::fs::File::lock`, which is `flock` on Linux.
+The fetch crates add only dependencies that start no thread of their own in the kizz process.
+Each new license is added to `deny.toml` with a comment that names the crate that needs it,
+and this table names each direct dependency that is chosen.
 
 ## Development workflow
 
@@ -1265,6 +1841,7 @@ File locking uses `std::fs::File::lock`, which is `flock` on Linux.
   The `ci` target checks ordering and uniqueness.
   Case variants collapse into one entry, so add only the canonical form.
 * Tests never use the real cache: every test that runs the engine sets `KIZZ_CACHE_DIR` to a temporary directory.
+  Tests never use the real network either, as [Testing](#testing) says.
 * `Cargo.lock` is committed, unlike in cbork, because kizz is a binary.
 * The documentation site is a Zola site in `docs/`, with its own templates and styles and no theme, framework or script.
   `zola --root docs build` builds it into `docs/public/`, which Git ignores, and fails on a broken internal link.
@@ -1280,6 +1857,9 @@ File locking uses `std::fs::File::lock`, which is `flock` on Linux.
   Only the changes that `vendor/surrealkv/KIZZ-PATCHES.md` lists may differ from the published crate.
 
 The [build tasks](kizz.md) define the quality gate, `kizz build fix+ci`.
+Kizz has no Justfile: the gate is the only validation command, run from the worktree.
+Kizz builds with itself, so when a change to kizz is needed for the gate to pass, `./bootstrap.sh` runs first from the worktree,
+so that the installed kizz is built from it, and then the gate runs.
 The target expression selects both sets of tasks and runs shared tasks once per pass.
 A shared task uses `"fix" in task.selected` to decide whether to fix or check.
 
@@ -1295,6 +1875,8 @@ A shared task uses `"fix" in task.selected` to decide whether to fix or check.
 Run `kizz build fix+ci` in the task worktree to validate changes to the current implementation.
 Phases 1, 2 and 3 depend only on phase 0, so separate implementers can build them in parallel.
 Phase 8 depends only on phase 5, so it can be built alongside phases 6 and 7.
+Phases 11 through 21 build [network assets](#network-assets), each after the phases that its dependencies name.
+Nothing a user can reach changes before phase 15, and each later phase documents what it makes visible.
 
 ### Phase 0: workspace scaffold
 
@@ -1505,6 +2087,269 @@ Acceptance, end to end with the real tracer and a temporary cache:
 * Its hierarchical report combines to exactly its compact report.
 * For each `coverage-incomplete` call and number, the report of `kizz execute` says that the trace is incomplete and names it.
 
+### Phase 11: fetch interface
+
+Depends on phase 0.
+
+* The crate `kizz-fetch`, with no network dependency.
+* Sources parsed by the grammar of [Sources and URLs](#sources-and-urls), with their kind, whether they are immutable,
+  their canonical URL, and a display form that redacts a password and, for every scheme other than `git+ssh`, the whole userinfo.
+* Telling a remote `load` target from a local one, resolving a relative module path against a source,
+  and the destination file name of a source.
+* Fragment options and their expansion against a map of the caller environment,
+  marking each option that fell back to its built-in default.
+* The validation of tree entry paths.
+* The validator and revision types; the fetcher trait with `resolve`, `get` and `list`;
+  the request context with the cancellation signal and per-request headers; the error classes; the scheme registry;
+  and the fake fetcher, a public module for the tests of other crates.
+
+Acceptance, with unit tests:
+
+* Every form of the URL table parses to its parts,
+  and `git://host/x.git//p?ref=r` has the canonical URL of `git+https://host/x.git//p?ref=r`.
+* The scheme and host are lower-cased, and the path, query and `ref` keep their case.
+* URLs that differ only in their fragment have one canonical URL;
+  two URLs of a scheme other than `git+ssh` that differ only in userinfo have one canonical URL;
+  two `git+ssh` URLs that differ in user name have different canonical URLs;
+  and a password never appears in a canonical or displayed URL.
+* A missing `ref` on `github` and `git+` URLs, an unknown query parameter,
+  a `?` in an `s3` URL and a tree URL on `github` are errors that name the problem;
+  the last one names the `git+https://github.com/...` form.
+* A 40-digit and a 64-digit hexadecimal `ref` are immutable, and a tag name and a short hexadecimal string are not.
+* Each fragment error and each expansion rule of [Fragment options](#fragment-options) has a test.
+* Relative module paths resolve inside a repository and against a URL path, and leaving the repository's root fails.
+* Each rejected form of tree entry path is rejected.
+* `get` streams a file larger than any internal buffer to its sink in more than one write.
+* The fake fetcher answers "unchanged" for the current validator and a new validator otherwise,
+  returns scripted failures in their class, and logs every call in order.
+* A table pins the error classes: for example 429 and 503 are "no answer", and 404, 410 and 403 are "definite".
+* An unknown scheme fails with a message that lists every registered scheme.
+
+### Phase 12: fetch store
+
+Depends on phases 2 and 8.
+
+* Source records and destination records in the store, and a new schema version.
+* Content files under `<cache>/fetch/`, written through a temporary file, and the directory of the git repositories,
+  as [Fetched content](#fetched-content) says.
+* `kizz cache reset --all` also removes `<cache>/fetch/`.
+* `kizz cache clean` also removes unreferenced content files, leftover temporary files,
+  and destination records whose directory no longer exists.
+
+Acceptance, with a temporary cache:
+
+* Both records round-trip, and equal records encode to equal bytes.
+* Writing a source record replaces the one for its URL.
+* A prefix scan for a directory returns the destination records in it and below it, and none beside it.
+* The content writer returns the BLAKE3 hash, SHA-256 hash and size of the bytes, a failed write leaves no content file,
+  the same content written twice is one file, and a file larger than the copy buffer is never held in memory.
+* A cache of the previous schema version is refused with the message that names both versions.
+* `kizz cache reset --all --yes` leaves no `fetch/` directory.
+* `kizz cache clean` removes an unreferenced content file,
+  a leftover temporary file and the destination record of a deleted directory, keeps what is still referenced or still exists,
+  and reports the counts.
+
+### Phase 13: fetch cache policy
+
+Depends on phases 5, 11 and 12.
+
+* The fetch cache that the engine owns for one build: the scheme registry, the store, the memo, the offline switch,
+  the wall clock and the cancellation signal.
+  The engine takes the registry and the offline switch from its caller; by default the registry is empty and the build is online.
+* One operation that brings a source up to date and says how kizz decided,
+  with the rules of [When a source is checked](#when-a-source-is-checked) and [Failure policy](#failure-policy),
+  and one that fetches the content of named tree entries that the store does not hold yet.
+* Warnings of the `"warn"` policy, collected for the caller to print.
+
+Acceptance, with the fake fetcher, whose call log shows whether a check happened:
+
+* The first use of a mutable source in a build checks upstream, and later uses in the build do not; a new build checks again.
+* With `ttl=60`, a check 59 or 60 seconds old is not repeated and one 61 seconds old is; a check time in the future is expired;
+  a check that answers "unchanged" renews the time.
+* A use with a long `ttl` followed by one with `ttl=0` triggers one check, and a third use reuses its result.
+* A full commit ID and a `sha256=` source are never checked once stored, and a `sha256=` mismatch fails and stores nothing.
+* Two file sources of one repository and `ref` resolve to one commit in a build, also when the ref moves between them.
+* Each policy behaves as specified for "no answer", every policy fails on a "definite" answer,
+  and every failure fails without a stored copy.
+* Offline, no fetcher call is made, and a source with no stored copy gives the "no stored copy" outcome.
+* The next build passes the stored validator to `resolve`.
+* After one file of a tree changes upstream, only that file is downloaded.
+* A cancelled fetch stores nothing partial and is not remembered as a failed check.
+* `kizz-core` depends on `kizz-fetch` and not on `kizz-fetch-net`.
+
+### Phase 14: fetchers
+
+Depends on phase 13.
+
+* The crate `kizz-fetch-net`, with the fetchers for `https` and `http`, `github`, `git+https`, `git+ssh` and `git+file`, and `s3`,
+  as [Credentials and transport](#credentials-and-transport) says.
+* The binary builds the scheme registry and gives it to the engine.
+  No task program can reach a fetcher yet, so nothing a user can reach changes.
+
+Acceptance, against loopback servers and local repositories:
+
+* HTTP: a second check is a conditional request, and 304 answers "unchanged";
+  a server without validators is downloaded and compared by hash; the path and query are sent as written;
+  headers reach the server and never appear in an error; a chain of 10 redirects is followed, an eleventh fails,
+  and https to http is refused; the status codes and connection, name resolution, TLS and timeout failures fall into their classes;
+  `SSL_CERT_FILE`, `HTTP_PROXY` and `NO_PROXY` work; a large body reaches the sink in several writes;
+  a cancelled transfer ends within 2 seconds; and the number of threads of the process does not change.
+* GitHub: a branch resolves to a commit ID and the content is read at that commit; the media types and the token precedence hold;
+  a name that is both a tag and a branch resolves to the tag; a rate-limit refusal names its reset time and suggests a token;
+  a directory points at the `git+https://github.com/...` form.
+* Git: a branch, a tag and a full commit ID resolve; a commit that does not touch the path answers "unchanged";
+  a tree lists files with their sizes and executable bits, and symbolic links and submodules with their kinds; one bare,
+  partial repository serves each remote, and a changed file transfers one blob;
+  the helper's environment and input hold the settings that prevent prompts;
+  a missing `git` gives the message that it is needed only for `git+` URLs; and a cancelled fetch leaves no process behind.
+* S3: anonymous requests carry no signature, and a signed request matches a known SigV4 test vector;
+  the region and endpoint follow their precedence; a prefix is listed across pages without directory markers;
+  the listing digest changes with a key, an ETag or a size; and no profile file is read and no other host contacted.
+* The registry holds exactly the seven schemes, and no error, validator or revision holds a credential.
+
+### Phase 15: remote modules
+
+Depends on phase 14.
+
+* Remote `load()`, as [Remote modules](#remote-modules) and [Fragment options](#fragment-options) say.
+  This is the first phase that changes what a user can reach.
+* Module identity is a local absolute path or a canonical URL, also in the stored module hashes and changes,
+  which carry a remote module's revision; the schema version rises.
+* The notice for a changed remote module, the warning for a variable that fell back, and the warning of `"warn"`.
+* The Starlark reference, the environment reference with every variable of [Credentials and transport](#credentials-and-transport),
+  and the guide page on fetching, started with remote modules.
+
+Acceptance, with the fake fetcher and end to end:
+
+* A target with a scheme is fetched, local loads work as before, a tree URL fails,
+  and no statement of a program runs when one of its loads fails.
+* One check per module per build, none within a fresh `ttl`, and none for a stored full commit ID; offline,
+  a stored module loads and a missing one fails the task with a message that names the URL.
+* A changed module changes the program hash, a fragment value given through a variable does not, and a literal fragment edit does.
+* Relative loads stay at the resolved commit of their repository and inherit `ttl` and `on_failure`,
+  and leaving the repository's root or a local absolute path fails.
+* Errors and tracebacks name the canonical URL and the revision, and never a fragment, a password,
+  or a user name of a scheme other than `git+ssh`.
+* After a module changes, the notice is printed once although several tasks load it, and each explanation names it.
+* Fragment errors fail the task at its load site; a variable without a default that is unset warns once per load site;
+  values come only from the caller environment.
+* End to end, a module served over `http` by a loopback server builds,
+  a second build makes one conditional request and runs nothing, and a change on the server re-runs the task's command;
+  a module from a `git+file://` repository loads a sibling.
+
+### Phase 16: fetching a file
+
+Depends on phase 15.
+
+* `fetch()` for single files and its `fetch_result`, as [Fetching a file](#fetching-a-file) says.
+* A streaming copy from the content store into the destination, with the write rules of `fs.write`.
+* Its reference entry, and the guide's section on fetching a file.
+
+Acceptance, with the fake fetcher and end to end:
+
+* `fetch()` works in a task and while a module loads.
+* `to` resolves against the task directory, a trailing `/` keeps the URL's last segment,
+  and an existing directory without `/` fails.
+* An unchanged fetch writes nothing and keeps the modification time, the task becomes the writer,
+  and a deleted or edited destination is restored without a check when none is due.
+* `sha256=` and `headers` behave as specified, and no header value appears anywhere.
+* Every attribute of `fetch_result` has its stated value on a first fetch, an unchanged one, a reuse in the same build, a fresh one,
+  a restore, a reuse after a failure and an unverified offline use.
+* `fetch()` creates no step record and moves no step position, and a command that reads the file re-runs only when it changes.
+* A fragment on the URL and two sources for one destination file fail.
+* End to end, a file from a loopback server feeds a command, a second build is fully cached,
+  and a change on the server rewrites the file and re-runs the command.
+
+### Phase 17: mirroring
+
+Depends on phase 16.
+
+* `fetch()` for trees with `match`, the mirror table, the destination record in use, and the overlap checks,
+  as [Mirroring a tree](#mirroring-a-tree) says.
+* The reference entry for trees, and the guide's section on mirroring.
+
+Acceptance, with the fake fetcher and end to end:
+
+* One test for each cell of the mirror table; a stop writes and deletes nothing and names every offending path.
+* The `match` patterns select by the path relative to the tree root, and a missing, empty,
+  absolute or `~/` pattern behaves as specified.
+* Created directories are removed when their last fetched file goes, and other directories are kept.
+* A changed `match` or `ref` continues the mirror, and the overlap errors name both fetches.
+* Symbolic links, submodules and bad entry paths fail the task, and executable bits are applied.
+* An unchanged tree downloads nothing, and one changed file downloads one file.
+* End to end, a subdirectory of a `git+file://` repository is mirrored, a later commit is applied,
+  and an untracked file fails the task until the user removes it.
+
+### Phase 18: vendoring
+
+Depends on phase 17.
+
+* `vendor=True` and `.kizz.vendor`, as [Vendoring](#vendoring) says.
+* The reference entry for `vendor`, and the guide's section on vendoring.
+
+Acceptance, with the fake fetcher and end to end:
+
+* The first vendoring writes `.kizz.vendor` in its format, and `sha256sum --check .kizz.vendor` succeeds in the destination.
+* An unchanged tree, or a moved `ref` that changes no selected file, leaves the file's bytes and modification time unchanged.
+* With `vendor=True` the cache holds no destination record, and the file wins over a record that disagrees with it.
+* The mirror table holds with the file as the record, and the rules for `.kizz.vendor` itself hold.
+* End to end, `kizz run <name>` vendors a tree, and `kizz build` of another target does not rewrite it.
+
+### Phase 19: working offline
+
+Depends on phase 18.
+
+* `--offline` on `kizz build` and `kizz run`, as [Working offline](#working-offline) says, and not on `kizz execute`.
+* The option in the command-line reference, and the guide's section on working offline.
+
+Acceptance, end to end with a loopback server:
+
+* After an online build and with the server stopped, `kizz build --offline` succeeds from the store, makes no connection,
+  and ignores `ttl=0`.
+* With an empty cache, an existing destination is used with a warning and nothing is recorded, a missing one fails the task,
+  and a remote module fails the task.
+* A vendored tree offline warns only about mismatches with `.kizz.vendor`.
+* The next online build applies the mirror table.
+* A command still connects to the network under `--offline`, and its connection is recorded.
+* `kizz execute --offline` is a usage error.
+
+### Phase 20: reset and mirrors
+
+Depends on phase 19.
+
+* `--remove-mirrors` and `--keep-mirrors` on `kizz cache reset`, and the mirror question,
+  as [Cleaning up the cache](#cleaning-up-the-cache) says.
+* Both options in the command-line reference, and the mirror rules in the caching guide.
+
+Acceptance, with a temporary cache:
+
+* `--keep-mirrors` removes the destination records under the path, keeps source records and content, and leaves the files.
+* `--remove-mirrors` deletes exactly the recorded files and the created directories that end up empty,
+  lists edited files as changed since fetched, and deletes files before records.
+* Without a terminal or with `--yes`, neither flag exits with status 2 and names both; with a terminal,
+  "no" to the mirror question removes nothing.
+* Both flags together are a usage error, and either flag without an affected mirror changes nothing.
+* Vendored directories and single-file fetches are never touched.
+* `--all` follows the same rules, and a cache that kizz cannot read as its own refuses `--remove-mirrors`.
+
+### Phase 21: fetch explanations
+
+Depends on phase 20.
+
+* Each task's fetches, remote modules included, recorded with the task, and the schema version rises.
+* `kizz why`, `--explain`, the one-line output and the report of `kizz run --output`,
+  as [Explaining decisions](#explaining-decisions) and [Observation report fields](#observation-report-fields) say.
+* The new report fields in the report reference, and the guide's section on seeing what was fetched.
+
+Acceptance:
+
+* Golden-output tests for each decision, for a file, a tree and a remote module.
+* A fetch reused under `"reuse"` or `"warn"` is shown by `kizz why` with its error.
+* The one-line output names a fetch that changed files and is silent about an unchanged one, and `--explain` shows every fetch.
+* The report holds the fetches in text and JSON, in both forms.
+* No output, record or report holds a credential, a header value or a password.
+* `kizz cache reset <path>` removes the fetch explanations of the tasks under the path.
+
 ## Testing
 
 * Each crate has unit tests.
@@ -1522,9 +2367,17 @@ Acceptance, end to end with the real tracer and a temporary cache:
 * A test switch that release builds lack makes kizz fault outside every stack guard, so the test sees kizz die of `SIGSEGV`.
 * Explanations have golden-output tests.
 * A documentation test requires a reference entry for every Starlark global and every member of `env`, `fs` and `task`.
- It also requires one for every `run()` parameter and result attribute, task option, and environment variable that kizz reads.
- It also requires one for every command and option of the command line, and for every field of the observation report.
- It reads these lists from the code, so a new item without an entry fails it.
+  It also requires one for every `run()` and `fetch()` parameter and result attribute, task option,
+  and environment variable that kizz reads.
+  It also requires one for every command and option of the command line, and for every field of the observation report.
+  It reads these lists from the code, so a new item without an entry fails it.
+* Tests never use the real network.
+  `kizz-core` tests use the fake fetcher, a public module of `kizz-fetch`, whose call log shows whether a check happened.
+  `kizz-fetch-net` tests and the end-to-end tests of the `kizz` crate use loopback servers that the tests start,
+  and local repositories that they create and reach through `git+file://`.
+  Like every test that runs the engine, they set `KIZZ_CACHE_DIR` to a temporary directory, and they give each child process,
+  the `git` helper included, an explicit environment.
+* A test binary of its own shows that the fetchers start no thread while they resolve host names, connect and transfer.
 * A site test builds the documentation site with `zola` into a temporary directory and reads the sidebar of every page.
   It requires a visible link to each command, Starlark global and member that the documentation test reads from the code.
   It also requires a link to every command option and `run()` parameter, inside a group that is closed by default.

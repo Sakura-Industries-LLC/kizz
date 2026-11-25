@@ -231,6 +231,7 @@ gotoolchain
 grantpt
 hasattr
 hermeticity
+HMAC
 idents
 idtype
 IFIFO
@@ -342,6 +343,7 @@ rttime
 rumdl
 RUSTDOCFLAGS
 RUSTFLAGS
+rustls
 Ryzen
 Sakura
 sccache
@@ -429,8 +431,10 @@ unrelease
 unrunnable
 untrackable
 uprobe
+ureq
 uring
 uselib
+userinfo
 USRQUOTA
 utime
 utimensat
