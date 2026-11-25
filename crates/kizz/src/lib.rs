@@ -15,6 +15,7 @@ mod cache;
 pub mod cli;
 pub mod environment;
 mod execute;
+mod fetchers;
 mod list;
 mod run;
 mod ui;

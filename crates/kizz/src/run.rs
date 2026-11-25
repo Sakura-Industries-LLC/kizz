@@ -74,7 +74,7 @@ use crate::{
     },
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    ui,
+    fetchers, ui,
 };
 
 /// The error of `--compact` or `--json` without `--output`.
@@ -274,7 +274,8 @@ fn run_named(
     .with_no_cache(options.no_cache)
     .with_echo_every_step(true)
     .with_command_name("kizz run")
-    .with_report(destination.is_some());
+    .with_report(destination.is_some())
+    .with_fetchers(fetchers::registry(&caller));
     let render = Render {
         base: cwd.to_path_buf(),
         home,

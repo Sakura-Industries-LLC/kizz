@@ -1,0 +1,29 @@
+[package]
+name = "kizz-fetch-net"
+version = "0.0.1"
+description = "The kizz fetchers that reach the network: the https and http fetcher."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Opens `HttpFetcher::with_timeouts`, which the crate's own tests use to shorten
+# the timeouts. The `kizz` binary never enables it.
+testing = []
+
+[dependencies]
+blake3 = "1.8.2"
+kizz-fetch = { path = "../kizz-fetch", version = "0.0.1" }
+libc = "0.2.191"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# `~`: the resolver and connector come from `ureq::unversioned`, which may change in a
+# minor version of `ureq`.
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls-no-provider", "socks-proxy"] }
+
+[dev-dependencies]
+kizz-fetch-net = { path = ".", features = ["testing"] }

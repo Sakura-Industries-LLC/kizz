@@ -28,7 +28,8 @@ pub enum ValidatorKind {
     LastModified,
     /// A git commit ID.
     Commit,
-    /// A git blob or tree ID: the object at the source's path.
+    /// A git blob or tree ID: the object at the source's path. For a source whose
+    /// server sends no validator, a hash of the content, written `blake3:<hex>`.
     Object,
     /// The `ETag` of an S3 object.
     S3ETag,

@@ -103,7 +103,7 @@ use signal_hook::{
 
 use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
-    ui,
+    fetchers, ui,
 };
 
 /// What `kizz build` prints beyond one line for each command that runs.
@@ -353,7 +353,8 @@ fn build_selected(
         &pool,
     )
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
-    .with_fail_unchecked(options.engine.fail_unchecked);
+    .with_fail_unchecked(options.engine.fail_unchecked)
+    .with_fetchers(fetchers::registry(&caller));
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),

@@ -1405,7 +1405,9 @@ fetch(
 * HTTPS: checks are conditional requests with `If-None-Match` and `If-Modified-Since`, and 304 means "unchanged".
   A server that sends no validator is downloaded at every check and compared by hash.
   Redirects are followed, at most 10, and never from https to http.
-  Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+  The `headers` of a request go to the URL's origin (scheme, host and port) only, never to another origin that a redirect names.
+  Proxies come from `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`, `all_proxy`, `ALL_PROXY`, `no_proxy` and `NO_PROXY`;
+  for each name, the lower-case form wins over the upper-case one when both are set.
   Certificates are checked against the system trust store, honoring `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 * S3: requests are anonymous when no key is set, and otherwise signed with SigV4, using `AWS_ACCESS_KEY_ID`,
   `AWS_SECRET_ACCESS_KEY` and the optional `AWS_SESSION_TOKEN`.
@@ -1807,8 +1809,9 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | Test fixtures | `tempfile` | 3.27.0 |
 | URL percent-decoding | `percent-encoding` or similar | to be chosen in phase 11 |
 | SHA-256, for `sha256=`, `.kizz.vendor` and SigV4 | `sha2`, without default features | 0.11.1 |
-| HTTP client | `ureq` 3 with `rustls`, preferred | to be chosen in phase 14 |
-| TLS trust store | `rustls-native-certs` or similar, honoring `SSL_CERT_FILE` and `SSL_CERT_DIR` | to be chosen in phase 14 |
+| HTTP client | `ureq` with `rustls-no-provider` and `socks-proxy`, with kizz's own name resolver and TCP connector | 3.5.2 |
+| TLS | `rustls` with `ring`, `std` and `tls12` | 0.23.46 |
+| TLS trust store | kizz's own reader of `SSL_CERT_FILE`, `SSL_CERT_DIR` or the distribution's bundle, with the PEM parser of `ureq` | none |
 | HMAC, for SigV4 | `hmac` | to be chosen in phase 14 |
 | S3 listings | an XML parser such as `quick-xml` | to be chosen in phase 14 |
 
