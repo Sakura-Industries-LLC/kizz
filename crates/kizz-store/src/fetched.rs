@@ -160,6 +160,25 @@ pub struct FileContent {
     pub executable: bool,
 }
 
+/// The kind of an entry of a tree source, as its fetcher listed it.
+///
+/// Only a file has content that kizz stores and mirrors; a symbolic link or a
+/// submodule is kept in the entry list so that a mirror can name it when it would
+/// have to write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum TreeEntryKind {
+    /// A regular file.
+    #[n(0)]
+    File,
+    /// A symbolic link.
+    #[n(1)]
+    SymbolicLink,
+    /// A git submodule.
+    #[n(2)]
+    Submodule,
+}
+
 /// One entry of a tree source.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct TreeEntry {
@@ -173,9 +192,12 @@ pub struct TreeEntry {
     #[n(2)]
     pub executable: bool,
     /// The hashes of the entry's content when it is stored, and `None` when its
-    /// content has not been fetched.
+    /// content has not been fetched; only a file's content is ever stored.
     #[n(3)]
     pub stored: Option<ContentHashes>,
+    /// File, symbolic link or submodule.
+    #[n(4)]
+    pub kind: TreeEntryKind,
 }
 
 /// The kind of a source: one file, or a tree of files.
@@ -434,6 +456,11 @@ mod tests {
                 size: u64::from(n),
                 executable: n.is_multiple_of(2),
                 stored: stored.then(|| hashes(n)),
+                kind: if stored {
+                    TreeEntryKind::File
+                } else {
+                    TreeEntryKind::SymbolicLink
+                },
             }
         };
         let pairs: Vec<(RelativePath, TreeEntry)> = ["docs/b.md", "a.md", "docs/a/z.svg"]

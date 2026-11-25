@@ -50,6 +50,9 @@
 //! * [`run`](mod@run): running one task by its name for `kizz run`, once, with its
 //!   arguments, the nearest task of the name winning, and the observation report of `kizz
 //!   run --output`.
+//! * [`fetch`](mod@fetch): the fetch cache of a build, which decides when a fetched
+//!   source is checked upstream, through the fetchers of `kizz_fetch`, and what a failed
+//!   check does, and keeps what it fetched in the fetch store.
 //! * [`cleanup`]: the entries `kizz cache clean` removes because their files are gone,
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
@@ -69,6 +72,7 @@ pub mod dotenv;
 pub mod engine;
 pub mod execute;
 pub mod explain;
+pub mod fetch;
 pub mod files;
 pub mod key;
 pub mod lookup;
@@ -103,6 +107,10 @@ pub use execute::{
 pub use explain::{
     Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
     changed_inputs, spec_reasons,
+};
+pub use fetch::{
+    Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched, SystemClock,
+    UpdateOutcome, WallClock,
 };
 pub use files::{AccessOutcomes, ChangedFile, FileChanges, FileError, Files, stable_json};
 pub use key::{KeyError, Occurrences, STEP_KEY_CONTEXT, step_key};

@@ -33,7 +33,7 @@ use kizz_store::{
     FileMeta, LastWriter, LearnedOrder, Observation, Owner, PathKey, PathState, PositionKey,
     RecordedOutput, RelativePath, RunReason, SourceContent, SourceKey, SourceRecord, StepExit,
     StepKey, StepPosition, StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, TreeEntry,
-    Validator, Verdict, WrittenBy,
+    TreeEntryKind, Validator, Verdict, WrittenBy,
 };
 
 /// The result of a test.
@@ -430,6 +430,7 @@ fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> T
             size: 1,
             executable: false,
             stored,
+            kind: TreeEntryKind::File,
         }
     };
     let tree_source = SourceRecord {

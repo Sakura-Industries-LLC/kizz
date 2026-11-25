@@ -146,7 +146,9 @@ fn tree_options(path: PathBuf) -> Options {
 /// the time of the last successful check, and the hashes of a file or the entries of
 /// a tree, and destination records, by the destination directory of a mirror, with
 /// its source, the files it wrote with their hashes, and the directories it created.
-pub const SCHEMA_VERSION: u32 = 21;
+/// Version 22 adds the kind of each entry of a tree source: file, symbolic link or
+/// submodule.
+pub const SCHEMA_VERSION: u32 = 22;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1018,11 +1020,11 @@ mod tests {
         }
     }
 
-    /// Version 21 adds the records of the fetch store, after version 20 added
-    /// explicit untraced execution to step specifications and explanations.
+    /// Version 22 adds the kind of each entry of a tree source, after version 21
+    /// added the records of the fetch store.
     #[test]
-    fn schema_version_21_adds_the_fetch_store() {
-        assert_eq!(SCHEMA_VERSION, 21);
+    fn schema_version_22_keeps_the_kind_of_tree_entries() {
+        assert_eq!(SCHEMA_VERSION, 22);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

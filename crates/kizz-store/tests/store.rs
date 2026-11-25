@@ -539,16 +539,16 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
     assert!(message.contains("kizz cache reset --all"), "{message}");
 }
 
-/// A cache of version 20, the version before the fetch store, is refused by this
-/// kizz with the message that names both versions and the reset command, and it is
-/// kept.
+/// A cache of version 21, the version before the kind of tree entries, is refused
+/// by this kizz with the message that names both versions and the reset command,
+/// and it is kept.
 #[test]
-fn a_version_20_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 21);
+fn a_version_21_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 22);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 20 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 21 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -557,8 +557,8 @@ fn a_version_20_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 20,
-            expected: 21,
+            found: 21,
+            expected: 22,
             ..
         }),
         "{error:?}"
@@ -566,14 +566,14 @@ fn a_version_20_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 20, but this kizz uses schema \
-             version 21; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 21, but this kizz uses schema \
+             version 22; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
     assert_eq!(
         Store::inventory(dir.path()).unwrap().schema_version,
-        Some(20)
+        Some(21)
     );
 }
 

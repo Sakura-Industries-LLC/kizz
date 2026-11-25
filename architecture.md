@@ -1117,8 +1117,9 @@ If it changes, it changes once and then is used everywhere."
 * A source record, keyed by the canonical URL, holds the source's kind, file or tree, its validator,
   its resolved revision for display, the wall-clock time of its last successful check, and its content.
   For a file, the content is its BLAKE3 hash, SHA-256 hash, size and executable bit.
-  For a tree, it is the list of entries, each with its relative path, upstream ID, size and executable bit,
-  and the hashes of the entries whose content is stored.
+  For a tree, it is the list of entries, each with its relative path, upstream ID, size, executable bit and kind
+  (file, symbolic link or submodule), and the hashes of the entries whose content is stored.
+  Only a file's content is stored; the other kinds are kept so that a mirror can name them.
   There is one source record per URL, with the latest content only and no history.
 * A validator is what a fetcher's cheap check compares: an ETag, a Last-Modified time, a commit ID, a blob or tree ID,
   or an S3 ETag or listing digest.

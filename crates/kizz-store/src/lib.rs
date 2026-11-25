@@ -45,7 +45,7 @@ pub use explanation::{
 };
 pub use fetched::{
     ContentHashes, DestinationRecord, FileContent, RelativePath, Sha256Hash, SourceContent,
-    SourceKey, SourceKind, SourceRecord, TreeEntry,
+    SourceKey, SourceKind, SourceRecord, TreeEntry, TreeEntryKind,
 };
 pub use identity::{
     CacheIdentity, IdentityDifference, IdentityKey, IdentityPart, identity_differences_text,

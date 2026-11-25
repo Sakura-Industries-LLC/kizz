@@ -169,12 +169,13 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
+use kizz_fetch::Registry;
 use kizz_store::{
     AccessBits, BuildId, Capture, Connection, ContentHash, DiskRecord, Explanation,
     FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange, MachinePart,
@@ -198,6 +199,7 @@ use crate::{
         Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
         changed_inputs, spec_reasons,
     },
+    fetch::{FetchCache, FetchWarning, WallClock},
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
@@ -392,6 +394,9 @@ pub struct Engine<'a> {
     /// commands of its steps for the observation report, as `kizz run --output`
     /// asks.
     report: ReportKeeping,
+    /// The fetch cache of the build: the scheme registry, the memo of the fetched
+    /// sources, the offline switch and the wall clock that ages their checks.
+    fetch: FetchCache<'a>,
 }
 
 impl fmt::Debug for Engine<'_> {
@@ -421,6 +426,7 @@ impl fmt::Debug for Engine<'_> {
             .field("no_cache", &self.no_cache)
             .field("live_output", &self.live_output)
             .field("report", &self.report)
+            .field("fetch", &self.fetch)
             .finish_non_exhaustive()
     }
 }
@@ -484,6 +490,7 @@ impl<'a> Engine<'a> {
             tracer,
             store,
             echo,
+            fetch: FetchCache::new(store, cancel.clone()),
             cancel,
             home,
             states: FileStates::new(pool.clone()),
@@ -515,7 +522,63 @@ impl<'a> Engine<'a> {
         patience: Duration,
     ) -> Self {
         self.lock_patience = patience;
+        self.fetch.set_lock_patience(patience);
         self
+    }
+
+    /// The engine, whose fetches of remote modules and files reach upstream through
+    /// the fetchers of `registry`, one per scheme, which the binary builds from the
+    /// fetchers it is compiled with. Without it, the registry is empty, and every
+    /// source fails with the error that lists the supported schemes. The registry
+    /// is in no step key or record.
+    #[must_use]
+    pub fn with_fetchers(
+        mut self,
+        registry: Registry,
+    ) -> Self {
+        self.fetch.set_registry(registry);
+        self
+    }
+
+    /// The engine, whose fetches never check upstream when `offline` is set, and
+    /// use the content of the fetch store instead. Without it, the build is online.
+    /// The switch is in no step key or record.
+    #[must_use]
+    pub const fn with_offline(
+        mut self,
+        offline: bool,
+    ) -> Self {
+        self.fetch.set_offline(offline);
+        self
+    }
+
+    /// The engine, whose fetch cache ages the checks of fetched sources by `clock`
+    /// instead of the system's wall clock, as tests ask.
+    #[must_use]
+    pub fn with_wall_clock(
+        mut self,
+        clock: Arc<dyn WallClock>,
+    ) -> Self {
+        self.fetch.set_clock(clock);
+        self
+    }
+
+    /// The fetch cache of the build, through which remote modules, fetched files
+    /// and mirrors reach upstream.
+    #[must_use]
+    pub const fn fetch_cache(&self) -> &FetchCache<'a> {
+        &self.fetch
+    }
+
+    /// The warnings of the `"warn"` failure policy so far: each stored copy that a
+    /// fetch used because upstream gave no answer, one per source, in order, for
+    /// the caller to print and repeat in the summary.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the warnings stay locked.
+    pub fn fetch_warnings(&self) -> Result<Vec<FetchWarning>, LockError> {
+        self.fetch.warnings()
     }
 
     /// Hold the build's warnings for repeated reasons locked until the returned

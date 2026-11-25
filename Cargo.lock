@@ -1381,6 +1381,7 @@ dependencies = [
  "blake3",
  "dashmap",
  "globset",
+ "kizz-fetch",
  "kizz-store",
  "kizz-threads",
  "kizz-trace",

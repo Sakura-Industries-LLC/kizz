@@ -1,0 +1,1138 @@
+// Copyright (c) 2026 Sakura Industries LLC.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The fetch cache: when kizz checks a fetched source upstream, and what it does
+//! when the check fails.
+//!
+//! A [`FetchCache`] belongs to the [`Engine`](crate::Engine) of one build, one kizz
+//! process. It holds the scheme registry, the store, the memo of the build, the
+//! offline switch, the wall clock and the cancellation signal. Remote `load()`,
+//! `fetch()` and mirroring reach upstream only through it:
+//!
+//! * [`FetchCache::update`] brings one source up to date and says what the store now
+//!   holds and how kizz decided ([`Decision`]). For a file source the content is in the
+//!   content store afterwards; for a tree source the entry list is in its record.
+//! * [`FetchCache::fetch_entries`] fetches the content of named entries of a tree that
+//!   the store does not hold yet, in one batch, so only new or changed files are
+//!   downloaded.
+//!
+//! The rules, from "When a source is checked" and "Failure policy" in
+//! `architecture.md`:
+//!
+//! * A mutable source is checked once per build: the first use checks upstream, and every
+//!   later use in the build reuses the result. A new build checks again.
+//! * With a `ttl` above 0, a source whose last successful check is at most that many
+//!   seconds old is not checked. A check time in the future counts as expired. A check
+//!   that answers "unchanged" renews the time. When uses with different `ttl` values meet
+//!   in one build, the stricter one triggers the check, and the checked result holds for
+//!   the rest of the build.
+//! * An immutable source, a `ref` that is a full commit ID or a `fetch()` with `sha256`,
+//!   is never checked once the store holds it.
+//! * For `github` and `git+` sources, the memo keeps the commit that each repository and
+//!   `ref` resolved to in the build: once any source of the pair is checked, every later
+//!   use of any source of the pair is brought to that commit, by a check of the source at
+//!   that commit, so every file of one repository and `ref` in a build comes from one
+//!   commit.
+//! * Offline, nothing is checked, `ttl` is ignored, and the stored content is used; with
+//!   no stored copy the caller gets [`UpdateOutcome::NotStoredOffline`].
+//! * `on_failure` applies only when the store holds a copy and upstream gave no answer:
+//!   `"warn"` and `"reuse"` use the stored copy, `"warn"` with a warning that the engine
+//!   collects for the caller to print. Every other failure fails, and so does every
+//!   failure without a stored copy. A failed check is remembered for the rest of the
+//!   build and is not retried. A cancelled fetch stores nothing partial and is not
+//!   remembered.
+//!
+//! Uses of one source, or of sources of one repository and `ref`, wait for each other,
+//! so two tasks of a build never check the same source at once. The memo's other locks
+//! are held only for a few operations on the data they guard.
+//!
+//! The relative path of every tree entry is checked before it reaches a record: an
+//! entry path that the entry path rules of `kizz-fetch` reject, or that has a `.`
+//! segment, fails the check, so paths that compare equal always encode alike.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt, io,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use kizz_fetch::{
+    BatchSink, Cancellation, Entry, EntryKind, ErrorClass, FetchError, FetchProblem, Fetcher,
+    Location, OnFailure, Registry, Request, Resolution, Resolved, Revision, Source, SourceError,
+    SourceKind, UnknownScheme, ValidatorKind, validate_entry_path,
+};
+use kizz_store::{
+    ContentError, ContentWriter, FetchFiles, FileContent, RelativePath, Sha256Hash, SourceContent,
+    SourceKey, SourceRecord, Store, StoreError, StoredContent, TreeEntry, TreeEntryKind,
+};
+use kizz_threads::{LOCK_PATIENCE, LockError};
+
+/// How long a use of a source sleeps between tries while another use of the same
+/// source, or of the same repository and `ref`, holds it.
+const SLOT_POLL: Duration = Duration::from_millis(1);
+
+/// The number of nanoseconds in a second.
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+/// What the fetch cache's field `memo` holds, as a [`LockError`] names it.
+const MEMO: &str = "the build's memo of fetched sources";
+
+/// What the fetch cache's field `slots` holds, as a [`LockError`] names it.
+const SLOTS: &str = "the build's fetched sources in use";
+
+/// What the fetch cache's field `warnings` holds, as a [`LockError`] names it.
+const WARNINGS: &str = "the build's fetch warnings";
+
+/// The wall clock that ages the checks of the fetch store.
+///
+/// The engine uses [`SystemClock`]; tests give one that they set.
+pub trait WallClock: Send + Sync {
+    /// The current time.
+    fn now(&self) -> SystemTime;
+}
+
+/// The system's wall clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl WallClock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+/// How one use of a source asks for it: the options of a `fetch()` call or of a
+/// `load()` fragment, and the extras of its requests.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FetchOptions {
+    /// How many seconds a successful check stays fresh; 0, the default, checks once
+    /// per build.
+    pub ttl: u64,
+    /// What a check that upstream does not answer does when the store holds a copy.
+    pub on_failure: OnFailure,
+    /// The SHA-256 hash that the content of a file source must have; with it the
+    /// source is immutable.
+    pub sha256: Option<Sha256Hash>,
+    /// Extra request headers, which are never stored, printed or part of an
+    /// identity.
+    pub headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for FetchOptions {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.debug_struct("FetchOptions")
+            .field("ttl", &self.ttl)
+            .field("on_failure", &self.on_failure)
+            .field("sha256", &self.sha256)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// How kizz decided what a use of a source gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Upstream was checked, and the content changed, or the store held none.
+    CheckedChanged,
+    /// Upstream was checked, and the content is the stored one.
+    CheckedUnchanged,
+    /// The last successful check is fresh by `ttl`, so upstream was not checked.
+    FreshByTtl {
+        /// How old the last successful check is.
+        age: Duration,
+    },
+    /// Upstream was checked earlier in this build, and that result holds.
+    ReusedFromBuild,
+    /// The source is immutable and the store holds it, so it is never checked.
+    Immutable,
+    /// The build is offline, so the stored copy is used without a check.
+    Offline,
+    /// The check failed without an answer from upstream, and the failure policy uses
+    /// the stored copy.
+    ReusedAfterFailure {
+        /// The error of the failed check.
+        error: FetchError,
+    },
+}
+
+impl Decision {
+    /// Whether upstream was checked in this build: by this use, or by an earlier
+    /// one whose result this use reuses.
+    #[must_use]
+    pub const fn checked(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckedChanged | Self::CheckedUnchanged | Self::ReusedFromBuild
+        )
+    }
+
+    /// Whether the stored copy is used unverified: after a failed check, or
+    /// offline.
+    #[must_use]
+    pub const fn stale(&self) -> bool {
+        matches!(self, Self::ReusedAfterFailure { .. } | Self::Offline)
+    }
+}
+
+/// What the store holds for a source after a use, and how kizz decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// The source record, as the store now holds it.
+    pub record: SourceRecord,
+    /// How kizz decided.
+    pub decision: Decision,
+    /// The revision that the store held before this use, if it held the source.
+    pub previous_revision: Option<String>,
+}
+
+/// The outcome of [`FetchCache::update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// The store holds the source.
+    Current(Box<Fetched>),
+    /// The build is offline and the store holds no copy of the source; nothing was
+    /// recorded. The caller decides what that means: an existing destination is
+    /// used as it is, and a missing one fails the task.
+    NotStoredOffline,
+}
+
+/// A warning of the `"warn"` failure policy: a stored copy was used because
+/// upstream gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchWarning {
+    /// The source's display form, which holds no credential.
+    pub url: String,
+    /// The error of the failed check.
+    pub error: FetchError,
+}
+
+impl fmt::Display for FetchWarning {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(
+            f,
+            "using the stored copy of `{}` because the check failed: {}",
+            self.url, self.error
+        )
+    }
+}
+
+/// Why a use of a source failed.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchCacheError {
+    /// No registered fetcher serves the source's scheme.
+    #[error(transparent)]
+    UnknownScheme(#[from] UnknownScheme),
+    /// The fetcher failed, and the failure policy does not use a stored copy.
+    #[error(transparent)]
+    Fetch(FetchError),
+    /// The build was cancelled; nothing partial was stored.
+    #[error("`{url}`: cancelled")]
+    Cancelled {
+        /// The source's display form.
+        url: String,
+    },
+    /// The content of a source given `sha256` has another hash; nothing was stored
+    /// under its URL.
+    #[error("`{url}`: the content has the SHA-256 hash {actual}, but `sha256` asks for {expected}")]
+    Sha256Mismatch {
+        /// The source's display form.
+        url: String,
+        /// The hash that `sha256` asks for.
+        expected: Sha256Hash,
+        /// The hash of the content.
+        actual: Sha256Hash,
+    },
+    /// `sha256` was given for a tree.
+    #[error("`{url}`: `sha256` is for single files only, and this URL names a tree")]
+    Sha256OnTree {
+        /// The source's display form.
+        url: String,
+    },
+    /// Upstream listed a tree entry whose path kizz rejects.
+    #[error("`{url}`: the tree entry path {path:?} is rejected because {reason}")]
+    EntryPath {
+        /// The source's display form.
+        url: String,
+        /// The rejected path.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// Upstream listed one tree entry path twice.
+    #[error("`{url}`: upstream lists the tree entry `{path}` twice")]
+    DuplicateEntry {
+        /// The source's display form.
+        url: String,
+        /// The path.
+        path: String,
+    },
+    /// The store holds no tree for the source whose entries were asked for.
+    #[error("`{url}`: the store holds no entry list of this tree; bring it up to date first")]
+    NoStoredTree {
+        /// The source's display form.
+        url: String,
+    },
+    /// An entry that was asked for is not in the stored tree.
+    #[error("`{url}`: the tree has no entry `{path}`")]
+    NoSuchEntry {
+        /// The source's display form.
+        url: String,
+        /// The path asked for.
+        path: String,
+    },
+    /// An entry that was asked for is not a file, so it has no content.
+    #[error("`{url}`: the tree entry `{path}` is a {kind}, not a file")]
+    NotAFile {
+        /// The source's display form.
+        url: String,
+        /// The entry's path.
+        path: String,
+        /// What the entry is.
+        kind: &'static str,
+    },
+    /// The content of an entry is not stored, and the build is offline.
+    #[error(
+        "`{url}`: the content of the tree entry `{path}` is not stored, and the build is offline"
+    )]
+    EntryNotStoredOffline {
+        /// The source's display form.
+        url: String,
+        /// The entry's path.
+        path: String,
+    },
+    /// The URL of a source at the commit of its repository and `ref` does not
+    /// parse.
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    /// The store failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The content store failed.
+    #[error(transparent)]
+    Content(#[from] ContentError),
+    /// The memo stayed locked.
+    #[error(transparent)]
+    Lock(#[from] LockError),
+}
+
+impl FetchCacheError {
+    /// Whether the build was cancelled.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled { .. })
+    }
+
+    /// The error of a fetcher, or the cancellation that it reports.
+    fn fetch(error: FetchError) -> Self {
+        if error.class() == ErrorClass::Cancelled {
+            Self::Cancelled {
+                url: error.url().to_owned(),
+            }
+        } else {
+            Self::Fetch(error)
+        }
+    }
+}
+
+/// How a check failed: by the fetcher, which the memo and the failure policy see,
+/// or otherwise.
+enum CheckError {
+    /// The fetcher failed.
+    Fetch(FetchError),
+    /// Something else failed.
+    Other(FetchCacheError),
+}
+
+impl From<FetchError> for CheckError {
+    fn from(error: FetchError) -> Self {
+        Self::Fetch(error)
+    }
+}
+
+impl From<FetchCacheError> for CheckError {
+    fn from(error: FetchCacheError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<StoreError> for CheckError {
+    fn from(error: StoreError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl From<ContentError> for CheckError {
+    fn from(error: ContentError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+/// The outcome of a source's check in this build.
+#[derive(Debug, Clone)]
+enum Checked {
+    /// The check succeeded, and the store holds its result.
+    Succeeded,
+    /// The check failed with this error of the fetcher.
+    Failed(FetchError),
+}
+
+/// The memo of one build.
+#[derive(Debug, Default)]
+struct Memo {
+    /// The outcome of each source's check in this build, by canonical URL.
+    sources: HashMap<String, Checked>,
+    /// The commit that each repository and `ref` resolved to in this build, by the
+    /// key of [`pair_key`].
+    commits: HashMap<String, String>,
+}
+
+/// The fetch cache of one build.
+pub struct FetchCache<'a> {
+    /// Holds the source records and the content files.
+    store: &'a Store,
+    /// The fetcher of each scheme.
+    registry: Registry,
+    /// Whether the build is offline.
+    offline: bool,
+    /// The wall clock that ages the checks.
+    clock: Arc<dyn WallClock>,
+    /// Set when the build is cancelled.
+    cancel: Cancellation,
+    /// How long a lock of the memo, the slots or the warnings may stay held.
+    lock_patience: Duration,
+    /// The memo of the build.
+    memo: Mutex<Memo>,
+    /// One lock per source, or per repository and `ref`, held by its use.
+    slots: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The warnings of the `"warn"` policy, one per source, in order.
+    warnings: Mutex<Vec<FetchWarning>>,
+}
+
+impl fmt::Debug for FetchCache<'_> {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.debug_struct("FetchCache")
+            .field("registry", &self.registry)
+            .field("offline", &self.offline)
+            .field("memo", &self.memo)
+            .field("warnings", &self.warnings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> FetchCache<'a> {
+    /// A fetch cache for one build that keeps its records in `store` and stops when
+    /// `cancel` is set, with no registered scheme, online, on the system clock.
+    #[must_use]
+    pub fn new(
+        store: &'a Store,
+        cancel: Cancellation,
+    ) -> Self {
+        Self {
+            store,
+            registry: Registry::new(),
+            offline: false,
+            clock: Arc::new(SystemClock),
+            cancel,
+            lock_patience: LOCK_PATIENCE,
+            memo: Mutex::new(Memo::default()),
+            slots: Mutex::new(HashMap::new()),
+            warnings: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Serve the schemes of `registry`.
+    pub(crate) fn set_registry(
+        &mut self,
+        registry: Registry,
+    ) {
+        self.registry = registry;
+    }
+
+    /// Make the build offline, or online.
+    pub(crate) const fn set_offline(
+        &mut self,
+        offline: bool,
+    ) {
+        self.offline = offline;
+    }
+
+    /// Age the checks with `clock`.
+    pub(crate) fn set_clock(
+        &mut self,
+        clock: Arc<dyn WallClock>,
+    ) {
+        self.clock = clock;
+    }
+
+    /// Wait at most `patience` for a lock of the memo, the slots or the warnings.
+    pub(crate) const fn set_lock_patience(
+        &mut self,
+        patience: Duration,
+    ) {
+        self.lock_patience = patience;
+    }
+
+    /// Whether the build is offline.
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// The scheme registry.
+    #[must_use]
+    pub const fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// The warnings of the `"warn"` policy so far, one per source, in order.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the warnings stay locked.
+    pub fn warnings(&self) -> Result<Vec<FetchWarning>, LockError> {
+        Ok(self.lock(&self.warnings, WARNINGS)?.clone())
+    }
+
+    /// Bring `source` up to date as `options` ask, and return what the store now
+    /// holds and how kizz decided, or, offline with no stored copy,
+    /// [`UpdateOutcome::NotStoredOffline`].
+    ///
+    /// For a file source the content is in the content store afterwards. For a tree
+    /// source the entry list is in the record, and [`FetchCache::fetch_entries`]
+    /// fetches the content of entries.
+    ///
+    /// # Errors
+    ///
+    /// A [`FetchCacheError`]: an unknown scheme, a failed check that the policy does
+    /// not cover, a cancellation, a `sha256` mismatch, a rejected entry path, or a
+    /// failure of the store.
+    pub fn update(
+        &self,
+        source: &Source,
+        options: &FetchOptions,
+    ) -> Result<UpdateOutcome, FetchCacheError> {
+        let fetcher = self.registry.fetcher(source)?;
+        if options.sha256.is_some() && source.kind() == SourceKind::Tree {
+            return Err(FetchCacheError::Sha256OnTree {
+                url: source.display().to_owned(),
+            });
+        }
+        let slot = self.slot(source)?;
+        let _held = self.hold(&slot, source)?;
+        let stored = self.stored_copy(source, options)?;
+        let previous_revision = stored.as_ref().and_then(|record| record.revision.clone());
+        let current = |record: SourceRecord, decision: Decision| {
+            Ok(UpdateOutcome::Current(Box::new(Fetched {
+                record,
+                decision,
+                previous_revision: previous_revision.clone(),
+            })))
+        };
+        let immutable = source.is_immutable() || options.sha256.is_some();
+        if immutable && let Some(record) = stored {
+            return current(record, Decision::Immutable);
+        }
+        if self.offline {
+            return match stored {
+                Some(record) => current(record, Decision::Offline),
+                None => Ok(UpdateOutcome::NotStoredOffline),
+            };
+        }
+        let pair = pair_key(source);
+        let (checked, pair_commit) = {
+            let memo = self.lock(&self.memo, MEMO)?;
+            (
+                memo.sources.get(source.canonical()).cloned(),
+                pair.as_ref()
+                    .and_then(|pair| memo.commits.get(pair).cloned()),
+            )
+        };
+        let at_pair_commit = |record: &SourceRecord| {
+            pair_commit
+                .as_deref()
+                .is_none_or(|commit| record.validator.get(ValidatorKind::Commit) == Some(commit))
+        };
+        match (checked, stored) {
+            (Some(Checked::Failed(error)), stored) => {
+                self.after_failure(source, error, stored, options)
+                    .and_then(|(record, decision)| current(record, decision))
+            },
+            (Some(Checked::Succeeded), Some(record)) if at_pair_commit(&record) => {
+                current(record, Decision::ReusedFromBuild)
+            },
+            (_, Some(record)) if options.ttl > 0 && at_pair_commit(&record) => {
+                if let Some(age) = self.fresh_age(record.checked_at_nanos, options.ttl) {
+                    return current(record, Decision::FreshByTtl { age });
+                }
+                self.check_and_remember(
+                    fetcher,
+                    source,
+                    Some(record),
+                    options,
+                    pair,
+                    pair_commit.as_deref(),
+                )
+                .and_then(|(record, decision)| current(record, decision))
+            },
+            (_, stored) => {
+                self.check_and_remember(
+                    fetcher,
+                    source,
+                    stored,
+                    options,
+                    pair,
+                    pair_commit.as_deref(),
+                )
+                .and_then(|(record, decision)| current(record, decision))
+            },
+        }
+    }
+
+    /// Fetch the content of the entries at `paths` of the tree source `source`
+    /// whose content the store does not hold yet, in one batch, at the revision of
+    /// its record, and return the record with their hashes.
+    ///
+    /// Entries whose content is stored are not downloaded, so after one upstream
+    /// file changes only that file is.
+    ///
+    /// # Errors
+    ///
+    /// A [`FetchCacheError`]: no stored tree, a path that is not a file entry of
+    /// it, content that is not stored while offline, a failed fetch, a
+    /// cancellation, or a failure of the store. Nothing is recorded then.
+    pub fn fetch_entries(
+        &self,
+        source: &Source,
+        paths: &[RelativePath],
+    ) -> Result<SourceRecord, FetchCacheError> {
+        let fetcher = self.registry.fetcher(source)?;
+        let url = || source.display().to_owned();
+        let slot = self.slot(source)?;
+        let _held = self.hold(&slot, source)?;
+        let key = SourceKey(source.canonical().to_owned());
+        let mut record = self
+            .store
+            .read()?
+            .get::<SourceRecord>(&key)?
+            .filter(|record| record.kind() == kizz_store::SourceKind::Tree)
+            .ok_or_else(|| FetchCacheError::NoStoredTree { url: url() })?;
+        let files = self.store.fetch_files();
+        let SourceContent::Tree { entries } = &mut record.content else {
+            return Err(FetchCacheError::NoStoredTree { url: url() });
+        };
+        let mut missing: BTreeMap<String, Entry> = BTreeMap::new();
+        for path in paths {
+            let text = path.as_path().to_str().unwrap_or_default().to_owned();
+            let entry = entries.get(path).ok_or_else(|| {
+                FetchCacheError::NoSuchEntry {
+                    url: url(),
+                    path: text.clone(),
+                }
+            })?;
+            if entry.kind != TreeEntryKind::File {
+                return Err(FetchCacheError::NotAFile {
+                    url: url(),
+                    path: text,
+                    kind: kind_name(entry.kind),
+                });
+            }
+            if entry
+                .stored
+                .is_some_and(|hashes| files.contains(&hashes.blake3))
+            {
+                continue;
+            }
+            missing.insert(text.clone(), Entry {
+                path: text,
+                id: entry.upstream_id.clone(),
+                size: entry.size,
+                executable: entry.executable,
+                kind: EntryKind::File,
+            });
+        }
+        if missing.is_empty() {
+            return Ok(record);
+        }
+        if self.offline {
+            return Err(FetchCacheError::EntryNotStoredOffline {
+                url: url(),
+                path: missing.into_keys().next().unwrap_or_default(),
+            });
+        }
+        let at = Resolved {
+            validator: record.validator.clone(),
+            revision: record.revision.clone().map(Revision::new),
+        };
+        let wanted: Vec<Entry> = missing.into_values().collect();
+        let mut sink = StoreSink {
+            files: files.clone(),
+            current: None,
+            done: Vec::new(),
+        };
+        fetcher
+            .get_batch(source, &at, &wanted, &self.request(&[]), &mut sink)
+            .map_err(FetchCacheError::fetch)?;
+        for (path, content) in sink.done {
+            if let Some(entry) = entries.get_mut(&RelativePath::new(path)) {
+                entry.stored = Some(content.hashes);
+            }
+        }
+        let mut txn = self.store.write()?;
+        txn.put(&key, &record)?;
+        txn.commit()?;
+        Ok(record)
+    }
+
+    /// Check `source`, remember the outcome in the memo, and apply the failure
+    /// policy to a failed check.
+    fn check_and_remember(
+        &self,
+        fetcher: &dyn Fetcher,
+        source: &Source,
+        stored: Option<SourceRecord>,
+        options: &FetchOptions,
+        pair: Option<String>,
+        pair_commit: Option<&str>,
+    ) -> Result<(SourceRecord, Decision), FetchCacheError> {
+        if self.cancel.is_cancelled() {
+            return Err(FetchCacheError::Cancelled {
+                url: source.display().to_owned(),
+            });
+        }
+        let target = match pair_commit {
+            Some(commit) => pinned(source, commit)?,
+            None => source.clone(),
+        };
+        match self.check(fetcher, source, &target, stored.as_ref(), options) {
+            Ok((record, changed)) => {
+                let mut memo = self.lock(&self.memo, MEMO)?;
+                memo.sources
+                    .insert(source.canonical().to_owned(), Checked::Succeeded);
+                if let (Some(pair), Some(commit)) =
+                    (pair, record.validator.get(ValidatorKind::Commit))
+                {
+                    memo.commits
+                        .entry(pair)
+                        .or_insert_with(|| commit.to_owned());
+                }
+                let decision = if changed {
+                    Decision::CheckedChanged
+                } else {
+                    Decision::CheckedUnchanged
+                };
+                Ok((record, decision))
+            },
+            Err(CheckError::Fetch(error)) if error.class() == ErrorClass::Cancelled => {
+                Err(FetchCacheError::fetch(error))
+            },
+            Err(CheckError::Fetch(error)) => {
+                self.lock(&self.memo, MEMO)?.sources.insert(
+                    source.canonical().to_owned(),
+                    Checked::Failed(error.clone()),
+                );
+                self.after_failure(source, error, stored, options)
+            },
+            Err(CheckError::Other(error)) => Err(error),
+        }
+    }
+
+    /// The failure policy: the stored copy when upstream gave no answer and the
+    /// policy uses it, with a warning for `"warn"`; otherwise the error.
+    fn after_failure(
+        &self,
+        source: &Source,
+        error: FetchError,
+        stored: Option<SourceRecord>,
+        options: &FetchOptions,
+    ) -> Result<(SourceRecord, Decision), FetchCacheError> {
+        match (error.class(), stored, options.on_failure) {
+            (ErrorClass::NoAnswer, Some(record), OnFailure::Warn | OnFailure::Reuse) => {
+                if options.on_failure == OnFailure::Warn {
+                    let mut warnings = self.lock(&self.warnings, WARNINGS)?;
+                    if !warnings.iter().any(|known| known.url == source.display()) {
+                        warnings.push(FetchWarning {
+                            url: source.display().to_owned(),
+                            error: error.clone(),
+                        });
+                    }
+                }
+                Ok((record, Decision::ReusedAfterFailure { error }))
+            },
+            _ => Err(FetchCacheError::fetch(error)),
+        }
+    }
+
+    /// Check `target`, which is `source` or `source` at the commit of its
+    /// repository and `ref`, against the stored copy, fetch what changed, and store
+    /// the new record; returns it and whether the content changed.
+    fn check(
+        &self,
+        fetcher: &dyn Fetcher,
+        source: &Source,
+        target: &Source,
+        stored: Option<&SourceRecord>,
+        options: &FetchOptions,
+    ) -> Result<(SourceRecord, bool), CheckError> {
+        let request = self.request(&options.headers);
+        let resolution =
+            fetcher.resolve(target, stored.map(|record| &record.validator), &request)?;
+        let checked_at_nanos = self.now_nanos();
+        let (resolved, changed, previous) = match (resolution, stored) {
+            (Resolution::Changed(resolved), stored) => (resolved, true, stored),
+            (Resolution::Unchanged(newer), Some(record)) => {
+                let resolved = newer.unwrap_or_else(|| {
+                    Resolved {
+                        validator: record.validator.clone(),
+                        revision: record.revision.clone().map(Revision::new),
+                    }
+                });
+                (resolved, false, Some(record))
+            },
+            (Resolution::Unchanged(Some(resolved)), None) => (resolved, true, None),
+            (Resolution::Unchanged(None), None) => {
+                return Err(CheckError::Fetch(FetchError::new(
+                    source,
+                    FetchProblem::Local(
+                        "the fetcher answered \"unchanged\" to a check without a previous \
+                         validator"
+                            .to_owned(),
+                    ),
+                )));
+            },
+        };
+        let files = self.store.fetch_files();
+        let content = match (source.kind(), previous.map(|record| &record.content)) {
+            (SourceKind::File, Some(SourceContent::File { file }))
+                if !changed && files.contains(&file.hashes.blake3) =>
+            {
+                SourceContent::File { file: *file }
+            },
+            (SourceKind::File, _) => {
+                let file = download(fetcher, source, &resolved, &request, &files)?;
+                if let Some(expected) = options.sha256
+                    && file.hashes.sha256 != expected
+                {
+                    return Err(CheckError::Other(FetchCacheError::Sha256Mismatch {
+                        url: source.display().to_owned(),
+                        expected,
+                        actual: file.hashes.sha256,
+                    }));
+                }
+                SourceContent::File { file }
+            },
+            (SourceKind::Tree, Some(SourceContent::Tree { entries })) if !changed => {
+                SourceContent::Tree {
+                    entries: entries.clone(),
+                }
+            },
+            (SourceKind::Tree, previous) => {
+                let listed = fetcher.list(source, &resolved, &request)?;
+                SourceContent::Tree {
+                    entries: tree_entries(source, listed, previous, &files)?,
+                }
+            },
+        };
+        let record = SourceRecord {
+            validator: resolved.validator,
+            revision: resolved
+                .revision
+                .map(|revision| revision.as_str().to_owned()),
+            checked_at_nanos,
+            content,
+        };
+        let mut txn = self.store.write()?;
+        txn.put(&SourceKey(source.canonical().to_owned()), &record)?;
+        txn.commit()?;
+        Ok((record, changed))
+    }
+
+    /// The stored copy of `source` that a use with `options` can be served from:
+    /// its record when it has the source's kind, the content file of a file source
+    /// is stored, and a `sha256` that `options` give matches.
+    fn stored_copy(
+        &self,
+        source: &Source,
+        options: &FetchOptions,
+    ) -> Result<Option<SourceRecord>, FetchCacheError> {
+        let record = self
+            .store
+            .read()?
+            .get::<SourceRecord>(&SourceKey(source.canonical().to_owned()))?;
+        let files = self.store.fetch_files();
+        Ok(record.filter(|record| {
+            match (&record.content, source.kind()) {
+                (SourceContent::File { file }, SourceKind::File) => {
+                    files.contains(&file.hashes.blake3)
+                        && options
+                            .sha256
+                            .is_none_or(|expected| expected == file.hashes.sha256)
+                },
+                (SourceContent::Tree { .. }, SourceKind::Tree) => true,
+                _ => false,
+            }
+        }))
+    }
+
+    /// The age of a check made at `checked_at_nanos`, when it is fresh by `ttl`
+    /// seconds: at most that old, and not in the future.
+    fn fresh_age(
+        &self,
+        checked_at_nanos: u64,
+        ttl: u64,
+    ) -> Option<Duration> {
+        let age = self.now_nanos().checked_sub(checked_at_nanos)?;
+        let limit = ttl.saturating_mul(NANOS_PER_SECOND);
+        (age <= limit).then(|| Duration::from_nanos(age))
+    }
+
+    /// Now, in nanoseconds since the Unix epoch; 0 before it.
+    fn now_nanos(&self) -> u64 {
+        self.clock
+            .now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            })
+    }
+
+    /// A request that the build's cancellation stops, with `headers`.
+    fn request(
+        &self,
+        headers: &[(String, String)],
+    ) -> Request {
+        Request::new(self.cancel.clone()).with_headers(headers.iter().cloned())
+    }
+
+    /// Lock `mutex`, which guards `what`, with the cache's patience.
+    fn lock<'m, T>(
+        &self,
+        mutex: &'m Mutex<T>,
+        what: &'static str,
+    ) -> Result<MutexGuard<'m, T>, LockError> {
+        kizz_threads::lock_within(mutex, what, self.lock_patience)
+    }
+
+    /// The lock that the uses of `source`, or of its repository and `ref`, hold.
+    fn slot(
+        &self,
+        source: &Source,
+    ) -> Result<Arc<Mutex<()>>, LockError> {
+        let key = pair_key(source).unwrap_or_else(|| source.canonical().to_owned());
+        let mut slots = self.lock(&self.slots, SLOTS)?;
+        Ok(Arc::clone(slots.entry(key).or_default()))
+    }
+
+    /// Hold `slot` for a use of `source`, waiting while another use holds it, as
+    /// long as that use runs, until the build is cancelled.
+    fn hold<'m>(
+        &self,
+        slot: &'m Mutex<()>,
+        source: &Source,
+    ) -> Result<MutexGuard<'m, ()>, FetchCacheError> {
+        loop {
+            match slot.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {},
+            }
+            if self.cancel.is_cancelled() {
+                return Err(FetchCacheError::Cancelled {
+                    url: source.display().to_owned(),
+                });
+            }
+            thread::sleep(SLOT_POLL);
+        }
+    }
+}
+
+/// Stream the file source `source` at `resolved` into a new content file.
+fn download(
+    fetcher: &dyn Fetcher,
+    source: &Source,
+    resolved: &Resolved,
+    request: &Request,
+    files: &FetchFiles<'_>,
+) -> Result<FileContent, CheckError> {
+    let mut writer = files.writer()?;
+    let info = fetcher.get(source, resolved, request, &mut writer)?;
+    let stored = writer.finish()?;
+    Ok(FileContent {
+        hashes: stored.hashes,
+        size: stored.size,
+        executable: info.executable,
+    })
+}
+
+/// The key of the repository and `ref` of a `github` or `git+` source whose `ref`
+/// is not a full commit ID, under which the memo keeps the commit of the build.
+fn pair_key(source: &Source) -> Option<String> {
+    if source.is_immutable() {
+        return None;
+    }
+    match source.location() {
+        Location::Github {
+            owner,
+            repository,
+            git_ref,
+            ..
+        } => Some(format!("github://{owner}/{repository}?ref={git_ref}")),
+        Location::Git {
+            repository,
+            git_ref,
+            ..
+        } => Some(format!("{repository}?ref={git_ref}")),
+        Location::Http { .. } | Location::S3 { .. } => None,
+    }
+}
+
+/// `source`, a `github` or `git+` source, at `commit`: its URL as written, with
+/// `commit` as its `ref`.
+fn pinned(
+    source: &Source,
+    commit: &str,
+) -> Result<Source, SourceError> {
+    let written = source.written();
+    let base = written.split_once('?').map_or(written, |(base, _)| base);
+    Source::parse(&format!("{base}?ref={commit}"))
+}
+
+/// The name of a tree entry kind, for messages.
+const fn kind_name(kind: TreeEntryKind) -> &'static str {
+    match kind {
+        TreeEntryKind::File => "file",
+        TreeEntryKind::SymbolicLink => "symbolic link",
+        TreeEntryKind::Submodule => "submodule",
+    }
+}
+
+/// The entries of the tree source `source` that upstream listed as `listed`, with
+/// the stored content of each entry that `previous` holds with the same upstream
+/// ID, when its content file is still stored.
+fn tree_entries(
+    source: &Source,
+    listed: Vec<Entry>,
+    previous: Option<&SourceContent>,
+    files: &FetchFiles<'_>,
+) -> Result<BTreeMap<RelativePath, TreeEntry>, FetchCacheError> {
+    let previous = match previous {
+        Some(SourceContent::Tree { entries }) => Some(entries),
+        _ => None,
+    };
+    let mut entries = BTreeMap::new();
+    for entry in listed {
+        let path = entry_path(source, &entry.path)?;
+        let kind = match entry.kind {
+            EntryKind::File => TreeEntryKind::File,
+            EntryKind::SymbolicLink => TreeEntryKind::SymbolicLink,
+            EntryKind::Submodule => TreeEntryKind::Submodule,
+        };
+        let stored = previous
+            .and_then(|entries| entries.get(&path))
+            .filter(|known| {
+                kind == TreeEntryKind::File
+                    && known.kind == TreeEntryKind::File
+                    && known.upstream_id == entry.id
+            })
+            .and_then(|known| known.stored)
+            .filter(|hashes| files.contains(&hashes.blake3));
+        let tree_entry = TreeEntry {
+            upstream_id: entry.id,
+            size: entry.size,
+            executable: entry.executable,
+            stored,
+            kind,
+        };
+        if entries.insert(path, tree_entry).is_some() {
+            return Err(FetchCacheError::DuplicateEntry {
+                url: source.display().to_owned(),
+                path: entry.path,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// The relative path of the tree entry `path` of `source`, checked by the entry
+/// path rules, with no `.` segment either, so that it is normalized: paths that
+/// compare equal are the same text.
+fn entry_path(
+    source: &Source,
+    path: &str,
+) -> Result<RelativePath, FetchCacheError> {
+    let rejected = |reason: String| {
+        FetchCacheError::EntryPath {
+            url: source.display().to_owned(),
+            path: path.to_owned(),
+            reason,
+        }
+    };
+    validate_entry_path(path).map_err(|error| rejected(error.problem.to_string()))?;
+    if path.split('/').any(|segment| segment == ".") {
+        return Err(rejected("it has a `.` component".to_owned()));
+    }
+    Ok(RelativePath::new(path))
+}
+
+/// Where [`FetchCache::fetch_entries`] puts the content of a batch: each entry in a
+/// new content file.
+struct StoreSink<'s> {
+    /// The content files.
+    files: FetchFiles<'s>,
+    /// The writer of the entry that is started and not finished.
+    current: Option<ContentWriter<'s>>,
+    /// Each finished entry's path and stored content.
+    done: Vec<(String, StoredContent)>,
+}
+
+impl BatchSink for StoreSink<'_> {
+    fn start(
+        &mut self,
+        _entry: &Entry,
+    ) -> io::Result<()> {
+        self.current = Some(self.files.writer().map_err(io::Error::other)?);
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        _entry: &Entry,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        match self.current.as_mut() {
+            Some(writer) => io::Write::write_all(writer, bytes),
+            None => Err(io::Error::other("no entry of the batch was started")),
+        }
+    }
+
+    fn finish(
+        &mut self,
+        entry: &Entry,
+    ) -> io::Result<()> {
+        let writer = self
+            .current
+            .take()
+            .ok_or_else(|| io::Error::other("no entry of the batch was started"))?;
+        let stored = writer.finish().map_err(io::Error::other)?;
+        self.done.push((entry.path.clone(), stored));
+        Ok(())
+    }
+}
