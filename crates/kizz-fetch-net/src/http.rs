@@ -34,7 +34,7 @@
 //!   [`FetchProblem::Cancelled`], whatever the transport was doing.
 
 mod settings;
-mod target;
+pub(crate) mod target;
 mod transport;
 
 use std::{
@@ -55,7 +55,8 @@ pub use settings::{
 };
 use settings::{Settings, load_certificates};
 use target::{Target, is_redirect, redirect_allowed};
-use transport::{CallingThreadResolver, CancellableTcp, Cancelled, LookupFailed};
+use transport::{CallingThreadResolver, CancellableTcp, Cancelled, Lookup, system_lookup};
+pub(crate) use transport::{LookupFailed, Pinned, addresses_of};
 use ureq::{
     Agent, Body, Error, Proxy, Timeout,
     http::{HeaderMap, Response},
@@ -119,6 +120,9 @@ pub struct HttpFetcher {
     provider: Arc<CryptoProvider>,
     /// The trusted certificates, read at the first request that needs them.
     roots: OnceLock<Arc<Vec<Certificate<'static>>>>,
+    /// How a host name is looked up: the C library's lookup, on the calling
+    /// thread.
+    lookup: Lookup,
 }
 
 impl HttpFetcher {
@@ -152,7 +156,35 @@ impl HttpFetcher {
             timeouts,
             provider: Arc::new(rustls::crypto::ring::default_provider()),
             roots: OnceLock::new(),
+            lookup: system_lookup,
         }
+    }
+
+    /// Look host names up with `lookup` in place of the C library: for the crate's
+    /// tests, which give the addresses of a name. Only the crate's tests and the
+    /// feature `testing` offer it.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_lookup(
+        &mut self,
+        lookup: Lookup,
+    ) {
+        self.lookup = lookup;
+    }
+
+    /// How the fetcher looks a host name up.
+    pub(crate) fn lookup(&self) -> Lookup {
+        self.lookup
+    }
+
+    /// The name of the variable whose proxy a request to `url` would go through,
+    /// or `None` when it would go straight to the host (or `url` is not an
+    /// `https` or `http` URL).
+    pub(crate) fn proxy_name(
+        &self,
+        url: &str,
+    ) -> Option<&'static str> {
+        let target = Target::parse(url)?;
+        self.settings.proxy_for(&target).map(|setting| setting.name)
     }
 
     /// The trusted certificates, read once.
@@ -166,14 +198,27 @@ impl HttpFetcher {
     /// The HTTP client of one request to `target`: no redirect followed, no status
     /// taken as an error, the proxy of `target`, the trusted certificates, the time
     /// limits, and the resolver and connector that start no thread and see the
-    /// cancellation of `request`.
+    /// cancellation of `request`. With `pinned`, the resolver gives its addresses
+    /// for its host and port without a lookup, and a request that a proxy would
+    /// carry is refused, since the connection would not go to those addresses.
     fn agent(
         &self,
         source: &Source,
         target: &Target,
         request: &Request,
+        pinned: Option<&Pinned>,
     ) -> Result<Agent, FetchError> {
         let proxy = match self.settings.proxy_for(target) {
+            Some(setting) if pinned.is_some() => {
+                return Err(FetchError::new(
+                    source,
+                    FetchProblem::Usage(format!(
+                        "the request must go straight to its checked address, and `{}` would \
+                         send it through a proxy",
+                        setting.name
+                    )),
+                ));
+            },
             Some(setting) => {
                 Some(Proxy::new(&setting.url).map_err(|_| {
                     FetchError::new(
@@ -208,7 +253,11 @@ impl HttpFetcher {
                 cancellation: request.cancellation().clone(),
             })
             .chain(RustlsConnector::default());
-        Ok(Agent::with_parts(config, connector, CallingThreadResolver))
+        let resolver = CallingThreadResolver {
+            lookup: self.lookup,
+            pinned: pinned.cloned(),
+        };
+        Ok(Agent::with_parts(config, connector, resolver))
     }
 
     /// The answer to a `GET` of `source`, after the redirects, with the
@@ -227,7 +276,14 @@ impl HttpFetcher {
         }
         let original = Target::parse(source.written())
             .ok_or_else(|| usage("the URL is not an `https` or `http` URL that kizz can send"))?;
-        self.follow(source, &original, request.headers(), conditional, request)
+        self.follow(
+            source,
+            &original,
+            request.headers(),
+            conditional,
+            request,
+            None,
+        )
     }
 
     /// The answer to a `GET` of `url`, an operation on `source`, after the
@@ -243,6 +299,22 @@ impl HttpFetcher {
         headers: &[(&'static str, String)],
         request: &Request,
     ) -> Result<Response<Body>, FetchError> {
+        self.open_pinned(source, url, origin_headers, headers, request, None)
+    }
+
+    /// [`HttpFetcher::open_url`], with the requests to the origin of `url`, when
+    /// `pinned` is given, made only to its addresses: the resolver gives them for
+    /// its host and port without a lookup, and such a request that a proxy would
+    /// carry is refused. A redirect to another origin is resolved as usual.
+    pub(crate) fn open_pinned(
+        &self,
+        source: &Source,
+        url: &str,
+        origin_headers: &[(String, String)],
+        headers: &[(&'static str, String)],
+        request: &Request,
+        pinned: Option<&Pinned>,
+    ) -> Result<Response<Body>, FetchError> {
         let original = Target::parse(url).ok_or_else(|| {
             FetchError::new(
                 source,
@@ -252,12 +324,14 @@ impl HttpFetcher {
                 ),
             )
         })?;
-        self.follow(source, &original, origin_headers, headers, request)
+        self.follow(source, &original, origin_headers, headers, request, pinned)
     }
 
     /// The answer to a `GET` of `original` for an operation on `source`, after the
     /// redirects, with `origin_headers` on the requests to the origin of `original`
-    /// and `headers` on every request; any status but a redirect is returned.
+    /// and `headers` on every request; any status but a redirect is returned. The
+    /// requests to the origin of `original` go to the addresses of `pinned` when
+    /// it is given.
     fn follow(
         &self,
         source: &Source,
@@ -265,17 +339,18 @@ impl HttpFetcher {
         origin_headers: &[(String, String)],
         headers: &[(&'static str, String)],
         request: &Request,
+        pinned: Option<&Pinned>,
     ) -> Result<Response<Body>, FetchError> {
         let mut current = original.clone();
         let mut followed: u32 = 0;
         loop {
             request.check_cancelled(source)?;
-            let own = if current.same_origin(original) {
-                origin_headers
+            let (own, pin) = if current.same_origin(original) {
+                (origin_headers, pinned)
             } else {
-                &[]
+                (&[][..], None)
             };
-            let response = self.send(source, &current, own, headers, request)?;
+            let response = self.send(source, &current, own, headers, request, pin)?;
             let status = response.status().as_u16();
             if !is_redirect(status) {
                 return Ok(response);
@@ -309,7 +384,7 @@ impl HttpFetcher {
     }
 
     /// The answer to one `GET` of `target`, with `headers` and the conditional
-    /// headers `conditional`.
+    /// headers `conditional`, to the addresses of `pinned` when it is given.
     fn send(
         &self,
         source: &Source,
@@ -317,8 +392,9 @@ impl HttpFetcher {
         headers: &[(String, String)],
         conditional: &[(&'static str, String)],
         request: &Request,
+        pinned: Option<&Pinned>,
     ) -> Result<Response<Body>, FetchError> {
-        let agent = self.agent(source, target, request)?;
+        let agent = self.agent(source, target, request, pinned)?;
         let mut builder = agent.get(target.url());
         for (name, value) in headers {
             builder = builder.header(name.as_str(), value.as_str());

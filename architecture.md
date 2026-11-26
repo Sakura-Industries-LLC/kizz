@@ -1423,6 +1423,17 @@ fetch(
   The region is `AWS_REGION`, then `AWS_DEFAULT_REGION`, else `us-east-1`.
   The endpoint is `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`, else the AWS endpoint of the region,
   and a custom endpoint uses path-style addressing.
+  Signing and the endpoint's scheme: with no key set, an `http` endpoint is used anonymously; with keys,
+  an `https` endpoint gets signed requests,
+  and an `http` endpoint gets signed requests only when its address is loopback or private, which means `127.0.0.0/8`, `::1`,
+  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7` and no other range (not link-local, not carrier-grade NAT).
+  For a host name, `localhost` included, every address it resolves to must be in those ranges,
+  and the connection is made only to an address that passed the check.
+  Otherwise every operation is a usage error before any request is sent:
+  it names the endpoint variable used and the variable the key came from,
+  says that signed requests go over `http` only to a loopback or private address, and holds no key, token or signature.
+  A signed request that a proxy would carry to an `http` endpoint is refused the same way,
+  and the error says to add the endpoint to `no_proxy`.
   A tree is listed with `ListObjectsV2` under its prefix, following continuation tokens;
   its validator is a digest of the listing's keys, ETags and sizes, keys that end in `/` are skipped, and no entry is executable.
   Kizz uses no profiles, SSO, instance roles or assumed roles: it reads no file under `~/.aws` and contacts no metadata endpoint.
@@ -1821,8 +1832,8 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | HTTP client | `ureq` with `rustls-no-provider` and `socks-proxy`, with kizz's own name resolver and TCP connector | 3.5.2 |
 | TLS | `rustls` with `ring`, `std` and `tls12` | 0.23.46 |
 | TLS trust store | kizz's own reader of `SSL_CERT_FILE`, `SSL_CERT_DIR` or the distribution's bundle, with the PEM parser of `ureq` | none |
-| HMAC, for SigV4 | `hmac` | to be chosen in phase 14 |
-| S3 listings | an XML parser such as `quick-xml` | to be chosen in phase 14 |
+| HMAC, for SigV4 | `hmac` | 0.13.0 |
+| S3 listings | kizz's own reader of the small XML documents of S3 (a `ListObjectsV2` page and an error), in `kizz-fetch-net` | none |
 
 File locking uses `std::fs::File::lock`, which is `flock` on Linux.
 The fetch crates add only dependencies that start no thread of their own in the kizz process.

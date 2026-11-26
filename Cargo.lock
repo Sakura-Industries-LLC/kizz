@@ -1445,10 +1445,12 @@ name = "kizz-fetch-net"
 version = "0.0.1"
 dependencies = [
  "blake3",
+ "hmac",
  "kizz-fetch",
  "kizz-fetch-net",
  "libc",
  "rustls",
+ "sha2",
  "tempfile",
  "ureq",
 ]

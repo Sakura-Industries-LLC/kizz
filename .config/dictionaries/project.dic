@@ -1,6 +1,8 @@
 ACCMODE
 addrs
 allocative
+amazonaws
+apos
 arrayref
 ASKPASS
 bavail
@@ -11,6 +13,7 @@ cacheinfo
 cachyos
 CBOR
 cbork
+CDATA
 chdir
 CLICOLOR
 CLOEXEC
@@ -29,6 +32,7 @@ Deque
 dirfd
 dlsym
 dntls
+DOCTYPE
 DONT
 dotenv
 DUPFD
@@ -174,6 +178,7 @@ EXITKILL
 faccessat
 fallocate
 fanotify
+fbff
 fchdir
 fchmod
 fchmodat
@@ -182,6 +187,7 @@ fchownat
 fchroot
 fcntl
 FDCWD
+fdff
 fgetxattr
 filesz
 flistxattr
@@ -270,6 +276,7 @@ MAXSYMLINKS
 memlock
 memtable
 minicbor
+minio
 MINSIGSTKSZ
 mise
 mkdirat
@@ -338,6 +345,7 @@ ptrace
 ptsname
 QCMD
 quic
+quot
 quotactl
 rchunks
 RDONLY
@@ -496,5 +504,6 @@ WTERMSIG
 WUNTRACED
 xattr
 xattrat
+xmlns
 xxhash
 zola

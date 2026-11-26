@@ -1,7 +1,7 @@
 [package]
 name = "kizz-fetch-net"
 version = "0.0.1"
-description = "The kizz fetchers that reach the network: the https and http fetcher, the GitHub fetcher and the git fetcher."
+description = "The kizz fetchers that reach the network: the https and http fetcher, the GitHub fetcher, the git fetcher and the S3 fetcher."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,14 +13,18 @@ workspace = true
 
 [features]
 # Opens `HttpFetcher::with_timeouts`, which the crate's own tests use to shorten
-# the timeouts. The `kizz` binary never enables it.
+# the timeouts, and `S3Fetcher::with_lookup`, with which they give the addresses
+# of a host name. The `kizz` binary never enables it.
 testing = []
 
 [dependencies]
 blake3 = "1.8.2"
+# HMAC-SHA256 and SHA-256 of the S3 fetcher's Signature Version 4.
+hmac = "0.13.0"
 kizz-fetch = { path = "../kizz-fetch", version = "0.0.1" }
 libc = "0.2.191"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = { version = "0.11.1", default-features = false }
 # `~`: the resolver and connector come from `ureq::unversioned`, which may change in a
 # minor version of `ureq`.
 ureq = { version = "~3.5.2", default-features = false, features = ["rustls-no-provider", "socks-proxy"] }

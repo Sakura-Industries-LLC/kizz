@@ -12,13 +12,13 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use kizz_fetch::{Fetcher, Registry, Scheme};
-use kizz_fetch_net::{GitFetcher, GithubFetcher, HttpFetcher};
+use kizz_fetch_net::{GitFetcher, GithubFetcher, HttpFetcher, S3Fetcher};
 
 /// The registry of every fetcher that kizz is compiled with, each built from the
 /// caller environment `environment`: the HTTP fetcher serves `https` and `http`,
-/// the GitHub fetcher `github`, and the git fetcher `git+https` (and so its alias
+/// the GitHub fetcher `github`, the git fetcher `git+https` (and so its alias
 /// `git`), `git+ssh` and `git+file`, with its bare repositories in `git_dir`, the
-/// cache's `<cache>/fetch/git`.
+/// cache's `<cache>/fetch/git`, and the S3 fetcher `s3`.
 pub(crate) fn registry(
     environment: &BTreeMap<String, String>,
     git_dir: &Path,
@@ -26,6 +26,7 @@ pub(crate) fn registry(
     let http: Arc<dyn Fetcher> = Arc::new(HttpFetcher::new(environment));
     let github: Arc<dyn Fetcher> = Arc::new(GithubFetcher::new(environment));
     let git: Arc<dyn Fetcher> = Arc::new(GitFetcher::new(environment, git_dir));
+    let s3: Arc<dyn Fetcher> = Arc::new(S3Fetcher::new(environment));
     Registry::from_pairs([
         (Scheme::Https, Arc::clone(&http)),
         (Scheme::Http, http),
@@ -33,6 +34,7 @@ pub(crate) fn registry(
         (Scheme::GitHttps, Arc::clone(&git)),
         (Scheme::GitSsh, Arc::clone(&git)),
         (Scheme::GitFile, git),
+        (Scheme::S3, s3),
     ])
 }
 
@@ -42,15 +44,16 @@ pub(crate) fn registry(
 mod tests {
     use std::{collections::BTreeMap, path::Path};
 
-    use kizz_fetch::{Scheme, Source};
+    use kizz_fetch::{Scheme, Source, UnknownScheme};
 
     use super::registry;
 
-    /// The registry holds exactly the schemes of the fetchers built so far:
-    /// `git+file`, `git+https`, `git+ssh`, `github`, `http` and `https`, and the
-    /// alias `git` reaches the fetcher of `git+https`.
+    /// The registry holds every scheme: `git+file`, `git+https`, `git+ssh`,
+    /// `github`, `http`, `https` and `s3`, and the alias `git` reaches the fetcher
+    /// of `git+https`. An unknown scheme's message lists all seven: the message of
+    /// a URL whose scheme kizz does not know, and the registry's own.
     #[test]
-    fn the_registry_holds_git_github_http_and_https() {
+    fn the_registry_holds_every_scheme() {
         let registry = registry(&BTreeMap::new(), Path::new("/cache/fetch/git"));
         assert_eq!(registry.schemes(), [
             Scheme::GitFile,
@@ -58,9 +61,31 @@ mod tests {
             Scheme::GitSsh,
             Scheme::Github,
             Scheme::Http,
-            Scheme::Https
+            Scheme::Https,
+            Scheme::S3
         ]);
         let alias = Source::parse("git://host/org/repo.git//file?ref=main").unwrap();
         assert!(registry.fetcher(&alias).is_ok());
+        let s3 = Source::parse("s3://bucket/key").unwrap();
+        assert!(registry.fetcher(&s3).is_ok());
+        let parsed = Source::parse("ftp://host/file").unwrap_err().to_string();
+        let registered = UnknownScheme {
+            scheme: Scheme::S3,
+            registered: registry.schemes(),
+        }
+        .to_string();
+        for name in [
+            "git+file",
+            "git+https",
+            "git+ssh",
+            "github",
+            "http",
+            "https",
+            "s3",
+        ] {
+            let quoted = format!("`{name}`");
+            assert!(parsed.contains(&quoted), "{parsed}");
+            assert!(registered.contains(&quoted), "{registered}");
+        }
     }
 }

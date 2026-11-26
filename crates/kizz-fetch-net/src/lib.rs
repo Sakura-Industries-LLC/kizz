@@ -28,6 +28,14 @@
 //!   directory that the fetcher is given, `<cache>/fetch/git`: `git ls-remote` is the
 //!   cheap check, listing a tree transfers no blob, and only the blobs of the file or
 //!   entries asked for that the repository lacks are fetched.
+//! * [`S3Fetcher`] serves `s3` URLs: one object, or every object under a prefix, listed
+//!   with `ListObjectsV2`. Requests are anonymous without [`AWS_ACCESS_KEY_ID`], and
+//!   otherwise signed with AWS Signature Version 4 with [`AWS_ACCESS_KEY_ID`],
+//!   [`AWS_SECRET_ACCESS_KEY`] and [`AWS_SESSION_TOKEN`], over `https`, or over `http`
+//!   only straight to a loopback or private address. The region is [`AWS_REGION`], then
+//!   [`AWS_DEFAULT_REGION`], else [`DEFAULT_REGION`], and the endpoint
+//!   [`AWS_ENDPOINT_URL_S3`], then [`AWS_ENDPOINT_URL`], else the AWS endpoint of the
+//!   region. It sends its requests through the transport of the HTTP fetcher.
 //!
 //! A fetcher is built from the caller environment, a map that the binary collects
 //! once; it never reads the process environment itself. [`VARIABLES`] names what the
@@ -44,6 +52,7 @@
 mod git;
 mod github;
 mod http;
+mod s3;
 
 pub use git::{GitFetcher, PATH};
 pub use github::{
@@ -55,12 +64,17 @@ pub use http::{
     HTTPS_PROXY, HTTPS_PROXY_LOWER, HttpFetcher, INACTIVITY_TIMEOUT, MAX_REDIRECTS, NO_PROXY,
     NO_PROXY_LOWER, SSL_CERT_DIR, SSL_CERT_FILE, Timeouts,
 };
+pub use s3::{
+    AWS_ACCESS_KEY_ID, AWS_DEFAULT_REGION, AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_S3, AWS_REGION,
+    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, DEFAULT_REGION, S3Fetcher,
+};
 
 /// The names that the fetchers read in the caller environment that they are
 /// built from: the proxies and the trusted certificates of the HTTP transport,
-/// the GitHub fetcher's token and API, and where the git fetcher finds `git`. The
-/// git helper gets the whole caller environment besides.
-pub const VARIABLES: [&str; 14] = [
+/// the GitHub fetcher's token and API, where the git fetcher finds `git`, and the
+/// S3 fetcher's keys, region and endpoint. The git helper gets the whole caller
+/// environment besides.
+pub const VARIABLES: [&str; 21] = [
     HTTPS_PROXY_LOWER,
     HTTPS_PROXY,
     HTTP_PROXY_LOWER,
@@ -75,4 +89,11 @@ pub const VARIABLES: [&str; 14] = [
     GH_TOKEN,
     KIZZ_GITHUB_API,
     PATH,
+    AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY,
+    AWS_SESSION_TOKEN,
+    AWS_REGION,
+    AWS_DEFAULT_REGION,
+    AWS_ENDPOINT_URL_S3,
+    AWS_ENDPOINT_URL,
 ];

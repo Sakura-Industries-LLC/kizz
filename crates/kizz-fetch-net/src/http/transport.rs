@@ -7,7 +7,9 @@
 //!
 //! * [`CallingThreadResolver`] looks a host name up on the calling thread. The default
 //!   resolver of `ureq` starts a thread for every lookup that has a time limit, and kizz
-//!   starts threads only through `kizz-threads`.
+//!   starts threads only through `kizz-threads`. A caller that has looked a host up and
+//!   checked its addresses gives them as [`Pinned`], and the resolver hands them out for
+//!   that host without a second lookup, so the connection goes to a checked address.
 //! * [`CancellableTcp`] opens the TCP connection without blocking, waiting for it in
 //!   slices of [`SLICE`] and stopping when the request is cancelled or the connect time
 //!   limit passes. The connection is a [`Socket`]; a transport that an earlier connector
@@ -22,7 +24,7 @@
 use std::{
     fmt, io,
     mem::{self, MaybeUninit},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     time::{Duration, Instant},
 };
@@ -101,10 +103,72 @@ fn lookup_failed(
     }))
 }
 
+/// The function that looks a host name up: its addresses, from the C library's
+/// lookup on the calling thread, unless the crate's tests give another.
+pub(crate) type Lookup = fn(&str) -> io::Result<Vec<IpAddr>>;
+
+/// The addresses of the host name `name`, from the C library's lookup, on the
+/// calling thread.
+pub(crate) fn system_lookup(name: &str) -> io::Result<Vec<IpAddr>> {
+    Ok((name, 0)
+        .to_socket_addrs()?
+        .map(|address| address.ip())
+        .collect())
+}
+
+/// The addresses of the host `name` (a name, or an IP address without `[]`) at
+/// `port`: an IP address as written, else what `lookup` finds; an error when the
+/// name cannot be looked up, does not resolve or has no address.
+pub(crate) fn addresses_of(
+    lookup: Lookup,
+    name: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, LookupFailed> {
+    let failed = |reason: String| {
+        LookupFailed {
+            host: name.to_owned(),
+            reason,
+        }
+    };
+    if let Ok(address) = name.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    if !valid_host_name(name) {
+        return Err(failed("it is not a valid host name".to_owned()));
+    }
+    let found = lookup(name).map_err(|error| failed(error.to_string()))?;
+    if found.is_empty() {
+        return Err(failed("it has no address".to_owned()));
+    }
+    Ok(found
+        .into_iter()
+        .map(|address| SocketAddr::new(address, port))
+        .collect())
+}
+
+/// The addresses that the connections to one host and port are made to, which a
+/// caller has looked up and checked: the resolver gives them for that host and
+/// port without looking the name up again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pinned {
+    /// The host, lower-cased, without `[]`.
+    pub(crate) host: String,
+    /// The port.
+    pub(crate) port: u16,
+    /// The addresses, each with the port, in the order they are tried.
+    pub(crate) addresses: Vec<SocketAddr>,
+}
+
 /// A name resolver that looks names up on the calling thread and starts no
-/// thread.
-#[derive(Debug, Default)]
-pub(crate) struct CallingThreadResolver;
+/// thread. The host and port of [`CallingThreadResolver::pinned`], when set, get
+/// its addresses, with no lookup.
+#[derive(Debug)]
+pub(crate) struct CallingThreadResolver {
+    /// How a host name is looked up.
+    pub(crate) lookup: Lookup,
+    /// The addresses of one host and port, given without a lookup.
+    pub(crate) pinned: Option<Pinned>,
+}
 
 impl Resolver for CallingThreadResolver {
     fn resolve(
@@ -122,12 +186,15 @@ impl Resolver for CallingThreadResolver {
             .strip_prefix('[')
             .and_then(|inside| inside.strip_suffix(']'))
             .unwrap_or(host);
-        if name.parse::<std::net::IpAddr>().is_err() && !valid_host_name(name) {
-            return Err(lookup_failed(name, "it is not a valid host name"));
-        }
-        let found = (name, port)
-            .to_socket_addrs()
-            .map_err(|error| lookup_failed(name, error.to_string()))?;
+        let found = match &self.pinned {
+            Some(pinned) if pinned.port == port && pinned.host.eq_ignore_ascii_case(name) => {
+                pinned.addresses.clone()
+            },
+            _ => {
+                addresses_of(self.lookup, name, port)
+                    .map_err(|failed| Error::Other(Box::new(failed)))?
+            },
+        };
         let mut addresses = self.empty();
         for address in found {
             if addresses.try_push(address).is_err() {
@@ -570,7 +637,60 @@ impl<T: Transport> Transport for Watched<T> {
 #[cfg(test)]
 #[allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 mod tests {
-    use super::valid_host_name;
+    use std::{
+        io,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+    };
+
+    use ureq::{
+        config::Config,
+        http::Uri,
+        unversioned::{resolver::Resolver, transport::NextTimeout},
+    };
+
+    use super::{CallingThreadResolver, Pinned, valid_host_name};
+
+    /// A lookup that never finds anything, so a test sees every lookup fail.
+    fn no_lookup(_name: &str) -> io::Result<Vec<IpAddr>> {
+        Err(io::Error::other("no lookup in this test"))
+    }
+
+    /// The addresses that `resolver` gives for `uri`, or `None` when it fails.
+    fn resolved(
+        resolver: &CallingThreadResolver,
+        uri: &str,
+    ) -> Option<Vec<SocketAddr>> {
+        let uri: Uri = uri.parse().unwrap();
+        resolver
+            .resolve(&uri, &Config::default(), NextTimeout::default())
+            .ok()
+            .map(|addresses| addresses.to_vec())
+    }
+
+    /// The pinned host and port get the pinned addresses without a lookup; any
+    /// other host or port is looked up, and an IP address is taken as written.
+    #[test]
+    fn a_pinned_host_is_not_looked_up_again() {
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000);
+        let resolver = CallingThreadResolver {
+            lookup: no_lookup,
+            pinned: Some(Pinned {
+                host: "store.invalid".to_owned(),
+                port: 9000,
+                addresses: vec![address],
+            }),
+        };
+        assert_eq!(
+            resolved(&resolver, "http://Store.Invalid:9000/bucket/key"),
+            Some(vec![address])
+        );
+        assert_eq!(resolved(&resolver, "http://store.invalid:9001/"), None);
+        assert_eq!(resolved(&resolver, "http://other.invalid:9000/"), None);
+        assert_eq!(
+            resolved(&resolver, "http://10.1.2.3/"),
+            Some(vec!["10.1.2.3:80".parse().unwrap()])
+        );
+    }
 
     /// Names that DNS cannot carry are refused before any lookup.
     #[test]
