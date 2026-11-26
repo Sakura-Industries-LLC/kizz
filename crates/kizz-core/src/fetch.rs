@@ -34,6 +34,18 @@
 //!   use of any source of the pair is brought to that commit, by a check of the source at
 //!   that commit, so every file of one repository and `ref` in a build comes from one
 //!   commit.
+//! * A use with [`FetchOptions::at_commit`] (a module loaded by a relative path) reads
+//!   the source at that commit. It is not a check of the source's `ref`: it leaves the
+//!   memo's commit of the pair and the source's outcome alone, so a later use without a
+//!   commit still checks the `ref` once in the build. Every read at a commit is kept as
+//!   the record of the source pinned to the commit (its URL with the commit as `ref`),
+//!   which is immutable, so a later read at that commit is served from the store without
+//!   a call. The source's own record takes the content at the commit only when it is
+//!   absent or its check is older than the check of a `ref` that gave the commit
+//!   ([`AtCommit::checked_at_nanos`]), and it then holds that check's time, because a
+//!   check of the source's own `ref` at that moment would have found that commit;
+//!   otherwise it stays as it is, with its check time. So the source's own record never
+//!   goes back to the commit of an older check.
 //! * Offline, nothing is checked, `ttl` is ignored, and the stored content is used; with
 //!   no stored copy the caller gets [`UpdateOutcome::NotStoredOffline`].
 //! * `on_failure` applies only when the store holds a copy and upstream gave no answer:
@@ -53,7 +65,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt, io,
+    fmt,
+    io::{self, Read as _},
     sync::{Arc, Mutex, MutexGuard, TryLockError},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -85,6 +98,9 @@ const SLOTS: &str = "the build's fetched sources in use";
 
 /// What the fetch cache's field `warnings` holds, as a [`LockError`] names it.
 const WARNINGS: &str = "the build's fetch warnings";
+
+/// What the fetch cache's field `notices` holds, as a [`LockError`] names it.
+const NOTICES: &str = "the build's notices of remote modules";
 
 /// The wall clock that ages the checks of the fetch store.
 ///
@@ -119,6 +135,32 @@ pub struct FetchOptions {
     /// Extra request headers, which are never stored, printed or part of an
     /// identity.
     pub headers: Vec<(String, String)>,
+    /// For a `github` or `git+` source, the commit that the use must get: a module
+    /// that a remote module loads by a relative path is read at the commit of the
+    /// module that loads it.
+    ///
+    /// Such a use is a read of the source at that commit, not a check of its `ref`:
+    /// it neither sets nor reads the commit that the build's memo keeps for the
+    /// repository and `ref`, and it does not count as the build's check of the
+    /// source. What it reads is kept as the record of the source pinned to the
+    /// commit, from which later reads at the commit are served. The source's own
+    /// record takes that content only when it is absent or its check is older than
+    /// [`AtCommit::checked_at_nanos`], and then holds that time as its check time.
+    /// `None` leaves the commit to the build's memo.
+    pub at_commit: Option<AtCommit>,
+}
+
+/// The commit at which a use reads a source ([`FetchOptions::at_commit`]), and
+/// when the check that gave that commit was made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AtCommit {
+    /// The full commit ID.
+    pub commit: String,
+    /// The time, in nanoseconds since the Unix epoch, of the check of a `ref` that
+    /// gave the commit: the check time of the record of the module that loads by
+    /// a relative path, or the one that module inherited itself. A read at the
+    /// commit stores it as the check time of the records it writes.
+    pub checked_at_nanos: u64,
 }
 
 impl fmt::Debug for FetchOptions {
@@ -138,6 +180,7 @@ impl fmt::Debug for FetchOptions {
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("at_commit", &self.at_commit)
             .finish()
     }
 }
@@ -156,6 +199,9 @@ pub enum Decision {
     },
     /// Upstream was checked earlier in this build, and that result holds.
     ReusedFromBuild,
+    /// The use asked for the source at a commit ([`FetchOptions::at_commit`]), and the
+    /// store held it at that commit, so upstream was not asked.
+    AtCommit,
     /// The source is immutable and the store holds it, so it is never checked.
     Immutable,
     /// The build is offline, so the stored copy is used without a check.
@@ -196,6 +242,9 @@ pub struct Fetched {
     pub decision: Decision,
     /// The revision that the store held before this use, if it held the source.
     pub previous_revision: Option<String>,
+    /// The content that the store held before this use, if it held the source, so
+    /// the caller can tell whether the content changed.
+    pub previous_content: Option<SourceContent>,
 }
 
 /// The outcome of [`FetchCache::update`].
@@ -229,6 +278,80 @@ impl fmt::Display for FetchWarning {
             "using the stored copy of `{}` because the check failed: {}",
             self.url, self.error
         )
+    }
+}
+
+/// A loud notice of a remote `load()`, which the caller prints in kizz's warning
+/// style and repeats in the summary, each once per build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadNotice {
+    /// A remote module's content differs from what the fetch store held before
+    /// this build, which the previous build used.
+    ModuleChanged {
+        /// The module's canonical URL.
+        url: String,
+        /// The revision that the store held before, if upstream gave one.
+        old_revision: Option<String>,
+        /// The revision that the store holds now, if upstream gives one.
+        new_revision: Option<String>,
+    },
+    /// An option of a remote `load()` URL's fragment uses a variable without a
+    /// `:-default`, and the caller environment has it unset or empty, so the option
+    /// takes its built-in default.
+    UnsetVariable {
+        /// The `load` statement: the file that holds it and its line.
+        site: String,
+        /// The module's display form, which holds no credential.
+        url: String,
+        /// The option.
+        option: &'static str,
+        /// The variable that is unset or empty.
+        variable: String,
+        /// The option's built-in default, as the fragment writes it.
+        default: &'static str,
+    },
+}
+
+impl fmt::Display for LoadNotice {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::ModuleChanged {
+                url,
+                old_revision,
+                new_revision,
+            } => {
+                let revision = |revision: Option<&str>| {
+                    revision.map_or_else(
+                        || "no revision".to_owned(),
+                        |revision| format!("revision {revision}"),
+                    )
+                };
+                write!(
+                    f,
+                    "the remote module `{url}` changed since the previous build, from {} to {}",
+                    revision(old_revision.as_deref()),
+                    revision(new_revision.as_deref())
+                )
+            },
+            Self::UnsetVariable {
+                site,
+                url,
+                option,
+                variable,
+                default,
+            } => {
+                write!(
+                    f,
+                    "{site}: the fragment option `{option}` of the load of `{url}` uses \
+                     `${{{variable}}}`, which is unset or empty in the caller environment, so \
+                     `{option}` takes its built-in default, {default}; write \
+                     `${{{variable}:-<value>}}` to give it a default"
+                )
+            },
+        }
     }
 }
 
@@ -422,6 +545,8 @@ pub struct FetchCache<'a> {
     slots: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The warnings of the `"warn"` policy, one per source, in order.
     warnings: Mutex<Vec<FetchWarning>>,
+    /// The notices of remote `load()`s, each once, in order.
+    notices: Mutex<Vec<LoadNotice>>,
 }
 
 impl fmt::Debug for FetchCache<'_> {
@@ -434,6 +559,7 @@ impl fmt::Debug for FetchCache<'_> {
             .field("offline", &self.offline)
             .field("memo", &self.memo)
             .field("warnings", &self.warnings)
+            .field("notices", &self.notices)
             .finish_non_exhaustive()
     }
 }
@@ -456,6 +582,7 @@ impl<'a> FetchCache<'a> {
             memo: Mutex::new(Memo::default()),
             slots: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
+            notices: Mutex::new(Vec::new()),
         }
     }
 
@@ -512,6 +639,57 @@ impl<'a> FetchCache<'a> {
         Ok(self.lock(&self.warnings, WARNINGS)?.clone())
     }
 
+    /// The notices of remote `load()`s so far, each once, in order.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the notices stay locked.
+    pub fn notices(&self) -> Result<Vec<LoadNotice>, LockError> {
+        Ok(self.lock(&self.notices, NOTICES)?.clone())
+    }
+
+    /// Keep `notice`, unless the build already has the same one, so each is printed
+    /// once per build.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the notices stay locked.
+    pub fn notify(
+        &self,
+        notice: LoadNotice,
+    ) -> Result<(), LockError> {
+        let mut notices = self.lock(&self.notices, NOTICES)?;
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+        Ok(())
+    }
+
+    /// The content of the file `file` of a source record, read whole, as a remote
+    /// module is.
+    ///
+    /// # Errors
+    ///
+    /// A [`ContentError`] when the content file cannot be opened or read.
+    pub fn read_file(
+        &self,
+        file: &FileContent,
+    ) -> Result<Vec<u8>, ContentError> {
+        let files = self.store.fetch_files();
+        let mut bytes = Vec::new();
+        files
+            .open(&file.hashes.blake3)?
+            .read_to_end(&mut bytes)
+            .map_err(|source| {
+                ContentError::Io {
+                    action: "read the content file",
+                    path: files.content_path(&file.hashes.blake3),
+                    source,
+                }
+            })?;
+        Ok(bytes)
+    }
+
     /// Bring `source` up to date as `options` ask, and return what the store now
     /// holds and how kizz decided, or, offline with no stored copy,
     /// [`UpdateOutcome::NotStoredOffline`].
@@ -540,11 +718,13 @@ impl<'a> FetchCache<'a> {
         let _held = self.hold(&slot, source)?;
         let stored = self.stored_copy(source, options)?;
         let previous_revision = stored.as_ref().and_then(|record| record.revision.clone());
+        let previous_content = stored.as_ref().map(|record| record.content.clone());
         let current = |record: SourceRecord, decision: Decision| {
             Ok(UpdateOutcome::Current(Box::new(Fetched {
                 record,
                 decision,
                 previous_revision: previous_revision.clone(),
+                previous_content: previous_content.clone(),
             })))
         };
         let immutable = source.is_immutable() || options.sha256.is_some();
@@ -558,6 +738,11 @@ impl<'a> FetchCache<'a> {
             };
         }
         let pair = pair_key(source);
+        if let (Some(_), Some(at)) = (&pair, options.at_commit.as_ref()) {
+            return self
+                .read_at_commit(fetcher, source, stored.as_ref(), at, options)
+                .map(|fetched| UpdateOutcome::Current(Box::new(fetched)));
+        }
         let (checked, pair_commit) = {
             let memo = self.lock(&self.memo, MEMO)?;
             (
@@ -723,7 +908,7 @@ impl<'a> FetchCache<'a> {
             Some(commit) => pinned(source, commit)?,
             None => source.clone(),
         };
-        match self.check(fetcher, source, &target, stored.as_ref(), options) {
+        match self.check(fetcher, source, &target, stored.as_ref(), options, None) {
             Ok((record, changed)) => {
                 let mut memo = self.lock(&self.memo, MEMO)?;
                 memo.sources
@@ -756,6 +941,135 @@ impl<'a> FetchCache<'a> {
         }
     }
 
+    /// Read `source` at the commit that [`FetchOptions::at_commit`] gives, `at`, and
+    /// apply the failure policy to a failed read.
+    ///
+    /// The read is not a check of the source's `ref`: it neither reads nor sets the
+    /// commit that the memo keeps for the repository and `ref`, and it does not record
+    /// an outcome for the source. A failed read is remembered for the rest of the
+    /// build under the source at the commit, which is not the source's own key, so it
+    /// is not retried in every pass and it is not the outcome of a check of the `ref`.
+    ///
+    /// Where the content at the commit comes from, in this order, with no upstream
+    /// call for the first two:
+    ///
+    /// * the record of the source pinned to the commit, which every earlier read at the
+    ///   commit stored and which is immutable;
+    /// * the source's own record, `stored`, when it is at the commit; it is then copied
+    ///   to the pinned record;
+    /// * upstream, at the commit, stored as the pinned record.
+    ///
+    /// Every record that the read writes holds [`AtCommit::checked_at_nanos`], the
+    /// time of the check of a `ref` that gave the commit, as its check time: a check
+    /// of the source's own `ref` at that time would have found the same commit.
+    ///
+    /// The source's own record takes the content at the commit, and that time, only
+    /// when it is absent or its check is older; the caller is then told of a change
+    /// when its content differs. Otherwise it stays as it is, with its check time, and
+    /// the caller is told of no change. So the own record never goes back to the
+    /// commit of an older check, and once each commit has been read, later reads at
+    /// it make no call and change nothing.
+    fn read_at_commit(
+        &self,
+        fetcher: &dyn Fetcher,
+        source: &Source,
+        stored: Option<&SourceRecord>,
+        at: &AtCommit,
+        options: &FetchOptions,
+    ) -> Result<Fetched, FetchCacheError> {
+        let commit = at.commit.as_str();
+        let at_commit =
+            |record: &SourceRecord| record.validator.get(ValidatorKind::Commit) == Some(commit);
+        let target = pinned(source, commit)?;
+        let kept = self
+            .stored_copy(&target, options)?
+            .filter(|record| at_commit(record));
+        let (read, decision) = match (kept, stored.filter(|record| at_commit(record))) {
+            (Some(record), _) => (record, Decision::AtCommit),
+            (None, Some(own)) => {
+                let record = SourceRecord {
+                    checked_at_nanos: at.checked_at_nanos,
+                    ..own.clone()
+                };
+                self.put_record(&target, &record)?;
+                (record, Decision::AtCommit)
+            },
+            (None, None) => {
+                let failure = |error: FetchError| {
+                    self.after_failure(source, error, stored.cloned(), options)
+                        .map(|(record, decision)| {
+                            Fetched {
+                                previous_revision: stored.and_then(|own| own.revision.clone()),
+                                previous_content: stored.map(|own| own.content.clone()),
+                                record,
+                                decision,
+                            }
+                        })
+                };
+                let key = target.canonical().to_owned();
+                let failed = match self.lock(&self.memo, MEMO)?.sources.get(&key) {
+                    Some(Checked::Failed(error)) => Some(error.clone()),
+                    Some(Checked::Succeeded) | None => None,
+                };
+                if let Some(error) = failed {
+                    return failure(error);
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(FetchCacheError::Cancelled {
+                        url: source.display().to_owned(),
+                    });
+                }
+                match self.check(
+                    fetcher,
+                    &target,
+                    &target,
+                    stored,
+                    options,
+                    Some(at.checked_at_nanos),
+                ) {
+                    Ok((record, true)) => (record, Decision::CheckedChanged),
+                    Ok((record, false)) => (record, Decision::CheckedUnchanged),
+                    Err(CheckError::Fetch(error)) if error.class() == ErrorClass::Cancelled => {
+                        return Err(FetchCacheError::fetch(error));
+                    },
+                    Err(CheckError::Fetch(error)) => {
+                        self.lock(&self.memo, MEMO)?
+                            .sources
+                            .insert(key, Checked::Failed(error.clone()));
+                        return failure(error);
+                    },
+                    Err(CheckError::Other(error)) => return Err(error),
+                }
+            },
+        };
+        let moves = stored.is_none_or(|own| own.checked_at_nanos < at.checked_at_nanos);
+        if moves {
+            self.put_record(source, &SourceRecord {
+                checked_at_nanos: at.checked_at_nanos,
+                ..read.clone()
+            })?;
+        }
+        let previous = if moves { stored } else { Some(&read) };
+        Ok(Fetched {
+            previous_revision: previous.and_then(|record| record.revision.clone()),
+            previous_content: previous.map(|record| record.content.clone()),
+            record: read,
+            decision,
+        })
+    }
+
+    /// Store `record` as the record of `source`.
+    fn put_record(
+        &self,
+        source: &Source,
+        record: &SourceRecord,
+    ) -> Result<(), FetchCacheError> {
+        let mut txn = self.store.write()?;
+        txn.put(&SourceKey(source.canonical().to_owned()), record)?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// The failure policy: the stored copy when upstream gave no answer and the
     /// policy uses it, with a warning for `"warn"`; otherwise the error.
     fn after_failure(
@@ -782,9 +1096,14 @@ impl<'a> FetchCache<'a> {
         }
     }
 
-    /// Check `target`, which is `source` or `source` at the commit of its
-    /// repository and `ref`, against the stored copy, fetch what changed, and store
-    /// the new record; returns it and whether the content changed.
+    /// Check `target`, which is `source` or `source` at a commit, against the stored
+    /// copy, fetch what changed, and store the new record under `source`; returns it
+    /// and whether the content changed.
+    ///
+    /// The record holds `checked_at_nanos` as the time of its check, or, when that is
+    /// `None`, now: a check of `source` or of `source` at the commit that its
+    /// repository and `ref` resolved to in this build is made now, while a read at a
+    /// commit gives the time of the check of a `ref` that gave the commit.
     fn check(
         &self,
         fetcher: &dyn Fetcher,
@@ -792,11 +1111,12 @@ impl<'a> FetchCache<'a> {
         target: &Source,
         stored: Option<&SourceRecord>,
         options: &FetchOptions,
+        checked_at_nanos: Option<u64>,
     ) -> Result<(SourceRecord, bool), CheckError> {
         let request = self.request(&options.headers);
         let resolution =
             fetcher.resolve(target, stored.map(|record| &record.validator), &request)?;
-        let checked_at_nanos = self.now_nanos();
+        let checked_at_nanos = checked_at_nanos.unwrap_or_else(|| self.now_nanos());
         let (resolved, changed, previous) = match (resolution, stored) {
             (Resolution::Changed(resolved), stored) => (resolved, true, stored),
             (Resolution::Unchanged(newer), Some(record)) => {

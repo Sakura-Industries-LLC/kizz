@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use kizz_store::{
     AccessBits, Capture, ChangedInput, EnvChange, Explanation, ModuleChange, ModuleChangeKind,
-    NotCachedReason, Reason, SelfInflicted, TaskLabel, Verdict, Writer, changed_reads_text,
-    machine_changes_text,
+    ModuleName, NotCachedReason, Reason, SelfInflicted, TaskLabel, Verdict, Writer,
+    changed_reads_text, machine_changes_text,
 };
 
 use crate::{explain::RepeatedWarning, warning::location};
@@ -303,17 +303,37 @@ impl Render {
             parts.push("its block".to_owned());
         }
         for module in modules {
-            let path = self.quoted_path(&module.path);
+            let name = self.module(&module.module);
             parts.push(match module.kind {
-                ModuleChangeKind::Changed => format!("module {path}"),
-                ModuleChangeKind::Added => format!("module {path}, which it now loads"),
-                ModuleChangeKind::Removed => format!("module {path}, which it no longer loads"),
+                ModuleChangeKind::Changed => {
+                    match (&module.old_revision, &module.new_revision) {
+                        (Some(old), Some(new)) if old != new => {
+                            format!("module {name}, from revision {old} to {new}")
+                        },
+                        (_, Some(new)) => format!("module {name}, now at revision {new}"),
+                        (_, None) => format!("module {name}"),
+                    }
+                },
+                ModuleChangeKind::Added => format!("module {name}, which it now loads"),
+                ModuleChangeKind::Removed => format!("module {name}, which it no longer loads"),
             });
         }
         if parts.is_empty() {
             "the task program changed".to_owned()
         } else {
             format!("the task program changed: {}", parts.join(", "))
+        }
+    }
+
+    /// A loaded module as explanations name it: a local module by its path, a
+    /// remote module by its canonical URL, both in backticks.
+    fn module(
+        &self,
+        module: &ModuleName,
+    ) -> String {
+        match module {
+            ModuleName::Local { path } => self.quoted_path(path),
+            ModuleName::Remote { url } => format!("`{url}`"),
         }
     }
 

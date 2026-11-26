@@ -19,7 +19,8 @@ keyword-only parameters after `*`, and type annotations.
 
 The block's source plus every module it loads is the *task program*.
 Kizz parses the block with blank lines before it, so the line numbers in Starlark errors are the lines of the `kizz.md`.
-Errors in a module name the module's absolute path and its own lines.
+Errors in a local module name the module's absolute path and its own lines;
+errors in a [remote module](@/reference/starlark.md#remote-modules) name its canonical URL and the revision that was loaded.
 
 Kizz adds these names to Starlark's standard built-in functions:
 
@@ -977,22 +978,22 @@ See the [Starlark specification][starlark-fail] for the standard function.
 
 `load("path/to/lib.star", "name", alias = "name")` imports names from a Starlark module file.
 It is a statement of the language, which the [Starlark specification][starlark-load] describes.
+The module is a local file, or a remote module that kizz fetches, when the target starts with a scheme and `://`.
 
-* The path is relative to the directory of the file that holds the `load`: the task directory for the block,
-  and the module's own directory for a module.
-  An absolute path stands for itself.
 * Each module is read and evaluated once per run of a task program, outside the task, with the same globals,
-  and every `load` of the same path in that run shares it.
+  and every `load` of the same module in that run shares it.
+* Every module, local or remote, is read before the first statement of the block runs,
+  so a module that cannot be loaded fails the task before the program does anything.
 * A module may load other modules; a module that loads itself, directly or indirectly, fails the task.
-* Tracks: each module file, as a read of the task, or as a probe when it is missing.
-  The path and the source of every module that the block loads, directly or indirectly, are part of the task program's hash,
-  and so of every step key of the task.
-  Editing a module, or loading it from another path, gives every task that loads it other step keys,
+* Tracks: the identity and the source of every module that the block loads, directly or indirectly,
+  are part of the task program's hash, and so of every step key of the task.
+  Editing a module, or loading it from another path or URL, gives every task that loads it other step keys,
   so each of their commands runs again unless a record under its new key is still valid, as one from an earlier version can be.
   The accesses of a module's top-level code, through `fs` and `env.read()`, are recorded against the task.
 * Side effects: those of the module's top-level code, such as files that `fs.write()` changes and lines that `print()` prints.
-* Errors: a module that cannot be read, a module with a syntax error, a load cycle, a name that the module does not export,
-  and an error of the module's top-level code, such as a call of `run()`, each fail the task.
+* Errors: a module that cannot be read or fetched, a module with a syntax error, a load cycle,
+  a name that the module does not export, and an error of the module's top-level code, such as a call of `run()`,
+  each fail the task.
 
 ```starlark
 load("../build/common.star", "go_build")
@@ -1000,6 +1001,199 @@ load("../build/common.star", "go_build")
 env.inherit("PATH", "HOME")
 go_build("./cmd/server", output="dist/server", version="1.0.0")
 ```
+
+### Local modules
+
+A target that does not start with a scheme and `://` is a local path, and `#` in it is part of the file name, as in `lib#1.star`.
+
+* The path is relative to the directory of the file that holds the `load`: the task directory for the block,
+  and the module's own directory for a local module.
+  An absolute path stands for itself.
+* The module's identity is its absolute path.
+* Tracks: each module file, as a read of the task, or as a probe when it is missing.
+
+### Remote modules
+
+A target that starts with a scheme and `://`, a lower-case letter, then lower-case letters, digits, `+`, `.` or `-`,
+is a remote module, which kizz fetches itself:
+
+```starlark
+load("github://owner/build-lib//rust/common.star?ref=v3#ttl=${LIB_TTL:-0}&on_failure=${LIB_ON_FAILURE:-fail}", "cargo_ignores")
+load("https://example.com/kizz/lint.star", "lint")
+load("git+https://git.example.com/team/build.git//lib/go.star?ref=main", "go_build")
+```
+
+* A remote module is one file.
+  A `git+` or `s3` URL whose path ends in `/` names a tree,
+  and loading it fails the task with a message that says that a module is one file.
+  An `https` or `http` URL is always one file, a trailing `/` included.
+* The module's identity is its *canonical URL*: the URL without its fragment,
+  with the scheme and the host in lower case and `git://` written as `git+https://`.
+  It holds no credential: a `git+ssh` URL keeps its user name, which is part of the address, and no password,
+  and every other URL keeps no user name and no password.
+  The canonical URL is what the cache keys the module by and what the task program's hash takes, with the module's source;
+  the fragment is in neither.
+* Credentials come from the URL as written and from the caller's environment,
+  as the [environment reference](@/reference/environment.md) lists; they are never stored, printed, or part of any hash.
+* Errors and the Starlark stack name a remote module as its canonical URL followed by the revision that was loaded,
+  such as `github://owner/build-lib//rust/common.star?ref=v3 (revision 4f2c...)`, never with its fragment or a password.
+* Tracks: the module is not a file of the project, so it is not recorded as an access of the task.
+  Its content is in the fetch store of the cache, beside the other records.
+
+When to check upstream:
+
+* Once per build: the first load of a module in a build checks upstream, and every later load of it in the build,
+  by any task and in any pass, uses that result.
+  One build sees one snapshot of each module, and every file of one repository and `ref` in a build comes from one commit.
+* With [`ttl`](@/reference/starlark.md#ttl), a module whose last successful check is recent enough is not checked.
+* A `github` or `git+` URL whose `ref` is a full commit ID is immutable: once stored, it is never checked again.
+  A branch or a tag is checked like any other URL.
+* What a check compares, and what it downloads, depends on the scheme:
+    * `https` and `http`: the server is asked with `If-None-Match` and `If-Modified-Since`,
+      from the stored `ETag` and `Last-Modified`.
+      A `304 Not Modified`, or the same `ETag` and `Last-Modified` as stored, counts as unchanged, and nothing is downloaded;
+      anything else downloads the file again.
+      From a server that sends neither header, kizz downloads the whole file on every check to compare its content,
+      and the same content counts as unchanged.
+    * `github`: the GitHub API is asked for the commit of the `ref`, with the stored `ETag`.
+      The same commit counts as unchanged, and nothing is downloaded.
+      Any other commit counts as changed, and the file is downloaded again, even when that commit left the file alone.
+    * `git+`: `git` asks the remote for the commit of the `ref`, and the same commit counts as unchanged.
+      For another commit, `git` fetches its commits and directories without any file content
+      and compares the ID of the file at the path: the same ID counts as unchanged, and the file is not downloaded;
+      another ID downloads the file.
+    * `s3`: the object is asked for with `If-None-Match` and the stored `ETag`.
+      A `304 Not Modified`, or the same `ETag` as stored, counts as unchanged, and nothing is downloaded;
+      anything else downloads the object again.
+* A download whose content is the stored one changes nothing else: no notice is printed, and the task program's hash,
+  and so its commands, stay as they were.
+
+When a remote module's content differs from what the previous build used, kizz prints a loud notice, once per build,
+however many tasks load the module, and repeats it in the summary:
+
+```text
+warning: the remote module `https://example.com/kizz/lint.star` changed since the previous build, from revision "v1" to revision "v2"
+```
+
+The commands of every task that loads the module run again, and their explanation names the module:
+
+```text
+ran `go vet ./...` in kizz.md:3 (Lint) step 1: the task program changed: module `https://example.com/kizz/lint.star`, from revision "v1" to "v2"
+```
+
+Relative loads inside a remote module resolve against the module's own location:
+
+* For `github` and `git+` modules, inside the same repository, at the same `ref` and the same resolved commit,
+  also when the branch moves in between.
+  A path that leaves the repository's root fails the task.
+  Reading a file at that commit is not a check of the `ref`.
+  So when the loading module is fresh by its `ttl` at an older commit, the file is still read at that commit,
+  and a load in the same build of any file of that repository and `ref` by its own URL, under a `ttl` that does not keep it fresh,
+  checks the `ref` upstream as usual.
+* Every file read at a commit is kept as the file at that full commit ID, which is immutable, so a later read at that commit,
+  in this build or a later one, comes from the store without asking upstream.
+  Two modules of one repository and `ref` that are fresh by their `ttl` at different commits each read the file at their own commit,
+  and once both commits have been read, later builds in which nothing upstream changed and every `ttl` holds ask upstream nothing
+  for it and print no notice.
+* The stored copy of the file's own URL follows the most recent check:
+  a read at the loading module's commit replaces it only when it is missing or was checked before the loading module was,
+  and it then counts as checked when the loading module was,
+  because a check of the file's own URL then would have found that commit; the notice is printed when its content changed.
+  Otherwise, when the file's own URL was checked no earlier than the loading module, the copy is left alone:
+  a load of the file by its own URL keeps the newer content and the time of its check, so its own `ttl` still applies,
+  and no "module changed" notice is printed.
+* For `https`, `http` and `s3` modules, relative to the URL's path; a path that leaves the root of the path fails the task.
+* A module loaded by a relative path always takes the `ttl` and `on_failure` of the module that loads it.
+  A relative path has no fragment: a `#` in it is part of the file name, as in a local path,
+  so `load("b.star#ttl=0", ...)` loads the file `b.star#ttl=0` with the options of the module that holds the `load`.
+* A remote module may load a relative path, or a full URL, which may have a fragment of its own.
+  A local absolute path there fails the task.
+
+### Schemes
+
+| Form | Meaning |
+| --- | --- |
+| `https://host/path/file`, `http://host/path/file` | One file, whatever its path ends with. The URL, query included, is sent as written. |
+| `github://owner/repo//path/in/repo?ref=<ref>` | One file of a GitHub repository, through the GitHub REST API. |
+| `git+https://host/any/depth/repo.git//path/in/repo?ref=<ref>` | A file of a git repository over `https`, with the `git` program. |
+| `git://...` | The same as `git+https://...`; it is not git's own unauthenticated protocol. |
+| `git+ssh://git@host/org/repo.git//path?ref=<ref>` | A file of a git repository over ssh. |
+| `git+file:///abs/path/repo.git//path?ref=<ref>` | A file of a local git repository. |
+| `s3://bucket/key` | One S3 object. |
+
+* `//` separates the repository from the path inside it, because a repository's URL can have any depth and a branch can hold `/`.
+* `?ref=` is required on `github` and `git+` URLs, and is their only query parameter: there is no implicit default branch.
+  It names a tag, a branch, a full `refs/...` name, or a full commit ID; a short name is tried as a tag first, then as a branch,
+  as git does.
+* An `s3` URL takes no query: percent-encode a `?` that is part of the key.
+* An unknown scheme fails the task with the list of the schemes above.
+* A file read through `github://` is never executable, because the GitHub API gives no file mode;
+  `git+https://github.com/owner/repo.git//path?ref=<ref>` keeps the mode.
+* The `git+` schemes need `git` on the caller's `PATH`; kizz runs it with the caller's environment, so ssh keys,
+  credential helpers and git's own settings work, and it never stops to ask for a password or a host key:
+  such a question fails the load instead.
+
+### The URL fragment
+
+The fragment of a remote `load` URL, after `#`, holds options for that load: `name=value` pairs separated by `&`.
+The options are [`ttl`](@/reference/starlark.md#ttl) and [`on_failure`](@/reference/starlark.md#on-failure).
+The fragment is never sent anywhere and is not part of the module's identity.
+
+* A fragment that kizz cannot read fails the task with the file and line of the `load` and says what is expected: an empty fragment,
+  an empty option, a pair without `=`, an unknown option, an option given twice, or a value that its option does not accept,
+  which the message names with where the value came from.
+* A value may use `${VAR}` and `${VAR:-default}`, the shell's forms: the default replaces a variable that is unset or empty.
+  Only the braced forms expand, and a `$` without `{` is literal text.
+* `${VAR}` takes its value from the caller's environment, the environment that kizz was started with, only: not from a `.env` file,
+  and not from the task environment that `env.set()` changes.
+* A variable that is unset or empty, written without `:-default`, gives the option its built-in default,
+  as if the option were not given, and kizz warns, once per `load` statement per build, and again in the summary:
+
+```text
+warning: kizz.md:4: the fragment option `ttl` of the load of `https://example.com/kizz/lint.star` uses `${LINT_TTL}`, which is unset or empty in the caller environment, so `ttl` takes its built-in default, 0; write `${LINT_TTL:-<value>}` to give it a default
+```
+
+This expansion exists only in the fragment of a `load` statement's URL.
+It does not work anywhere else in the URL, where `${` is literal text, and not in functions, in task code, or in any other string;
+there, read the caller's environment with [`env.caller()`](@/reference/starlark.md#env-caller).
+
+Changing the fragment never changes the cache: the options decide when kizz checks upstream, as a command-line option would.
+A literal fragment is still part of the block's text, so editing it runs the task's commands again like any other edit of the block;
+a fragment that a variable changes runs nothing again.
+
+### `ttl`
+
+`ttl=<seconds>`, an integer of 0 or more; the default is 0.
+
+* With 0, the module is checked once per build.
+* With more than 0, a module whose last successful check is at most that many seconds old is not checked; the stored copy is used.
+  A recorded time in the future counts as expired.
+  A check that finds the module unchanged starts its age again.
+* When the loads of one module by different task programs in one build give different values, the stricter one checks,
+  and its result holds for the rest of the build.
+  Within one task program, the module is fetched once: the first load of its URL, in the block or in a module, decides,
+  and a later load of the same URL in that program, whatever its fragment, gets the same module and checks nothing.
+* `ttl` is an option of the `load` only: kizz has no command-line option and no environment variable of its own for it.
+  To set it from outside, write `ttl=${LIB_TTL:-0}` and set `LIB_TTL` in the caller's environment.
+
+### `on_failure`
+
+`on_failure=fail`, `warn` or `reuse`; the default is `fail`.
+It says what a check does when upstream gives no answer.
+
+* It applies only when the cache holds a copy of the module and upstream gave no answer: a connection, DNS, TLS or timeout error,
+  an HTTP 5xx or 429, a rate-limit refusal, or a git transport failure.
+* `fail` fails the task.
+  `warn` uses the stored copy with a loud warning, which the summary repeats,
+  such as ``warning: using the stored copy of `https://example.com/kizz/lint.star` because the check failed: ...``.
+  `reuse` uses the stored copy and prints nothing.
+* A definite answer fails the task whatever the option: not found, gone, access denied other than a rate limit,
+  a `ref` that does not exist, or a path that is not in the repository.
+* Without a stored copy, every failure fails the task.
+* A failed check is remembered for the rest of the build and is not tried again in every pass.
+  So under `fail`, a later load of the same module in the same build fails too,
+  even one with a `ttl` under which its stored copy would be fresh.
+* Other tasks still run: a task that fails to load a module fails alone.
 
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"
 [starlark-dialect]: https://docs.rs/starlark/0.14.2/starlark/syntax/struct.Dialect.html "Dialect, in the starlark crate"

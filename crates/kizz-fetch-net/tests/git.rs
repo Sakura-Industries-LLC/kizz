@@ -984,12 +984,36 @@ fn fake_git(
     let bin = fixture.temp.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     let program = bin.join("git");
-    fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    write_through_child(&program, &format!("#!/bin/sh\n{script}\n"), 0o755);
     let mut environment = fixture.environment();
     let path = format!("{}:{}", bin.display(), environment["PATH"]);
     environment.insert("PATH".to_owned(), path);
     environment
+}
+
+/// Write `content` to the file `path` through a short child process, `/bin/sh`,
+/// and give it the mode `mode`. The test process never holds the file open for
+/// writing, so no child that another test starts can hold a copy of a write
+/// handle on it when the file is executed, which would fail with "Text file busy"
+/// (`ETXTBSY`): the start of the fetcher's helper is a `fork` and an `exec`.
+fn write_through_child(
+    path: &Path,
+    content: &str,
+    mode: u32,
+) {
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+        .arg(path)
+        .arg(content)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "writing {} failed: {status}",
+        path.display()
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// Variables that a case adds to the caller environment.

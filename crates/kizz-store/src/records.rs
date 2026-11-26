@@ -382,15 +382,53 @@ impl Record for StepPosition {
     const FAMILY: Family = Family::Position;
 }
 
+/// A module that a task program loads: a local module by its absolute path, or a
+/// remote module by its canonical URL, which holds no fragment and no credential.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+pub enum ModuleName {
+    /// A local module.
+    #[n(0)]
+    Local {
+        /// The absolute path of the module.
+        #[cbor(n(0), with = "path_bytes")]
+        path: PathBuf,
+    },
+    /// A remote module.
+    #[n(1)]
+    Remote {
+        /// The canonical URL of the module.
+        #[n(0)]
+        url: String,
+    },
+}
+
+impl ModuleName {
+    /// The local module at `path`.
+    #[must_use]
+    pub fn local(path: impl Into<PathBuf>) -> Self {
+        Self::Local { path: path.into() }
+    }
+
+    /// The remote module with the canonical URL `url`.
+    #[must_use]
+    pub fn remote(url: impl Into<String>) -> Self {
+        Self::Remote { url: url.into() }
+    }
+}
+
 /// The hash of one module a task program loads.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
 pub struct ModuleHash {
-    /// The absolute path of the module.
-    #[cbor(n(0), with = "path_bytes")]
-    pub path: PathBuf,
+    /// The module: its absolute path, or its canonical URL.
+    #[n(0)]
+    pub module: ModuleName,
     /// The BLAKE3 hash of its source.
     #[n(1)]
     pub hash: ContentHash,
+    /// For a remote module, the revision that the fetch store resolved it to, when
+    /// upstream gives one: a commit ID or an `ETag`; `None` for a local module.
+    #[n(2)]
+    pub revision: Option<String>,
 }
 
 /// What is recorded about a task: its program hash, the hashes of the program's
@@ -635,10 +673,18 @@ mod tests {
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             block: ContentHash([4; 32]),
-            modules: vec![ModuleHash {
-                path: PathBuf::from("/work/lib.star"),
-                hash: ContentHash([5; 32]),
-            }],
+            modules: vec![
+                ModuleHash {
+                    module: ModuleName::local("/work/lib.star"),
+                    hash: ContentHash([5; 32]),
+                    revision: None,
+                },
+                ModuleHash {
+                    module: ModuleName::remote("github://o/r//lib.star?ref=v1"),
+                    hash: ContentHash([6; 32]),
+                    revision: Some("0123abcd".to_owned()),
+                },
+            ],
         });
         let step_writer = encode_stably(&LastWriter {
             task: task("a", 0),

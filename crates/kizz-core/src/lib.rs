@@ -109,8 +109,8 @@ pub use explain::{
     changed_inputs, spec_reasons,
 };
 pub use fetch::{
-    Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched, SystemClock,
-    UpdateOutcome, WallClock,
+    AtCommit, Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched,
+    LoadNotice, SystemClock, UpdateOutcome, WallClock,
 };
 pub use files::{AccessOutcomes, ChangedFile, FileChanges, FileError, Files, stable_json};
 pub use key::{KeyError, Occurrences, STEP_KEY_CONTEXT, step_key};
@@ -132,8 +132,8 @@ pub use report::{
 };
 pub use run::{NameError, RunObservations, RunReport, run, select_by_name, task_level};
 pub use runtime::{
-    PrintSink, ProgramHash, ProgramLoad, ProgramParts, TaskFailure, TaskInfo, TaskProgram, TaskRun,
-    UncheckedExit, UnexpectedExit,
+    PrintSink, ProgramHash, ProgramLoad, ProgramParts, RemoteLoads, TaskFailure, TaskInfo,
+    TaskProgram, TaskRun, UncheckedExit, UnexpectedExit,
 };
 pub use states::FileStates;
 pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};

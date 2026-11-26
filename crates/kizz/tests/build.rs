@@ -112,6 +112,29 @@ fn pass(pass: usize) -> String {
     )
 }
 
+/// Write `content` to the file `path` through a short child process, `/bin/sh`,
+/// and give it the mode `mode`. The test process never holds the file open for
+/// writing, so no child that another test starts can hold a copy of a write
+/// handle on it when `kizz` executes the file, which would fail with "Text file
+/// busy" (`ETXTBSY`).
+fn write_through_child(
+    path: &Path,
+    content: &str,
+    mode: u32,
+) -> TestResult {
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+        .arg(path)
+        .arg(content)
+        .status()?;
+    if !status.success() {
+        return Err(format!("writing {} failed: {status}", path.display()).into());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
 impl Project {
     /// An empty project and an empty cache.
     fn new() -> TestResult<Self> {
@@ -856,9 +879,8 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
 #[test]
 fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let project = Project::new()?;
-    project.write("tool.sh", "#!/bin/sh\necho tool\n")?;
     let tool = project.root.join("tool.sh");
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
+    write_through_child(&tool, "#!/bin/sh\necho tool\n", 0o755)?;
     project.kizz_md("", &[("Tool", "run(\"./tool.sh\", expect = [0])")])?;
 
     let first = project.run("", &["build", "ci"])?;

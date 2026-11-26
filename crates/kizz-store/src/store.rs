@@ -149,7 +149,10 @@ fn tree_options(path: PathBuf) -> Options {
 /// Version 22 adds the kind of each entry of a tree source: file, symbolic link or
 /// submodule. Version 23 makes the size of an entry of a tree source optional: it
 /// is absent until the upstream listing gives it or the entry's content is stored.
-pub const SCHEMA_VERSION: u32 = 23;
+/// Version 24 names each module of a task record, and of the explanation of a
+/// changed task program, as a local absolute path or a remote canonical URL, and
+/// adds the revision of a remote module to both.
+pub const SCHEMA_VERSION: u32 = 24;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1021,11 +1024,12 @@ mod tests {
         }
     }
 
-    /// Version 23 makes the size of the entries of a tree source optional, after
-    /// version 22 added their kind and version 21 the records of the fetch store.
+    /// Version 24 names each module of a task record and of a changed program's
+    /// explanation as a local path or a canonical URL, with the revision of a remote
+    /// module, after version 23 made the size of the entries of a tree source optional.
     #[test]
-    fn schema_version_23_makes_the_size_of_tree_entries_optional() {
-        assert_eq!(SCHEMA_VERSION, 23);
+    fn schema_version_24_names_remote_modules() {
+        assert_eq!(SCHEMA_VERSION, 24);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

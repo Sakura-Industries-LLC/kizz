@@ -293,6 +293,7 @@ msghdr
 msgqueue
 munmap
 namelen
+nenv
 netlink
 newfstatat
 NEWNET

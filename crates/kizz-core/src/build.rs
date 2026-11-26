@@ -90,7 +90,9 @@ use crate::{
     engine::{Engine, NoStepEvents, StepEvents, TaskSteps},
     explain::{StepDecision, TaskIdentity},
     run::RunObservations,
-    runtime::{PrintSink, TaskFailure, TaskInfo, TaskProgram, UncheckedExit},
+    runtime::{
+        PrintSink, ProgramLoad, RemoteLoads, TaskFailure, TaskInfo, TaskProgram, UncheckedExit,
+    },
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
 };
 
@@ -413,6 +415,26 @@ struct Builder<'b> {
 }
 
 impl Builder<'_> {
+    /// Load the program of `task`, its remote modules through the engine's fetch
+    /// cache, with the build's caller environment for their fragments.
+    fn load(
+        &self,
+        task: &TaskInfo,
+    ) -> ProgramLoad {
+        let remote = RemoteLoads {
+            fetch: self.engine.fetch_cache(),
+            caller: self.caller,
+        };
+        TaskProgram::load_noting(
+            task.clone(),
+            self.print,
+            self.engine.reports(),
+            Some(remote),
+        )
+    }
+}
+
+impl Builder<'_> {
     /// Run the task `task` once: load its program, run it, and finish the run,
     /// storing its program as the last writer of every file it changed.
     ///
@@ -433,7 +455,7 @@ impl Builder<'_> {
             task.line,
             task.heading.as_deref(),
         ));
-        let load = TaskProgram::load_noting(task.clone(), self.print, self.engine.reports());
+        let load = self.load(task);
         let mut accesses = load.accesses;
         let mut changes = load.changes;
         let mut outcomes = load.outcomes;

@@ -42,8 +42,8 @@ use std::{
 
 use kizz_store::{
     AccessBits, BuildId, ChangedInput, ContentHash, Difference, EnvChange, LastWriter,
-    ModuleChange, ModuleChangeKind, ModuleHash, Observation, PathKey, PositionKey, Reason,
-    SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId, TaskLabel,
+    ModuleChange, ModuleChangeKind, ModuleHash, ModuleName, Observation, PathKey, PositionKey,
+    Reason, SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId, TaskLabel,
     TaskRecord, Txn, Verdict, Writer, WrittenBy,
 };
 use kizz_trace::AbsolutePath;
@@ -117,17 +117,7 @@ impl TaskIdentity {
             heading: self.heading.clone(),
             targets: self.targets.clone(),
             block: ContentHash(self.parts.block),
-            modules: self
-                .parts
-                .modules
-                .iter()
-                .map(|(path, hash)| {
-                    ModuleHash {
-                        path: path.clone(),
-                        hash: ContentHash(*hash),
-                    }
-                })
-                .collect(),
+            modules: self.parts.modules.clone(),
         }
     }
 }
@@ -300,33 +290,37 @@ fn program_reason(
     if old_task.program_hash != old.program_hash.0 {
         return unknown;
     }
-    let old_modules: BTreeMap<&PathBuf, &ContentHash> = old_task
+    let old_modules: BTreeMap<&ModuleName, &ModuleHash> = old_task
         .modules
         .iter()
-        .map(|module| (&module.path, &module.hash))
+        .map(|module| (&module.module, module))
         .collect();
-    let new_modules: BTreeMap<&PathBuf, ContentHash> = new_parts
+    let new_modules: BTreeMap<&ModuleName, &ModuleHash> = new_parts
         .modules
         .iter()
-        .map(|(path, hash)| (path, ContentHash(*hash)))
+        .map(|module| (&module.module, module))
         .collect();
-    let paths: BTreeSet<&PathBuf> = old_modules
+    let names: BTreeSet<&ModuleName> = old_modules
         .keys()
         .chain(new_modules.keys())
         .copied()
         .collect();
-    let modules = paths
+    let modules = names
         .into_iter()
-        .filter_map(|path| {
-            let kind = match (old_modules.get(path), new_modules.get(path)) {
-                (Some(old), Some(new)) if *old == new => return None,
+        .filter_map(|name| {
+            let old = old_modules.get(name);
+            let new = new_modules.get(name);
+            let kind = match (old, new) {
+                (Some(old), Some(new)) if old.hash == new.hash => return None,
                 (Some(_), Some(_)) => ModuleChangeKind::Changed,
                 (None, _) => ModuleChangeKind::Added,
                 (Some(_), None) => ModuleChangeKind::Removed,
             };
             Some(ModuleChange {
-                path: path.clone(),
+                module: name.clone(),
                 kind,
+                old_revision: old.and_then(|module| module.revision.clone()),
+                new_revision: new.and_then(|module| module.revision.clone()),
             })
         })
         .collect();
@@ -566,15 +560,36 @@ mod tests {
             targets: Vec::new(),
             block: ContentHash([7; 32]),
             modules: vec![
-                ModuleHash {
-                    path: PathBuf::from("/w/a.star"),
-                    hash: ContentHash([2; 32]),
-                },
-                ModuleHash {
-                    path: PathBuf::from("/w/b.star"),
-                    hash: ContentHash([3; 32]),
-                },
+                local("/w/a.star", 2),
+                local("/w/b.star", 3),
+                remote("https://h/r.star", 6, "\"1\""),
             ],
+        }
+    }
+
+    /// The hash of the local module `path` whose source hashes to `byte` repeated.
+    fn local(
+        path: &str,
+        byte: u8,
+    ) -> ModuleHash {
+        ModuleHash {
+            module: ModuleName::local(path),
+            hash: ContentHash([byte; 32]),
+            revision: None,
+        }
+    }
+
+    /// The hash of the remote module `url` at `revision` whose source hashes to
+    /// `byte` repeated.
+    fn remote(
+        url: &str,
+        byte: u8,
+        revision: &str,
+    ) -> ModuleHash {
+        ModuleHash {
+            module: ModuleName::remote(url),
+            hash: ContentHash([byte; 32]),
+            revision: Some(revision.to_owned()),
         }
     }
 
@@ -613,9 +628,10 @@ mod tests {
         let parts = ProgramParts {
             block: [7; 32],
             modules: vec![
-                (PathBuf::from("/w/a.star"), [2; 32]),
-                (PathBuf::from("/w/b.star"), [4; 32]),
-                (PathBuf::from("/w/c.star"), [5; 32]),
+                local("/w/a.star", 2),
+                local("/w/b.star", 4),
+                local("/w/c.star", 5),
+                remote("https://h/r.star", 8, "\"2\""),
             ],
         };
         let reasons = spec_reasons(&spec(), &new, Some(&old_task()), Some(&parts));
@@ -624,12 +640,22 @@ mod tests {
                 block: false,
                 modules: vec![
                     ModuleChange {
-                        path: PathBuf::from("/w/b.star"),
+                        module: ModuleName::local("/w/b.star"),
                         kind: ModuleChangeKind::Changed,
+                        old_revision: None,
+                        new_revision: None,
                     },
                     ModuleChange {
-                        path: PathBuf::from("/w/c.star"),
+                        module: ModuleName::local("/w/c.star"),
                         kind: ModuleChangeKind::Added,
+                        old_revision: None,
+                        new_revision: None,
+                    },
+                    ModuleChange {
+                        module: ModuleName::remote("https://h/r.star"),
+                        kind: ModuleChangeKind::Changed,
+                        old_revision: Some("\"1\"".to_owned()),
+                        new_revision: Some("\"2\"".to_owned()),
                     },
                 ],
             },
@@ -693,15 +719,20 @@ mod tests {
         new.program_hash = ContentHash([9; 32]);
         let parts = ProgramParts {
             block: [8; 32],
-            modules: vec![(PathBuf::from("/w/a.star"), [2; 32])],
+            modules: vec![
+                local("/w/a.star", 2),
+                remote("https://h/r.star", 6, "\"1\""),
+            ],
         };
         assert_eq!(
             spec_reasons(&spec(), &new, Some(&old_task()), Some(&parts)),
             vec![Reason::ProgramChanged {
                 block: true,
                 modules: vec![ModuleChange {
-                    path: PathBuf::from("/w/b.star"),
+                    module: ModuleName::local("/w/b.star"),
                     kind: ModuleChangeKind::Removed,
+                    old_revision: None,
+                    new_revision: None,
                 }],
             }]
         );

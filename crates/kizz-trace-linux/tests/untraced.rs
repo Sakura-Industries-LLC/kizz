@@ -34,6 +34,30 @@ use kizz_trace_linux::LinuxTracer;
 
 /// Result of a regression test or helper.
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
+
+/// Write `content` to the file `path` through a short child process, `/bin/sh`,
+/// and give it the mode `mode`. The test process never holds the file open for
+/// writing, so no child that another test forks can hold a copy of a write handle
+/// on it when the file is run, which would fail with "Text file busy"
+/// (`ETXTBSY`) instead of the error that the test expects.
+fn write_through_child(
+    path: &Path,
+    content: &str,
+    mode: u32,
+) -> Outcome {
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+        .arg(path)
+        .arg(content)
+        .status()?;
+    if !status.success() {
+        return Err(format!("writing {} failed: {status}", path.display()).into());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
 /// Helper mode in a child invocation of this executable.
 const MODE: &str = "KIZZ_UNTRACED_HELPER";
 /// File in which a helper reports a process ID.
@@ -315,8 +339,7 @@ fn start_failures_keep_exec_and_working_directory_errors_distinct() -> Outcome {
     request.cwd = AbsolutePath::new(&missing)?;
     assert!(matches!(run(&request), Err(TraceError::StartFailed { .. })));
     let script = directory.path().join("without-shebang");
-    fs::write(&script, "exit 0\n")?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    write_through_child(&script, "exit 0\n", 0o755)?;
     request.program = AbsolutePath::new(&script)?;
     request.cwd = AbsolutePath::new(directory.path())?;
     assert!(matches!(

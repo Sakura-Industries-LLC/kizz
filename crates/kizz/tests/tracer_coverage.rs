@@ -134,7 +134,10 @@ use std::{
     fs,
     io::{self, Write as _},
     mem::MaybeUninit,
-    os::unix::{ffi::OsStrExt as _, fs::symlink},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{PermissionsExt as _, symlink},
+    },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
@@ -1430,7 +1433,8 @@ fn tracked_names() -> Vec<&'static str> {
 }
 
 /// Copy the directory `from` to `to`, which must not exist, recreating symbolic
-/// links as links.
+/// links as links. An executable file, which a build of the copy may run, is
+/// copied through a short child process ([`copy_through_child`]).
 fn copy_tree(
     from: &Path,
     to: &Path,
@@ -1445,10 +1449,35 @@ fn copy_tree(
             symlink(fs::read_link(&source)?, &destination)?;
         } else if file_type.is_dir() {
             copy_tree(&source, &destination)?;
+        } else if entry.metadata()?.permissions().mode() & 0o111 != 0 {
+            copy_through_child(&source, &destination)?;
         } else {
             fs::copy(&source, &destination)?;
         }
     }
+    Ok(())
+}
+
+/// Copy the file `from` to the new file `to` through a short child process,
+/// `/bin/sh` running `cat`, and give the copy the permissions of `from`. The test
+/// process never holds the copy open for writing, so no child that another test
+/// starts can hold a copy of a write handle on it when a build executes it, which
+/// would fail with "Text file busy" (`ETXTBSY`).
+fn copy_through_child(
+    from: &Path,
+    to: &Path,
+) -> TestResult {
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-c", "cat < \"$1\" > \"$2\"", "sh"])
+        .arg(from)
+        .arg(to)
+        .status()?;
+    if !status.success() {
+        return Err(format!("copying {} failed: {status}", from.display()).into());
+    }
+    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
     Ok(())
 }
 

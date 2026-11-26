@@ -199,7 +199,7 @@ use crate::{
         Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
         changed_inputs, spec_reasons,
     },
-    fetch::{FetchCache, FetchWarning, WallClock},
+    fetch::{FetchCache, FetchWarning, LoadNotice, WallClock},
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
@@ -579,6 +579,18 @@ impl<'a> Engine<'a> {
     /// A [`LockError`] when the warnings stay locked.
     pub fn fetch_warnings(&self) -> Result<Vec<FetchWarning>, LockError> {
         self.fetch.warnings()
+    }
+
+    /// The notices of remote `load()`s so far: each remote module whose content
+    /// changed since the previous build, and each fragment option that fell back to
+    /// its built-in default because a variable was unset or empty, each once, in
+    /// order, for the caller to print and repeat in the summary.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the notices stay locked.
+    pub fn load_notices(&self) -> Result<Vec<LoadNotice>, LockError> {
+        self.fetch.notices()
     }
 
     /// Hold the build's warnings for repeated reasons locked until the returned

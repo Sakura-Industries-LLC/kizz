@@ -17,6 +17,14 @@
 //! them, and calling `run()` while a module is being loaded, outside any task, is
 //! an error.
 //!
+//! A `load` target that starts with a scheme and `://` names a remote module, which
+//! a build fetches through its fetch cache ([`RemoteLoads`]), with the `ttl` and
+//! `on_failure` of the URL's fragment, whose `${VAR}` takes its value from the
+//! caller environment. A remote module's identity is its canonical URL; the Starlark
+//! parser names it by that URL and its revision, so errors and tracebacks name both,
+//! and a module that it loads by a relative path resolves against its location and
+//! is read at its commit. Every other target is a local path, as before.
+//!
 //! Each positional argument of `run()` is a string, or a list or tuple of strings,
 //! lists or tuples, which expands in place, in order and at any depth, into the
 //! step's command. The expansion walks the values with its own stack, fails on a
@@ -61,7 +69,8 @@ use std::{
 };
 
 use allocative::Allocative;
-use kizz_store::MachinePart;
+use kizz_fetch::{Source, SourceError, SourceKind, ValidatorKind, is_remote, parse_fragment};
+use kizz_store::{ContentHash, MachinePart, ModuleHash, ModuleName, SourceContent};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, NotAbsoluteError, Termination,
 };
@@ -93,6 +102,7 @@ use starlark::{
 use crate::{
     cells,
     dotenv::{self, DotenvError},
+    fetch::{AtCommit, FetchCache, FetchOptions, Fetched, LoadNotice, UpdateOutcome},
     files::{AccessOutcomes, FileChanges, FileError, Files},
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
     tasks::Task,
@@ -690,8 +700,9 @@ struct Watched {
 /// Marks an evaluator that loads a module, outside any task.
 #[derive(ProvidesStaticType)]
 struct LoadingModule {
-    /// The module being loaded.
-    path: AbsolutePath,
+    /// The module being loaded, as messages name it: its path, or its canonical URL
+    /// and revision.
+    module: String,
     /// The directory of the task that loads it, against which `fs` paths resolve.
     dir: AbsolutePath,
     /// Every file access the module's top-level code makes.
@@ -714,7 +725,7 @@ fn outside_task(
         .and_then(|extra| extra.downcast_ref::<LoadingModule>())
         .map_or_else(
             || "a module".to_owned(),
-            |loading| format!("the module {}", loading.path),
+            |loading| format!("the module {}", loading.module),
         );
     starlark::Error::new_other(RunError::WhileLoading { call, module })
 }
@@ -1805,6 +1816,225 @@ fn parent_dir(path: &AbsolutePath) -> AbsolutePath {
         .unwrap_or_else(|| path.clone())
 }
 
+/// What remote `load()`s need: the fetch cache of the build, through which remote
+/// modules are fetched and stored, and the caller environment, the only place that
+/// the `${VAR}` of a `load` URL's fragment takes its value from.
+#[derive(Clone, Copy)]
+pub struct RemoteLoads<'a> {
+    /// The fetch cache of the build.
+    pub fetch: &'a FetchCache<'a>,
+    /// The caller environment.
+    pub caller: &'a BTreeMap<String, String>,
+}
+
+impl fmt::Debug for RemoteLoads<'_> {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.debug_struct("RemoteLoads")
+            .field("fetch", self.fetch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The identity of a loaded module: the absolute path of a local module, or the
+/// canonical URL of a remote one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ModuleId {
+    /// A local module.
+    Local(AbsolutePath),
+    /// A remote module, by its canonical URL.
+    Remote(String),
+}
+
+/// A module whose loading finished: its identity, the revision of a remote module,
+/// and its source, which the program hash covers.
+struct LoadedSource {
+    /// The module.
+    id: ModuleId,
+    /// The revision of a remote module, when upstream gives one.
+    revision: Option<String>,
+    /// The module's source.
+    source: String,
+}
+
+/// A remote module being loaded, against which its own `load` statements resolve.
+struct RemoteModule {
+    /// The module's source URL.
+    source: Source,
+    /// The options it was fetched with, which a module that it loads by a relative
+    /// path inherits.
+    options: FetchOptions,
+    /// The commit it was read at, for a `github` or `git+` module, at which a
+    /// module that it loads by a relative path is read too, with the time of the
+    /// check of a `ref` that gave that commit: the module's own check, or, for a
+    /// module read at its parent's commit, the time its parent passed on.
+    at_commit: Option<AtCommit>,
+}
+
+/// The file whose `load` statements are being resolved.
+#[derive(Clone, Copy)]
+enum LoadingFrom<'p> {
+    /// The task block or a local module, whose relative paths resolve against
+    /// this directory.
+    Local(&'p AbsolutePath),
+    /// A remote module.
+    Remote(&'p RemoteModule),
+}
+
+/// The name that the Starlark parser, and so every error and traceback, gives the
+/// remote module with the canonical URL `url` at `revision`: the URL, which holds
+/// no fragment and no password, and the revision when upstream gives one.
+fn remote_name(
+    url: &str,
+    revision: Option<&str>,
+) -> String {
+    match revision {
+        Some(revision) => format!("{url} (revision {revision})"),
+        None => url.to_owned(),
+    }
+}
+
+/// The built-in default of the fragment option `option`, `ttl` or `on_failure`,
+/// as a fragment writes it.
+fn built_in_default(option: &str) -> &'static str {
+    if option == "ttl" { "0" } else { "fail" }
+}
+
+/// The failure of the `load` statement at `site`, a file and its line, with
+/// `message`.
+fn load_failure(
+    site: &str,
+    message: impl fmt::Display,
+) -> TaskFailure {
+    TaskFailure::program(format!("{site}: load: {message}"))
+}
+
+/// The options with which the `load` statement at `site` fetches `source`, which
+/// it names as `id`, from a remote module `parent` or from a local file.
+///
+/// A module loaded by a relative path from a remote module takes that module's
+/// options and is read at its commit. Such a target never has a fragment of its
+/// own: [`Source::resolve_module`] percent-encodes a `#` in a relative path, so the
+/// `#` is part of the file name, as in a local module's path, and nothing of the
+/// path is read as options. Only a full URL has a fragment of its own, which is
+/// read against the caller environment; each option that falls back to its
+/// built-in default because a variable is unset or empty becomes a notice of the
+/// build.
+///
+/// # Errors
+///
+/// A [`TaskFailure`] for a fragment that kizz cannot read, or notices that stay
+/// locked.
+fn remote_options(
+    remote: RemoteLoads<'_>,
+    source: &Source,
+    id: &str,
+    parent: Option<&RemoteModule>,
+    site: &str,
+) -> Result<FetchOptions, TaskFailure> {
+    if let Some(parent) = parent.filter(|_| !is_remote(id)) {
+        return Ok(FetchOptions {
+            at_commit: parent.at_commit.clone(),
+            ..parent.options.clone()
+        });
+    }
+    let url = source.display();
+    let fragment = parse_fragment(source.fragment(), remote.caller)
+        .map_err(|error| load_failure(site, format_args!("`{url}`: {error}")))?;
+    for (option, variable) in fragment.fallbacks() {
+        remote
+            .fetch
+            .notify(LoadNotice::UnsetVariable {
+                site: site.to_owned(),
+                url: url.to_owned(),
+                option,
+                variable: variable.to_owned(),
+                default: built_in_default(option),
+            })
+            .map_err(TaskFailure::program)?;
+    }
+    Ok(FetchOptions {
+        ttl: fragment.ttl.value,
+        on_failure: fragment.on_failure.value,
+        ..FetchOptions::default()
+    })
+}
+
+/// Fetch the remote module `source` with `options` through the fetch cache, for
+/// the `load` statement at `site`, and read its source from the content store.
+///
+/// When the content that the store holds for the module's URL differs from what it
+/// held before this use, because a check found new content or a read at a commit
+/// moved the module's record to a newer commit, the build gets a notice that names
+/// the module and both revisions. A use that changes nothing gets none.
+///
+/// # Errors
+///
+/// A [`TaskFailure`] when the fetch fails, when the build is offline and the
+/// store holds no copy, when the content cannot be read or is not UTF-8 text, or
+/// when the notices stay locked.
+fn fetch_module(
+    remote: RemoteLoads<'_>,
+    source: &Source,
+    options: &FetchOptions,
+    site: &str,
+) -> Result<(Fetched, String), TaskFailure> {
+    let url = source.display();
+    let fetched = match remote.fetch.update(source, options) {
+        Ok(UpdateOutcome::Current(fetched)) => *fetched,
+        Ok(UpdateOutcome::NotStoredOffline) => {
+            return Err(load_failure(
+                site,
+                format_args!(
+                    "the module `{url}` was never fetched on this machine, and the build is \
+                     offline, so it cannot be loaded"
+                ),
+            ));
+        },
+        Err(error) => {
+            return Err(load_failure(
+                site,
+                format_args!("cannot fetch the module `{url}`: {error}"),
+            ));
+        },
+    };
+    let SourceContent::File { file } = &fetched.record.content else {
+        return Err(load_failure(
+            site,
+            format_args!("`{url}` names a tree, but a module is one file: remove the trailing `/`"),
+        ));
+    };
+    let bytes = remote.fetch.read_file(file).map_err(|error| {
+        load_failure(
+            site,
+            format_args!("cannot read the module `{url}`: {error}"),
+        )
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        load_failure(
+            site,
+            format_args!("the module `{url}` is not UTF-8 text, so it is not a Starlark module"),
+        )
+    })?;
+    if fetched
+        .previous_content
+        .as_ref()
+        .is_some_and(|previous| *previous != fetched.record.content)
+    {
+        remote
+            .fetch
+            .notify(LoadNotice::ModuleChanged {
+                url: source.canonical().to_owned(),
+                old_revision: fetched.previous_revision.clone(),
+                new_revision: fetched.record.revision.clone(),
+            })
+            .map_err(TaskFailure::program)?;
+    }
+    Ok((fetched, text))
+}
+
 /// Loads the modules of one task program, depth first.
 struct ModuleLoader<'a> {
     /// The task whose program is loaded.
@@ -1813,6 +2043,9 @@ struct ModuleLoader<'a> {
     globals: &'a Globals,
     /// Where module `print` output goes.
     printer: &'a TaskPrinter<'a>,
+    /// The fetch cache and the caller environment of remote modules, or `None`
+    /// when the program is loaded outside a build, where a remote module fails.
+    remote: Option<RemoteLoads<'a>>,
     /// Every module read, and every module path found missing.
     accesses: Accesses,
     /// Every file the modules' top-level code changed.
@@ -1820,46 +2053,62 @@ struct ModuleLoader<'a> {
     /// How each module read and each file access of the modules' top-level code
     /// ended, when the run notes it, and otherwise `None`.
     outcomes: Option<AccessOutcomes>,
-    /// The modules loaded so far, by absolute path.
-    loaded: HashMap<AbsolutePath, FrozenModule>,
+    /// The modules loaded so far, by absolute path or canonical URL.
+    loaded: HashMap<ModuleId, FrozenModule>,
     /// The modules being loaded, outermost first, to find load cycles.
-    loading: Vec<AbsolutePath>,
-    /// The path and source of each loaded module, in the order loading finished.
-    sources: Vec<(AbsolutePath, String)>,
+    loading: Vec<ModuleId>,
+    /// Each loaded module, in the order loading finished.
+    sources: Vec<LoadedSource>,
 }
 
 impl ModuleLoader<'_> {
-    /// Load every module that `ast`, in the file `from` in `dir`, loads.
+    /// Load every module that `ast`, in the file `from`, loads; relative paths
+    /// resolve as `loading_from` says.
     fn load_imports(
         &mut self,
         ast: &AstModule,
-        dir: &AbsolutePath,
+        loading_from: LoadingFrom<'_>,
         from: &str,
     ) -> Result<ModuleMap, TaskFailure> {
-        let ids: Vec<String> = ast
+        let loads: Vec<(String, usize)> = ast
             .loads()
             .iter()
-            .map(|load| load.module_id.to_owned())
+            .map(|load| {
+                (
+                    load.module_id.to_owned(),
+                    load.span.resolve_span().begin.line.saturating_add(1),
+                )
+            })
             .collect();
         let mut imports = ModuleMap::default();
-        for id in ids {
-            let module = self.load_module(&dir.join(&id), &id, from)?;
+        for (id, line) in loads {
+            let site = format!("{from}:{line}");
+            let module = match loading_from {
+                LoadingFrom::Local(dir) if !is_remote(&id) => {
+                    self.load_module(&dir.join(&id), &id, from)?
+                },
+                LoadingFrom::Local(_) => self.load_remote(Source::parse(&id), &id, None, &site)?,
+                LoadingFrom::Remote(parent) => {
+                    self.load_remote(parent.source.resolve_module(&id), &id, Some(parent), &site)?
+                },
+            };
             imports.modules.insert(id, module);
         }
         Ok(imports)
     }
 
-    /// Load the module at `path`, which the file `from` loads as `id`.
+    /// Load the local module at `path`, which the file `from` loads as `id`.
     fn load_module(
         &mut self,
         path: &AbsolutePath,
         id: &str,
         from: &str,
     ) -> Result<FrozenModule, TaskFailure> {
-        if let Some(module) = self.loaded.get(path) {
+        let key = ModuleId::Local(path.clone());
+        if let Some(module) = self.loaded.get(&key) {
             return Ok(module.clone());
         }
-        if self.loading.contains(path) {
+        if self.loading.contains(&key) {
             return Err(TaskFailure::program(format!(
                 "{from}: load(\"{id}\"): the module {path} loads itself, directly or indirectly"
             )));
@@ -1884,24 +2133,118 @@ impl ModuleLoader<'_> {
         let name = path.to_string();
         let ast = AstModule::parse(&name, source.clone(), &Dialect::Extended)
             .map_err(TaskFailure::program)?;
-        self.loading.push(path.clone());
-        let imports = self.load_imports(&ast, &parent_dir(path), &name);
+        self.loading.push(key.clone());
+        let imports = self.load_imports(&ast, LoadingFrom::Local(&parent_dir(path)), &name);
         self.loading.pop();
-        let imports = imports?;
-        let module = evaluate_module(
+        let module = self.evaluate(ast, &name, &imports?)?;
+        self.sources.push(LoadedSource {
+            id: key.clone(),
+            revision: None,
+            source,
+        });
+        self.loaded.insert(key, module.clone());
+        Ok(module)
+    }
+
+    /// Load the remote module that the `load` statement at `site` names as `id`:
+    /// `parsed` is its source URL, or why it is not one, and `parent` is the remote
+    /// module that holds the statement, if one does.
+    ///
+    /// A full URL's fragment is read against the caller environment; a module that a
+    /// remote module loads by a relative path takes its options and is read at its
+    /// commit, and has no fragment of its own (see [`remote_options`]). The module is
+    /// fetched through the fetch cache of the build, which checks it at most once per
+    /// build, and its source is read from the content store.
+    ///
+    /// Within one task program a module is fetched once: a later load of the same
+    /// canonical URL, in the block or in a module, gets the module that the first
+    /// load gave, whatever its fragment, so the first load's options decide. Its
+    /// fragment is still read, so a fragment that kizz cannot read fails the task.
+    fn load_remote(
+        &mut self,
+        parsed: Result<Source, SourceError>,
+        id: &str,
+        parent: Option<&RemoteModule>,
+        site: &str,
+    ) -> Result<FrozenModule, TaskFailure> {
+        let failure = |message: String| load_failure(site, message);
+        let source = parsed.map_err(|error| failure(error.to_string()))?;
+        let url = source.display().to_owned();
+        let Some(remote) = self.remote else {
+            return Err(failure(format!(
+                "`{url}` is a remote module, and remote modules load only in a build, through \
+                 its fetch cache"
+            )));
+        };
+        if source.kind() == SourceKind::Tree {
+            return Err(failure(format!(
+                "`{url}` names a tree, but a module is one file: remove the trailing `/`"
+            )));
+        }
+        let options = remote_options(remote, &source, id, parent, site)?;
+        let canonical = source.canonical().to_owned();
+        let key = ModuleId::Remote(canonical.clone());
+        if let Some(module) = self.loaded.get(&key) {
+            return Ok(module.clone());
+        }
+        if self.loading.contains(&key) {
+            return Err(failure(format!(
+                "the module `{canonical}` loads itself, directly or indirectly"
+            )));
+        }
+        let (fetched, text) = fetch_module(remote, &source, &options, site)?;
+        let revision = fetched.record.revision.clone();
+        let module = RemoteModule {
+            at_commit: fetched
+                .record
+                .validator
+                .get(ValidatorKind::Commit)
+                .map(|commit| {
+                    AtCommit {
+                        commit: commit.to_owned(),
+                        checked_at_nanos: options
+                            .at_commit
+                            .as_ref()
+                            .map_or(fetched.record.checked_at_nanos, |at| at.checked_at_nanos),
+                    }
+                }),
+            source,
+            options,
+        };
+        let name = remote_name(&canonical, revision.as_deref());
+        let ast = AstModule::parse(&name, text.clone(), &Dialect::Extended)
+            .map_err(TaskFailure::program)?;
+        self.loading.push(key.clone());
+        let imports = self.load_imports(&ast, LoadingFrom::Remote(&module), &name);
+        self.loading.pop();
+        let frozen = self.evaluate(ast, &name, &imports?)?;
+        self.sources.push(LoadedSource {
+            id: key.clone(),
+            revision,
+            source: text,
+        });
+        self.loaded.insert(key, frozen.clone());
+        Ok(frozen)
+    }
+
+    /// Evaluate and freeze the module `ast`, named `name`, with its `imports`.
+    fn evaluate(
+        &mut self,
+        ast: AstModule,
+        name: &str,
+        imports: &ModuleMap,
+    ) -> Result<FrozenModule, TaskFailure> {
+        evaluate_module(
             ast,
-            path,
-            &imports,
+            name,
+            imports,
             self.task,
             self.globals,
             self.printer,
             &mut self.accesses,
             &mut self.changes,
             self.outcomes.as_mut(),
-        )?;
-        self.sources.push((path.clone(), source));
-        self.loaded.insert(path.clone(), module.clone());
-        Ok(module)
+        )
     }
 
     /// Record that loading touched the module at `path` in the way `kind` names,
@@ -1920,16 +2263,17 @@ impl ModuleLoader<'_> {
     }
 }
 
-/// Evaluate and freeze one module, outside any task, recording the file accesses
-/// of its top-level code in `accesses`, the files it changed in `changes`, and,
-/// when `outcomes` is `Some`, how each access ended in it.
+/// Evaluate and freeze one module, named `name` in messages, outside any task,
+/// recording the file accesses of its top-level code in `accesses`, the files it
+/// changed in `changes`, and, when `outcomes` is `Some`, how each access ended in
+/// it.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a separate part of the loading context"
 )]
 fn evaluate_module(
     ast: AstModule,
-    path: &AbsolutePath,
+    name: &str,
     imports: &ModuleMap,
     task: &TaskInfo,
     globals: &Globals,
@@ -1939,7 +2283,7 @@ fn evaluate_module(
     outcomes: Option<&mut AccessOutcomes>,
 ) -> Result<FrozenModule, TaskFailure> {
     let marker = LoadingModule {
-        path: path.clone(),
+        module: name.to_owned(),
         dir: task.dir.clone(),
         accesses: Cell::new(Accesses::new()),
         changes: Cell::new(FileChanges::new()),
@@ -1957,7 +2301,7 @@ fn evaluate_module(
         }
         module.freeze().map_err(|error| {
             TaskFailure::program(format!(
-                "cannot freeze the module {path}: {}",
+                "cannot freeze the module {name}: {}",
                 error.err_msg
             ))
         })
@@ -1986,9 +2330,50 @@ fn hash_field(
 pub struct ProgramParts {
     /// The BLAKE3 hash of the block's source.
     pub block: [u8; 32],
-    /// The absolute path of every module the block loads, directly or indirectly,
-    /// with the BLAKE3 hash of its source, sorted by path.
-    pub modules: Vec<(PathBuf, [u8; 32])>,
+    /// Every module the block loads, directly or indirectly, by its absolute path
+    /// or its canonical URL, with the BLAKE3 hash of its source and, for a remote
+    /// module, its revision, sorted by module.
+    pub modules: Vec<ModuleHash>,
+}
+
+/// The hash of the program whose block has the source `block` and whose modules,
+/// in the order their loading finished, are `sources`, and its parts.
+///
+/// The hash covers the block's source, then each module's identity, its absolute
+/// path or its canonical URL, and its source. A remote module's fragment is in
+/// neither, so a fragment changed through a variable changes no hash.
+fn program_hash(
+    block: &str,
+    sources: &[LoadedSource],
+) -> (ProgramHash, ProgramParts) {
+    let mut hasher = blake3::Hasher::new_derive_key(PROGRAM_HASH_CONTEXT);
+    hash_field(&mut hasher, block.as_bytes());
+    for loaded in sources {
+        let identity = match &loaded.id {
+            ModuleId::Local(path) => path.as_path().as_os_str().as_encoded_bytes(),
+            ModuleId::Remote(url) => url.as_bytes(),
+        };
+        hash_field(&mut hasher, identity);
+        hash_field(&mut hasher, loaded.source.as_bytes());
+    }
+    let mut modules: Vec<ModuleHash> = sources
+        .iter()
+        .map(|loaded| {
+            ModuleHash {
+                module: match &loaded.id {
+                    ModuleId::Local(path) => ModuleName::local(path.as_path()),
+                    ModuleId::Remote(url) => ModuleName::remote(url.as_str()),
+                },
+                hash: ContentHash(*blake3::hash(loaded.source.as_bytes()).as_bytes()),
+                revision: loaded.revision.clone(),
+            }
+        })
+        .collect();
+    modules.sort();
+    (ProgramHash(*hasher.finalize().as_bytes()), ProgramParts {
+        block: *blake3::hash(block.as_bytes()).as_bytes(),
+        modules,
+    })
 }
 
 /// The result of [`TaskProgram::load`] and [`TaskProgram::load_noting`].
@@ -2067,7 +2452,8 @@ fn padded_source(
 
 impl TaskProgram {
     /// Parse the task block and load every module it loads, directly or
-    /// indirectly.
+    /// indirectly, outside a build: a remote module fails the task here, because
+    /// only a build's fetch cache fetches remote modules.
     ///
     /// A `load` path is relative to the loading file, or absolute. Each module is
     /// evaluated once per task, outside the task, with `print` output going to
@@ -2077,18 +2463,28 @@ impl TaskProgram {
         task: TaskInfo,
         print: &dyn PrintSink,
     ) -> ProgramLoad {
-        Self::load_noting(task, print, false)
+        Self::load_noting(task, print, false, None)
     }
 
-    /// Load the task program as [`TaskProgram::load`] does; when `noting` is set,
-    /// also note how each module read and each file access ended, in
-    /// [`ProgramLoad::outcomes`] and then in [`TaskRun::outcomes`] of its run, for
-    /// the observation report of `kizz run --output`.
+    /// Load the task program as [`TaskProgram::load`] does, with the remote modules
+    /// that `remote` fetches, when it is given; when `noting` is set, also note how
+    /// each module read and each file access ended, in [`ProgramLoad::outcomes`] and
+    /// then in [`TaskRun::outcomes`] of its run, for the observation report of `kizz
+    /// run --output`.
+    ///
+    /// A `load` target that starts with a scheme and `://` is a remote module: it is
+    /// fetched through the build's fetch cache, by the options of its URL's fragment,
+    /// whose `${VAR}` takes values from the caller environment of `remote`; a module
+    /// that a remote module loads resolves against that module's location. Its
+    /// identity is its canonical URL, and its source is part of the program hash
+    /// with that URL. Any other target is a local path. Every remote module is
+    /// fetched before any statement of the block runs.
     #[must_use]
     pub fn load_noting(
         task: TaskInfo,
         print: &dyn PrintSink,
         noting: bool,
+        remote: Option<RemoteLoads<'_>>,
     ) -> ProgramLoad {
         let globals = globals();
         let printer = TaskPrinter {
@@ -2099,6 +2495,7 @@ impl TaskProgram {
             task: &task,
             globals: &globals,
             printer: &printer,
+            remote,
             accesses: Accesses::new(),
             changes: FileChanges::new(),
             outcomes: noting.then(AccessOutcomes::new),
@@ -2115,7 +2512,8 @@ impl TaskProgram {
                     .map_err(TaskFailure::program)
             })
             .and_then(|ast| {
-                let imports = loader.load_imports(&ast, &task.dir, &file_name)?;
+                let imports =
+                    loader.load_imports(&ast, LoadingFrom::Local(&task.dir), &file_name)?;
                 Ok((ast, imports))
             });
         let ModuleLoader {
@@ -2126,27 +2524,7 @@ impl TaskProgram {
             ..
         } = loader;
         let program = parsed.map(|(ast, imports)| {
-            let mut hasher = blake3::Hasher::new_derive_key(PROGRAM_HASH_CONTEXT);
-            hash_field(&mut hasher, task.source.as_bytes());
-            for (path, source) in &sources {
-                hash_field(&mut hasher, path.as_path().as_os_str().as_encoded_bytes());
-                hash_field(&mut hasher, source.as_bytes());
-            }
-            let hash = ProgramHash(*hasher.finalize().as_bytes());
-            let mut modules: Vec<(PathBuf, [u8; 32])> = sources
-                .iter()
-                .map(|(path, source)| {
-                    (
-                        path.as_path().to_path_buf(),
-                        *blake3::hash(source.as_bytes()).as_bytes(),
-                    )
-                })
-                .collect();
-            modules.sort();
-            let parts = ProgramParts {
-                block: *blake3::hash(task.source.as_bytes()).as_bytes(),
-                modules,
-            };
+            let (hash, parts) = program_hash(&task.source, &sources);
             Self {
                 task,
                 ast,

@@ -30,7 +30,12 @@
 //! address or socket, says that kizz cannot see what came back and that the result
 //! is still cached, and that `always = True` runs a command on every build. A
 //! command that rewrote its own input gets no warning, because its reason says so,
-//! and a cache hit warns about none of these.
+//! and a cache hit warns about none of these. Remote `load()`s add three more, each
+//! once per build: a remote module whose content changed since the previous build,
+//! with its URL and its old and new revision; a fragment option that took its
+//! built-in default because the variable it uses is unset or empty, with the load's
+//! file and line; and a stored copy that the `"warn"` failure policy used because
+//! upstream gave no answer.
 //!
 //! Once the build settles, a step whose non-zero exit or signal its task program
 //! left unchecked, with no `expect` and without reading `rc` or `signal` or
@@ -561,6 +566,11 @@ pub(crate) struct Output<'a> {
     unknown_shown: Cell<BTreeSet<StepKey>>,
     /// The steps already warned about because their command made connections.
     connections_shown: Cell<BTreeSet<StepKey>>,
+    /// How many of the engine's warnings of the `"warn"` failure policy are
+    /// printed.
+    fetch_shown: Cell<usize>,
+    /// How many of the engine's notices of remote `load()`s are printed.
+    notices_shown: Cell<usize>,
     /// Every warning printed, for the final summary.
     warnings: Cell<Vec<String>>,
     /// The first error of engine state that stayed locked when the warnings were
@@ -594,6 +604,8 @@ impl<'a> Output<'a> {
             changed_shown: Cell::new(BTreeSet::new()),
             unknown_shown: Cell::new(BTreeSet::new()),
             connections_shown: Cell::new(BTreeSet::new()),
+            fetch_shown: Cell::new(0),
+            notices_shown: Cell::new(0),
             warnings: Cell::new(warnings),
             unreadable: Cell::new(None),
         }
@@ -699,9 +711,10 @@ impl Output<'_> {
     /// that re-ran in consecutive builds for the same self-inflicted reason, runs
     /// that were traced incompletely, runs in which something other than the
     /// command changed a file after the command read it, runs that made system
-    /// calls that the tracer does not know, and runs that made connections, each
-    /// step once per build. Unchecked exits warn only once the build settles, in
-    /// [`Output::finish`].
+    /// calls that the tracer does not know, runs that made connections, each step
+    /// once per build, and the notices of remote `load()`s and the warnings of the
+    /// `"warn"` failure policy, each once per build. Unchecked exits warn only once
+    /// the build settles, in [`Output::finish`].
     ///
     /// # Errors
     ///
@@ -750,6 +763,16 @@ impl Output<'_> {
                 ui::print_warning(&self.connected(&made));
             }
         }
+        let notices = self.engine.load_notices()?;
+        for notice in notices.iter().skip(self.notices_shown.get()) {
+            self.warn(notice.to_string());
+        }
+        self.notices_shown.set(notices.len());
+        let fetch_warnings = self.engine.fetch_warnings()?;
+        for warning in fetch_warnings.iter().skip(self.fetch_shown.get()) {
+            self.warn(warning.to_string());
+        }
+        self.fetch_shown.set(fetch_warnings.len());
         Ok(())
     }
 
