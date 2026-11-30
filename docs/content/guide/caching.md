@@ -223,6 +223,9 @@ When kizz creates the database, it stamps it with the host name, the user's cred
 the machine architecture and the CPU model.
 If any of them differs later, kizz refuses to use the cache, names each value that differs, and exits with status 2.
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
+In a container, the host name changes with every new container unless it is set,
+so give containers that share a cache a fixed host name,
+as [Use containers for isolation](@/guide/recommended-usage.md#use-containers-for-isolation) shows.
 
 ## Fetched content
 

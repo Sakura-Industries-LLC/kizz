@@ -1,0 +1,12 @@
+# Copyright (c) 2026 Sakura Industries LLC.
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The image of the container cache test: a fixed Debian release with its default C compiler and linker.
+# run.sh builds it and tags it kizz-container-cache-test; the container runtime reuses its layers.
+ARG BASE=docker.io/library/debian:trixie-20251117-slim
+FROM ${BASE}
+RUN export DEBIAN_FRONTEND=noninteractive \
+    && apt-get update \
+    && apt-get install --yes --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*

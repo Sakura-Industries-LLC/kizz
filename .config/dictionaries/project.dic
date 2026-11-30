@@ -20,6 +20,8 @@ CLOEXEC
 cmark
 cmdline
 codegen
+containerenv
+Containerfile
 cowextsize
 cpus
 creat
@@ -310,6 +312,7 @@ nofile
 NOGLOB
 NONBLOCK
 nonblocking
+noninteractive
 NOSYSTEM
 NOTIF
 nsec
@@ -371,11 +374,13 @@ revents
 rfind
 rgignore
 Riker
+RLENGTH
 rlim
 rlimit
 rpartition
 rseq
 rsplit
+RSTART
 RTLD
 rtprio
 rttime
@@ -460,6 +465,7 @@ TRACESECCOMP
 TRACESYSGOOD
 TRACEVFORK
 trimpath
+trixie
 TRUNC
 TSTP
 uapi

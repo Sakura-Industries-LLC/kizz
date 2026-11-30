@@ -93,6 +93,15 @@ The site source is in [docs](docs).
 Run `kizz build docs` to build the site and its Rust API appendix.
 After the build, `zola --root docs serve` previews the complete site locally.
 
+## Running kizz in a container
+
+The cache belongs to one machine and user, and kizz records the host name.
+Container runtimes give each new container a random host name, so a cache kept in a volume is refused by the next container.
+Set a fixed host name, such as `podman run --hostname builder` or `docker run --hostname builder`, run as the same user each time,
+and allow `ptrace` (`--cap-add SYS_PTRACE --security-opt seccomp=unconfined`).
+See
+[Use containers for isolation](https://sakura-industries-llc.github.io/kizz/guide/recommended-usage/#use-containers-for-isolation).
+
 ## Development
 
 Tool versions are pinned in [mise.toml](mise.toml).

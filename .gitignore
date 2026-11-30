@@ -4,3 +4,5 @@
 /mise.*.local.toml
 /docs/public
 /docs/static/rustdoc
+/.kizz-container-cache*
+/tests/container-cache/project/hello

@@ -370,6 +370,37 @@ task_env(
 run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), stream=True, expect=[0])
 ```
 
+## Test the kizz cache across containers
+
+`kizz run container-cache-test` runs [tests/container-cache/run.sh](tests/container-cache/run.sh).
+It builds a small C program inside a fixed Debian image, twice in one container and once more in a new container,
+with the same kizz cache mounted each time, and fails when a cached build runs again.
+The containers get a copy of the release binary from the build task above, so it runs after that task.
+The cache lives in the ignored `.kizz-container-cache/` directory and is emptied at the start of each run.
+It needs podman or docker.
+Inside a container, where no runtime is available, the task prints that the test is skipped and does nothing.
+The script and the container runtime run untraced, on every build that reaches the task.
+
+```starlark ci name=container-cache-test cache=never
+load("build/common.star", "task_env")
+if fs.exists("/run/.containerenv") or fs.exists("/.dockerenv"):
+    print("skipped: running inside a container; run `kizz run container-cache-test` on the host")
+else:
+    task_env(
+        "PATH",
+        "HOME",
+        "USER",
+        "XDG_RUNTIME_DIR",
+        "CONTAINER_HOST",
+        "DOCKER_HOST",
+        "CONTAINER_RUNTIME",
+        "KIZZ_BIN",
+        "KIZZ_CONTAINER_BASE",
+        "CARGO_TARGET_DIR",
+    )
+    run("tests/container-cache/run.sh", untraced=True, stream=True, expect=[0])
+```
+
 ## Trigger a release
 
 `kizz run release` reads the `kizz` crate version, tags the committed checkout as `v<version>` and pushes that tag to `origin`.

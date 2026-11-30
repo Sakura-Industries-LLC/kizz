@@ -250,4 +250,13 @@ Kizz is not a sandbox: a task can read and write any file and run any command th
 When a build needs isolation, run kizz inside a container, with the cache in a volume that outlives the container.
 A container must allow `ptrace` and seccomp filters, which kizz needs to trace commands.
 The cache belongs to one machine and user: kizz refuses a cache whose recorded host name, credentials, umask,
-architecture or CPU model differ from the current ones, so keep a container's host name and user stable, or give it its own cache.
+architecture or CPU model differ from the current ones.
+Most container runtimes give each new container a random host name, so set a fixed one,
+such as `podman run --hostname builder ...` or `docker run --hostname builder ...`, and run as the same user every time,
+or give each container its own cache.
+
+```sh
+podman run --rm --hostname builder --volume kizz-cache:/kizz-cache --env KIZZ_CACHE_DIR=/kizz-cache \
+    --security-opt seccomp=unconfined --cap-add SYS_PTRACE --volume "$PWD:/work" --workdir /work \
+    image kizz build ci
+```
