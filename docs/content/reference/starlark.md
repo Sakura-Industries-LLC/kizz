@@ -1068,6 +1068,10 @@ When to check upstream:
       anything else downloads the object again.
 * A download whose content is the stored one changes nothing else: no notice is printed, and the task program's hash,
   and so its commands, stay as they were.
+* Under [`--offline`](@/reference/command-line.md#offline), no module is checked and `ttl` is ignored:
+  a module in the fetch store loads from there,
+  and a remote module that was never fetched on this machine fails the task with a message that names its URL and says
+  that the build is offline.
 
 When a remote module's content differs from what the previous build used, kizz prints a loud notice, once per build,
 however many tasks load the module, and repeats it in the summary:
@@ -1236,6 +1240,13 @@ Kizz fetches the content itself, keeps it in the fetch store of the cache, and w
   and with the same comparison for each scheme.
   A destination that was deleted or edited in the project is written again from the store,
   with no request upstream when no check is due.
+* Under [`--offline`](@/reference/command-line.md#offline), the source is never checked and `ttl` is ignored:
+  a source in the store is written from there.
+  A source that the store does not hold falls back to the destination, read-only, and nothing is recorded in the cache:
+  an existing destination is used as it is, with a warning in kizz's warning style that it cannot be verified,
+  and the result has `stale` set; with `sha256`, an existing destination whose hash matches is used with no warning,
+  and one whose hash differs fails the task, naming both hashes; a missing destination fails the task.
+  The next build without `--offline` checks the source and writes the destination as usual.
 * The content is copied from the store in parts, never read whole into memory.
 * Two `fetch()` calls in one build that write one file from different sources fail the later call,
   with a message that names both sources and both calls; the same source may write one file from any number of calls.
@@ -1421,6 +1432,12 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
   Content is downloaded only for a file that passes `match` and is not in the store yet, all at once,
   so after one upstream file changes only that file is downloaded.
 * A file of the mirror that was deleted is written again from the store, with no request upstream when no check is due.
+* Under [`--offline`](@/reference/command-line.md#offline), the tree is never checked: a tree in the store is mirrored from there,
+  by the same table.
+  A tree that the store does not hold leaves an existing directory as it is, with one warning that it cannot be verified,
+  and records nothing, so the next build without `--offline` applies the table with no record:
+  files with upstream's content are adopted, others are overwritten, and a file that upstream does not have stops the task.
+  A missing directory fails the task.
 * `sha256` is for single files only, and fails the task with a tree.
 * Keep mirrors out of Git, unless they are [vendored](@/reference/starlark.md#vendoring),
   and keep other files out of a mirrored directory.
@@ -1457,6 +1474,10 @@ Its record is the file `.kizz.vendor` in the mirror's directory, in place of the
   although `sha256sum --check` would accept it.
 * A mirror without `vendor=True` that finds a `.kizz.vendor` in its root stops on it, as on any file that no fetch wrote,
   with a message that suggests `vendor=True`.
+* Under [`--offline`](@/reference/command-line.md#offline), a vendored mirror with its `.kizz.vendor` is verified against the file,
+  with or without the tree in the store, and nothing is written: each file that is missing, unlisted,
+  or whose hash differs from the listed one gets a warning that names it, and a tree that matches gives none.
+  Without `.kizz.vendor`, the rules of an offline mirror apply.
 * Put a vendoring `fetch()` in a task with a name and no targets, run it with `kizz run <name>`, and commit the result,
   so that `kizz build` in CI never rewrites committed files.
   The [guide](@/guide/fetching.md#vendoring) shows how.

@@ -271,6 +271,7 @@ fn run_named(
     )
     .with_cache_unknown_system_calls(options.build.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.build.engine.fail_unchecked)
+    .with_offline(options.build.engine.offline)
     .with_no_cache(options.no_cache)
     .with_echo_every_step(true)
     .with_command_name("kizz run")
@@ -504,6 +505,7 @@ mod tests {
                 engine: build::EngineOptions {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
+                    offline: false,
                 },
             },
         }

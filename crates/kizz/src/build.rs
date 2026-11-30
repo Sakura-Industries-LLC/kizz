@@ -122,7 +122,7 @@ pub(crate) struct Options {
     pub engine: EngineOptions,
 }
 
-/// The `kizz build` options that change what the engine does: neither is in any
+/// The `kizz build` options that change what the engine does: none is in any
 /// step key or record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EngineOptions {
@@ -132,6 +132,9 @@ pub(crate) struct EngineOptions {
     /// Fail a task whose program leaves a non-zero exit unchecked,
     /// `--fail-unchecked`.
     pub fail_unchecked: bool,
+    /// Never check upstream for kizz's own fetches, and use what the fetch store
+    /// holds, `--offline`.
+    pub offline: bool,
 }
 
 /// Build the tasks that `targets` selects under the current directory, and return
@@ -359,6 +362,7 @@ fn build_selected(
     )
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
+    .with_offline(options.engine.offline)
     .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let output = Output::new(
         Render {
@@ -1339,6 +1343,7 @@ mod tests {
                 engine: EngineOptions {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
+                    offline: false,
                 },
             },
             engine,

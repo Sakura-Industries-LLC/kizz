@@ -87,6 +87,7 @@ impl Cli {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
                 ..
             } => {
                 crate::build::run(targets.as_deref(), crate::build::Options {
@@ -95,6 +96,7 @@ impl Cli {
                     engine: crate::build::EngineOptions {
                         cache_unknown_syscalls,
                         fail_unchecked,
+                        offline,
                     },
                 })
             },
@@ -123,6 +125,7 @@ impl Cli {
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
+                offline,
                 output,
                 compact,
                 json,
@@ -142,6 +145,7 @@ impl Cli {
                         engine: crate::build::EngineOptions {
                             cache_unknown_syscalls,
                             fail_unchecked,
+                            offline,
                         },
                     },
                 })
@@ -234,6 +238,12 @@ pub enum Command {
         /// read of `rc` or `signal`.
         #[bpaf(long)]
         fail_unchecked: bool,
+
+        /// Never check upstream for kizz's own fetches (`fetch()` and remote
+        /// `load()`): use what the fetch store holds, and ignore `ttl`. It does not
+        /// block the network access of commands.
+        #[bpaf(long)]
+        offline: bool,
 
         /// How tasks are scheduled.
         #[bpaf(external(execution), fallback(Execution::Sequential))]
@@ -329,6 +339,12 @@ pub enum Command {
         /// Cache commands that made system calls the tracer does not know.
         #[bpaf(long)]
         cache_unknown_syscalls: bool,
+
+        /// Never check upstream for kizz's own fetches (`fetch()` and remote
+        /// `load()`): use what the fetch store holds, and ignore `ttl`. It does not
+        /// block the network access of commands.
+        #[bpaf(long)]
+        offline: bool,
 
         /// Write an observation report of the run's commands to this file, in an
         /// existing directory, once the run ends: each command that ran with its
@@ -533,10 +549,11 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
                 execution,
                 targets,
             } => {
-                assert!(!explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert!(!explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("ci+check"));
             },
@@ -547,10 +564,11 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
                 execution,
                 targets,
             } => {
-                assert!(explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert!(explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert_eq!(execution, Execution::Parallel);
                 assert_eq!(targets, None);
             },
@@ -561,10 +579,11 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
                 execution,
                 targets,
             } => {
-                assert!(!explain && cache_unknown_syscalls && !fail_unchecked);
+                assert!(!explain && cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("TARGET"));
             },
@@ -588,14 +607,68 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
                 execution,
                 targets,
             } => {
-                assert!(fail_unchecked && !explain && !cache_unknown_syscalls);
+                assert!(fail_unchecked && !explain && !cache_unknown_syscalls && !offline);
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("TARGET"));
             },
             other => panic!("expected build, got {other:?}"),
+        }
+    }
+
+    /// `kizz build --offline ci` and `kizz run --offline name` parse with the
+    /// option set and every other option at its default; `kizz execute` has no
+    /// `--offline`, so giving it there is a usage error.
+    #[test]
+    fn parses_offline() {
+        match parse(&["build", "--offline", "ci"]).command {
+            Command::Build {
+                explain,
+                cache_unknown_syscalls,
+                fail_unchecked,
+                offline,
+                execution,
+                targets,
+            } => {
+                assert!(offline && !explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert_eq!(execution, Execution::Sequential);
+                assert_eq!(targets.as_deref(), Some("ci"));
+            },
+            other => panic!("expected build, got {other:?}"),
+        }
+        match parse(&["run", "--offline", "name"]).command {
+            Command::Run {
+                no_cache,
+                explain,
+                fail_unchecked,
+                cache_unknown_syscalls,
+                offline,
+                output,
+                compact,
+                json,
+                name,
+                args,
+            } => {
+                assert!(offline && !no_cache && !explain && !fail_unchecked);
+                assert!(!cache_unknown_syscalls && output.is_none() && !compact && !json);
+                assert_eq!(name, "name");
+                assert_eq!(args, Vec::<String>::new());
+            },
+            other => panic!("expected run, got {other:?}"),
+        }
+        for args in [
+            &["execute", "--offline", "--output=out.txt", "--", "make"][..],
+            &["execute", "--output=out.txt", "--offline", "--", "make"][..],
+        ] {
+            let failure = cli().run_inner(args).unwrap_err();
+            assert_eq!(
+                super::parse_failure_status(&failure),
+                USAGE_ERROR,
+                "{args:?}"
+            );
         }
     }
 
@@ -630,6 +703,7 @@ mod tests {
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
+                offline,
                 output,
                 compact,
                 json,
@@ -637,6 +711,7 @@ mod tests {
                 args,
             } => {
                 assert!(!no_cache && !explain && !fail_unchecked && !cache_unknown_syscalls);
+                assert!(!offline);
                 assert!(output.is_none() && !compact && !json);
                 assert_eq!(name, "lint");
                 assert_eq!(args, Vec::<String>::new());
@@ -665,6 +740,7 @@ mod tests {
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
+                offline,
                 output,
                 compact,
                 json,
@@ -672,6 +748,7 @@ mod tests {
                 args,
             } => {
                 assert!(no_cache && explain && fail_unchecked && cache_unknown_syscalls);
+                assert!(!offline);
                 assert_eq!(output, Some(PathBuf::from("report.json")));
                 assert!(compact && json);
                 assert_eq!(name, "lint");

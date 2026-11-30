@@ -140,7 +140,7 @@ It works only before a command.
 Runs the tasks of the given targets that kizz discovers in the current directory and below, tracing and caching every command.
 
 ```text
-kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--sequential | --parallel] <targets>
+kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline] [--sequential | --parallel] <targets>
 ```
 
 1. Without a target, `kizz build` discovers the tasks, prints an error that lists the available targets, and exits with 2.
@@ -186,6 +186,26 @@ The task fails when its program ends, and kizz prints each unchecked command, ho
 By default, such an exit does not fail the task, and kizz warns about it once the build settles,
 for each unchecked exit in the results that stand.
 The option is off by default; [the kizz.md page](@/guide/kizz-md.md) explains how a program checks a result.
+
+### `--offline`
+
+Stops kizz's own fetches, of remote modules and of `fetch()`, from asking upstream: no source is checked, `ttl` is ignored,
+and what the fetch store of the cache holds is used.
+It does not block the network access of commands: a command that connects still connects, and kizz records it as usual.
+
+* A source in the store is used with no request, so a build works offline only with content that this machine fetched before.
+* A `fetch()` of a source that the store does not hold uses an existing destination file or mirror directory read-only,
+  and records nothing in the cache; a missing destination fails the task.
+  With `sha256=`, an existing file is checked against the hash: a match is used with no warning, and a mismatch fails the task,
+  naming both hashes.
+  Otherwise the destination is used as it is, unverified, with a warning that it cannot be verified.
+* A vendored mirror is verified against its `.kizz.vendor`, and only the files that do not match are warned about.
+* A remote module that the store does not hold fails the task with a message that names its URL.
+* The next build without `--offline` checks sources by the usual rules: a source still fresh by `ttl`,
+  or an immutable source in the store, is not checked, and mirrors are written by the mirror table as usual.
+
+The option is off by default, and it is not part of a step's key.
+[Working offline](@/guide/fetching.md#working-offline) shows how to use it.
 
 ### `--sequential`
 
@@ -743,7 +763,7 @@ Error: expected `PROGRAM` to be on the right side of `--`
 Runs one task by its name, once, showing each command and its output as it runs.
 
 ```text
-kizz run [--no-cache] [--explain] [--fail-unchecked] [--cache-unknown-syscalls]
+kizz run [--no-cache] [--explain] [--fail-unchecked] [--cache-unknown-syscalls] [--offline]
          [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
 ```
 
@@ -798,6 +818,13 @@ By default such an exit is a warning after the run.
 
 Caches the results of commands that made a system call that the tracer does not know, as for `kizz build`.
 By default such a result is not cached.
+
+### `--offline`
+
+Stops kizz's own fetches from asking upstream, and uses what the fetch store holds,
+as for [`kizz build`](@/reference/command-line.md#offline).
+It does not block the network access of the task's commands.
+It is off by default.
 
 ### `--output`
 

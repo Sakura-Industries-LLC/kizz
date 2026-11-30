@@ -129,7 +129,7 @@ Quoted sentences are the user's own words.
 | `fetch()` | "For fetch it should be told where to store it. The cache then can track that as an output. This doesn't need any strace." `fetch()` writes through the machinery of `fs.write`, is not a step, and is not traced. |
 | Mirroring | "The only place a set of files works is s3 or git, where you could say get the whole tree under this path, and put it HERE." "Tree fetch SHOULD mirror the upstream. We should discourage pollution by mixing extra files with tree fetched ones." "If mirroring would delete an UNTRACKED file that didn't come from the fetch, we should immediately stop and complain so the user can fix it." |
 | Vendoring | `vendor=True` keeps a committed mirror, with `.kizz.vendor` in its root: "a list of all files which should be in this vendored tree now, synced with the last vendor operation", with one SHA-256 hash per file. The file is the mirror's record, in place of the cache's. |
-| `--offline` | On `kizz build` and `kizz run` only: kizz checks no source upstream and uses what the store holds. "--offline doesn't mean block any commands that do network from doing network access." Without a stored copy, an existing destination is used unverified, with a warning, and nothing is recorded. |
+| `--offline` | On `kizz build` and `kizz run` only: kizz checks no source upstream and uses what the store holds. "--offline doesn't mean block any commands that do network from doing network access." Without a stored copy, an existing destination is used read-only and nothing is recorded: with `sha256=` it is checked against the hash, a match used with no warning and a mismatch failing with both hashes; otherwise it is used unverified, with a warning. |
 | Reset and mirrors | "If they cache-reset which would leave dangling mirrored files they should opt in and say yes leave dangling mirrored files": `kizz cache reset` asks, or takes `--remove-mirrors` or `--keep-mirrors`. "`--yes` is opt in no prompting, you get what you asked for." It is the one case in which a cache command changes project files. |
 | Credentials and transport | Ambient, from the caller environment, and never stored, printed or part of an identity: GitHub tokens, static AWS keys, the `git` binary with the caller's ssh agent and credential helpers, the system trust store, and the usual proxy variables. No AWS profiles, SSO, instance roles or assumed roles. |
 | Explanations | Each task's fetches are recorded with the task, with how kizz decided each, and `kizz why` and the report of `kizz run --output` show them. A changed remote module gets a loud notice. |
@@ -1377,7 +1377,10 @@ fetch(
   "--offline doesn't mean block any commands that do network from doing network access."
 * Offline, kizz never checks upstream and ignores `ttl`, and it uses the content that the store holds.
 * Without a store entry, offline use is read-only.
-  An existing destination is used as it is, with a warning that it cannot be verified, and nothing is recorded.
+  With `sha256=`, an existing file is checked against the hash: a match is used with no warning, and a mismatch fails,
+  naming both hashes.
+  Otherwise an existing destination is used as it is, unverified, with a warning that it cannot be verified,
+  and nothing is recorded.
   A missing destination fails the task, and so does a remote `load()`.
   With `vendor=True`, the directory is verified against `.kizz.vendor`, and only mismatches are warned about.
 * The next online build applies the mirror table as usual.

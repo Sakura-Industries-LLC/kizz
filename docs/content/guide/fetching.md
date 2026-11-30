@@ -121,3 +121,32 @@ Credentials and proxies come from that environment too, as the [environment refe
 Signed S3 requests go over `http` only to a loopback, private or link-local address,
 whether the endpoint is written as an address or reached through a host name, every address of the name counting;
 any other address is refused, carrier-grade NAT included, and so is a signed `http` request that a proxy would carry.
+
+## Working offline
+
+`kizz build --offline` and `kizz run --offline` use what the cache already holds and ask no upstream:
+
+```text
+kizz build --offline ci
+```
+
+* `--offline` is about kizz's own fetches only: remote modules and `fetch()`.
+  It does not block the network access of commands, so a command that downloads something still does,
+  and kizz records its connections as in any build.
+* No source is checked and `ttl` is ignored: a module or a file in the cache is used as it is.
+  So offline works only where the content was fetched before, on this machine, into this cache.
+* A file or a mirror that the cache does not hold is used from the project, read-only, and nothing is recorded in the cache.
+  With `sha256=`, the existing file is checked against the hash: a match is used with no warning, and a mismatch fails the task,
+  naming both hashes.
+  Otherwise the file or mirror is used as it is, with a warning that kizz cannot verify it.
+  A missing file or directory fails the task, and so does a remote module that the cache does not hold.
+* A vendored tree is checked against its `.kizz.vendor`, even with an empty cache,
+  and only the files that do not match are warned about; nothing is written.
+* The next build without `--offline` checks sources by the usual rules: a source still fresh by `ttl`,
+  or an immutable source in the store, is not checked.
+  Mirrors follow the mirror table as usual: files that hold upstream's content are adopted, others are overwritten,
+  and a file that upstream does not have stops the task.
+
+If the cache was emptied, for example by `kizz cache reset`, and a build then complains about files it fetched before,
+remove the fetched files and directories and build again online to fetch them afresh.
+The [command-line reference](@/reference/command-line.md#offline) gives every rule of `--offline`.

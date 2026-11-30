@@ -224,6 +224,18 @@ the machine architecture and the CPU model.
 If any of them differs later, kizz refuses to use the cache, names each value that differs, and exits with status 2.
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
 
+## Fetched content and `--offline`
+
+Remote modules and the files that `fetch()` brings in are kept in the fetch store of the cache,
+which is what [`--offline`](@/reference/command-line.md#offline) builds from.
+An offline build asks no upstream, so it works only with content that was fetched before into this cache;
+with a new or emptied cache, a fetched file or mirror is used as it is in the project
+(a file with `sha256=` is checked against the hash: a match is used with no warning, a mismatch fails naming both hashes;
+a vendored tree is still checked against its `.kizz.vendor`), and otherwise it is used unverified, with a warning;
+a remote module cannot be loaded.
+`--offline` does not change how commands are cached, and does not stop a command's own network access.
+[Working offline](@/guide/fetching.md#working-offline) shows the details.
+
 ## Cleaning up the cache
 
 The cache only grows during builds.
