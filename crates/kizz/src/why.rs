@@ -4,7 +4,10 @@
 
 //! The `kizz why` command: the reasons stored by the most recent build for the tasks
 //! under a path, the current directory by default, with each step's untracked
-//! `/proc` and `/sys` accesses and how many accesses it ignored.
+//! `/proc` and `/sys` accesses and how many accesses it ignored, and each task's
+//! fetches, remote modules included, with how kizz decided each. A task that only
+//! fetched, with no command, is shown too; `--cached` still selects tasks by
+//! their commands.
 //!
 //! It reads the cache under the cache lock, as the cache commands do, so it waits
 //! for a running build and says what it is waiting for. Environment values are

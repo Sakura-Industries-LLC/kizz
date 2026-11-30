@@ -32,7 +32,9 @@ use std::{
 use kizz_core::{
     Engine, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity, WorkerPool,
 };
-use kizz_store::{CacheLock, LockDetails, Store, TaskId};
+use kizz_store::{
+    CacheLock, FetchDecision, FetchExplanation, FetchKind, LockDetails, Store, TaskId,
+};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Disk, EchoSink,
     FileSystem, FirstReads, Kernel, MachineState, Memory, OutputStream, ProcessTree, ResourceLimit,
@@ -280,6 +282,19 @@ impl Fixture {
         &self,
         tasks: &[(&str, &[StepSpec])],
     ) -> TestResult {
+        let tasks: Vec<_> = tasks
+            .iter()
+            .map(|&(heading, commands)| (heading, commands, Vec::new()))
+            .collect();
+        self.build_fetching(&tasks)
+    }
+
+    /// Run the given tasks together so their records share one build, each with
+    /// its commands and the fetches its record keeps.
+    fn build_fetching(
+        &self,
+        tasks: &[(&str, &[StepSpec], Vec<FetchExplanation>)],
+    ) -> TestResult {
         let store = Store::open(self.cache.path())?;
         let engine = Engine::new(
             &FakeTracer,
@@ -289,7 +304,7 @@ impl Fixture {
             None,
             &WorkerPool::new()?,
         );
-        for (index, (heading, commands)) in tasks.iter().enumerate() {
+        for (index, (heading, commands, fetches)) in tasks.iter().enumerate() {
             let index = u32::try_from(index)?;
             let steps = engine.task_for(TaskIdentity {
                 id: TaskId {
@@ -306,7 +321,7 @@ impl Fixture {
             for command in *commands {
                 steps.execute(command)?;
             }
-            steps.finish(true)?;
+            steps.finish_with_fetches(true, fetches.clone())?;
         }
         drop(engine);
         store.close()?;
@@ -515,5 +530,73 @@ fn why_waits_for_the_cache_lock() -> TestResult {
     assert_eq!(output.status.code(), Some(0), "{rest:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), FIRST_REPORT);
     assert_eq!(rest, Vec::<String>::new());
+    Ok(())
+}
+
+/// A fetch of `https://h/a.txt` that wrote one file, changed from revision `v1` to
+/// `v2`.
+fn changed_fetch() -> FetchExplanation {
+    FetchExplanation {
+        url: "https://h/a.txt".to_owned(),
+        kind: FetchKind::File,
+        decision: FetchDecision::Changed,
+        old_revision: Some("v1".to_owned()),
+        new_revision: Some("v2".to_owned()),
+        stale: false,
+        written: 1,
+        removed: 0,
+        adopted: 0,
+    }
+}
+
+/// `kizz why` prints a task's fetches after its steps, shows a task that only
+/// fetches and has no commands, and the `--cached` filters still select tasks by
+/// their commands: a task without commands matches neither filter.
+#[test]
+fn why_shows_fetches_and_a_task_that_only_fetches() -> TestResult {
+    let fixture = Fixture::new()?;
+    let reads_input = fixture.step(&[])?;
+    let tasks: [(&str, &[StepSpec], Vec<FetchExplanation>); 2] = [
+        ("Runs", &[reads_input], vec![changed_fetch()]),
+        ("Only fetches", &[], vec![changed_fetch()]),
+    ];
+    fixture.build_fetching(&tasks)?;
+
+    let run = fixture.why(&[], &[])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let fetch = "  fetch 1: file `https://h/a.txt`
+    checked upstream: changed
+    revision: `v1` before, `v2` now
+    files: 1 written, 0 removed, 0 adopted
+";
+    assert_eq!(
+        run.stdout,
+        format!(
+            "The most recent build ran 2 tasks under `.`.
+
+kizz.md:3 (Runs) [ci]
+  step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
+    ran because:
+      never run: there is no record for this step
+    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    connections: none
+    ignored accesses: 1
+{fetch}
+kizz.md:9 (Only fetches) [ci]
+  no commands ran
+{fetch}"
+        ),
+        "{run:?}"
+    );
+
+    for (args, runs) in [
+        (&["--cached=false"][..], true),
+        (&["--cached=true"][..], false),
+    ] {
+        let run = fixture.why(&[], args)?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert_eq!(run.stdout.contains("(Runs)"), runs, "{run:?}");
+        assert!(!run.stdout.contains("(Only fetches)"), "{run:?}");
+    }
     Ok(())
 }

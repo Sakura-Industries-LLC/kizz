@@ -79,9 +79,9 @@ use kizz_fetch::{
     SourceKind, UnknownScheme, ValidatorKind, validate_entry_path,
 };
 use kizz_store::{
-    ContentError, ContentWriter, DestinationRecord, FetchFiles, FileContent, PathKey, RelativePath,
-    Sha256Hash, SourceContent, SourceKey, SourceRecord, Store, StoreError, StoredContent,
-    TreeEntry, TreeEntryKind, path_prefix,
+    ContentError, ContentWriter, DestinationRecord, FetchDecision, FetchExplanation, FetchFiles,
+    FetchKind, FileContent, PathKey, RelativePath, Sha256Hash, SourceContent, SourceKey,
+    SourceRecord, Store, StoreError, StoredContent, TreeEntry, TreeEntryKind, path_prefix,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 
@@ -239,6 +239,67 @@ impl Decision {
     pub const fn stale(&self) -> bool {
         matches!(self, Self::ReusedAfterFailure { .. } | Self::Offline)
     }
+
+    /// The decision as a task record keeps it for explanations: the age of a check
+    /// that is fresh by `ttl` in whole seconds, and the error of a failed check as
+    /// its message, which holds no credential.
+    #[must_use]
+    pub fn explained(&self) -> FetchDecision {
+        match self {
+            Self::CheckedChanged => FetchDecision::Changed,
+            Self::CheckedUnchanged => FetchDecision::Unchanged,
+            Self::FreshByTtl { age } => {
+                FetchDecision::Fresh {
+                    age_seconds: age.as_secs(),
+                }
+            },
+            Self::ReusedFromBuild => FetchDecision::Reused,
+            Self::AtCommit => FetchDecision::AtCommit,
+            Self::Immutable => FetchDecision::Immutable,
+            Self::Offline => FetchDecision::Offline,
+            Self::ReusedAfterFailure { error } => {
+                FetchDecision::ReusedAfterFailure {
+                    error: error.to_string(),
+                }
+            },
+        }
+    }
+}
+
+impl Fetched {
+    /// The explanation of this use of the source with the canonical URL `url`, a
+    /// fetch of `kind`, which wrote, removed and adopted the files that `counts`
+    /// counts.
+    #[must_use]
+    pub fn explanation(
+        &self,
+        url: &str,
+        kind: FetchKind,
+        counts: FileCounts,
+    ) -> FetchExplanation {
+        FetchExplanation {
+            url: url.to_owned(),
+            kind,
+            decision: self.decision.explained(),
+            old_revision: self.previous_revision.clone(),
+            new_revision: self.record.revision.clone(),
+            stale: self.decision.stale(),
+            written: counts.written,
+            removed: counts.removed,
+            adopted: counts.adopted,
+        }
+    }
+}
+
+/// The numbers of files that one fetch wrote, removed and adopted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileCounts {
+    /// The files it created or changed.
+    pub written: u64,
+    /// The files it removed.
+    pub removed: u64,
+    /// The files it found with upstream's content and took into its record.
+    pub adopted: u64,
 }
 
 /// What the store holds for a source after a use, and how kizz decided.

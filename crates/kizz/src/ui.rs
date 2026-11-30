@@ -240,6 +240,12 @@ pub(crate) fn print_run(text: &str) {
     out(format_args!("{} {text}\n", style("run").green().bold()));
 }
 
+/// Print a fetch of a task program: `text` names it and, without `--explain`,
+/// says how many files it changed.
+pub(crate) fn print_fetched(text: &str) {
+    out(format_args!("{} {text}\n", style("fetched").cyan().bold()));
+}
+
 /// Write `bytes` to `stream` as they are and flush it, dropping a failure, as
 /// [`write_to`] does.
 fn write_bytes_to(

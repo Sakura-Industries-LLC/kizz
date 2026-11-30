@@ -1491,6 +1491,12 @@ It also lists each step's connections to the network and to Unix sockets.
 It also lists the system calls that a step made and that the tracer does not know, when there are any.
 
 Kizz also records the fetches of each task's last run, remote modules included, with the task.
+When a task runs in several passes of a build, its record combines them:
+a later pass that asked upstream replaces the earlier pass's decision and revisions,
+while a later pass that made no upstream call and no download
+(`reused`, `fresh`, `immutable`, `at_commit` or `offline`)
+keeps them, so a check or download made earlier in the build is never hidden; the counts add up the files of every pass,
+and a file is counted once, since a fetch writes a file only when its content differs.
 `kizz why` shows them, and so does the report of `kizz run --output`.
 Each names the source's canonical URL, its kind, its old and new revision, the counts of files written, removed and adopted,
 and how kizz decided:
@@ -1499,6 +1505,7 @@ and how kizz decided:
 * checked and unchanged
 * fresh by `ttl`, with the age of its last successful check
 * reused from this build
+* read at the commit of the remote module that loads it by a relative path, which the cache holds
 * immutable
 * offline
 * reused after a failure, with the error
@@ -1757,7 +1764,8 @@ A fetch has these fields, in this order:
 
 * `url`: the canonical URL, which never holds a password, and holds a user name only for `git+ssh`
 * `kind`: `file`, `tree` or `module`
-* `decision`: how kizz decided, one of `changed`, `unchanged`, `fresh`, `reused`, `immutable`, `offline` and `reused_after_failure`
+* `decision`: how kizz decided, one of `changed`, `unchanged`, `fresh`, `reused`, `at_commit`, `immutable`,
+  `offline` and `reused_after_failure`
 * `old_revision` and `new_revision`: each a revision, or `null`
 * `age`: for `fresh`, the seconds since the last successful check; otherwise `null`
 * `error`: for `reused_after_failure`, the error of the failed check; otherwise `null`

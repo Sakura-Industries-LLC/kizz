@@ -217,9 +217,18 @@ impl Project {
     /// Run `kizz build ci` in the project, with an explicit environment: the cache,
     /// the test's `PATH` and a home of its own.
     fn build(&self) -> TestResult<Run> {
+        self.kizz(&["build", "ci"])
+    }
+
+    /// Run `kizz` with `args` in the project, with an explicit environment: the
+    /// cache, the test's `PATH` and a home of its own.
+    fn kizz(
+        &self,
+        args: &[&str],
+    ) -> TestResult<Run> {
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(PLAIN)
-            .args(["build", "ci"])
+            .args(args)
             .env_clear()
             .env("KIZZ_CACHE_DIR", self.cache.path())
             .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -314,6 +323,105 @@ fn the_file_name_comes_from_the_url_as_written() -> TestResult {
             .any(|(path, _)| path == "/files/served-name.bin"),
         "{:?}",
         server.requests()
+    );
+    Ok(())
+}
+
+/// D14.2: the one-line output of `kizz build` says that a fetch changed files,
+/// with the count, and says nothing for an unchanged fetch; `--explain` prints the
+/// full decision of the unchanged fetch.
+#[test]
+fn the_build_output_says_when_a_fetch_changed_files() -> TestResult {
+    let server = Server::start("one\n", "\"v1\"")?;
+    let project = Project::new()?;
+    let url = server.url("/data/input.txt");
+    project.kizz_md(&format!("fetch(\"{url}\", \"build/\")"))?;
+    let changed = format!("fetched file `{url}` in ");
+    let count = ": changed 1 file (1 written, 0 removed)";
+
+    let first = project.build()?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    let line = first
+        .stdout
+        .lines()
+        .find(|line| line.starts_with(&changed))
+        .ok_or_else(|| format!("no fetch line in {first:?}"))?;
+    assert!(line.ends_with(count), "{first:?}");
+
+    let second = project.build()?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(!second.stdout.contains("fetched"), "{second:?}");
+
+    let explained = project.kizz(&["build", "--explain", "ci"])?;
+    assert_eq!(explained.status, Some(0), "{explained:?}");
+    assert!(explained.stdout.contains(&changed), "{explained:?}");
+    assert!(
+        explained.stdout.contains("checked upstream: unchanged"),
+        "{explained:?}"
+    );
+    assert!(!explained.stdout.contains(count), "{explained:?}");
+
+    server.change("two\n", "\"v2\"");
+    let third = project.build()?;
+    assert_eq!(third.status, Some(0), "{third:?}");
+    assert!(
+        third
+            .stdout
+            .lines()
+            .any(|line| line.starts_with(&changed) && line.ends_with(count)),
+        "{third:?}"
+    );
+    Ok(())
+}
+
+/// The report of `kizz run --output` holds the task's fetches, in text and in
+/// JSON, with the URL, the decision, the revisions and the counts of files.
+#[test]
+fn the_run_report_holds_the_fetches() -> TestResult {
+    let server = Server::start("one\n", "\"v1\"")?;
+    let project = Project::new()?;
+    let url = server.url("/data/input.txt");
+    fs::write(
+        project.root.join("kizz.md"),
+        format!(
+            "# Use\n\n```starlark name=use\nenv.inherit(\"PATH\")\nfetch(\"{url}\", \
+             \"build/\")\n```\n"
+        ),
+    )?;
+
+    let text = project.kizz(&["run", "--output=report.txt", "use"])?;
+    assert_eq!(text.status, Some(0), "{text:?}");
+    let report = project.read("report.txt")?;
+    assert!(report.contains("fetches: 1\n"), "{report}");
+    assert!(
+        report.contains(&format!("fetch 1: file {url}\n")),
+        "{report}"
+    );
+    assert!(report.contains("decision: changed\n"), "{report}");
+    assert!(
+        report.contains("files: written 1, removed 0, adopted 0\n"),
+        "{report}"
+    );
+
+    let json = project.kizz(&["run", "--json", "--output=report.json", "use"])?;
+    assert_eq!(json.status, Some(0), "{json:?}");
+    let report: serde_json::Value = serde_json::from_str(&project.read("report.json")?)?;
+    assert_eq!(
+        report.get("fetches"),
+        Some(&serde_json::json!([{
+            "url": url,
+            "kind": "file",
+            "decision": "unchanged",
+            "old_revision": "\"v1\"",
+            "new_revision": "\"v1\"",
+            "age": null,
+            "error": null,
+            "stale": false,
+            "written": 0,
+            "removed": 0,
+            "adopted": 0,
+        }])),
+        "{report}"
     );
     Ok(())
 }

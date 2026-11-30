@@ -73,7 +73,7 @@ use kizz_trace::AbsolutePath;
 use regex::bytes::RegexSet;
 
 use crate::{
-    fetch::{FetchCache, LoadNotice},
+    fetch::{FetchCache, FileCounts, LoadNotice},
     files::{Files, StoredFile, blake3_of_file, sha256_of_file},
     patterns::{PatternError, REGEX_PREFIX},
     vendor::{self, VENDOR_FILE, VendorList},
@@ -843,7 +843,8 @@ impl Plan {
     /// of `fetch`, warn of each overwritten local edit as the call at `site` of
     /// `source`, and write the mirror's record: the destination record, or
     /// `.kizz.vendor` for a vendored mirror. Returns whether a file was created,
-    /// changed or removed, `.kizz.vendor` included.
+    /// changed or removed, `.kizz.vendor` included, and how many of the tree's
+    /// files were written, removed and adopted.
     ///
     /// The destination record names every file that kizz wrote on disk and every
     /// directory it created. Before the first change it is written by
@@ -871,14 +872,14 @@ impl Plan {
         fetch: &FetchCache<'_>,
         source: &Source,
         site: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<Applied, String> {
         let canonical = source.canonical().to_owned();
         if !self.vendored {
             self.put(fetch, &self.ahead_record(&canonical))?;
         }
         let mut held = self.recorded.clone();
         match self.carry_out(files, fetch, source, site, &mut held) {
-            Ok(changed) => {
+            Ok(applied) => {
                 if self.vendored {
                     let written = self.write_vendor(
                         files,
@@ -886,7 +887,10 @@ impl Plan {
                             .iter()
                             .map(|(path, wanted)| (path, wanted.hashes.sha256)),
                     )?;
-                    return Ok(changed || written);
+                    return Ok(Applied {
+                        changed: applied.changed || written,
+                        ..applied
+                    });
                 }
                 self.put(
                     fetch,
@@ -898,7 +902,7 @@ impl Plan {
                         &self.created,
                     ),
                 )?;
-                Ok(changed)
+                Ok(applied)
             },
             Err(error) => {
                 let (stored, what) = if self.vendored {
@@ -1012,13 +1016,18 @@ impl Plan {
         source: &Source,
         site: &str,
         held: &mut BTreeMap<PathBuf, Recorded>,
-    ) -> Result<bool, String> {
+    ) -> Result<Applied, String> {
         let dir = self.dir.clone();
         let mut changed = false;
+        let mut counts = FileCounts::default();
         for path in &self.deleted {
-            changed |= files
+            if files
                 .remove_file(&dir.join(path))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+            {
+                changed = true;
+                counts.removed = counts.removed.saturating_add(1);
+            }
             held.remove(path);
         }
         for relative in &self.cleared {
@@ -1062,11 +1071,17 @@ impl Plan {
                 blake3: wanted.hashes.blake3.0,
                 executable: wanted.executable,
             };
-            changed |= files
+            let wrote = files
                 .write_stored(&target, &stored, || {
                     fetch.open_file(&content).map_err(io::Error::other)
                 })
                 .map_err(|error| error.to_string())?;
+            if wrote || wanted.replace {
+                counts.written = counts.written.saturating_add(1);
+            } else if !self.recorded.contains_key(path) {
+                counts.adopted = counts.adopted.saturating_add(1);
+            }
+            changed |= wrote;
             held.insert(path.clone(), Recorded::Hashes(wanted.hashes));
         }
         let created: Vec<PathBuf> = self.created.iter().rev().cloned().collect();
@@ -1085,8 +1100,19 @@ impl Plan {
                 self.created.remove(&relative);
             }
         }
-        Ok(changed)
+        Ok(Applied { changed, counts })
     }
+}
+
+/// What carrying out a mirror plan did: whether it changed a file or a directory,
+/// `.kizz.vendor` included, and how many of the tree's files it wrote, removed and
+/// adopted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Applied {
+    /// Whether a file or a directory was created, changed or removed.
+    pub(crate) changed: bool,
+    /// The tree's files written, removed and adopted.
+    pub(crate) counts: FileCounts,
 }
 
 /// The relative paths of the files under `dir` that pass `matcher`, sorted, for a

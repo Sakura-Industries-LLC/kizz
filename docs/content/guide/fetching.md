@@ -152,3 +152,34 @@ remove the fetched files and directories and build again online to fetch them af
 A reset that would leave a mirror's files untracked asks whether to delete them or keep them;
 [cleaning up mirrors](@/guide/caching.md#cleaning-up-mirrors) explains `--remove-mirrors` and `--keep-mirrors`.
 The [command-line reference](@/reference/command-line.md#offline) gives every rule of `--offline`.
+
+## Seeing what was fetched
+
+Kizz records each task's fetches with the task: every `fetch()` and every remote module of its last build.
+A fetch that changed files gets a line in the build's output, with how many:
+
+```text
+fetched file `https://example.com/schemas/v2/api.json` in kizz.md:5 (Validate): changed 1 file (1 written, 0 removed)
+```
+
+An unchanged fetch prints nothing.
+`kizz build --explain` and `kizz run --explain` print every fetch, unchanged ones included, with how kizz decided,
+and `kizz why` shows the fetches of the most recent build under each task, after its commands:
+
+```text
+  fetch 1: file `https://example.com/schemas/v2/api.json`
+    fresh by `ttl`: the last successful check is 120 seconds old, so upstream was not checked
+    revision: `"5f3a"` before, `"5f3a"` now
+    files: 0 written, 0 removed, 0 adopted
+```
+
+* The URL is the canonical one, which never holds a password; header values and credentials are never shown.
+* The decision is one of: checked upstream and changed, checked upstream and unchanged, fresh by `ttl` with its age,
+  reused from this build, read at the commit of the module that loads it, immutable, offline, or reused after a failed check,
+  with the error.
+* A copy used after a failed check, or offline without a check, is marked stale.
+* A file or a tree also says how many files the fetch wrote, removed and adopted in the build.
+* `on_failure="reuse"` prints nothing during the build, but `kizz why` shows the fetch with its error, as it does for `"warn"`.
+
+The report of `kizz run --output` lists the same fetches, as [the report reference](@/reference/execute-report.md#fetches) says.
+`kizz cache reset` and `kizz cache clean` remove a task's fetches with its other records.

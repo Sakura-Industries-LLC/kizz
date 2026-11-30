@@ -60,9 +60,9 @@ pub use machine::{
     MachineStateRecord, MemoryRecord, machine_changes, machine_changes_text,
 };
 pub use records::{
-    Family, LastWriter, LearnedOrder, ModuleHash, ModuleName, PathKey, PositionKey, Record,
-    RecordKey, SchemaKey, SchemaVersion, StepKey, StepPosition, TaskId, TaskRecord, WrittenBy,
-    database_key, path_prefix,
+    Family, FetchDecision, FetchExplanation, FetchKind, LastWriter, LearnedOrder, ModuleHash,
+    ModuleName, PathKey, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, StepKey,
+    StepPosition, TaskId, TaskRecord, WrittenBy, database_key, path_prefix,
 };
 pub use step::{
     AccessBits, Attribute, Attributes, Capture, Change, ChangedRead, Connection, ContentHash,

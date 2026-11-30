@@ -151,8 +151,11 @@ fn tree_options(path: PathBuf) -> Options {
 /// is absent until the upstream listing gives it or the entry's content is stored.
 /// Version 24 names each module of a task record, and of the explanation of a
 /// changed task program, as a local absolute path or a remote canonical URL, and
-/// adds the revision of a remote module to both.
-pub const SCHEMA_VERSION: u32 = 24;
+/// adds the revision of a remote module to both. Version 25 adds the fetches of a
+/// task's last build to its task record, remote modules included: each with its
+/// canonical URL, its kind, how kizz decided, its old and new revision, whether a
+/// stale copy was used, and the counts of files written, removed and adopted.
+pub const SCHEMA_VERSION: u32 = 25;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1024,12 +1027,11 @@ mod tests {
         }
     }
 
-    /// Version 24 names each module of a task record and of a changed program's
-    /// explanation as a local path or a canonical URL, with the revision of a remote
-    /// module, after version 23 made the size of the entries of a tree source optional.
+    /// Version 25 adds the fetches of a task's last build to its task record, after
+    /// version 24 named each module as a local path or a canonical URL.
     #[test]
-    fn schema_version_24_names_remote_modules() {
-        assert_eq!(SCHEMA_VERSION, 24);
+    fn schema_version_25_records_the_fetches_of_tasks() {
+        assert_eq!(SCHEMA_VERSION, 25);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

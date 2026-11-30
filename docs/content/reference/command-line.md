@@ -168,8 +168,12 @@ An empty part, as in `ci+`, or an invalid name is an error, with status 2.
 
 Prints the full reasons for every command, the cached ones included, under the line of each command.
 Each cached command is listed once, the first time the build reaches it.
-By default, kizz prints one line for each command that runs, with a one-line reason, and only counts the cached commands.
-[Caching](@/guide/caching.md) lists every reason.
+It also prints every fetch of a task program, remote modules included, with how kizz decided it, the unchanged ones included,
+as `kizz why` shows it.
+By default, kizz prints one line for each command that runs, with a one-line reason, and only counts the cached commands,
+and one line for each fetch that changed files, with how many.
+[Caching](@/guide/caching.md) lists every reason,
+and [Seeing what was fetched](@/guide/fetching.md#seeing-what-was-fetched) every decision of a fetch.
 
 ### `--cache-unknown-syscalls`
 
@@ -239,6 +243,10 @@ Prints the help of `kizz build` and exits with 0.
 * `pass` and its number at the start of each pass after the first, with what the pass before did: a command ran,
   a task program changed a file, or both.
 * What each task program prints with `print`, after its task's name, else its heading, else its `kizz.md` and line.
+* `fetched`, the fetch's kind and URL, its task, and how many files it changed, for each `fetch()` that wrote or removed files;
+  nothing for a fetch that changed none.
+  With `--explain`, every fetch, remote modules and unchanged ones included, with its full decision under it,
+  the first time the build reaches it, and again whenever it changes files.
 * For a failed task, on standard error, `error:`, the task, the error,
   the captured output of the failing command and the Starlark stack.
 * Loud warnings, on standard error: a command traced incompletely, with the reason;
@@ -362,7 +370,8 @@ error: parallel execution is not implemented yet; `kizz build` runs one task at 
 
 ## `kizz why`
 
-Prints the reasons that the most recent build recorded for each command of the tasks under a path.
+Prints the reasons that the most recent build recorded for each command of the tasks under a path,
+and what each of those tasks fetched.
 
 ```text
 kizz why [--cached=<true|false>] [<path>]
@@ -375,7 +384,8 @@ It runs no task, and it reads the cache under the cache lock, so it waits while 
 `--cached=false` shows tasks with at least one command that ran.
 `--cached=true` shows tasks with at least one command and every command served from cache.
 Each matching task includes all its steps.
-Omit the option to see every task, including tasks with no commands.
+Omit the option to see every task, including tasks with no commands, such as a task that only fetches.
+The option selects by commands only: a task's fetches are shown with it, and do not count as commands.
 
 ### `PATH`
 
@@ -395,6 +405,13 @@ Prints the help of `kizz why` and exits with 0.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
 * How many accesses the step's `ignore` patterns left out.
+* After the steps, each fetch of the task, remote modules included, in the order its program made them: its kind and canonical URL,
+  how kizz decided (checked and changed, checked and unchanged, fresh by `ttl` with its age, reused from this build,
+  read at the commit of the module that loads it, immutable, offline, or reused after a failed check with the error),
+  the revision before and after, `stale` when the copy used was not verified, and for a file or a tree the numbers of files written,
+  removed and adopted.
+  A fetch reused under `on_failure="reuse"`, which printed nothing during the build, is shown with its error.
+  No URL holds a password, and no header value is shown.
 * A warning for each step that ran again in consecutive builds for a reason that it causes itself.
 
 When no build recorded a task under the path, it prints `No build has recorded a task under` and the path.
@@ -860,7 +877,8 @@ No option forces caching: a command marked `always`, or of a task marked `cache=
 
 ### `--explain`
 
-Prints the full reasons under the line of each command, instead of the one-line reason, as for `kizz build`.
+Prints the full reasons under the line of each command, instead of the one-line reason, as for `kizz build`,
+and once the run ends every fetch of the task, remote modules and unchanged ones included, with how kizz decided it.
 It is off by default.
 
 ### `--fail-unchecked`
@@ -889,6 +907,8 @@ By default no report is written.
 * Each command that ran is the root of its own process tree, in the order the commands ran.
 * A cache hit is listed as cached, without observations, so `--no-cache` observes every command.
 * The task program's own accesses are an entry of their own, such as the files that it writes with `fs.write`.
+* The task's fetches, remote modules included, are listed after the task program with how kizz decided each,
+  as [the report reference](@/reference/execute-report.md#fetches) says.
 * A relative path is relative to the current directory.
   A path that names a directory, or a file in a directory that does not exist, is an error, with status 2,
   found before the cache lock is taken, so nothing waits and nothing runs.
@@ -926,6 +946,8 @@ Prints the help of `kizz run` and exits with 0.
 * With `split` capture, the default, a command's standard output goes to standard output and its standard error to standard error;
   with `merged` capture, its one stream goes to standard output.
 * What the task program prints, its failure and every warning, as in a build, and the warnings about unchecked exits after the run.
+* Once the run ends, `fetched`, the fetch's kind and URL, the task, and how many files it changed,
+  for each `fetch()` that wrote or removed files, as in a build.
 * A summary line: `run succeeded`, `run failed` or `run interrupted`, the task,
   and the number of commands that ran and that came from the cache.
 

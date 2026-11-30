@@ -6,7 +6,9 @@
 //! tasks under a path, with each step's untracked `/proc` and `/sys` accesses, its
 //! connections to the network and to Unix sockets, the system calls it made that
 //! the tracer does not know, the recorded machine state of the parts it names, or
-//! of every part with `--verbose`, and how many accesses it ignored.
+//! of every part with `--verbose`, and how many accesses it ignored; and each
+//! task's fetches, remote modules included, with how kizz decided each, which its
+//! task record holds.
 //!
 //! The tasks under a directory are the task records whose `kizz.md` is under it; a
 //! path that names a file selects the tasks of that file. Among those, the most
@@ -235,7 +237,8 @@ impl Render {
     /// on a line of their own its connections, or that it made none, and the system
     /// calls it made that the tracer does not know, when there are any, the recorded
     /// machine state of each part it names, or with `--verbose` of every part, one
-    /// line for each, and how many accesses it ignored.
+    /// line for each, and how many accesses it ignored; then each fetch of the task,
+    /// remote modules included, with its full decision.
     #[must_use]
     pub fn why(
         &self,
@@ -303,6 +306,18 @@ impl Render {
                     );
                 }
                 lines.push(format!("    ignored accesses: {}", step.ignored));
+            }
+            for (index, fetch) in task.record.fetches.iter().enumerate() {
+                lines.push(format!(
+                    "  fetch {}: {}",
+                    index.saturating_add(1),
+                    Self::fetch_named(fetch)
+                ));
+                lines.extend(
+                    Self::fetch_full(fetch)
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                );
             }
         }
         lines.push(String::new());

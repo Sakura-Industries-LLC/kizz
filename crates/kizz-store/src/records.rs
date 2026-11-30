@@ -432,7 +432,8 @@ pub struct ModuleHash {
 }
 
 /// What is recorded about a task: its program hash, the hashes of the program's
-/// parts, how output names the task, and a summary of its last run.
+/// parts, how output names the task, a summary of its last run, and the fetches of
+/// that run.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct TaskRecord {
     /// The hash of the task program: its block and every module it loads.
@@ -462,6 +463,151 @@ pub struct TaskRecord {
     /// The hash of every module the program loads, sorted by path.
     #[n(8)]
     pub modules: Vec<ModuleHash>,
+    /// The fetches of the task's runs in the build of its last run, remote modules
+    /// included, in the order its program made them ("Explaining decisions").
+    #[n(9)]
+    pub fetches: Vec<FetchExplanation>,
+}
+
+/// What a fetch got: one file, a mirrored tree, or a remote module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
+pub enum FetchKind {
+    /// A `fetch()` of one file.
+    #[n(0)]
+    File,
+    /// A `fetch()` that mirrors a tree.
+    #[n(1)]
+    Tree,
+    /// A remote module of a `load` statement.
+    #[n(2)]
+    Module,
+}
+
+impl FetchKind {
+    /// The kind as reports name it: `file`, `tree` or `module`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Tree => "tree",
+            Self::Module => "module",
+        }
+    }
+}
+
+/// How kizz decided what a fetch got ("Explaining decisions").
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Encode, Decode)]
+pub enum FetchDecision {
+    /// Upstream was checked, and the content changed, or the store held none.
+    #[n(0)]
+    Changed,
+    /// Upstream was checked, and the content is the stored one.
+    #[n(1)]
+    Unchanged,
+    /// The last successful check is fresh by `ttl`, so upstream was not checked.
+    #[n(2)]
+    Fresh {
+        /// How old the last successful check is, in whole seconds.
+        #[n(0)]
+        age_seconds: u64,
+    },
+    /// Upstream was checked earlier in this build, and that result holds.
+    #[n(3)]
+    Reused,
+    /// A module loaded by a relative path was read at the commit of the module that
+    /// loads it, which the store held, so upstream was not asked.
+    #[n(4)]
+    AtCommit,
+    /// The source is immutable and the store holds it, so it is never checked.
+    #[n(5)]
+    Immutable,
+    /// The build is offline, so the stored copy, or an existing destination, is
+    /// used without a check.
+    #[n(6)]
+    Offline,
+    /// The check failed without an answer from upstream, and the failure policy
+    /// used the stored copy.
+    #[n(7)]
+    ReusedAfterFailure {
+        /// The error of the failed check, which holds no credential.
+        #[n(0)]
+        error: String,
+    },
+}
+
+impl FetchDecision {
+    /// The decision as reports name it: `changed`, `unchanged`, `fresh`, `reused`,
+    /// `at_commit`, `immutable`, `offline` or `reused_after_failure`.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Unchanged => "unchanged",
+            Self::Fresh { .. } => "fresh",
+            Self::Reused => "reused",
+            Self::AtCommit => "at_commit",
+            Self::Immutable => "immutable",
+            Self::Offline => "offline",
+            Self::ReusedAfterFailure { .. } => "reused_after_failure",
+        }
+    }
+
+    /// Whether the fetch asked upstream: `changed`, `unchanged` and
+    /// `reused_after_failure` did; `fresh`, `reused`, `at_commit`, `immutable` and
+    /// `offline` served what the store held without a call or a download.
+    #[must_use]
+    pub const fn asked_upstream(&self) -> bool {
+        matches!(
+            self,
+            Self::Changed | Self::Unchanged | Self::ReusedAfterFailure { .. }
+        )
+    }
+}
+
+/// One fetch of a task's run, as explanations show it: the source's canonical URL,
+/// which holds no credential, what was fetched, how kizz decided, the revisions, and
+/// the files written, removed and adopted. No header and no password is ever part
+/// of it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct FetchExplanation {
+    /// The canonical URL of the source.
+    #[n(0)]
+    pub url: String,
+    /// A file, a tree or a module.
+    #[n(1)]
+    pub kind: FetchKind,
+    /// How kizz decided.
+    #[n(2)]
+    pub decision: FetchDecision,
+    /// The revision that the store held before, if any.
+    #[n(3)]
+    pub old_revision: Option<String>,
+    /// The revision used, if upstream gives one.
+    #[n(4)]
+    pub new_revision: Option<String>,
+    /// Whether a stored or on-disk copy was used after a failed check, or
+    /// unverified offline.
+    #[n(5)]
+    pub stale: bool,
+    /// The number of files the fetch wrote: created or changed.
+    #[n(6)]
+    pub written: u64,
+    /// The number of files the fetch removed.
+    #[n(7)]
+    pub removed: u64,
+    /// The number of files the fetch adopted: found with upstream's content and
+    /// taken into its record.
+    #[n(8)]
+    pub adopted: u64,
+}
+
+impl FetchExplanation {
+    /// The number of files the fetch changed: those it wrote and those it
+    /// removed.
+    #[must_use]
+    pub const fn changed_files(&self) -> u64 {
+        self.written.saturating_add(self.removed)
+    }
 }
 
 impl Record for TaskRecord {
@@ -683,6 +829,32 @@ mod tests {
                     module: ModuleName::remote("github://o/r//lib.star?ref=v1"),
                     hash: ContentHash([6; 32]),
                     revision: Some("0123abcd".to_owned()),
+                },
+            ],
+            fetches: vec![
+                FetchExplanation {
+                    url: "https://h/a.txt".to_owned(),
+                    kind: FetchKind::File,
+                    decision: FetchDecision::Fresh { age_seconds: 7 },
+                    old_revision: Some("\"v1\"".to_owned()),
+                    new_revision: Some("\"v1\"".to_owned()),
+                    stale: false,
+                    written: 1,
+                    removed: 0,
+                    adopted: 0,
+                },
+                FetchExplanation {
+                    url: "s3://b/docs/".to_owned(),
+                    kind: FetchKind::Tree,
+                    decision: FetchDecision::ReusedAfterFailure {
+                        error: "timed out".to_owned(),
+                    },
+                    old_revision: None,
+                    new_revision: None,
+                    stale: true,
+                    written: 0,
+                    removed: 2,
+                    adopted: 3,
                 },
             ],
         });

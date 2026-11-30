@@ -178,10 +178,10 @@ use std::{
 use kizz_fetch::Registry;
 use kizz_store::{
     AccessBits, BuildId, Capture, Connection, ContentHash, DiskRecord, Explanation,
-    FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange, MachinePart,
-    MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey, PositionKey,
-    ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition, StepRecord,
-    StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy,
+    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
+    MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
+    PositionKey, ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition,
+    StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy,
     machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
@@ -197,7 +197,7 @@ use crate::{
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-        changed_inputs, spec_reasons,
+        changed_inputs, combine_fetches, spec_reasons,
     },
     fetch::{FetchCache, FetchWarning, LoadNotice, WallClock},
     files::FileChanges,
@@ -1563,12 +1563,36 @@ impl TaskSteps<'_> {
     /// record that the task already owns is not written again for its owners. A step
     /// that ran stored its position and became its record's owner when it ran.
     ///
+    /// The task record holds no fetch; [`TaskSteps::finish_with_fetches`] stores
+    /// the fetches of the run.
+    ///
     /// # Errors
     ///
     /// A [`StoreError`] when the records cannot be written.
     pub fn finish(
         &self,
         succeeded: bool,
+    ) -> Result<(), StoreError> {
+        self.finish_with_fetches(succeeded, Vec::new())
+    }
+
+    /// End the run of the task as [`TaskSteps::finish`] does, and record `fetches`,
+    /// the fetches of the run in the order its program made them, with the task.
+    ///
+    /// When the task record already holds a run of this build, an earlier pass, the
+    /// fetches of the two runs are combined ([`combine_fetches`]): a later run that
+    /// asked upstream replaces the earlier decision, one that made no upstream call
+    /// and no download keeps it, and the counts add up the files of both runs, so
+    /// the record says how the build decided each fetch, and what it wrote, removed
+    /// and adopted in all its passes.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreError`] when the records cannot be read or written.
+    pub fn finish_with_fetches(
+        &self,
+        succeeded: bool,
+        fetches: Vec<FetchExplanation>,
     ) -> Result<(), StoreError> {
         let Some(identity) = &self.identity else {
             return Ok(());
@@ -1588,9 +1612,15 @@ impl TaskSteps<'_> {
                 txn.delete::<StepPosition>(&key)?;
             }
         }
+        let fetches = match txn.get::<TaskRecord>(&identity.id)? {
+            Some(earlier) if earlier.build == self.engine.build => {
+                combine_fetches(&earlier.fetches, fetches)
+            },
+            _ => fetches,
+        };
         txn.put(
             &identity.id,
-            &identity.task_record(succeeded, self.engine.build, steps),
+            &identity.task_record(succeeded, self.engine.build, steps, fetches),
         )?;
         txn.commit()
     }

@@ -81,8 +81,8 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, LastWriter, LearnedOrder, PathKey, PathState, Reason, StepKey, StepRecord, Store,
-    StoreError, TaskId, TaskLabel, Txn, Verdict, Writer, path_prefix,
+    AccessBits, FetchExplanation, LastWriter, LearnedOrder, PathKey, PathState, Reason, StepKey,
+    StepRecord, Store, StoreError, TaskId, TaskLabel, Txn, Verdict, Writer, path_prefix,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses};
 
@@ -168,6 +168,9 @@ pub struct TaskResult {
     /// non-zero code or was killed by a signal, had no `expect`, and the program
     /// never read its result's `rc` or `signal` and never encoded the result.
     pub unchecked: Vec<UncheckedStep>,
+    /// The fetches of the run, remote modules included, in the order its program
+    /// made them.
+    pub fetches: Vec<FetchExplanation>,
 }
 
 impl TaskResult {
@@ -475,6 +478,7 @@ impl Builder<'_> {
         let mut accesses = load.accesses;
         let mut changes = load.changes;
         let mut outcomes = load.outcomes;
+        let mut fetches = load.fetches;
         let (result, decisions, keys, exits, commands) = match load.program {
             Err(failure) => (Err(failure), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             Ok(program) => {
@@ -490,6 +494,7 @@ impl Builder<'_> {
                 let run = self.run_program(program, &executor);
                 accesses.merge(run.accesses);
                 changes.merge(run.changes);
+                fetches.extend(run.fetches);
                 if let (Some(outcomes), Some(noted)) = (outcomes.as_mut(), run.outcomes) {
                     outcomes.merge(noted);
                 }
@@ -502,7 +507,7 @@ impl Builder<'_> {
                     },
                     other => other,
                 };
-                steps.finish(result.is_ok())?;
+                steps.finish_with_fetches(result.is_ok(), fetches.clone())?;
                 (
                     result,
                     steps.decisions(),
@@ -512,32 +517,7 @@ impl Builder<'_> {
                 )
             },
         };
-        let position_key = |position: u32| {
-            usize::try_from(position)
-                .ok()
-                .and_then(|position| keys.get(position))
-                .copied()
-        };
-        let ran = &mut self.ran;
-        for decision in &decisions {
-            if matches!(decision.verdict, Verdict::Ran(_))
-                && let Some(key) = position_key(decision.position)
-            {
-                ran.insert(key);
-            }
-        }
-        let unchecked: Vec<UncheckedStep> = exits
-            .into_iter()
-            .filter_map(|exit| {
-                let key = position_key(exit.position)?;
-                Some(UncheckedStep {
-                    task: task_label(task),
-                    key,
-                    ran: ran.contains(&key),
-                    exit,
-                })
-            })
-            .collect();
+        let unchecked = self.note_ran(task, &decisions, &keys, exits);
         self.engine.program_wrote(&task_id(task), &changes)?;
         let missing = if result.is_err() {
             missing_paths(self.engine.store(), &keys, &accesses)?
@@ -552,6 +532,7 @@ impl Builder<'_> {
                 missing,
                 changed: changes.paths(),
                 unchecked,
+                fetches,
             },
             TaskTrace {
                 keys,
@@ -565,6 +546,43 @@ impl Builder<'_> {
                 }),
             },
         ))
+    }
+
+    /// Note in `self.ran` the commands of `decisions` that ran, by their keys
+    /// `keys`, and return the unchecked steps of `task` among `exits`.
+    fn note_ran(
+        &mut self,
+        task: &TaskInfo,
+        decisions: &[StepDecision],
+        keys: &[StepKey],
+        exits: Vec<UncheckedExit>,
+    ) -> Vec<UncheckedStep> {
+        let position_key = |position: u32| {
+            usize::try_from(position)
+                .ok()
+                .and_then(|position| keys.get(position))
+                .copied()
+        };
+        let ran = &mut self.ran;
+        for decision in decisions {
+            if matches!(decision.verdict, Verdict::Ran(_))
+                && let Some(key) = position_key(decision.position)
+            {
+                ran.insert(key);
+            }
+        }
+        exits
+            .into_iter()
+            .filter_map(|exit| {
+                let key = position_key(exit.position)?;
+                Some(UncheckedStep {
+                    task: task_label(task),
+                    key,
+                    ran: ran.contains(&key),
+                    exit,
+                })
+            })
+            .collect()
     }
 
     /// Run one pass, numbered `number`, over `tasks`, keeping what each run touched

@@ -21,7 +21,8 @@
 //! * `missing-tool x`, which the lookup did not find, with its placeholder process;
 //! * `/bin/true`, whose tracer failed before it started;
 //! * the task program, which read, checked, listed and wrote paths, one of them read by a
-//!   command too and one listed by a command too.
+//!   command too and one listed by a command too;
+//! * the task's fetches: a file fresh by `ttl`, and a tree reused after a failed check.
 //!
 //! The escapes fixture holds a newline, a tab, a carriage return, a backslash,
 //! U+0000, U+001B, U+007F, U+0085 and U+2028 in every place where text shows a
@@ -45,6 +46,7 @@ use kizz_core::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, Report, ReportFormat, ReportMode,
     TaskProgramInput,
 };
+use kizz_store::{FetchDecision, FetchExplanation, FetchKind};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Connection, IncompleteReason, Observations, Outcome,
     Process, ProcessTree, Program, Termination, TraceError,
@@ -346,10 +348,42 @@ fn full_fixture(reversed: bool) -> TestResult<(Vec<CommandInput>, Option<TaskPro
     Ok((commands, Some(task_program)))
 }
 
-/// The report of the full fixture.
+/// The fetches of the full fixture's task: a file fresh by `ttl`, and a mirrored
+/// tree reused after a failed check, which wrote, removed and adopted files.
+fn full_fetches() -> Vec<FetchExplanation> {
+    vec![
+        FetchExplanation {
+            url: "https://h/data.txt".to_owned(),
+            kind: FetchKind::File,
+            decision: FetchDecision::Fresh { age_seconds: 30 },
+            old_revision: Some("etag-1".to_owned()),
+            new_revision: Some("etag-1".to_owned()),
+            stale: false,
+            written: 0,
+            removed: 0,
+            adopted: 0,
+        },
+        FetchExplanation {
+            url: "s3://b/docs/".to_owned(),
+            kind: FetchKind::Tree,
+            decision: FetchDecision::ReusedAfterFailure {
+                error: "timed out".to_owned(),
+            },
+            old_revision: Some("etag-2".to_owned()),
+            new_revision: Some("etag-2".to_owned()),
+            stale: true,
+            written: 1,
+            removed: 2,
+            adopted: 3,
+        },
+    ]
+}
+
+/// The report of the full fixture, as `kizz run` writes it, with its task's
+/// fetches.
 fn full_report(reversed: bool) -> TestResult<Report> {
     let (commands, task_program) = full_fixture(reversed)?;
-    Ok(Report::new(commands, task_program))
+    Ok(Report::new(commands, task_program).with_fetches(full_fetches()))
 }
 
 /// The one command of a report that `kizz execute` writes for `cc -c main.c`:
@@ -648,6 +682,18 @@ task program: kizz.md:3 (Build)
     /work: ok
   write:
     /work/gen.txt: ok
+
+fetches: 2
+  fetch 1: file https://h/data.txt
+    decision: fresh, age 30 seconds
+    revision: etag-1 before, etag-1 now
+    stale: no
+    files: written 0, removed 0, adopted 0
+  fetch 2: tree s3://b/docs/
+    decision: reused_after_failure, error: timed out
+    revision: etag-2 before, etag-2 now
+    stale: yes
+    files: written 1, removed 2, adopted 3
 ";
 
 /// The golden compact text of the full fixture.
@@ -686,6 +732,18 @@ command 4: /bin/true
     tracer failed: cannot trace: ptrace failed
 
 task program: kizz.md:3 (Build)
+
+fetches: 2
+  fetch 1: file https://h/data.txt
+    decision: fresh, age 30 seconds
+    revision: etag-1 before, etag-1 now
+    stale: no
+    files: written 0, removed 0, adopted 0
+  fetch 2: tree s3://b/docs/
+    decision: reused_after_failure, error: timed out
+    revision: etag-2 before, etag-2 now
+    stale: yes
+    files: written 1, removed 2, adopted 3
 
 read:
   /lib/ld.so: ok
@@ -1173,7 +1231,35 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
         }
       }
     ]
-  }
+  },
+  "fetches": [
+    {
+      "url": "https://h/data.txt",
+      "kind": "file",
+      "decision": "fresh",
+      "old_revision": "etag-1",
+      "new_revision": "etag-1",
+      "age": 30,
+      "error": null,
+      "stale": false,
+      "written": 0,
+      "removed": 0,
+      "adopted": 0
+    },
+    {
+      "url": "s3://b/docs/",
+      "kind": "tree",
+      "decision": "reused_after_failure",
+      "old_revision": "etag-2",
+      "new_revision": "etag-2",
+      "age": null,
+      "error": "timed out",
+      "stale": true,
+      "written": 1,
+      "removed": 2,
+      "adopted": 3
+    }
+  ]
 }
 "#;
 
@@ -1293,6 +1379,34 @@ const FULL_COMPACT_JSON: &str = r#"{
   "task_program": {
     "task": "kizz.md:3 (Build)"
   },
+  "fetches": [
+    {
+      "url": "https://h/data.txt",
+      "kind": "file",
+      "decision": "fresh",
+      "old_revision": "etag-1",
+      "new_revision": "etag-1",
+      "age": 30,
+      "error": null,
+      "stale": false,
+      "written": 0,
+      "removed": 0,
+      "adopted": 0
+    },
+    {
+      "url": "s3://b/docs/",
+      "kind": "tree",
+      "decision": "reused_after_failure",
+      "old_revision": "etag-2",
+      "new_revision": "etag-2",
+      "age": null,
+      "error": "timed out",
+      "stale": true,
+      "written": 1,
+      "removed": 2,
+      "adopted": 3
+    }
+  ],
   "observations": [
     {
       "path": "/bin/sh",
@@ -1666,7 +1780,8 @@ const EXECUTE_HIERARCHICAL_JSON: &str = r#"{
       ]
     }
   ],
-  "task_program": null
+  "task_program": null,
+  "fetches": null
 }
 "#;
 
@@ -1711,6 +1826,7 @@ const EXECUTE_COMPACT_JSON: &str = r#"{
     }
   ],
   "task_program": null,
+  "fetches": null,
   "observations": [
     {
       "path": "/tmp/main.s",
@@ -2035,7 +2151,8 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
         }
       }
     ]
-  }
+  },
+  "fetches": null
 }
 "#;
 
@@ -2103,6 +2220,7 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
   "task_program": {
     "task": "kizz.md:3 (Build\ttab)"
   },
+  "fetches": null,
   "observations": [
     {
       "path": "/bin/miss<LS>ing",

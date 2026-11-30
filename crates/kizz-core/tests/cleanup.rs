@@ -30,10 +30,11 @@ use std::{
 use kizz_core::{WorkerPool, all_mirrors, clean, plan_reset};
 use kizz_store::{
     AccessBits, BuildId, Capture, ContentHash, ContentHashes, DestinationRecord, EntryCounts,
-    FileContent, FileMeta, LastWriter, LearnedOrder, Observation, Owner, PathKey, PathState,
-    PositionKey, RecordedOutput, RelativePath, RunReason, Sha256Hash, SourceContent, SourceKey,
-    SourceRecord, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, TaskId,
-    TaskRecord, TreeEntry, TreeEntryKind, Validator, Verdict, WrittenBy,
+    FetchDecision, FetchExplanation, FetchKind, FileContent, FileMeta, LastWriter, LearnedOrder,
+    Observation, Owner, PathKey, PathState, PositionKey, RecordedOutput, RelativePath, RunReason,
+    Sha256Hash, SourceContent, SourceKey, SourceRecord, StepExit, StepKey, StepPosition,
+    StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, TreeEntry, TreeEntryKind, Validator,
+    Verdict, WrittenBy,
 };
 
 /// The result of a test.
@@ -153,7 +154,7 @@ fn task(dir: &Path) -> TaskId {
     }
 }
 
-/// A task record of one step.
+/// A task record of one step, whose run fetched one file.
 fn task_record() -> TaskRecord {
     TaskRecord {
         program_hash: [0; 32],
@@ -165,6 +166,17 @@ fn task_record() -> TaskRecord {
         targets: vec!["ci".to_owned()],
         block: ContentHash([0; 32]),
         modules: Vec::new(),
+        fetches: vec![FetchExplanation {
+            url: "https://h/data.txt".to_owned(),
+            kind: FetchKind::File,
+            decision: FetchDecision::Changed,
+            old_revision: None,
+            new_revision: Some("\"v1\"".to_owned()),
+            stale: false,
+            written: 1,
+            removed: 0,
+            adopted: 0,
+        }],
     }
 }
 
@@ -581,7 +593,8 @@ fn put_reset_entries(
 /// directory. It selects nothing for a sibling whose name only starts with the
 /// directory's. Its counts count the removed step records and, apart from them, the
 /// shared records, and every task under the directory, those that only own step
-/// records included. Applying the plan removes and changes exactly those.
+/// records included. Applying the plan removes and changes exactly those, and the
+/// fetch explanations of the removed task records go with them.
 #[test]
 fn a_reset_plan_selects_exactly_the_entries_for_tasks_under_the_directory() -> TestResult {
     let root = Path::new("/w");
@@ -642,6 +655,16 @@ fn a_reset_plan_selects_exactly_the_entries_for_tasks_under_the_directory() -> T
     assert_eq!(tasks, [task(root), task(&subway)]);
     assert_eq!(orders, [task(root)]);
     assert_eq!(writers, [root.join("out"), subway.join("out")]);
+    // The fetch explanations live in the task records, so those of the task under
+    // the directory went with its record, and those of the tasks outside stay.
+    let txn = store.read()?;
+    assert!(txn.get::<TaskRecord>(&task(&sub))?.is_none());
+    assert_eq!(
+        txn.get::<TaskRecord>(&task(root))?
+            .map(|record| record.fetches),
+        Some(task_record().fetches)
+    );
+    drop(txn);
 
     // Nothing is left under the directory: the record with no owner that ran in it
     // is no task's entry.

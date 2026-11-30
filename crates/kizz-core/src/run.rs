@@ -220,9 +220,10 @@ impl RunReport {
     /// The observation report of the run, whose task program is named `task`, as
     /// output names the task, such as `kizz.md:3 (Build)`: one command for each
     /// step that the run reached, in order, each that ran the root of its own
-    /// process tree and each cache hit cached, without observations, and the task
-    /// program's own accesses as an entry of their own. `None` when the engine
-    /// wrote no report.
+    /// process tree and each cache hit cached, without observations, the task
+    /// program's own accesses as an entry of their own, and the task's fetches,
+    /// remote modules included, in the order its program made them. `None` when
+    /// the engine wrote no report.
     #[must_use]
     pub fn observation_report(
         &self,
@@ -236,6 +237,7 @@ impl RunReport {
                     observations: observed.task_program.clone(),
                 }),
             )
+            .with_fetches(self.result.fetches.clone())
         })
     }
 }

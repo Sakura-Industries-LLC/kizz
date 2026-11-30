@@ -15,9 +15,9 @@
 use std::path::{Path, PathBuf};
 
 use kizz_store::{
-    AccessBits, Capture, ChangedInput, EnvChange, Explanation, ModuleChange, ModuleChangeKind,
-    ModuleName, NotCachedReason, Reason, SelfInflicted, TaskLabel, Verdict, Writer,
-    changed_reads_text, machine_changes_text,
+    AccessBits, Capture, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
+    FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason, Reason, SelfInflicted,
+    TaskLabel, Verdict, Writer, changed_reads_text, machine_changes_text,
 };
 
 use crate::{explain::RepeatedWarning, warning::location};
@@ -651,6 +651,86 @@ impl Render {
             quoted(&warning.command),
             shown.join(", ")
         )
+    }
+
+    /// A fetch as its lines name it: its kind, then its canonical URL in
+    /// backticks.
+    #[must_use]
+    pub fn fetch_named(fetch: &FetchExplanation) -> String {
+        format!("{} {}", fetch.kind.name(), quoted(&fetch.url))
+    }
+
+    /// The one-line output of a fetch that changed files, as `kizz build` and
+    /// `kizz run` print it: how many files it changed, written and removed; `None`
+    /// for a fetch that changed none.
+    #[must_use]
+    pub fn fetch_line(fetch: &FetchExplanation) -> Option<String> {
+        let changed = fetch.changed_files();
+        (changed > 0).then(|| {
+            format!(
+                "changed {} ({} written, {} removed)",
+                count(usize::try_from(changed).unwrap_or(usize::MAX), "file"),
+                fetch.written,
+                fetch.removed
+            )
+        })
+    }
+
+    /// The full decision of a fetch, as `--explain` and `kizz why` print it: how
+    /// kizz decided, the revision before and after, whether the copy used is
+    /// stale, and, for a file or a tree, the files written, removed and adopted.
+    #[must_use]
+    pub fn fetch_full(fetch: &FetchExplanation) -> Vec<String> {
+        let decision = match &fetch.decision {
+            FetchDecision::Changed => "checked upstream: changed".to_owned(),
+            FetchDecision::Unchanged => "checked upstream: unchanged".to_owned(),
+            FetchDecision::Fresh { age_seconds } => {
+                format!(
+                    "fresh by `ttl`: the last successful check is {} old, so upstream was not \
+                     checked",
+                    count(
+                        usize::try_from(*age_seconds).unwrap_or(usize::MAX),
+                        "second"
+                    )
+                )
+            },
+            FetchDecision::Reused => {
+                "reused from this build: upstream was checked earlier in the build".to_owned()
+            },
+            FetchDecision::AtCommit => {
+                "read at the commit of the module that loads it, which the cache holds, so \
+                 upstream was not asked"
+                    .to_owned()
+            },
+            FetchDecision::Immutable => {
+                "immutable: the cache holds it, so it is never checked".to_owned()
+            },
+            FetchDecision::Offline => "offline: used without a check of upstream".to_owned(),
+            FetchDecision::ReusedAfterFailure { error } => {
+                format!("reused the stored copy after the check failed: {error}")
+            },
+        };
+        let revision = |revision: Option<&String>| {
+            revision.map_or_else(|| "none".to_owned(), |revision| quoted(revision))
+        };
+        let mut lines = vec![
+            decision,
+            format!(
+                "revision: {} before, {} now",
+                revision(fetch.old_revision.as_ref()),
+                revision(fetch.new_revision.as_ref())
+            ),
+        ];
+        if fetch.stale {
+            lines.push("stale: the copy used was not verified upstream".to_owned());
+        }
+        if fetch.kind != FetchKind::Module {
+            lines.push(format!(
+                "files: {} written, {} removed, {} adopted",
+                fetch.written, fetch.removed, fetch.adopted
+            ));
+        }
+        lines
     }
 }
 

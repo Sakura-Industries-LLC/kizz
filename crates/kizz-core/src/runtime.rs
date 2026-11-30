@@ -77,7 +77,10 @@ use allocative::Allocative;
 use kizz_fetch::{
     OnFailure, Scheme, Source, SourceError, SourceKind, ValidatorKind, is_remote, parse_fragment,
 };
-use kizz_store::{ContentHash, MachinePart, ModuleHash, ModuleName, Sha256Hash, SourceContent};
+use kizz_store::{
+    ContentHash, FetchDecision, FetchExplanation, FetchKind, MachinePart, ModuleHash, ModuleName,
+    Sha256Hash, SourceContent,
+};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, NotAbsoluteError, Termination,
 };
@@ -109,7 +112,9 @@ use starlark::{
 use crate::{
     cells,
     dotenv::{self, DotenvError},
-    fetch::{AtCommit, FetchCache, FetchOptions, Fetched, LoadNotice, UpdateOutcome, lexical},
+    fetch::{
+        AtCommit, FetchCache, FetchOptions, Fetched, FileCounts, LoadNotice, UpdateOutcome, lexical,
+    },
     files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
     mirror::{self, TreeMatch},
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
@@ -703,6 +708,8 @@ struct TaskState<'a> {
     /// The fetch cache of the build, through which `fetch()` reaches upstream, or
     /// `None` when the program runs outside a build.
     fetch: Option<&'a FetchCache<'a>>,
+    /// The fetches of the program, in the order it made them.
+    fetches: Cell<Vec<FetchExplanation>>,
 }
 
 /// A step that is unchecked unless the program checks its result before it ends:
@@ -733,6 +740,8 @@ struct LoadingModule<'a> {
     /// The fetch cache of the build, through which `fetch()` reaches upstream, or
     /// `None` when the program is loaded outside a build.
     fetch: Option<&'a FetchCache<'a>>,
+    /// The fetches of the module's top-level code, in the order it made them.
+    fetches: Cell<Vec<FetchExplanation>>,
 }
 
 /// The error for `call`, a function that needs the running task, when `eval`
@@ -848,6 +857,46 @@ fn fetch_site(eval: &Evaluator<'_, '_, '_>) -> String {
             )
         },
     )
+}
+
+/// Note `explanation`, a fetch that the program that `eval` evaluates made, with
+/// the running task or the module being loaded; outside both it goes nowhere.
+fn note_fetch(
+    eval: &Evaluator<'_, '_, '_>,
+    explanation: FetchExplanation,
+) {
+    let Some(extra) = eval.extra else {
+        return;
+    };
+    let cell = if let Some(state) = extra.downcast_ref::<TaskState>() {
+        &state.fetches
+    } else if let Some(loading) = extra.downcast_ref::<LoadingModule>() {
+        &loading.fetches
+    } else {
+        return;
+    };
+    cells::update(cell, |fetches| fetches.push(explanation));
+}
+
+/// The explanation of a fetch of `kind` from `source` that used what it found
+/// without a check and without the store, offline: an existing destination used
+/// as it is, which is `stale` when it could not be verified.
+fn offline_explanation(
+    source: &Source,
+    kind: FetchKind,
+    stale: bool,
+) -> FetchExplanation {
+    FetchExplanation {
+        url: source.canonical().to_owned(),
+        kind,
+        decision: FetchDecision::Offline,
+        old_revision: None,
+        new_revision: None,
+        stale,
+        written: 0,
+        removed: 0,
+        adopted: 0,
+    }
 }
 
 /// The value of the hexadecimal digit `digit`, in either case, if it is one.
@@ -1207,19 +1256,17 @@ fn fetch_file(
             *fetched
         },
         Ok(UpdateOutcome::NotStoredOffline) => {
-            return fetch_offline_never_stored(
+            let result =
+                fetch_offline_never_stored(eval, fetch, &path, name, site, shown, options.sha256)?;
+            note_fetch(
                 eval,
-                fetch,
-                &path,
-                name,
-                site,
-                shown,
-                options.sha256,
+                offline_explanation(&source, FetchKind::File, result.stale),
             );
+            return Ok(result);
         },
         Err(error) => return Err(fail(error.to_string())),
     };
-    let SourceContent::File { file } = fetched.record.content else {
+    let SourceContent::File { file } = &fetched.record.content else {
         return Err(fail(format!(
             "`{shown}`: upstream has a tree here, not a file: add a trailing `/` to the URL to \
              fetch the tree"
@@ -1233,7 +1280,7 @@ fn fetch_file(
     let changed = with_files(eval, "fetch()", |files| {
         files
             .write_stored(&path, &stored, || {
-                fetch.open_file(&file).map_err(io::Error::other)
+                fetch.open_file(file).map_err(io::Error::other)
             })
             .map_err(|error| {
                 RunError::File {
@@ -1242,6 +1289,13 @@ fn fetch_file(
                 }
             })
     })?;
+    note_fetch(
+        eval,
+        fetched.explanation(source.canonical(), FetchKind::File, FileCounts {
+            written: u64::from(changed),
+            ..FileCounts::default()
+        }),
+    );
     Ok(FetchResult {
         path: path.to_string(),
         files: vec![name],
@@ -1303,6 +1357,10 @@ fn fetch_tree(
         && fetch.is_offline()
         && let Some(result) = fetch_vendored_offline(fetch, &path, &site, &shown)?
     {
+        note_fetch(
+            eval,
+            offline_explanation(source, FetchKind::Tree, result.stale),
+        );
         return Ok(result);
     }
     let fetched = match fetch.update(source, options) {
@@ -1321,6 +1379,7 @@ fn fetch_tree(
                     path: path.to_string(),
                 })
                 .map_err(starlark::Error::new_other)?;
+            note_fetch(eval, offline_explanation(source, FetchKind::Tree, true));
             return Ok(FetchResult {
                 files: mirror::local_files(&path, matcher).map_err(fail)?,
                 path: path.to_string(),
@@ -1335,14 +1394,18 @@ fn fetch_tree(
     let plan =
         mirror::plan(fetch, source, &path, &fetched.record, matcher, vendor).map_err(fail)?;
     let files = plan.files();
-    let changed = with_files(eval, "fetch()", |operations| {
+    let applied = with_files(eval, "fetch()", |operations| {
         plan.apply(operations, fetch, source, &site)
             .map_err(RunError::Fetch)
     })?;
+    note_fetch(
+        eval,
+        fetched.explanation(source.canonical(), FetchKind::Tree, applied.counts),
+    );
     Ok(FetchResult {
         path: path.to_string(),
         files,
-        changed,
+        changed: applied.changed,
         revision: fetched.record.revision,
         checked: fetched.decision.checked(),
         stale: fetched.decision.stale(),
@@ -2839,6 +2902,9 @@ struct ModuleLoader<'a> {
     loading: Vec<ModuleId>,
     /// Each loaded module, in the order loading finished.
     sources: Vec<LoadedSource>,
+    /// The fetches of the program's loading, remote modules and the `fetch()` calls
+    /// of the modules' top-level code, in the order they were made.
+    fetches: Vec<FetchExplanation>,
 }
 
 impl ModuleLoader<'_> {
@@ -2973,6 +3039,11 @@ impl ModuleLoader<'_> {
             )));
         }
         let (fetched, text) = fetch_module(remote, &source, &options, site)?;
+        self.fetches.push(fetched.explanation(
+            &canonical,
+            FetchKind::Module,
+            FileCounts::default(),
+        ));
         let revision = fetched.record.revision.clone();
         let module = RemoteModule {
             at_commit: fetched
@@ -3025,6 +3096,7 @@ impl ModuleLoader<'_> {
             &mut self.changes,
             self.outcomes.as_mut(),
             self.remote.map(|remote| remote.fetch),
+            &mut self.fetches,
         )
     }
 
@@ -3063,6 +3135,7 @@ fn evaluate_module(
     changes: &mut FileChanges,
     outcomes: Option<&mut AccessOutcomes>,
     fetch: Option<&FetchCache<'_>>,
+    fetches: &mut Vec<FetchExplanation>,
 ) -> Result<FrozenModule, TaskFailure> {
     let marker = LoadingModule {
         module: name.to_owned(),
@@ -3071,6 +3144,7 @@ fn evaluate_module(
         changes: Cell::new(FileChanges::new()),
         outcomes: Cell::new(outcomes.is_some().then(AccessOutcomes::new)),
         fetch,
+        fetches: Cell::new(Vec::new()),
     };
     let result = Module::with_temp_heap(|module| {
         set_task_value(&module, task);
@@ -3091,6 +3165,7 @@ fn evaluate_module(
     });
     accesses.merge(marker.accesses.into_inner());
     changes.merge(marker.changes.into_inner());
+    fetches.append(&mut marker.fetches.into_inner());
     if let (Some(outcomes), Some(noted)) = (outcomes, marker.outcomes.into_inner()) {
         outcomes.merge(noted);
     }
@@ -3171,6 +3246,9 @@ pub struct ProgramLoad {
     /// How each of those accesses ended, when the load noted it, and otherwise
     /// `None`.
     pub outcomes: Option<AccessOutcomes>,
+    /// The fetches of the load: each remote module, and each `fetch()` of the
+    /// modules' top-level code, in the order they were made.
+    pub fetches: Vec<FetchExplanation>,
     /// The loaded program, or why it could not be loaded.
     pub program: Result<TaskProgram, TaskFailure>,
 }
@@ -3285,6 +3363,7 @@ impl TaskProgram {
             loaded: HashMap::new(),
             loading: Vec::new(),
             sources: Vec::new(),
+            fetches: Vec::new(),
         };
         let file_name = task.relative_file.display().to_string();
         // Blank lines before the source make Starlark's line numbers those of the
@@ -3304,6 +3383,7 @@ impl TaskProgram {
             changes,
             outcomes,
             sources,
+            fetches,
             ..
         } = loader;
         let program = parsed.map(|(ast, imports)| {
@@ -3321,6 +3401,7 @@ impl TaskProgram {
             accesses,
             changes,
             outcomes,
+            fetches,
             program,
         }
     }
@@ -3402,6 +3483,7 @@ impl TaskProgram {
             started: Cell::new(0),
             watched: Cell::new(Vec::new()),
             fetch,
+            fetches: Cell::new(Vec::new()),
         };
         let result = Module::with_temp_heap(|module| {
             set_task_value(&module, &task);
@@ -3434,6 +3516,7 @@ impl TaskProgram {
             accesses: state.accesses.into_inner(),
             changes: state.changes.into_inner(),
             outcomes: state.outcomes.into_inner(),
+            fetches: state.fetches.into_inner(),
             result,
             unchecked,
         }
@@ -3453,6 +3536,9 @@ pub struct TaskRun {
     /// How each of those accesses ended, when the program was loaded with
     /// [`TaskProgram::load_noting`], and otherwise `None`.
     pub outcomes: Option<AccessOutcomes>,
+    /// The fetches of the program's `fetch()` calls while it ran, in the order it
+    /// made them, whether or not it failed.
+    pub fetches: Vec<FetchExplanation>,
     /// Whether the program succeeded, or why it failed. Unchecked steps never fail
     /// the run here; `kizz build --fail-unchecked` turns them into a failure.
     pub result: Result<(), TaskFailure>,

@@ -20,9 +20,11 @@
 //! `stream = True`; for each cache hit, a line tagged `cached` with
 //! `` `COMMAND` (step N) ``, then its stored output, standard error to standard
 //! error and the rest to standard output. `--explain` prints the full reasons
-//! under each of those lines instead of the one-line reason. The task's `print`
-//! output, its failure and every warning print as in a build, the warnings about
-//! unchecked exits once the run ends, and the summary is one line:
+//! under each of those lines instead of the one-line reason. A `fetch()` that
+//! changed files gets a line that says how many once the run ends, and with
+//! `--explain` every fetch, remote modules included, gets its full decision. The
+//! task's `print` output, its failure and every warning print as in a build, the
+//! warnings about unchecked exits once the run ends, and the summary is one line:
 //! `VERDICT: TASK; N commands ran, M cached`. `--no-cache` runs every command, as
 //! if each had `always = True`, and still records each result; nothing forces
 //! caching.
@@ -32,9 +34,11 @@
 //! choose, as `kizz execute` writes its own: each command that ran is the root of
 //! its own process tree, each cache hit is listed as cached, without
 //! observations, and the task program's own accesses are an entry of their own,
-//! named as output names the task. Only then does the engine ask the tracer for
-//! process trees. `--compact` or `--json` without `--output`, and an `--output`
-//! that names a directory or a file in a directory that does not exist, are usage
+//! named as output names the task, and the task's fetches, remote modules
+//! included, are listed with how kizz decided each. Only then does the engine ask
+//! the tracer for process trees. `--compact` or `--json` without `--output`, and an
+//! `--output` that names a directory or a file in a directory that does not
+//! exist, are usage
 //! errors, checked before the cache lock is taken, so nothing waits and nothing
 //! runs. The report is written to a new file in the directory of `--output` and
 //! renamed over it, whether the run succeeded, failed or was interrupted; it is not
@@ -347,6 +351,7 @@ fn finish(
     report: &RunReport,
 ) -> u8 {
     let task = render.task(&task_label(&report.result.task));
+    output.print_fetches(&task, &report.result);
     if let Err(error) = output.check_warnings() {
         output.unreadable(&error);
     }

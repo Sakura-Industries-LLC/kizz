@@ -114,11 +114,11 @@ pub use execute::{
 };
 pub use explain::{
     Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-    changed_inputs, spec_reasons,
+    changed_inputs, combine_fetches, spec_reasons,
 };
 pub use fetch::{
     AtCommit, Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched,
-    LoadNotice, SystemClock, UpdateOutcome, WallClock,
+    FileCounts, LoadNotice, SystemClock, UpdateOutcome, WallClock,
 };
 pub use files::{
     AccessOutcomes, COPY_BUFFER, ChangedFile, FileChanges, FileError, Files, StoredFile,

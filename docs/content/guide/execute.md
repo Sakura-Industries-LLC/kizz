@@ -233,6 +233,7 @@ PATH=/usr/bin kizz execute --compact --json --output=report.json -- wc -w notes.
     }
   ],
   "task_program": null,
+  "fetches": null,
   "observations": [
     {
       "path": "/etc/ld.so.cache",

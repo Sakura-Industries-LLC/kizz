@@ -237,7 +237,8 @@ pub enum Command {
     /// Run the tasks for the targets in the current directory and below.
     #[bpaf(command)]
     Build {
-        /// Print the full reason for every command, cached ones included.
+        /// Print the full reason for every command, cached ones included, and how
+        /// kizz decided every fetch.
         #[bpaf(long)]
         explain: bool,
 
@@ -265,7 +266,8 @@ pub enum Command {
         targets: Option<String>,
     },
 
-    /// Print why each command ran or was cached in the most recent build.
+    /// Print why each command ran or was cached in the most recent build, and what
+    /// each task fetched.
     #[bpaf(command)]
     Why {
         /// Show only fully cached tasks (true) or tasks with a command that ran (false).
@@ -338,7 +340,8 @@ pub enum Command {
         #[bpaf(long)]
         no_cache: bool,
 
-        /// Print the full reason for every command, cached ones included.
+        /// Print the full reason for every command, cached ones included, and how
+        /// kizz decided every fetch.
         #[bpaf(long)]
         explain: bool,
 

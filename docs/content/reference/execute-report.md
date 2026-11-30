@@ -85,7 +85,8 @@ A report never claims a complete trace when the tracer reported otherwise.
 ## Text
 
 Text is for reading.
-It starts with a header, then a block for each command, then the task program, if any, with a blank line between blocks.
+It starts with a header, then a block for each command, then the task program, if any, then the task's fetches, if any,
+with a blank line between blocks.
 Lines are indented by two spaces for each level.
 
 The header has four lines: the format and its version with the mode, whether the trace is complete, the totals,
@@ -225,6 +226,30 @@ exec:
 ```
 
 A compact report combines the observations that a hierarchical report lists by program, so its paths are the same.
+
+### Fetches in text
+
+After the task program, the report of `kizz run` has a block of the task's fetches, the same in both modes.
+The block is left out when the task made no fetch, while the JSON report still has `"fetches": []`.
+The block holds `fetches:` and their number, then each fetch with its number, its kind and its canonical URL,
+and under it `decision:`, `revision:`, `stale:` and `files:`.
+A fetch that is fresh by `ttl` gives its age, and one reused after a failed check gives the error:
+
+```text
+fetches: 2
+  fetch 1: file https://example.com/data/schema.json
+    decision: fresh, age 120 seconds
+    revision: "5f3a" before, "5f3a" now
+    stale: no
+    files: written 0, removed 0, adopted 0
+  fetch 2: tree git+https://example.com/org/docs.git//guide/?ref=main
+    decision: changed
+    revision: 1b2c... before, 7d8e... now
+    stale: no
+    files: written 3, removed 1, adopted 0
+```
+
+The JSON fields of [`fetches`](#fetches) hold the same values.
 
 ### Escapes in text
 
@@ -434,7 +459,8 @@ PATH=/usr/bin kizz execute --json --output=report.json -- wc -w notes.txt
       ]
     }
   ],
-  "task_program": null
+  "task_program": null,
+  "fetches": null
 }
 ```
 
@@ -510,7 +536,8 @@ PATH=/usr/bin kizz execute --json --output=report.json -- no-such-tool
       ]
     }
   ],
-  "task_program": null
+  "task_program": null,
+  "fetches": null
 }
 ```
 
@@ -570,7 +597,8 @@ lists the command as cached and the file that the task program wrote:
         }
       }
     ]
-  }
+  },
+  "fetches": []
 }
 ```
 
@@ -630,6 +658,7 @@ PATH=/usr/bin kizz execute --compact --json --output=report.json -- unshare -m t
     }
   ],
   "task_program": null,
+  "fetches": null,
   "observations": [
     {
       "path": "/etc/ld.so.cache",
@@ -992,6 +1021,71 @@ A task program's own accesses only read, check, list and write paths, so its pat
 
 An array of outcome strings for extended attributes; hierarchical reports only.
 A task program's own accesses only read, check, list and write paths, so its paths never have `xattr`.
+
+### `fetches`
+
+An array of the task's fetches for `kizz run`, and `null` for `kizz execute`; both modes, the same in each.
+It lists each `fetch()` of the task program and each remote module that it loads, in the order the program made them,
+as [Seeing what was fetched](@/guide/fetching.md#seeing-what-was-fetched) explains.
+No fetch holds a password, a header or a header value.
+
+### `fetches[].url`
+
+A string: the canonical URL of the source; both modes.
+It never holds a password, and it holds a user name only for `git+ssh`.
+
+### `fetches[].kind`
+
+A string: `file` for a `fetch()` of one file, `tree` for a `fetch()` that mirrors a tree, or `module` for a remote module;
+both modes.
+
+### `fetches[].decision`
+
+A string, how kizz decided; both modes:
+
+* `changed`: upstream was checked, and the content changed, or the cache held none;
+* `unchanged`: upstream was checked, and the content is the one the cache holds;
+* `fresh`: the last successful check is fresh by `ttl`, so upstream was not checked, and `age` says how old it is;
+* `reused`: upstream was checked earlier in the same build, and that result holds;
+* `at_commit`: a module that a remote module loads by a relative path was read at the commit of the module that loads it,
+  which the cache held, so upstream was not asked;
+* `immutable`: the source is immutable and the cache holds it, so it is never checked;
+* `offline`: the run was offline, so what the cache holds, or the files on disk, were used without a check;
+* `reused_after_failure`: the check failed without an answer from upstream, and `on_failure` used the copy in the cache;
+  `error` gives the error.
+
+### `fetches[].old_revision`
+
+A string, the revision that the cache held before, such as a commit ID or an `ETag`, or `null`; both modes.
+
+### `fetches[].new_revision`
+
+A string, the revision that the fetch used, or `null` when upstream gives none; both modes.
+
+### `fetches[].age`
+
+A number, the seconds since the last successful check, when `decision` is `fresh`, and `null` otherwise; both modes.
+
+### `fetches[].error`
+
+A string, the error of the failed check, when `decision` is `reused_after_failure`, and `null` otherwise; both modes.
+
+### `fetches[].stale`
+
+`true` when the copy used was not verified upstream: after a failed check, or offline; both modes.
+
+### `fetches[].written`
+
+A number: the files that the fetch created or changed; both modes.
+
+### `fetches[].removed`
+
+A number: the files that the fetch removed from its mirror; both modes.
+
+### `fetches[].adopted`
+
+A number: the files that a mirror found with upstream's content where no fetch had recorded them,
+and took into its record without writing them; both modes.
 
 ### `observations`
 

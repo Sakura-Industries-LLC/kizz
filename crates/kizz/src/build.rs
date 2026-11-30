@@ -15,8 +15,11 @@
 //! Output: one line for each command that runs, with its one-line reason; with
 //! `--verbose` or `--explain`, one line for each command that came from the cache,
 //! the first time the build reaches it; with `--explain`, the full reasons under each
-//! of those lines. Each pass after the first starts with a line that says what the
-//! pass before did: a command ran, a task program changed a file, or both. A failing
+//! of those lines. A `fetch()` that changed files gets a line that says how many;
+//! with `--explain`, every fetch, remote modules included, gets its full decision
+//! the first time the build reaches it, unchanged ones included. Each pass after
+//! the first starts with a line that says what the pass before did: a command
+//! ran, a task program changed a file, or both. A failing
 //! task prints its error, the Starlark stack, and the failing command's captured
 //! output. Warnings are loud and repeated in the final summary, which counts the
 //! commands that ran and those that came from the cache, and gives the number of
@@ -580,6 +583,8 @@ pub(crate) struct Output<'a> {
     /// The first error of engine state that stayed locked when the warnings were
     /// read, if any.
     unreadable: Cell<Option<LockError>>,
+    /// The fetches the build reached so far, by task and position in the run.
+    fetches_seen: Cell<BTreeSet<(TaskId, usize)>>,
 }
 
 impl<'a> Output<'a> {
@@ -612,6 +617,7 @@ impl<'a> Output<'a> {
             notices_shown: Cell::new(0),
             warnings: Cell::new(warnings),
             unreadable: Cell::new(None),
+            fetches_seen: Cell::new(BTreeSet::new()),
         }
     }
 
@@ -659,6 +665,7 @@ impl BuildEvents for Output<'_> {
             let first = first_time(&self.seen, step_id(&result.task, decision));
             self.print_step(&task, decision, first);
         }
+        self.print_fetches(&task, result);
         // A failure is shown when it is new: in the first pass, or when the task ran
         // a command; a task that fails again from the cache in a later pass is not
         // shown again.
@@ -675,6 +682,32 @@ impl BuildEvents for Output<'_> {
 }
 
 impl Output<'_> {
+    /// Print the fetches of `result`, a run of the task `task`: without
+    /// `--explain`, one line for each fetch that changed files, with how many; with
+    /// `--explain`, each fetch the first time the build reaches it, and each that
+    /// changed files, with its full decision under it, unchanged ones included.
+    pub(crate) fn print_fetches(
+        &self,
+        task: &str,
+        result: &TaskResult,
+    ) {
+        for (index, fetch) in result.fetches.iter().enumerate() {
+            let named = format!("{} in {task}", Render::fetch_named(fetch));
+            let line = Render::fetch_line(fetch);
+            let first = first_time(&self.fetches_seen, (task_id(&result.task), index));
+            if self.options.explain {
+                if first || line.is_some() {
+                    ui::print_fetched(&named);
+                    for detail in Render::fetch_full(fetch) {
+                        ui::print_detail(&detail);
+                    }
+                }
+            } else if let Some(line) = line {
+                ui::print_fetched(&format!("{named}: {line}"));
+            }
+        }
+    }
+
     /// Print the step `decision` of the task `task`, which the build reached for the
     /// first time when `first` is set.
     fn print_step(
@@ -1217,6 +1250,7 @@ mod tests {
             missing: Vec::new(),
             changed: Vec::new(),
             unchecked: Vec::new(),
+            fetches: Vec::new(),
         }
     }
 

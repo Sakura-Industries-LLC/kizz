@@ -41,10 +41,10 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, BuildId, ChangedInput, ContentHash, Difference, EnvChange, LastWriter,
-    ModuleChange, ModuleChangeKind, ModuleHash, ModuleName, Observation, PathKey, PositionKey,
-    Reason, SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId, TaskLabel,
-    TaskRecord, Txn, Verdict, Writer, WrittenBy,
+    AccessBits, BuildId, ChangedInput, ContentHash, Difference, EnvChange, FetchExplanation,
+    LastWriter, ModuleChange, ModuleChangeKind, ModuleHash, ModuleName, Observation, PathKey,
+    PositionKey, Reason, SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId,
+    TaskLabel, TaskRecord, Txn, Verdict, Writer, WrittenBy,
 };
 use kizz_trace::AbsolutePath;
 
@@ -99,14 +99,15 @@ impl TaskIdentity {
         }
     }
 
-    /// The task record of a run in `build` that had `steps` steps and ended as
-    /// `succeeded` says.
+    /// The task record of a run in `build` that had `steps` steps, ended as
+    /// `succeeded` says, and made the fetches `fetches`.
     #[must_use]
     pub fn task_record(
         &self,
         succeeded: bool,
         build: BuildId,
         steps: u32,
+        fetches: Vec<FetchExplanation>,
     ) -> TaskRecord {
         TaskRecord {
             program_hash: *self.program.as_bytes(),
@@ -118,6 +119,7 @@ impl TaskIdentity {
             targets: self.targets.clone(),
             block: ContentHash(self.parts.block),
             modules: self.parts.modules.clone(),
+            fetches,
         }
     }
 }
@@ -510,6 +512,72 @@ pub fn carried_from(
     }
 }
 
+/// The fetches of a task's runs in one build: `earlier`, those of its earlier
+/// passes, combined with `latest`, those of its latest run, in the order of
+/// `latest`.
+///
+/// The `n`th fetch of a URL and kind in `latest` is the `n`th of the same URL and
+/// kind in `earlier`. When there is one, the rule is stated by what the latest
+/// run did, not by its decision's name:
+///
+/// * A latest run that asked upstream (`changed`, `unchanged`, `reused_after_failure`)
+///   replaces the earlier pass: its decision, new revision and staleness are the combined
+///   fetch's.
+/// * A latest run that made no upstream call and no download (`reused`, `fresh`,
+///   `immutable` and `at_commit` served from what the store holds, and `offline`) keeps
+///   the earlier pass's decision, revisions and staleness, so a check or download made
+///   earlier in the build is never hidden by a later pass that only served its result.
+///
+/// Either way the combined fetch keeps the revision that the store held before
+/// the build, and adds the files that both runs wrote, removed and adopted. The
+/// counts cannot count one file twice: a fetch writes a file only when its
+/// content differs, so a file written in the first pass and found identical in
+/// the second counts once. A fetch that the latest run did not make is left out,
+/// as in its task's last run.
+#[must_use]
+pub fn combine_fetches(
+    earlier: &[FetchExplanation],
+    latest: Vec<FetchExplanation>,
+) -> Vec<FetchExplanation> {
+    let mut seen: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    latest
+        .into_iter()
+        .map(|fetch| {
+            let occurrence = seen
+                .entry((fetch.url.clone(), fetch.kind.name()))
+                .or_default();
+            let nth = *occurrence;
+            *occurrence = nth.saturating_add(1);
+            let Some(before) = earlier
+                .iter()
+                .filter(|before| before.url == fetch.url && before.kind == fetch.kind)
+                .nth(nth)
+            else {
+                return fetch;
+            };
+            let written = before.written.saturating_add(fetch.written);
+            let removed = before.removed.saturating_add(fetch.removed);
+            let adopted = before.adopted.saturating_add(fetch.adopted);
+            if fetch.decision.asked_upstream() {
+                FetchExplanation {
+                    old_revision: before.old_revision.clone(),
+                    written,
+                    removed,
+                    adopted,
+                    ..fetch
+                }
+            } else {
+                FetchExplanation {
+                    written,
+                    removed,
+                    adopted,
+                    ..before.clone()
+                }
+            }
+        })
+        .collect()
+}
+
 /// Unit tests for the comparison of specifications and the carried inputs.
 #[cfg(test)]
 #[allow(
@@ -564,6 +632,7 @@ mod tests {
                 local("/w/b.star", 3),
                 remote("https://h/r.star", 6, "\"1\""),
             ],
+            fetches: Vec::new(),
         }
     }
 
