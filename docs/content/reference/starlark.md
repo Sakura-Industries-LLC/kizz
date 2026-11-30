@@ -1426,7 +1426,7 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
 * A symbolic link or a git submodule that passes `match` fails the task, with a message that names each and its kind;
   leave them out with `match`.
   A `git+` file's executable bit is kept, and a change of that bit alone is applied.
-  An entry path with a `..` component, an absolute path, an empty segment, a NUL,
+  An entry path with a `.` or `..` component, an absolute path, an empty segment, a NUL,
   a newline or a backslash fails the task before anything is written.
 * The tree's check is the git tree ID at the path, or the S3 listing; listing a tree downloads no file content.
   Content is downloaded only for a file that passes `match` and is not in the store yet, all at once,
@@ -1514,7 +1514,12 @@ A source that was fresh by `ttl`, or immutable, was not checked.
 
 #### `stale`
 
-Whether a stored copy was used after a check that failed under `"warn"` or `"reuse"`.
+Whether the copy used was not verified upstream: a stored copy used after a check that failed under `"warn"` or `"reuse"`,
+or under [`--offline`](@/reference/command-line.md#offline) a stored copy of a source that is not immutable,
+an existing destination used without a stored copy and without `sha256`,
+or a vendored tree whose `.kizz.vendor` a file does not match.
+A vendored tree that matches its `.kizz.vendor` is checked against that file offline, and is not stale.
+An immutable source in the store, and an offline destination that matches its `sha256`, are not stale.
 
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"
 [starlark-dialect]: https://docs.rs/starlark/0.14.2/starlark/syntax/struct.Dialect.html "Dialect, in the starlark crate"

@@ -34,5 +34,8 @@ If a seccomp filter refuses calls before kizz's tracer sees them, `KIZZ_TEST_SKI
   Never sort or rewrite the file by hand; the build task sorts it and removes duplicates.
 * Tests never use the real cache: every test that runs the engine
   or the `kizz` binary sets `KIZZ_CACHE_DIR` to a temporary directory and gives each child process an explicit environment.
+* Tests never use the real network: `kizz-core` tests use the fake fetcher of `kizz-fetch`,
+  and the tests of `kizz-fetch-net` and the end-to-end tests of the `kizz` crate use loopback servers that they start
+  and local repositories that they create, reached through `git+file://`.
 * The documentation site in `docs/` is a Zola site, whose pages link to each other with `@/` links.
   Its build output, `docs/public/`, is ignored by Git.

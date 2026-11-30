@@ -877,6 +877,9 @@ The records of the [fetch store](#the-fetch-store) are in the database, and its 
   The directory is on the same file system, so the rename is atomic.
   An existing content file with the same hash is kept.
 * `<cache>/fetch/git/<hexadecimal BLAKE3 hash of the canonical remote URL>.git`: the bare, partial repository of each git remote.
+  It keeps one ref, `refs/kizz/<commit ID>`, for each commit that kizz fetched into it, so that git keeps the commit's objects.
+  The refs accumulate: `kizz cache clean` and a path reset keep the repositories, and only `kizz cache reset --all` removes them,
+  with the rest of `<cache>/fetch/`.
 
 Everything under `fetch/` is used under the cache lock, as the database is.
 
@@ -1035,8 +1038,8 @@ A reset that removes destination records would leave the files of those mirrors 
   Recorded files that were edited locally are deleted too, and listed separately as "changed since fetched".
   Files are deleted first, then the records, so a deletion that fails stops the reset with status 2, removes no record,
   and kizz says what it already deleted and what remains.
-  A recorded path that breaks the entry path rules of [Mirroring a tree](#mirroring-a-tree)
-  (absolute, a `.` or `..` component, an empty segment, a NUL, a newline or a backslash)
+  A recorded path that breaks the path rules of [Mirroring a tree](#mirroring-a-tree)
+  (not valid UTF-8, absolute, a `.` or `..` component, an empty segment, a NUL, a newline or a backslash)
   is never deleted: `--remove-mirrors` refuses such a record with status 2 before anything is deleted or removed, naming the paths.
   A path below a symbolic link or anything else that is not a real directory is never deleted either.
 * `--keep-mirrors` leaves those files in place, untracked.
@@ -1328,21 +1331,38 @@ fetch(
   we should immediately stop and complain so the user can fix it."
   The task fails at that call, nothing is written or deleted, and every offending path is named.
   Other tasks still run.
-* Deletions are recorded as write accesses and count as work in the pass, and the destination record is written after the files.
+* Deletions are recorded as write accesses and count as work in the pass.
+  The destination record is written before the first change and again after the files,
+  so a call that fails part way still records every file and directory that it wrote.
+* The record survives kizz being interrupted or killed.
+  After a power loss or an operating-system crash the record of the last call may be lost,
+  and the next build then treats that call's files by the "No record" column of the table.
+* Each file is written to a temporary file beside it, `.<name>.kizz-fetch.<pid>.<n>`, which is then renamed over it.
+  Such a file that a killed kizz left, in a mirror's directory or beside a single-file destination,
+  is removed by the next call before it looks for untracked files, with no warning;
+  a file whose name only resembles that pattern is untracked as usual.
 * Directories that the fetch created are removed when its last file in them is gone.
-  A directory that existed before, or that holds another file, is kept.
+  A directory that existed before, or that holds another file, is kept, except in a vendored tree,
+  whose `.kizz.vendor` records no directories: there a directory that holds a listed file counts as created by the fetch,
+  so it is removed once its last file is gone.
 * A changed `match` or `ref` continues the same mirror: recorded files that no longer belong are deleted,
   and the record names the new source.
 * Overlap is an error that names both fetches: a mirror's destination inside another mirror's,
   whether in this build or recorded by an earlier one,
   or two `fetch()` calls in one build into the same directory from different sources.
-  A single-file `fetch()` into a mirrored directory is an untracked file there.
+  A single-file `fetch()` into a directory that the same build mirrors is an error that names both calls,
+  and one into a directory that an earlier build mirrored is an untracked file there.
 * An upstream entry that passes the filter and is a symbolic link or a submodule fails the task,
   with an error that names it and its kind.
   Git's executable bit is kept, and a change of that bit alone is applied.
-* An entry path with a `..` component, an absolute path, an empty segment, a NUL,
+* An entry path that is not valid UTF-8, or has a `.` or `..` component, an absolute path, an empty segment, a NUL,
   a newline or a backslash is rejected before anything is written.
-* A tree's cheap check is the git tree ID at the path, or the S3 listing, and only changed files are downloaded.
+  These path rules also hold for every path that the cache's records of the mirror give,
+  so a damaged cache cannot make a mirror write or delete outside its directory.
+* A tree's cheap check is the git tree ID at the path, or the S3 listing.
+  Listing a tree downloads no file content,
+  and content is downloaded only for a file that passes `match` and whose content the store does not hold,
+  so only changed files are downloaded and files that `match` skips never are.
 * For a tree, `files` of the `fetch_result` is the sorted relative paths that the mirror now holds,
   and `changed` is true when any file was created, changed or removed.
 * In normal use the mirrored directory is ignored by Git and its record lives in the cache,
@@ -1844,11 +1864,11 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | JSON | `serde_json` | 1.0.154 |
 | Ignore patterns | `globset`, `regex` | 0.4.20, 1.13.1 |
 | Concurrency | `rayon` | 1.12.0 |
-| In-memory concurrent cache | `dashmap` or similar | to be chosen in phase 5 |
+| In-memory concurrent cache | `dashmap` | 6.2.1 |
 | Linux system calls | `libc` | 0.2.191 |
 | Signals | `signal-hook` | 0.4.5 |
 | Test fixtures | `tempfile` | 3.27.0 |
-| URL percent-decoding | `percent-encoding` or similar | to be chosen in phase 11 |
+| URL percent-decoding and encoding | kizz's own, in `kizz-fetch` | none |
 | SHA-256, for `sha256=`, `.kizz.vendor` and SigV4 | `sha2`, without default features | 0.11.1 |
 | HTTP client | `ureq` with `rustls-no-provider` and `socks-proxy`, with kizz's own name resolver and TCP connector | 3.5.2 |
 | TLS | `rustls` with `ring`, `std` and `tls12` | 0.23.46 |
@@ -2258,6 +2278,10 @@ Acceptance, against loopback servers and local repositories:
 * S3: anonymous requests carry no signature, and a signed request matches a known SigV4 test vector;
   the region and endpoint follow their precedence; a prefix is listed across pages without directory markers;
   the listing digest changes with a key, an ETag or a size; and no profile file is read and no other host contacted.
+* S3 with keys and an `http` endpoint: a loopback, private or link-local address, written as an address or reached through a name,
+  gets signed requests, sent only to an address that passed the check; any other address, carrier-grade NAT included,
+  and a signed request that a proxy would carry are refused before any request,
+  with an error that names the variables and holds no secret.
 * The registry holds exactly the seven schemes, and no error, validator or revision holds a credential.
 
 ### Phase 15: remote modules
@@ -2328,7 +2352,8 @@ Acceptance, with the fake fetcher and end to end:
   absolute or `~/` pattern behaves as specified.
 * Created directories are removed when their last fetched file goes, and other directories are kept.
 * A changed `match` or `ref` continues the mirror, and the overlap errors name both fetches.
-* Symbolic links, submodules and bad entry paths fail the task, and executable bits are applied.
+* Symbolic links, submodules and bad entry paths fail the task, and so do bad paths in the cache's records;
+  executable bits are applied.
 * An unchanged tree downloads nothing, and one changed file downloads one file.
 * End to end, a subdirectory of a `git+file://` repository is mirrored, a later commit is applied,
   and an untracked file fails the task until the user removes it.
@@ -2347,6 +2372,8 @@ Acceptance, with the fake fetcher and end to end:
 * With `vendor=True` the cache holds no destination record, and the file wins over a record that disagrees with it.
 * The mirror table holds with the file as the record, and the rules for `.kizz.vendor` itself hold.
 * End to end, `kizz run <name>` vendors a tree, and `kizz build` of another target does not rewrite it.
+* Kizz's own temporary files that a killed kizz left are removed without a warning,
+  and a file that only resembles one stops the mirror.
 
 ### Phase 19: working offline
 

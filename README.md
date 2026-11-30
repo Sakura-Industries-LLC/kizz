@@ -62,6 +62,24 @@ command 1: cat LICENSE
         /usr/bin/cat: ok
 ```
 
+## Network assets
+
+A task program can load shared Starlark modules from a URL and fetch files or whole trees into the project.
+Kizz fetches them itself, keeps them in its cache, checks them upstream once per build,
+and writes a fetched file only when its content changes, so the commands that read it stay cached.
+
+```starlark
+load("git+https://git.example.com/team/build.git//lib/go.star?ref=v3", "go_build")
+
+env.inherit("PATH")
+schema = fetch("https://example.com/schemas/v2/api.json", "build/schemas/")
+run("validate", "--schema", schema.path, "api.yaml", expect=[0])
+```
+
+Sources can be `https`, `http`, `github`, `git+` and `s3` URLs; `git+` and `s3` trees can be mirrored or vendored,
+and `kizz build --offline` builds from the cache.
+Read [fetching and vendoring](https://sakura-industries-llc.github.io/kizz/guide/fetching/) in the guide.
+
 ## Build tasks
 
 ```text

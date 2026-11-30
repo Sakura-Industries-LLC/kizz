@@ -11,10 +11,11 @@ Each task starts with an empty environment.
 This page covers the variables that kizz itself reads, not those that a task gives its commands.
 
 * `KIZZ_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME` locate the cache, and `HOME` also stands for `~` in output and in patterns.
-* `PATH` is where `kizz execute` looks up its program, and where a remote `load()` over `git+` finds `git`.
+* `PATH` is where `kizz execute` looks up its program, and where a remote `load()` or a `fetch()` of a `git+` URL finds `git`.
 * The proxy variables, upper- and lower-case,
-  `SSL_CERT_FILE` and `SSL_CERT_DIR` set how kizz reaches remote modules over `https` and `http`.
-* `GITHUB_TOKEN`, `GH_TOKEN` and `KIZZ_GITHUB_API` are for `github://` modules, and the `AWS_` variables for `s3://` modules.
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` set how kizz reaches remote modules and fetched files over `https` and `http`.
+* `GITHUB_TOKEN`, `GH_TOKEN` and `KIZZ_GITHUB_API` are for `github://` sources, and the `AWS_` variables for `s3://` sources,
+  whether a remote `load()` or a `fetch()` names them.
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
@@ -22,12 +23,16 @@ This page covers the variables that kizz itself reads, not those that a task giv
 Kizz reads each variable from its own environment, which the command was started with.
 A task's commands see a variable only when the task program puts it into the task environment.
 
-The variables of remote modules are read from the caller's environment, as kizz was started,
-by the fetchers that kizz runs for a [remote `load()`](@/reference/starlark.md#remote-modules).
+The variables of remote sources are read from the caller's environment, as kizz was started,
+by the fetchers that kizz runs for a [remote `load()`](@/reference/starlark.md#remote-modules) and
+for [`fetch()`](@/reference/starlark.md#fetch).
 Their values are credentials and transport settings: they are never stored in the cache, never printed,
-and never part of a module's identity or of a task program's hash.
-`git`, which kizz runs for `git+` URLs, gets the whole caller's environment, so its own settings,
-such as `GIT_SSH_COMMAND` or a credential helper, work as they do outside kizz.
+and never part of a source's identity or of a task program's hash.
+`git`, which kizz runs for `git+` URLs, gets the whole caller's environment, so its own settings work as they do outside kizz:
+ssh keys through an ssh agent, credential helpers, and git's own choice of ssh,
+such as `core.sshCommand` in its configuration or the `GIT_SSH_COMMAND` and `GIT_SSH` variables.
+Kizz neither reads nor sets those two variables; they reach `git` untouched,
+and [git and ssh](@/guide/fetching.md#git-and-ssh) explains what that means for prompts.
 
 Kizz reaches upstream with fixed time limits, which no variable changes: a connection, proxy and TLS handshake included,
 may take 30 seconds, and a transfer fails after 60 seconds in which no byte was received or sent;
@@ -95,8 +100,8 @@ When `PATH` is unset, a name without `/` is not found, and `kizz execute` exits 
 
 `kizz build` and `kizz run` do not use kizz's own `PATH` for commands:
 `run()` looks a program up in the `PATH` of the task environment, which a task usually copies with `env.inherit("PATH")`.
-They use it to find `git` for a remote `load()` of a `git+https`, `git`, `git+ssh` or `git+file` URL;
-a build that loads no such module needs no `git`.
+They use it to find `git` for a remote `load()` or a `fetch()` of a `git+https`, `git`, `git+ssh` or `git+file` URL;
+a build that uses no such URL needs no `git`.
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
@@ -145,7 +150,7 @@ These rules belong to the terminal library that kizz uses, `console`.
 
 ## `HTTPS_PROXY`
 
-The proxy of `https` requests: those of `https://` and `github://` modules, and those of `s3://` modules to an `https` endpoint.
+The proxy of `https` requests: those of `https://` and `github://` sources, and those of `s3://` sources to an `https` endpoint.
 It is an `http://`, `https://` or `socks5://` URL; an `http` or `https` proxy carries the request through a `CONNECT` tunnel.
 `https_proxy` wins when both are set.
 When neither is set, `ALL_PROXY` applies.
@@ -163,7 +168,7 @@ When both are set, `https_proxy` wins, as in curl.
 
 ## `HTTP_PROXY`
 
-The proxy of plain `http` requests: those of `http://` modules, and those of `s3://` modules to an `http` endpoint.
+The proxy of plain `http` requests: those of `http://` sources, and those of `s3://` sources to an `http` endpoint.
 `http_proxy` wins when both are set.
 When neither is set, `ALL_PROXY` applies.
 It is unset by default.
@@ -221,12 +226,12 @@ It is unset by default.
 
 ## `GITHUB_TOKEN`
 
-The token of the requests of `github://` modules to the GitHub API, sent as `Authorization: Bearer` to the API's origin only.
+The token of the requests of `github://` sources to the GitHub API, sent as `Authorization: Bearer` to the API's origin only.
 It wins over `GH_TOKEN`.
 Without either, the requests are anonymous, which works for public repositories within GitHub's lower rate limit;
 a refusal for that limit says when it resets and suggests a token.
 A token is sent over `https` only: with a token set and `KIZZ_GITHUB_API` an `http` URL,
-every `github://` load fails before any request, with an error that names `KIZZ_GITHUB_API`.
+every `github://` load or fetch fails before any request, with an error that names `KIZZ_GITHUB_API`.
 
 ```sh
 GITHUB_TOKEN=$(gh auth token) kizz build ci
@@ -234,7 +239,7 @@ GITHUB_TOKEN=$(gh auth token) kizz build ci
 
 ## `GH_TOKEN`
 
-The token of `github://` modules when `GITHUB_TOKEN` is not set, the name that the GitHub command-line tool uses.
+The token of `github://` sources when `GITHUB_TOKEN` is not set, the name that the GitHub command-line tool uses.
 
 ## `KIZZ_GITHUB_API`
 
@@ -247,7 +252,7 @@ KIZZ_GITHUB_API=https://github.example.com/api/v3 kizz build ci
 
 ## `AWS_ACCESS_KEY_ID`
 
-The access key that signs the requests of `s3://` modules with AWS Signature Version 4.
+The access key that signs the requests of `s3://` sources with AWS Signature Version 4.
 Without it, the requests are anonymous, which works for public buckets.
 With it, `AWS_SECRET_ACCESS_KEY` is required.
 Kizz reads no profile, no file under `~/.aws`, no SSO session, no instance role and no assumed role: static keys only.
@@ -255,7 +260,7 @@ Kizz reads no profile, no file under `~/.aws`, no SSO session, no instance role 
 ## `AWS_SECRET_ACCESS_KEY`
 
 The secret of `AWS_ACCESS_KEY_ID`, required with it;
-an access key without its secret fails every `s3://` load with an error that names this variable.
+an access key without its secret fails every `s3://` load or fetch with an error that names this variable.
 
 ## `AWS_SESSION_TOKEN`
 
@@ -289,7 +294,7 @@ How the endpoint's scheme and the keys go together:
   Every other address is refused, carrier-grade NAT `100.64.0.0/10` included.
   For a host name, `localhost` included, every address that it resolves to must be in those ranges,
   and kizz connects only to an address that passed the check.
-  Otherwise every `s3://` load fails before anything is sent,
+  Otherwise every `s3://` load or fetch fails before anything is sent,
   with an error that names the endpoint variable and the key's variable and holds no key, token or signature.
 * A signed request to an `http` endpoint that a proxy would carry is refused the same way,
   because it would cross the proxy in clear text; the error says to add the endpoint to `no_proxy`.

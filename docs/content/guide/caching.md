@@ -224,12 +224,33 @@ the machine architecture and the CPU model.
 If any of them differs later, kizz refuses to use the cache, names each value that differs, and exits with status 2.
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
 
-## Fetched content and `--offline`
+## Fetched content
 
-Remote modules and the files that `fetch()` brings in are kept in the fetch store of the cache,
-which is what [`--offline`](@/reference/command-line.md#offline) builds from.
-An offline build asks no upstream, so it works only with content that was fetched before into this cache;
-with a new or emptied cache, a fetched file or mirror is used as it is in the project
+Remote modules and the files that `fetch()` brings in are kept in the fetch store, a part of the cache,
+under the same lock and the same [cache identity](#the-cache-identity) as every other record:
+
+* A source record for each canonical URL holds what kizz last fetched from it: its content, its revision,
+  what the next check compares, and when it was last checked successfully.
+  There is one record per URL, with the latest content only.
+* The content itself is kept in files in the cache directory, named by their hash, so content that several sources share,
+  or that a build needs again, is stored once.
+* Each git remote has one bare, partial repository in the cache, which holds the commits and directories that kizz fetched,
+  and the content only of the files that builds used.
+  It keeps one ref under `refs/kizz/` for each commit that kizz fetched, so that git keeps that commit.
+  These refs accumulate: `kizz cache clean` and a path reset keep the repositories, and only `kizz cache reset --all` removes them.
+* A mirror that is not vendored has a destination record: the files it wrote and the directories it created.
+
+A source is checked upstream once per build: the first use of it in a build asks upstream, and every later use in that build,
+by another task or in a later pass, reuses that answer, so one build sees one version of each source.
+A [`ttl`](@/reference/starlark.md#ttl-1) can skip the check while an earlier one is recent,
+and a source pinned to a full commit ID or a `sha256` is never checked again once stored.
+Kizz writes a fetched file into the project only when its content differs, so a command that reads it is cached as usual,
+and runs again only when the file changes.
+Fetched content belongs to this cache: it cannot be copied from another machine.
+
+An offline build, [`--offline`](@/reference/command-line.md#offline), asks no upstream,
+so it works only with content that was fetched before into this cache; with a new or emptied cache,
+a fetched file or mirror is used as it is in the project
 (a file with `sha256=` is checked against the hash: a match is used with no warning, a mismatch fails naming both hashes;
 a vendored tree is still checked against its `.kizz.vendor`), and otherwise it is used unverified, with a warning;
 a remote module cannot be loaded.
@@ -246,8 +267,13 @@ except for the one case of [mirrors](#cleaning-up-mirrors) below.
   A step record that depends on such a file is removed as a whole.
   A dependency on a file that was already missing when kizz recorded it is kept, because it is still valid.
   It asks for no confirmation, because the worst case is a rebuild.
-* `kizz cache reset [path]` wipes every entry for the tasks under the path, which defaults to the current directory.
-* `kizz cache reset --all` wipes the whole cache.
+  It also removes the fetched content that no source record references, the temporary files left in the fetch store,
+  and the destination records of mirrors whose directory no longer exists, and keeps the source records,
+  their content and the git repositories.
+* `kizz cache reset [path]` wipes every entry for the tasks under the path, which defaults to the current directory,
+  their recorded fetches included, and the destination records of the mirrors under it.
+  It keeps the source records, the fetched content and the git repositories, which builds share by URL.
+* `kizz cache reset --all` wipes the whole cache, the fetch store and the git repositories with their `refs/kizz/` refs included.
 
 Both resets show what they will remove and ask for confirmation first.
 `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.

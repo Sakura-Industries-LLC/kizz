@@ -538,6 +538,11 @@ kizz cache clean
 * So are the last-writer entries of paths that no longer exist.
 * A step record that it keeps loses the tasks whose `kizz.md` no longer exists as owners.
 * Dependencies on files that did not exist when they were recorded stay, because they are still valid.
+* It also cleans the fetch store: it removes the fetched content that no source record references,
+  the temporary files left in the store, and the destination records of mirrors whose directory no longer exists.
+  It keeps source records and their content, which builds share by URL, and the cached git repositories with their refs;
+  only `kizz cache reset --all` removes those.
+  It never changes a file of the project.
 
 It takes no option or argument besides help.
 
@@ -627,7 +632,7 @@ Also deletes the files of the mirrors whose destination records the reset remove
 also one changed since it was fetched, and every directory that the fetch created and that ends up empty.
 A file that no fetch wrote stays, and so does every directory that holds one.
 
-* A recorded path must be a valid mirror path: relative, with no `.` or `..` component, no empty segment, and no NUL,
+* A recorded path must be a valid mirror path: valid UTF-8, relative, with no `.` or `..` component, no empty segment, and no NUL,
   newline or backslash.
   When the destination record of a mirror holds a path that is not, the reset is refused with status 2 before it asks,
   deletes anything or removes any entry, and the message names the mirror, its source and each such path.

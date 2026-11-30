@@ -188,6 +188,36 @@ run("sh", "scripts/deploy.sh", task.args[0] if task.args else "staging", expect 
 
 `kizz run deploy -- production` then deploys to production.
 
+## Pin what you fetch, and keep mirrors out of Git
+
+Remote modules and `fetch()` bring network inputs into a build, as [fetching and vendoring](@/guide/fetching.md) explains.
+Some habits keep those builds reproducible and the project clean:
+
+* Pin a source where reproducibility matters: a `ref` that is a full commit ID for `github` and `git+` URLs,
+  or `sha256=` for a single file.
+  A pinned source is never checked again once it is in the cache, and a file with another hash fails the task.
+  A branch, and even a tag, can move.
+* Keep mirrors out of Git, for example with the directory in `.gitignore`, unless you mean to vendor them,
+  and keep your own files out of a mirrored directory, because a mirror stops on a file that no fetch wrote.
+* Put a vendoring `fetch()`, with `vendor=True`, in a task with a name and no targets,
+  run it with `kizz run <name>` when you want upstream's changes, and commit the result,
+  so that `kizz build` in CI never rewrites committed files:
+
+````markdown
+## Vendor the schemas
+
+```starlark name=vendor-schemas
+fetch("git+https://git.example.com/org/schemas.git//v2/?ref=main", "vendor/schemas/", vendor=True)
+```
+````
+
+* Choose `on_failure` deliberately.
+  `"fail"`, the default, stops a task when upstream does not answer, which suits CI;
+  `"warn"` or `"reuse"` let a build go on with the stored copy through an outage, which suits a source that rarely matters.
+  A definite answer, such as not found, fails the task whatever you choose.
+* Give a `ttl` to a source that changes rarely, so that every build does not ask upstream,
+  and set it from outside with `${VAR:-default}` in a `load` fragment, or with `env.caller()` in a task.
+
 ## Learn a tool's inputs with kizz execute first
 
 Before writing a task for a tool, run the tool under `kizz execute` and read the report:

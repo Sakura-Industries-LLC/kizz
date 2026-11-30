@@ -15,5 +15,6 @@ The guide explains what kizz is and how to use it, from a first `kizz.md` to obs
 * [Recommended usage](@/guide/recommended-usage.md): how to lay out tasks and targets in a project.
 * [Observing a command](@/guide/execute.md): `kizz execute` and its report of what a command touched.
 * [Running one task](@/guide/run.md): `kizz run`, which runs a named task with arguments.
-* [Fetching and vendoring](@/guide/fetching.md): loading Starlark modules from web servers, GitHub, git repositories and S3.
+* [Fetching and vendoring](@/guide/fetching.md): loading Starlark modules and fetching files and trees from web servers, GitHub,
+  git repositories and S3, vendoring, and building offline.
 * [Planned features](@/guide/planned.md): what is planned but not built yet, and what exists today.
