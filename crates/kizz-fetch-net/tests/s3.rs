@@ -7,10 +7,10 @@
 //! anonymous and signed requests, the region and endpoint orders, objects and their
 //! `ETags`, conditional checks, prefix listings across pages, directory markers, the
 //! listing digest, the classes of refusals, the trailing-`/` hints, encoded keys,
-//! secrecy of the keys, signed requests over `http` (to a loopback or private address
-//! only, never through a proxy, and to the address that was checked), redirects to
-//! another origin, path rules of tree entries, cancellation, and that no profile file
-//! is read and no other host is contacted.
+//! secrecy of the keys, signed requests over `http` (to a loopback, private or
+//! link-local address only, never through a proxy, and to the address that was
+//! checked), redirects to another origin, path rules of tree entries, cancellation,
+//! and that no profile file is read and no other host is contacted.
 //!
 //! The fake S3 checks every signed request itself, with its own Signature Version 4
 //! code and the test's secret, and refuses a request whose signature does not match
@@ -40,7 +40,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs, io,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -363,6 +363,10 @@ const KEYS: [(&str, &str); 3] = [
     ("AWS_SECRET_ACCESS_KEY", SECRET),
     ("AWS_SESSION_TOKEN", TOKEN),
 ];
+
+/// What every refusal of a signed request over `http` says about the rule.
+const RULE: &str = "signed S3 requests over `http` only to a loopback, private or link-local \
+                    address";
 
 /// The source of `url`.
 fn source(url: &str) -> Source {
@@ -991,65 +995,104 @@ fn all_signed(
     }
 }
 
-/// A lookup for `public.invalid`: the loopback address, then a public one, so the
-/// host is not all loopback or private, and an anonymous connection still lands
-/// on the loopback server first and reaches no real host.
-fn loopback_and_public(name: &str) -> io::Result<Vec<IpAddr>> {
-    if name == "public.invalid" {
-        Ok(vec![
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
-        ])
-    } else {
-        Err(io::Error::other("only public.invalid is known"))
-    }
+/// A lookup for `public.invalid` and `carrier.invalid`: the loopback address, then a
+/// globally routed one or a carrier-grade NAT one, so the host is not all in the
+/// local network address space, and an anonymous connection still lands on the
+/// loopback server first and reaches no real host.
+fn loopback_and_refused(name: &str) -> io::Result<Vec<IpAddr>> {
+    let refused = match name {
+        "public.invalid" => Ipv4Addr::new(203, 0, 113, 7),
+        "carrier.invalid" => Ipv4Addr::new(100, 64, 0, 1),
+        _ => {
+            return Err(io::Error::other(
+                "only public.invalid and carrier.invalid are known",
+            ));
+        },
+    };
+    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(refused)])
 }
 
-/// With keys set and an `http` endpoint that is neither loopback nor private (a
-/// host name with a public address), through `AWS_ENDPOINT_URL_S3` and separately
-/// `AWS_ENDPOINT_URL`, every operation is a usage error that names that variable
-/// and `AWS_ACCESS_KEY_ID` and states the rule, holds no key, token or signature,
-/// and is made before any connection; with no keys, the same endpoint is used
-/// anonymously.
+/// With keys set and an `http` endpoint outside the local network address space (a
+/// host name with a globally routed address, and separately one with a
+/// carrier-grade NAT address), through `AWS_ENDPOINT_URL_S3` and separately
+/// `AWS_ENDPOINT_URL`, every operation is a usage error that names that variable,
+/// `AWS_ACCESS_KEY_ID`, the host and the refused address and states the rule,
+/// holds no key, token or signature, and is made before any connection; with no
+/// keys, the same endpoint is used anonymously.
 #[test]
 fn keys_are_never_sent_to_an_http_endpoint() {
     let store = http_store();
     for variable in ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"] {
-        let server = s3(&store, false);
-        let endpoint = server.url_on("public.invalid", "");
+        for (host, refused) in [
+            ("public.invalid", "203.0.113.7"),
+            ("carrier.invalid", "100.64.0.1"),
+        ] {
+            let server = s3(&store, false);
+            let endpoint = server.url_on(host, "");
+            let mut pairs = KEYS.to_vec();
+            pairs.push((variable, endpoint.as_str()));
+            let fetcher = S3Fetcher::with_lookup(&environment(&pairs), loopback_and_refused);
+            for outcome in every_operation(&fetcher) {
+                let error = outcome.unwrap_err();
+                assert!(matches!(error.problem(), FetchProblem::Usage(_)), "{error}");
+                let text = error.to_string();
+                for part in [
+                    format!("`{variable}`"),
+                    "`AWS_ACCESS_KEY_ID`".to_owned(),
+                    format!("`{host}` resolves to `{refused}`"),
+                    RULE.to_owned(),
+                ] {
+                    assert!(text.contains(&part), "{part}: {text}");
+                }
+                for secret in [ACCESS, SECRET, TOKEN] {
+                    assert!(!text.contains(secret), "{text}");
+                    assert!(!format!("{error:?}").contains(secret), "{error:?}");
+                }
+            }
+            assert!(server.requests().is_empty(), "{:?}", server.requests());
+
+            let anonymous = S3Fetcher::with_lookup(
+                &environment(&[(variable, endpoint.as_str())]),
+                loopback_and_refused,
+            );
+            for outcome in every_operation(&anonymous) {
+                outcome.unwrap();
+            }
+            let requests = server.requests();
+            assert_eq!(requests.len(), 4, "{requests:?}");
+            for recorded in requests {
+                assert_eq!(recorded.header("authorization"), None, "{recorded:?}");
+            }
+        }
+    }
+}
+
+/// An IP literal outside the local network address space, in carrier-grade NAT
+/// and one that stands for a globally routed address (a documentation address, so
+/// that nothing real could be reached), is refused before any request, without a
+/// lookup and without a connection, with the rule stated.
+#[test]
+fn keys_are_never_sent_to_a_refused_ip_literal() {
+    for address in ["100.64.0.1", "203.0.113.7"] {
+        let endpoint = format!("http://{address}:9");
         let mut pairs = KEYS.to_vec();
-        pairs.push((variable, endpoint.as_str()));
-        let fetcher = S3Fetcher::with_lookup(&environment(&pairs), loopback_and_public);
+        pairs.push(("AWS_ENDPOINT_URL_S3", endpoint.as_str()));
+        let fetcher = S3Fetcher::with_lookup(&environment(&pairs), loopback_and_refused);
         for outcome in every_operation(&fetcher) {
             let error = outcome.unwrap_err();
             assert!(matches!(error.problem(), FetchProblem::Usage(_)), "{error}");
             let text = error.to_string();
             for part in [
-                format!("`{variable}`"),
+                "`AWS_ENDPOINT_URL_S3`".to_owned(),
                 "`AWS_ACCESS_KEY_ID`".to_owned(),
-                "`public.invalid` resolves to `203.0.113.7`".to_owned(),
-                "signed S3 requests over `http` only to a loopback or private address".to_owned(),
+                format!("`{address}` is not a loopback, private or link-local address"),
+                RULE.to_owned(),
             ] {
                 assert!(text.contains(&part), "{part}: {text}");
             }
             for secret in [ACCESS, SECRET, TOKEN] {
                 assert!(!text.contains(secret), "{text}");
-                assert!(!format!("{error:?}").contains(secret), "{error:?}");
             }
-        }
-        assert!(server.requests().is_empty(), "{:?}", server.requests());
-
-        let anonymous = S3Fetcher::with_lookup(
-            &environment(&[(variable, endpoint.as_str())]),
-            loopback_and_public,
-        );
-        for outcome in every_operation(&anonymous) {
-            outcome.unwrap();
-        }
-        let requests = server.requests();
-        assert_eq!(requests.len(), 4, "{requests:?}");
-        for recorded in requests {
-            assert_eq!(recorded.header("authorization"), None, "{recorded:?}");
         }
     }
 }
@@ -1108,6 +1151,42 @@ fn the_connection_goes_to_the_checked_address() {
     assert_eq!(LOOKUPS.load(Ordering::SeqCst), 4);
 }
 
+/// How many times [`loopback_and_link_local`] was asked.
+static LINKED_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// A lookup that knows only `linked.invalid`: the loopback address first, then an
+/// IPv4 and an IPv6 link-local address, so that the check accepts every one and
+/// the connection lands on the loopback server; it counts the times it is asked.
+#[allow(clippy::unnecessary_wraps, reason = "a lookup's signature")]
+fn loopback_and_link_local(name: &str) -> io::Result<Vec<IpAddr>> {
+    assert_eq!(name, "linked.invalid");
+    LINKED_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+    Ok(vec![
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+        IpAddr::V6(Ipv6Addr::new(0xFE80, 0, 0, 0, 0, 0, 0, 1)),
+    ])
+}
+
+/// A host name whose addresses are all in the local network address space,
+/// link-local ones among them, gets signed requests over `http`: file check, get,
+/// tree check and list arrive signed at the loopback server, through the checked
+/// addresses, with one lookup per request.
+#[test]
+fn signed_requests_go_over_http_to_a_name_with_link_local_addresses() {
+    let store = http_store();
+    let server = s3(&store, false);
+    let endpoint = server.url_on("linked.invalid", "");
+    let mut pairs = KEYS.to_vec();
+    pairs.push(("AWS_ENDPOINT_URL_S3", endpoint.as_str()));
+    let fetcher = S3Fetcher::with_lookup(&environment(&pairs), loopback_and_link_local);
+    for outcome in every_operation(&fetcher) {
+        outcome.unwrap();
+    }
+    all_signed(&server, 4);
+    assert_eq!(LINKED_LOOKUPS.load(Ordering::SeqCst), 4);
+}
+
 /// With keys and an `http` endpoint on `127.0.0.1`, a proxy in `http_proxy`, and
 /// separately in `all_proxy`, makes every operation the usage error that names
 /// `no_proxy`, and neither the proxy nor the server receives anything; with the
@@ -1136,6 +1215,7 @@ fn a_proxy_never_carries_a_signed_http_request() {
                 "`no_proxy`".to_owned(),
                 "`AWS_ENDPOINT_URL_S3`".to_owned(),
                 "`AWS_ACCESS_KEY_ID`".to_owned(),
+                RULE.to_owned(),
             ] {
                 assert!(text.contains(&part), "{part}: {text}");
             }

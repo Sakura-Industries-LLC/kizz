@@ -32,10 +32,14 @@
 //!   with `ListObjectsV2`. Requests are anonymous without [`AWS_ACCESS_KEY_ID`], and
 //!   otherwise signed with AWS Signature Version 4 with [`AWS_ACCESS_KEY_ID`],
 //!   [`AWS_SECRET_ACCESS_KEY`] and [`AWS_SESSION_TOKEN`], over `https`, or over `http`
-//!   only straight to a loopback or private address. The region is [`AWS_REGION`], then
-//!   [`AWS_DEFAULT_REGION`], else [`DEFAULT_REGION`], and the endpoint
-//!   [`AWS_ENDPOINT_URL_S3`], then [`AWS_ENDPOINT_URL`], else the AWS endpoint of the
-//!   region. It sends its requests through the transport of the HTTP fetcher.
+//!   only straight to an address of the local network address space: loopback
+//!   (`127.0.0.0/8`, `::1`), private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`,
+//!   `192.168.0.0/16`), IPv6 unique local (`fc00::/7`) or link-local (`169.254.0.0/16`,
+//!   `fe80::/10`), with an IPv4-mapped IPv6 address judged by its IPv4 address; every
+//!   other address, carrier-grade NAT `100.64.0.0/10` included, is refused. The region is
+//!   [`AWS_REGION`], then [`AWS_DEFAULT_REGION`], else [`DEFAULT_REGION`], and the
+//!   endpoint [`AWS_ENDPOINT_URL_S3`], then [`AWS_ENDPOINT_URL`], else the AWS endpoint
+//!   of the region. It sends its requests through the transport of the HTTP fetcher.
 //!
 //! A fetcher is built from the caller environment, a map that the binary collects
 //! once; it never reads the process environment itself. [`VARIABLES`] names what the

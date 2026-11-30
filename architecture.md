@@ -1425,13 +1425,18 @@ fetch(
   and a custom endpoint uses path-style addressing.
   Signing and the endpoint's scheme: with no key set, an `http` endpoint is used anonymously; with keys,
   an `https` endpoint gets signed requests,
-  and an `http` endpoint gets signed requests only when its address is loopback or private, which means `127.0.0.0/8`, `::1`,
-  `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7` and no other range (not link-local, not carrier-grade NAT).
-  For a host name, `localhost` included, every address it resolves to must be in those ranges,
-  and the connection is made only to an address that passed the check.
+  and an `http` endpoint gets signed requests only when its address belongs to the local network address space,
+  whether the endpoint names the address itself or a host name resolves to it.
+  The local network address space is exactly: loopback `127.0.0.0/8` and `::1`; private IPv4 `10.0.0.0/8`,
+  `172.16.0.0/12` and `192.168.0.0/16`; IPv6 unique local `fc00::/7`; link-local `169.254.0.0/16` and `fe80::/10`.
+  Every other address is refused, including carrier-grade NAT `100.64.0.0/10`, the unspecified addresses `0.0.0.0` and `::`,
+  the documentation, benchmarking, reserved and multicast ranges, and every globally routed address.
+  An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is judged by its IPv4 address.
+  For a host name, `localhost` included, every address it resolves to must pass,
+  and the connection is made only to an address that passed the check, with no second lookup.
   Otherwise every operation is a usage error before any request is sent:
   it names the endpoint variable used and the variable the key came from,
-  says that signed requests go over `http` only to a loopback or private address, and holds no key, token or signature.
+  says that signed requests go over `http` only to a loopback, private or link-local address, and holds no key, token or signature.
   A signed request that a proxy would carry to an `http` endpoint is refused the same way,
   and the error says to add the endpoint to `no_proxy`.
   A tree is listed with `ListObjectsV2` under its prefix, following continuation tokens;

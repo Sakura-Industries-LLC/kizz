@@ -188,6 +188,7 @@ fchroot
 fcntl
 FDCWD
 fdff
+febf
 fgetxattr
 filesz
 flistxattr

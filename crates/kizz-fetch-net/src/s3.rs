@@ -10,7 +10,8 @@
 //!   [`AWS_SECRET_ACCESS_KEY`] and the optional [`AWS_SESSION_TOKEN`], which is sent as
 //!   `x-amz-security-token`. An access key without its secret is a usage error that names
 //!   [`AWS_SECRET_ACCESS_KEY`]. Signed requests go over `https`, and over `http` only
-//!   straight to a loopback or private address: see [`S3Fetcher`].
+//!   straight to a loopback, private or link-local address (the local network address
+//!   space; carrier-grade NAT and every other range are refused): see [`S3Fetcher`].
 //! * The region is [`AWS_REGION`], then [`AWS_DEFAULT_REGION`], else [`DEFAULT_REGION`].
 //!   The endpoint is [`AWS_ENDPOINT_URL_S3`], then [`AWS_ENDPOINT_URL`], else the AWS
 //!   endpoint of the region, `https://<bucket>.s3.<region>.amazonaws.com` (with
@@ -54,7 +55,7 @@ mod xml;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::SystemTime,
 };
 
@@ -121,37 +122,56 @@ const KEYS_HINT: &str = "the request was anonymous: set `AWS_ACCESS_KEY_ID` and 
                          `AWS_SECRET_ACCESS_KEY` to keys that can read it";
 
 /// The rule for signed requests over `http`, as an error states it.
-const HTTP_RULE: &str = "kizz sends signed S3 requests over `http` only to a loopback or \
-                         private address (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, \
-                         `192.168.0.0/16` or `fc00::/7`)";
+const HTTP_RULE: &str = "kizz sends signed S3 requests over `http` only to a loopback, \
+                         private or link-local address (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, \
+                         `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `169.254.0.0/16` or \
+                         `fe80::/10`)";
 
-/// Whether `address` is loopback or private, so that a signed request may go to it
-/// over `http`: IPv4 `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12` and
-/// `192.168.0.0/16`, IPv6 `::1` and `fc00::/7`, and no other range: not link-local,
-/// not carrier-grade NAT, not an unspecified address and not an IPv4 address mapped
-/// into IPv6.
-fn is_loopback_or_private(address: IpAddr) -> bool {
+/// What an error calls an address that [`is_local_network_address`] refuses.
+const NOT_LOCAL: &str = "is not a loopback, private or link-local address";
+
+/// Whether `address` belongs to the local network address space, so that a signed
+/// request may go to it over `http`. That space is exactly eight ranges: loopback
+/// `127.0.0.0/8` and `::1`; private IPv4 `10.0.0.0/8`, `172.16.0.0/12` and
+/// `192.168.0.0/16`; IPv6 unique local `fc00::/7`; link-local `169.254.0.0/16` and
+/// `fe80::/10`. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is judged by its IPv4
+/// address, before any IPv6 range, since the connection goes to that IPv4 address.
+/// Every other address is refused: carrier-grade NAT `100.64.0.0/10`, the
+/// unspecified addresses `0.0.0.0` and `::`, the documentation, benchmarking,
+/// reserved and multicast ranges, and every globally routed address.
+fn is_local_network_address(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(v4) => {
-            let [first, second, _, _] = v4.octets();
-            first == 127
-                || first == 10
-                || (first == 172 && (16..=31).contains(&second))
-                || (first == 192 && second == 168)
-        },
+        IpAddr::V4(v4) => is_local_ipv4(v4),
         IpAddr::V6(v6) => {
-            let [first, ..] = v6.octets();
-            v6 == Ipv6Addr::LOCALHOST || first & 0xFE == 0xFC
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_local_ipv4(mapped);
+            }
+            let [first, second, ..] = v6.octets();
+            v6 == Ipv6Addr::LOCALHOST
+                || first & 0xFE == 0xFC
+                || (first == 0xFE && second & 0xC0 == 0x80)
         },
     }
 }
 
-/// The first of `addresses` that is not loopback or private, if any.
+/// Whether the IPv4 address `v4` is in one of the IPv4 ranges of
+/// [`is_local_network_address`]: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16` or `169.254.0.0/16`.
+fn is_local_ipv4(v4: Ipv4Addr) -> bool {
+    let [first, second, _, _] = v4.octets();
+    first == 127
+        || first == 10
+        || (first == 172 && (16..=31).contains(&second))
+        || (first == 192 && second == 168)
+        || (first == 169 && second == 254)
+}
+
+/// The first of `addresses` that is not in the local network address space, if any.
 fn first_outside(addresses: &[SocketAddr]) -> Option<IpAddr> {
     addresses
         .iter()
         .map(SocketAddr::ip)
-        .find(|&address| !is_loopback_or_private(address))
+        .find(|&address| !is_local_network_address(address))
 }
 
 /// How a request is signed and where it goes: the keys, and, for an `http`
@@ -159,8 +179,8 @@ fn first_outside(addresses: &[SocketAddr]) -> Option<IpAddr> {
 struct Signing<'keys> {
     /// The keys that sign the request.
     credentials: &'keys Credentials,
-    /// The addresses of an `http` endpoint, every one loopback or private; `None`
-    /// for an `https` endpoint, which TLS authenticates.
+    /// The addresses of an `http` endpoint, every one in the local network address
+    /// space; `None` for an `https` endpoint, which TLS authenticates.
     pinned: Option<Pinned>,
 }
 
@@ -259,11 +279,13 @@ struct Failure {
 ///
 /// Signing and the endpoint's scheme: an `http` endpoint with no keys set is used
 /// anonymously, and an `https` endpoint gets signed requests. An `http` endpoint
-/// gets signed requests only when its address is loopback or private
-/// (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or
-/// `fc00::/7`, and no other range), and for a host name, `localhost` included,
-/// only when every address it resolves to is; the connection is then made only to
-/// one of those checked addresses, without a second lookup. Otherwise, and whenever
+/// gets signed requests only when its address is a loopback, private or link-local
+/// address (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+/// `fc00::/7`, `169.254.0.0/16` or `fe80::/10`, an IPv4-mapped IPv6 address judged by
+/// its IPv4 address; carrier-grade NAT `100.64.0.0/10` and every other range are
+/// refused), and for a host name, `localhost` included, only when every address it
+/// resolves to is; the connection is then made only to one of those checked
+/// addresses, without a second lookup. Otherwise, and whenever
 /// a proxy would carry the signed request to the `http` endpoint, every operation
 /// is a usage error, made before any request, that names the endpoint's variable
 /// and [`AWS_ACCESS_KEY_ID`] (and `no_proxy`, for a proxy) and holds no key, token
@@ -560,19 +582,22 @@ impl S3Fetcher {
     /// * With keys and an `https` endpoint, requests are signed; TLS authenticates the
     ///   host, through a proxy or not.
     /// * With keys and an `http` endpoint, requests are signed and sent only when the
-    ///   endpoint's address is loopback or private: `127.0.0.0/8`, `::1`, `10.0.0.0/8`,
-    ///   `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`, and no other range (not
-    ///   link-local, not carrier-grade NAT, not an unspecified address, not an IPv4
-    ///   address mapped into IPv6). A host that is an IP address is checked as written. A
-    ///   host name, `localhost` included, is looked up here, once, and every address it
-    ///   resolves to must pass; those addresses are returned as [`Signing::pinned`], and
-    ///   the connection is made only to one of them, without a second lookup. `localhost`
-    ///   passes because of what it resolves to, not because of its name.
+    ///   endpoint's address belongs to the local network address space
+    ///   ([`is_local_network_address`]): loopback `127.0.0.0/8` and `::1`, private
+    ///   `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, unique local `fc00::/7`, and
+    ///   link-local `169.254.0.0/16` and `fe80::/10`, with an IPv4-mapped IPv6 address
+    ///   judged by its IPv4 address. Carrier-grade NAT `100.64.0.0/10`, the unspecified
+    ///   addresses and every other range are refused. A host that is an IP address is
+    ///   checked as written. A host name, `localhost` included, is looked up here, once,
+    ///   and every address it resolves to must pass; those addresses are returned as
+    ///   [`Signing::pinned`], and the connection is made only to one of them, without a
+    ///   second lookup. `localhost` passes because of what it resolves to, not because of
+    ///   its name.
     /// * Otherwise every operation is a usage error before any request is sent and before
     ///   any connection: it names the endpoint's variable ([`AWS_ENDPOINT_URL_S3`] or
     ///   [`AWS_ENDPOINT_URL`]) and [`AWS_ACCESS_KEY_ID`], says that signed requests go
-    ///   over `http` only to a loopback or private address, and holds no key, token or
-    ///   signature.
+    ///   over `http` only to a loopback, private or link-local address, and holds no key,
+    ///   token or signature.
     /// * When a proxy (the HTTP fetcher's proxy rules) would carry the request to the
     ///   `http` endpoint, whatever its address, the signed request is refused the same
     ///   way, since it would cross the proxy in clear text, and the error says to add the
@@ -644,12 +669,9 @@ impl S3Fetcher {
             .map_err(|failed| FetchError::new(source, FetchProblem::Dns(failed.to_string())))?;
         if let Some(outside) = first_outside(&addresses) {
             let why = if host.parse::<IpAddr>().is_ok() {
-                format!("its host `{host}` is not a loopback or private address")
+                format!("its host `{host}` {NOT_LOCAL}")
             } else {
-                format!(
-                    "its host `{host}` resolves to `{outside}`, which is not a loopback or private \
-                     address"
-                )
+                format!("its host `{host}` resolves to `{outside}`, which {NOT_LOCAL}")
             };
             return Err(refused(&why).with_hint(otherwise));
         }
@@ -1308,14 +1330,19 @@ mod tests {
         collections::BTreeMap,
         io,
         net::{IpAddr, SocketAddr},
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     use kizz_fetch::{Entry, EntryKind, FetchProblem, Location, Source};
 
     use super::{
         Endpoint, Region, S3Fetcher, canonical_query, form_decode, is_dns_label,
-        is_loopback_or_private, listing_digest, read_page,
+        is_local_network_address, listing_digest, read_page,
     };
+
+    /// What every refusal of a signed request over `http` says about the rule.
+    const RULE: &str = "signed S3 requests over `http` only to a loopback, private or \
+                        link-local address";
 
     /// A caller environment of `pairs`.
     fn environment(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1388,13 +1415,16 @@ mod tests {
         Err(io::Error::other("no such host"))
     }
 
+    /// A function that looks a host name up, as the fetcher's transport takes it.
+    type Lookup = fn(&str) -> io::Result<Vec<IpAddr>>;
+
     /// What signing a request for `s3://bucket/key` from a fetcher with keys,
     /// the endpoint `endpoint` (in `AWS_ENDPOINT_URL_S3`) and the lookup `lookup`
     /// gives: the host, port and addresses that the connection is pinned to, or
     /// the error's problem and text.
     fn signing(
         endpoint: &str,
-        lookup: fn(&str) -> io::Result<Vec<IpAddr>>,
+        lookup: Lookup,
     ) -> Result<(String, u16, Vec<SocketAddr>), (FetchProblem, String)> {
         let mut fetcher = S3Fetcher::new(&environment(&[
             ("AWS_ACCESS_KEY_ID", "unit-access-key"),
@@ -1422,9 +1452,8 @@ mod tests {
         ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect()
     }
 
-    /// Both edges of every loopback and private range pass, and the addresses
-    /// just outside them, link-local, carrier-grade NAT, the unspecified and mapped
-    /// addresses and a public address of each family do not.
+    /// Both edges of every range of the local network address space pass, and the
+    /// addresses just outside them do not.
     #[test]
     fn the_range_check_takes_both_edges_of_every_range() {
         for accepted in ips(&[
@@ -1439,8 +1468,14 @@ mod tests {
             "::1",
             "fc00::1",
             "fdff::1",
+            "169.254.0.0",
+            "169.254.0.1",
+            "169.254.255.255",
+            "fe80::",
+            "fe80::1",
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
         ]) {
-            assert!(is_loopback_or_private(accepted), "{accepted}");
+            assert!(is_local_network_address(accepted), "{accepted}");
         }
         for refused in ips(&[
             "126.255.255.255",
@@ -1454,24 +1489,71 @@ mod tests {
             "::2",
             "fbff::1",
             "fe00::1",
-            "169.254.0.1",
-            "fe80::1",
-            "100.64.0.1",
-            "0.0.0.0",
-            "::",
-            "::ffff:127.0.0.1",
-            "8.8.8.8",
-            "2001:4860:4860::8888",
+            "169.253.255.255",
+            "169.255.0.0",
+            "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fec0::",
         ]) {
-            assert!(!is_loopback_or_private(refused), "{refused}");
+            assert!(!is_local_network_address(refused), "{refused}");
         }
     }
 
-    /// A host name passes when every address it resolves to is loopback or
-    /// private, and the connection is pinned to exactly those addresses; one
-    /// public address among them, wherever it stands, refuses the request with
-    /// the usage error, and so does `localhost` when it resolves to a public
-    /// address. An IP address is checked as written, without a lookup.
+    /// Carrier-grade NAT, the unspecified addresses, the documentation,
+    /// benchmarking and reserved ranges, globally routed addresses and multicast
+    /// of each family are all refused.
+    #[test]
+    fn the_range_check_refuses_everything_else() {
+        for refused in ips(&[
+            "100.64.0.1",
+            "100.127.255.255",
+            "0.0.0.0",
+            "::",
+            "192.0.2.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "8.8.8.8",
+            "2001:4860:4860::8888",
+            "224.0.0.1",
+            "ff02::1",
+        ]) {
+            assert!(!is_local_network_address(refused), "{refused}");
+        }
+    }
+
+    /// An IPv4-mapped IPv6 address is judged by its IPv4 address.
+    #[test]
+    fn a_mapped_address_is_judged_by_its_ipv4_address() {
+        for accepted in ips(&["::ffff:10.0.0.1", "::ffff:169.254.1.1", "::ffff:127.0.0.1"]) {
+            assert!(is_local_network_address(accepted), "{accepted}");
+        }
+        for refused in ips(&["::ffff:8.8.8.8", "::ffff:100.64.0.1"]) {
+            assert!(!is_local_network_address(refused), "{refused}");
+        }
+    }
+
+    /// Checks that `text`, the message of a refused signed request, states the
+    /// rule, names the endpoint's variable and `AWS_ACCESS_KEY_ID` and every one of
+    /// `parts`, and holds no key.
+    fn states_the_refusal(
+        text: &str,
+        parts: &[&str],
+    ) {
+        for part in [RULE, "`AWS_ENDPOINT_URL_S3`", "`AWS_ACCESS_KEY_ID`"]
+            .iter()
+            .chain(parts)
+        {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        for secret in ["unit-access-key", "unit-secret-key"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+
+    /// A host name passes when every address it resolves to is in the local
+    /// network address space, and the connection is pinned to exactly those
+    /// addresses; one public address among them, wherever it stands, refuses the
+    /// request with the usage error, and so does `localhost` when it resolves to a
+    /// public address. An IP address is checked as written, without a lookup.
     #[test]
     fn a_host_name_passes_only_when_every_address_does() {
         let (host, port, addresses) = signing("http://Store.Invalid:9000", private_only).unwrap();
@@ -1481,17 +1563,7 @@ mod tests {
         for lookup in [public_first, public_between, public_last] {
             let (problem, text) = signing("http://store.invalid:9000", lookup).unwrap_err();
             assert!(matches!(problem, FetchProblem::Usage(_)), "{text}");
-            for part in [
-                "`AWS_ENDPOINT_URL_S3`",
-                "`AWS_ACCESS_KEY_ID`",
-                "`store.invalid` resolves to `203.0.113.7`",
-                "over `http` only to a loopback or private address",
-            ] {
-                assert!(text.contains(part), "{part}: {text}");
-            }
-            for secret in ["unit-access-key", "unit-secret-key"] {
-                assert!(!text.contains(secret), "{text}");
-            }
+            states_the_refusal(&text, &["`store.invalid` resolves to `203.0.113.7`"]);
         }
         let (_, text) = signing("http://localhost:9000", public_only).unwrap_err();
         assert!(
@@ -1509,10 +1581,98 @@ mod tests {
         assert_eq!(addresses, at_port(&ips(&["10.1.2.3"]), 9000));
         let (problem, text) = signing("http://203.0.113.7:9000", failing).unwrap_err();
         assert!(matches!(problem, FetchProblem::Usage(_)), "{text}");
-        assert!(
-            text.contains("`203.0.113.7` is not a loopback or private address"),
-            "{text}"
+        states_the_refusal(&text, &[
+            "`203.0.113.7` is not a loopback, private or link-local address",
+        ]);
+    }
+
+    /// An endpoint written as a link-local address, of either family, passes the
+    /// check without a lookup: the request is signed and pinned to that address.
+    /// No connection is made, since signing only checks and pins.
+    #[test]
+    fn a_link_local_address_is_signed_and_pinned() {
+        for (endpoint, address) in [
+            ("http://169.254.10.20:9000", "169.254.10.20"),
+            ("http://[fe80::1]:9000", "fe80::1"),
+        ] {
+            let (host, port, addresses) = signing(endpoint, failing).unwrap();
+            assert_eq!(host, address);
+            assert_eq!(port, 9000);
+            assert_eq!(addresses, at_port(&ips(&[address]), 9000));
+        }
+    }
+
+    /// How many times [`local_with_link_local`] was asked.
+    static LOCAL_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A lookup that finds loopback, private and link-local addresses of both
+    /// families, and counts the times it is asked; only
+    /// [`a_host_name_with_link_local_addresses_passes`] uses it.
+    #[allow(clippy::unnecessary_wraps, reason = "a lookup's signature")]
+    fn local_with_link_local(_name: &str) -> io::Result<Vec<IpAddr>> {
+        LOCAL_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        Ok(ips(&["127.0.0.1", "169.254.1.1", "fe80::1", "10.0.0.5"]))
+    }
+
+    /// A host name whose addresses are all accepted, link-local ones among them,
+    /// passes after one lookup, and the connection is pinned to exactly the checked
+    /// addresses.
+    #[test]
+    fn a_host_name_with_link_local_addresses_passes() {
+        let (host, port, addresses) =
+            signing("http://store.invalid:9000", local_with_link_local).unwrap();
+        assert_eq!(LOCAL_LOOKUPS.load(Ordering::SeqCst), 1);
+        assert_eq!(host, "store.invalid");
+        assert_eq!(port, 9000);
+        assert_eq!(
+            addresses,
+            at_port(
+                &ips(&["127.0.0.1", "169.254.1.1", "fe80::1", "10.0.0.5"]),
+                9000
+            )
         );
+    }
+
+    /// A lookup that finds a carrier-grade NAT address among accepted ones.
+    #[allow(clippy::unnecessary_wraps, reason = "a lookup's signature")]
+    fn carrier_grade_nat_between(_name: &str) -> io::Result<Vec<IpAddr>> {
+        Ok(ips(&["10.0.0.5", "100.64.0.1", "169.254.1.1"]))
+    }
+
+    /// A lookup that finds a globally routed address among accepted ones.
+    #[allow(clippy::unnecessary_wraps, reason = "a lookup's signature")]
+    fn global_between(_name: &str) -> io::Result<Vec<IpAddr>> {
+        Ok(ips(&["fe80::1", "2001:4860:4860::8888", "10.0.0.5"]))
+    }
+
+    /// One refused address among accepted ones, carrier-grade NAT or globally
+    /// routed, refuses a host name with the usage error that names the host and
+    /// that address; an IP literal in carrier-grade NAT or globally routed is
+    /// refused as written, without a lookup.
+    #[test]
+    fn carrier_grade_nat_and_global_addresses_are_refused() {
+        let lookups: [(Lookup, &str); 2] = [
+            (carrier_grade_nat_between, "100.64.0.1"),
+            (global_between, "2001:4860:4860::8888"),
+        ];
+        for (lookup, address) in lookups {
+            let (problem, text) = signing("http://store.invalid:9000", lookup).unwrap_err();
+            assert!(matches!(problem, FetchProblem::Usage(_)), "{text}");
+            states_the_refusal(&text, &[&format!(
+                "`store.invalid` resolves to `{address}`, which is not a loopback, private or \
+                 link-local address"
+            )]);
+        }
+        for (endpoint, address) in [
+            ("http://100.64.0.1:9000", "100.64.0.1"),
+            ("http://8.8.8.8:9000", "8.8.8.8"),
+        ] {
+            let (problem, text) = signing(endpoint, failing).unwrap_err();
+            assert!(matches!(problem, FetchProblem::Usage(_)), "{text}");
+            states_the_refusal(&text, &[&format!(
+                "`{address}` is not a loopback, private or link-local address"
+            )]);
+        }
     }
 
     /// A proxy that would carry the request to an `http` endpoint refuses the
@@ -1543,6 +1703,7 @@ mod tests {
                 "`no_proxy`".to_owned(),
                 "`AWS_ENDPOINT_URL_S3`".to_owned(),
                 "`AWS_ACCESS_KEY_ID`".to_owned(),
+                RULE.to_owned(),
             ] {
                 assert!(text.contains(&part), "{part}: {text}");
             }

@@ -282,9 +282,11 @@ How the endpoint's scheme and the keys go together:
 
 * With no key set, an `http` endpoint is used anonymously.
 * With keys set and an `https` endpoint, requests are signed.
-* With keys set and an `http` endpoint, requests are signed and sent only when the endpoint's address is loopback or private:
-  `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`, and no other range,
-  so neither link-local nor carrier-grade NAT addresses.
+* With keys set and an `http` endpoint, requests are signed and sent only when the endpoint's address is a loopback,
+  private or link-local address: `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`,
+  `169.254.0.0/16` or `fe80::/10`, whether the endpoint is written as an address or reached through a host name.
+  An IPv4-mapped IPv6 address counts as its IPv4 address.
+  Every other address is refused, carrier-grade NAT `100.64.0.0/10` included.
   For a host name, `localhost` included, every address that it resolves to must be in those ranges,
   and kizz connects only to an address that passed the check.
   Otherwise every `s3://` load fails before anything is sent,

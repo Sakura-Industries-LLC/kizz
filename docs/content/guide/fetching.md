@@ -39,3 +39,6 @@ load("https://example.com/kizz/lint.star#ttl=${LINT_TTL:-3600}&on_failure=warn",
 * `${VAR}` and `${VAR:-default}` read the environment that kizz was started with, and work only in this fragment.
 
 Credentials and proxies come from that environment too, as the [environment reference](@/reference/environment.md) lists.
+Signed S3 requests go over `http` only to a loopback, private or link-local address,
+whether the endpoint is written as an address or reached through a host name, every address of the name counting;
+any other address is refused, carrier-grade NAT included, and so is a signed `http` request that a proxy would carry.
