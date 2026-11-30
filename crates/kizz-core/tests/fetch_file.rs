@@ -1015,8 +1015,8 @@ fn offline_uses_the_store_or_an_unverified_destination() -> TestResult {
 
 /// D7.12, argument validation, trees, and P11: a fragment fails and names `ttl` and
 /// `on_failure`; a negative or non-integer `ttl` and an unknown `on_failure` fail
-/// with the parameter, the value and what is accepted; a `git+` or `s3` tree fails
-/// with the message of mirroring; two calls that write one file from different
+/// with the parameter, the value and what is accepted; `match` on a file and an
+/// empty `match` on a tree fail; two calls that write one file from different
 /// sources fail the second, naming both sources and both calls, while one source
 /// twice is fine; and nothing reaches the fetcher.
 #[test]
@@ -1049,12 +1049,12 @@ fn bad_calls_fail_before_any_request() -> TestResult {
             "fetch(): `ttl` accepts an integer of 0 or more seconds, not 1.5",
         ),
         (
-            "fetch(\"git+https://h/r.git//docs/?ref=main\", \"d/\")",
-            "names a tree, and trees arrive with mirroring",
+            "fetch(\"git+https://h/r.git//docs/?ref=main\", \"d/\", match=[])",
+            "fetch(): `match` is an empty list",
         ),
         (
-            "fetch(\"s3://bucket/prefix/\", \"d/\")",
-            "names a tree, and trees arrive with mirroring",
+            "fetch(\"https://h/a\", \"a\", match=[\"*.md\"])",
+            "fetch(): `match` is for trees only, and `https://h/a` names one file",
         ),
     ];
     for (block, expected) in cases {

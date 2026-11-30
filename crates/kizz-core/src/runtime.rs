@@ -109,8 +109,9 @@ use starlark::{
 use crate::{
     cells,
     dotenv::{self, DotenvError},
-    fetch::{AtCommit, FetchCache, FetchOptions, Fetched, LoadNotice, UpdateOutcome},
+    fetch::{AtCommit, FetchCache, FetchOptions, Fetched, LoadNotice, UpdateOutcome, lexical},
     files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
+    mirror::{self, TreeMatch},
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
     tasks::Task,
 };
@@ -950,8 +951,28 @@ fn fetch_options(
     })
 }
 
-/// The source of a `fetch()` call's `url`, which must parse, have no fragment, and
-/// name one file, and take `headers` only on `https` and `http`.
+/// The patterns of a `fetch()` call's `match`: `None` when it is omitted or `None`,
+/// and otherwise its strings, which must be a list.
+fn fetch_match(value: Option<Value<'_>>) -> Result<Option<Vec<String>>, RunError> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    let not_a_list = || {
+        RunError::Fetch(format!(
+            "`match` accepts a list of patterns, strings such as \"**/*.md\", not {}",
+            value.to_repr()
+        ))
+    };
+    let list = ListRef::from_value(value).ok_or_else(not_a_list)?;
+    list.content()
+        .iter()
+        .map(|item| item.unpack_str().map(str::to_owned).ok_or_else(not_a_list))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The source of a `fetch()` call's `url`, which must parse and have no fragment,
+/// and take `headers` only on `https` and `http`.
 fn fetch_source(
     url: &str,
     options: &FetchOptions,
@@ -963,12 +984,6 @@ fn fetch_source(
             "`{shown}` has a fragment after `#`, which only a `load` URL takes; give `fetch()` \
              its options as the keyword arguments `ttl` and `on_failure`, such as \
              fetch(url, to, ttl=3600, on_failure=\"warn\")"
-        )));
-    }
-    if source.kind() == SourceKind::Tree {
-        return Err(RunError::Fetch(format!(
-            "`{shown}` names a tree, and trees arrive with mirroring, which this kizz cannot do \
-             yet; fetch one file, without the trailing `/`"
         )));
     }
     if !options.headers.is_empty() && !matches!(source.scheme(), Scheme::Https | Scheme::Http) {
@@ -1084,6 +1099,21 @@ fn fetch_offline_never_stored(
     })
 }
 
+/// The keyword arguments of a `fetch()` call, as the call gave them.
+#[derive(Clone, Copy)]
+struct FetchArguments<'v, 'a> {
+    /// `ttl`.
+    ttl: Option<Value<'v>>,
+    /// `on_failure`.
+    on_failure: &'a str,
+    /// `sha256`.
+    sha256: Option<&'a str>,
+    /// `headers`.
+    headers: Option<Value<'v>>,
+    /// `match`.
+    matching: Option<Value<'v>>,
+}
+
 /// Fetch `url` to `to` for the program that `eval` evaluates, with the keyword
 /// arguments of `fetch()`, and return its result.
 ///
@@ -1097,29 +1127,48 @@ fn fetch_offline_never_stored(
 /// Offline, with no stored copy, an existing destination is used as it is (with
 /// a notice, or checked against `sha256` when given), and nothing is recorded in
 /// the store.
+///
+/// A tree source is mirrored into `to` by [`fetch_tree`]; `match` on a file source
+/// fails.
 fn fetch_file(
     eval: &Evaluator<'_, '_, '_>,
     url: &str,
     to: &str,
-    ttl: Option<Value<'_>>,
-    on_failure: &str,
-    sha256: Option<&str>,
-    headers: Option<Value<'_>>,
+    arguments: FetchArguments<'_, '_>,
 ) -> starlark::Result<FetchResult> {
     let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
     let Some((dir, fetch)) = fetch_context(eval) else {
         return Err(outside_task(eval, "fetch()"));
     };
-    let options =
-        fetch_options(ttl, on_failure, sha256, headers).map_err(starlark::Error::new_other)?;
+    let options = fetch_options(
+        arguments.ttl,
+        arguments.on_failure,
+        arguments.sha256,
+        arguments.headers,
+    )
+    .map_err(starlark::Error::new_other)?;
     let source = fetch_source(url, &options).map_err(starlark::Error::new_other)?;
+    let patterns = fetch_match(arguments.matching).map_err(starlark::Error::new_other)?;
     let shown = source.display().to_owned();
+    let matcher = if source.kind() == SourceKind::Tree {
+        Some(TreeMatch::new(patterns.as_deref()).map_err(fail)?)
+    } else if patterns.is_some() {
+        return Err(fail(format!(
+            "`match` is for trees only, and `{shown}` names one file; a `git+` or `s3` URL whose \
+             path ends in `/` names a tree"
+        )));
+    } else {
+        None
+    };
     let Some(fetch) = fetch else {
         return Err(fail(format!(
             "`{shown}` cannot be fetched here: files are fetched only in a build, through its \
              fetch cache"
         )));
     };
+    if let Some(matcher) = matcher {
+        return fetch_tree(eval, fetch, dir, to, &source, &options, &matcher);
+    }
     let (path, name) = fetch_destination(dir, to, &source).map_err(starlark::Error::new_other)?;
     let site = fetch_site(eval);
     fetch
@@ -1142,8 +1191,8 @@ fn fetch_file(
     };
     let SourceContent::File { file } = fetched.record.content else {
         return Err(fail(format!(
-            "`{shown}` names a tree, and trees arrive with mirroring, which this kizz cannot do \
-             yet; fetch one file, without the trailing `/`"
+            "`{shown}`: upstream has a tree here, not a file: add a trailing `/` to the URL to \
+             fetch the tree"
         )));
     };
     let stored = StoredFile {
@@ -1166,6 +1215,87 @@ fn fetch_file(
     Ok(FetchResult {
         path: path.to_string(),
         files: vec![name],
+        changed,
+        revision: fetched.record.revision,
+        checked: fetched.decision.checked(),
+        stale: fetched.decision.stale(),
+    })
+}
+
+/// Mirror the tree `source` into the directory `to`, relative to `dir` unless
+/// absolute, for the `fetch()` call that `eval` makes, with the entries that pass
+/// `matcher`, and return the call's result.
+///
+/// The directory is compared and recorded by its lexical form, with `.` and `..`
+/// collapsed. It must not be a file, and it must not lie inside another mirror or
+/// hold one. The source is brought up to date through the build's fetch cache, and
+/// the whole mirror plan is computed and checked before anything is written
+/// ([`mirror::plan`]). Offline, with no stored copy, an existing directory is used
+/// as it is, with a notice, and nothing is recorded; a missing one fails.
+fn fetch_tree(
+    eval: &Evaluator<'_, '_, '_>,
+    fetch: &FetchCache<'_>,
+    dir: &AbsolutePath,
+    to: &str,
+    source: &Source,
+    options: &FetchOptions,
+    matcher: &TreeMatch,
+) -> starlark::Result<FetchResult> {
+    let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
+    let shown = source.display().to_owned();
+    if to.is_empty() {
+        return Err(fail(
+            "`to` is empty: name the directory to mirror the tree into".to_owned(),
+        ));
+    }
+    let path = AbsolutePath::new(lexical(dir.join(to).as_path()))
+        .map_err(|error| fail(error.to_string()))?;
+    if fs::metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
+        return Err(fail(format!(
+            "`to` names {path}, which is a file; `{shown}` is a tree, which is mirrored into a \
+             directory"
+        )));
+    }
+    let site = fetch_site(eval);
+    fetch
+        .claim_mirror(path.as_path(), source, &site)
+        .map_err(|error| fail(error.to_string()))?;
+    let fetched = match fetch.update(source, options) {
+        Ok(UpdateOutcome::Current(fetched)) => *fetched,
+        Ok(UpdateOutcome::NotStoredOffline) => {
+            if !with_files(eval, "fetch()", |files| Ok(files.exists(&path.to_string())))? {
+                return Err(fail(format!(
+                    "the build is offline, and `{shown}` was never fetched on this machine, so \
+                     {path} cannot be written"
+                )));
+            }
+            fetch
+                .notify(LoadNotice::Unverified {
+                    site,
+                    url: shown,
+                    path: path.to_string(),
+                })
+                .map_err(starlark::Error::new_other)?;
+            return Ok(FetchResult {
+                files: mirror::local_files(&path, matcher).map_err(fail)?,
+                path: path.to_string(),
+                changed: false,
+                revision: None,
+                checked: false,
+                stale: true,
+            });
+        },
+        Err(error) => return Err(fail(error.to_string())),
+    };
+    let plan = mirror::plan(fetch, source, &path, &fetched.record, matcher).map_err(fail)?;
+    let files = plan.files();
+    let changed = with_files(eval, "fetch()", |operations| {
+        plan.apply(operations, fetch, source, &site)
+            .map_err(RunError::Fetch)
+    })?;
+    Ok(FetchResult {
+        path: path.to_string(),
+        files,
         changed,
         revision: fetched.record.revision,
         checked: fetched.decision.checked(),
@@ -1551,14 +1681,21 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         Ok(eval.heap().alloc(result))
     }
 
-    /// Fetch the file `url` to `to` and return its `fetch_result`.
+    /// Fetch the file or tree `url` to `to` and return its `fetch_result`.
     ///
     /// `to` is relative to the task directory unless absolute; a `to` that ends in
     /// `/` is a directory, and the file takes the last segment of the URL's path.
     /// The source is checked upstream as `ttl` and `on_failure` say, and the file is
     /// written from the fetch store only when its content differs. `sha256` makes the
     /// content's hash required and the source immutable, and `headers` adds request
-    /// headers to an `https` or `http` request, which are never stored or printed.
+    /// headers to an `https` or `http` request, which are never stored or printed. A
+    /// tree is mirrored into the directory `to`, with the files whose paths in the
+    /// tree pass the patterns of `match`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fetch() takes every parameter that \"Fetching a file\" and \"Mirroring a \
+                  tree\" list, as Starlark keywords"
+    )]
     fn fetch<'v>(
         url: &str,
         to: &str,
@@ -1566,17 +1703,16 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = "fail")] on_failure: &str,
         #[starlark(require = named, default = NoneOr::None)] sha256: NoneOr<&str>,
         #[starlark(require = named)] headers: Option<Value<'v>>,
+        #[starlark(require = named)] r#match: Option<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let result = fetch_file(
-            eval,
-            url,
-            to,
+        let result = fetch_file(eval, url, to, FetchArguments {
             ttl,
             on_failure,
-            sha256.into_option(),
+            sha256: sha256.into_option(),
             headers,
-        )?;
+            matching: r#match,
+        })?;
         Ok(eval.heap().alloc(result))
     }
 }
@@ -3761,6 +3897,7 @@ mod names_tests {
             "on_failure",
             "sha256",
             "headers",
+            "match",
         ]);
         assert_eq!(names.fetch_result_attributes, [
             "path", "files", "changed", "revision", "checked", "stale"

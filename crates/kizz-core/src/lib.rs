@@ -53,6 +53,8 @@
 //! * [`fetch`](mod@fetch): the fetch cache of a build, which decides when a fetched
 //!   source is checked upstream, through the fetchers of `kizz_fetch`, and what a failed
 //!   check does, and keeps what it fetched in the fetch store.
+//! * [`mirror`]: mirroring a fetched tree into a destination directory, the plan of every
+//!   call checked in full before anything is written.
 //! * [`cleanup`]: the entries `kizz cache clean` removes because their files are gone,
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
@@ -76,6 +78,7 @@ pub mod fetch;
 pub mod files;
 pub mod key;
 pub mod lookup;
+pub mod mirror;
 pub mod observe;
 pub mod patterns;
 pub mod pool;

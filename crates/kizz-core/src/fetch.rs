@@ -79,8 +79,9 @@ use kizz_fetch::{
     SourceKind, UnknownScheme, ValidatorKind, validate_entry_path,
 };
 use kizz_store::{
-    ContentError, ContentWriter, FetchFiles, FileContent, RelativePath, Sha256Hash, SourceContent,
-    SourceKey, SourceRecord, Store, StoreError, StoredContent, TreeEntry, TreeEntryKind,
+    ContentError, ContentWriter, DestinationRecord, FetchFiles, FileContent, PathKey, RelativePath,
+    Sha256Hash, SourceContent, SourceKey, SourceRecord, Store, StoreError, StoredContent,
+    TreeEntry, TreeEntryKind, path_prefix,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 
@@ -105,6 +106,9 @@ const NOTICES: &str = "the build's notices of remote modules";
 
 /// What the fetch cache's field `destinations` holds, as a [`LockError`] names it.
 const DESTINATIONS: &str = "the build's destination files of `fetch()`";
+
+/// What the fetch cache's field `mirrors` holds, as a [`LockError`] names it.
+const MIRRORS: &str = "the build's mirror destinations of `fetch()`";
 
 /// The wall clock that ages the checks of the fetch store.
 ///
@@ -325,6 +329,16 @@ pub enum LoadNotice {
         /// The destination file.
         path: String,
     },
+    /// A mirror overwrote a file that was edited in the project since a fetch wrote
+    /// it, because its content also changed upstream.
+    Overwritten {
+        /// The `fetch()` call: the file that holds it and its line.
+        site: String,
+        /// The source's display form, which holds no credential.
+        url: String,
+        /// The file that was overwritten.
+        path: String,
+    },
 }
 
 impl fmt::Display for LoadNotice {
@@ -371,6 +385,13 @@ impl fmt::Display for LoadNotice {
                     f,
                     "{site}: the build is offline and the fetch store holds no copy of `{url}`, \
                      so {path} is used as it is and cannot be verified"
+                )
+            },
+            Self::Overwritten { site, url, path } => {
+                write!(
+                    f,
+                    "{site}: {path} was edited since `{url}` was mirrored into it, and it changed \
+                     upstream too, so the mirror overwrote the local edit"
                 )
             },
         }
@@ -493,7 +514,97 @@ pub enum FetchCacheError {
         /// This call.
         site: String,
     },
+    /// A mirror destination of this call and another mirror's destination, of
+    /// another call of the build or recorded by an earlier build, lie one inside the
+    /// other.
+    #[error(transparent)]
+    MirrorOverlap(Box<Overlap>),
+    /// The destination file of a single-file `fetch()` of the build lies inside the
+    /// destination directory of a mirror of the build.
+    #[error(transparent)]
+    FileInMirror(Box<FileInMirror>),
 }
+
+/// A single-file `fetch()` destination that lies inside a mirror's directory, both
+/// named by calls of one build.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{path}, the destination of `{url}` at {site}, lies inside {dir}, where `{mirror_url}` at \
+     {mirror_site} mirrors a tree; a mirrored directory holds only the mirror's files, so give \
+     the file a destination outside it"
+)]
+pub struct FileInMirror {
+    /// The single-file destination.
+    pub path: String,
+    /// The display form of the single-file source.
+    pub url: String,
+    /// The single-file call: the file that holds it and its line.
+    pub site: String,
+    /// The mirror's destination directory.
+    pub dir: String,
+    /// The display form of the mirror's source.
+    pub mirror_url: String,
+    /// The mirror's call.
+    pub mirror_site: String,
+}
+
+/// Two mirror destinations that lie one inside the other: one of a `fetch()` call,
+/// and one of another call of the build or of a mirror that an earlier build
+/// recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlap {
+    /// This call's destination directory.
+    pub dir: String,
+    /// The display form of this call's source.
+    pub url: String,
+    /// This call: the file that holds it and its line.
+    pub site: String,
+    /// The other mirror's destination directory.
+    pub other_dir: String,
+    /// The display form of the other mirror's source; for a recorded mirror, its
+    /// canonical URL.
+    pub other_url: String,
+    /// The other call, the file that holds it and its line, or `None` for a mirror
+    /// that an earlier build recorded.
+    pub other_site: Option<String>,
+}
+
+impl fmt::Display for Overlap {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        let Self {
+            dir,
+            url,
+            site,
+            other_dir,
+            other_url,
+            other_site,
+        } = self;
+        match other_site {
+            Some(other_site) => {
+                write!(
+                    f,
+                    "{dir}, the destination of `{url}` at {site}, and {other_dir}, the \
+                     destination of `{other_url}` at {other_site}, lie one inside the other; a \
+                     mirror cannot hold another mirror, so give each its own directory"
+                )
+            },
+            None => {
+                write!(
+                    f,
+                    "{dir}, the destination of `{url}` at {site}, and {other_dir}, where an \
+                     earlier build mirrored `{other_url}`, lie one inside the other; a mirror \
+                     cannot hold another mirror, so give this mirror another directory, or \
+                     delete the other mirror's directory and run `kizz cache clean`"
+                )
+            },
+        }
+    }
+}
+
+impl std::error::Error for Overlap {}
 
 /// A destination file that a `fetch()` of the build writes, with the source and
 /// the call that first named it.
@@ -603,6 +714,9 @@ pub struct FetchCache<'a> {
     /// The destination files of the build's `fetch()` calls, each with the first
     /// source and call that named it.
     destinations: Mutex<HashMap<PathBuf, Claim>>,
+    /// The mirror destination directories of the build's `fetch()` calls, each with
+    /// the first source and call that named it.
+    mirrors: Mutex<HashMap<PathBuf, Claim>>,
 }
 
 impl fmt::Debug for FetchCache<'_> {
@@ -640,6 +754,7 @@ impl<'a> FetchCache<'a> {
             warnings: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             destinations: Mutex::new(HashMap::new()),
+            mirrors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -727,12 +842,14 @@ impl<'a> FetchCache<'a> {
     /// source, so a build cannot move a file between two sources in every pass. The
     /// same source may write one file from any number of calls. Destinations are
     /// compared by their lexical form, with `.` and `..` collapsed, so
-    /// `a/../b` and `b` are one file.
+    /// `a/../b` and `b` are one file. A destination inside the directory of a mirror
+    /// of the build fails too.
     ///
     /// # Errors
     ///
-    /// [`FetchCacheError::DestinationTaken`] naming both sources and both calls, or
-    /// a [`LockError`] when the destinations stay locked.
+    /// [`FetchCacheError::DestinationTaken`] naming both sources and both calls,
+    /// [`FetchCacheError::FileInMirror`] naming the file and the mirror, or a
+    /// [`LockError`] when the destinations stay locked.
     pub fn claim_destination(
         &self,
         path: &Path,
@@ -741,6 +858,21 @@ impl<'a> FetchCache<'a> {
     ) -> Result<(), FetchCacheError> {
         let path = lexical(path);
         let mut destinations = self.lock(&self.destinations, DESTINATIONS)?;
+        let mirrors = self.lock(&self.mirrors, MIRRORS)?;
+        if let Some((dir, mirror)) = mirrors
+            .iter()
+            .find(|(dir, _)| path.starts_with(dir) && path != **dir)
+        {
+            return Err(FetchCacheError::FileInMirror(Box::new(FileInMirror {
+                path: path.display().to_string(),
+                url: source.display().to_owned(),
+                site: site.to_owned(),
+                dir: dir.display().to_string(),
+                mirror_url: mirror.url.clone(),
+                mirror_site: mirror.site.clone(),
+            })));
+        }
+        drop(mirrors);
         let claim = destinations.entry(path.clone()).or_insert_with(|| {
             Claim {
                 canonical: source.canonical().to_owned(),
@@ -758,6 +890,133 @@ impl<'a> FetchCache<'a> {
             url: source.display().to_owned(),
             site: site.to_owned(),
         })
+    }
+
+    /// Note that the `fetch()` call at `site` mirrors `source` into the directory
+    /// `dir`, compared by its lexical form, unless that overlaps another mirror: the
+    /// same directory claimed by another call of the build with a different
+    /// source, a directory of the build's other mirrors that lies inside `dir` or
+    /// holds it, or the destination of a mirror that the store records inside `dir`
+    /// or holding it. A record of `dir` itself is the same mirror, whatever its
+    /// source, so a changed `ref` or filter continues it. A single-file destination
+    /// of the build inside `dir` fails too.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchCacheError::DestinationTaken`], [`FetchCacheError::MirrorOverlap`] or
+    /// [`FetchCacheError::FileInMirror`] naming both calls, a [`LockError`], or a
+    /// failure of the store.
+    pub fn claim_mirror(
+        &self,
+        dir: &Path,
+        source: &Source,
+        site: &str,
+    ) -> Result<(), FetchCacheError> {
+        let dir = lexical(dir);
+        let shown = dir.display().to_string();
+        let destinations = self.lock(&self.destinations, DESTINATIONS)?;
+        let mut mirrors = self.lock(&self.mirrors, MIRRORS)?;
+        if let Some((path, file)) = destinations
+            .iter()
+            .find(|(path, _)| path.starts_with(&dir) && **path != dir)
+        {
+            return Err(FetchCacheError::FileInMirror(Box::new(FileInMirror {
+                path: path.display().to_string(),
+                url: file.url.clone(),
+                site: file.site.clone(),
+                dir: shown,
+                mirror_url: source.display().to_owned(),
+                mirror_site: site.to_owned(),
+            })));
+        }
+        drop(destinations);
+        for (claimed, claim) in mirrors.iter() {
+            if *claimed == dir {
+                if claim.canonical == source.canonical() {
+                    continue;
+                }
+                return Err(FetchCacheError::DestinationTaken {
+                    path: shown,
+                    first_url: claim.url.clone(),
+                    first_site: claim.site.clone(),
+                    url: source.display().to_owned(),
+                    site: site.to_owned(),
+                });
+            }
+            if claimed.starts_with(&dir) || dir.starts_with(claimed) {
+                return Err(FetchCacheError::MirrorOverlap(Box::new(Overlap {
+                    dir: shown,
+                    url: source.display().to_owned(),
+                    site: site.to_owned(),
+                    other_dir: claimed.display().to_string(),
+                    other_url: claim.url.clone(),
+                    other_site: Some(claim.site.clone()),
+                })));
+            }
+        }
+        let txn = self.store.read()?;
+        let mut recorded: Vec<(PathBuf, DestinationRecord)> = Vec::new();
+        for ancestor in dir.ancestors().skip(1) {
+            let key = PathKey(ancestor.to_path_buf());
+            if let Some(record) = txn.get::<DestinationRecord>(&key)? {
+                recorded.push((key.0, record));
+            }
+        }
+        recorded.extend(
+            txn.scan::<DestinationRecord>(&path_prefix(&dir))?
+                .into_iter()
+                .map(|(key, record)| (key.0, record)),
+        );
+        if let Some((other, record)) = recorded.into_iter().next() {
+            return Err(FetchCacheError::MirrorOverlap(Box::new(Overlap {
+                dir: shown,
+                url: source.display().to_owned(),
+                site: site.to_owned(),
+                other_dir: other.display().to_string(),
+                other_url: record.source,
+                other_site: None,
+            })));
+        }
+        mirrors.entry(dir).or_insert_with(|| {
+            Claim {
+                canonical: source.canonical().to_owned(),
+                url: source.display().to_owned(),
+                site: site.to_owned(),
+            }
+        });
+        Ok(())
+    }
+
+    /// The destination record of the mirror in the directory `dir`, if the store
+    /// holds one.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub fn destination(
+        &self,
+        dir: &Path,
+    ) -> Result<Option<DestinationRecord>, FetchCacheError> {
+        Ok(self
+            .store
+            .read()?
+            .get::<DestinationRecord>(&PathKey(dir.to_path_buf()))?)
+    }
+
+    /// Store `record` as the destination record of the mirror in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the store.
+    pub fn put_destination(
+        &self,
+        dir: &Path,
+        record: &DestinationRecord,
+    ) -> Result<(), FetchCacheError> {
+        let mut txn = self.store.write()?;
+        txn.put(&PathKey(dir.to_path_buf()), record)?;
+        txn.commit()?;
+        Ok(())
     }
 
     /// The content file of the file `file` of a source record, open for reading, so
@@ -1413,7 +1672,7 @@ fn download(
 
 /// `path` with `.` components dropped and each `..` removing the component before
 /// it, without asking the file system; `..` at the root stays at the root.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {

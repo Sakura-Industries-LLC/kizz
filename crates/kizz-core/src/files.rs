@@ -156,6 +156,18 @@ fn copy_in_parts(
     }
 }
 
+/// The BLAKE3 hash of the content of the file at `path`, read in parts of
+/// [`COPY_BUFFER`] bytes, never whole.
+///
+/// # Errors
+///
+/// The error of opening or reading the file.
+pub fn blake3_of_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    copy_in_parts(fs::File::open(path)?, &mut hasher)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// A SHA-256 hasher that [`copy_in_parts`] can write into.
 struct Sha256Writer(Sha256);
 
@@ -713,6 +725,100 @@ impl<'a> Files<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// Create the directory `dir` and its missing parents, recording a write of each
+    /// directory it created, and return them, outermost first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileError`] when a directory cannot be created.
+    pub fn create_dir_all(
+        &mut self,
+        dir: &AbsolutePath,
+    ) -> Result<Vec<AbsolutePath>, FileError> {
+        let mut missing: Vec<AbsolutePath> = dir
+            .as_path()
+            .ancestors()
+            .take_while(|ancestor| fs::symlink_metadata(ancestor).is_err())
+            .filter_map(|ancestor| AbsolutePath::new(ancestor).ok())
+            .collect();
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let created = fs::create_dir_all(dir);
+        for created_dir in &missing {
+            self.record(
+                created_dir.clone(),
+                AccessKind::Write,
+                created.as_ref().err(),
+            );
+        }
+        created
+            .map_err(|error| FileError::io("cannot create the directory", dir.clone(), error))?;
+        missing.reverse();
+        Ok(missing)
+    }
+
+    /// Remove the file or symbolic link at `path`, which is a change: a `write` of
+    /// `path` is recorded, and the removal is noted as a change. A path that is
+    /// already missing is not a change. Returns whether something was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileError`] when the file cannot be removed.
+    pub fn remove_file(
+        &mut self,
+        path: &AbsolutePath,
+    ) -> Result<bool, FileError> {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                self.record(path.clone(), AccessKind::Write, None);
+                self.changes.record(path.clone(), now_nanos());
+                Ok(true)
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                self.record(path.clone(), AccessKind::Write, Some(&error));
+                Err(FileError::io("cannot remove", path.clone(), error))
+            },
+        }
+    }
+
+    /// Remove the directory `dir` when it is empty, recording a `write` of it.
+    /// Returns whether it was removed; a directory that holds something, or that is
+    /// missing, is left alone and not recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileError`] when the directory cannot be removed for another
+    /// reason.
+    pub fn remove_empty_dir(
+        &mut self,
+        dir: &AbsolutePath,
+    ) -> Result<bool, FileError> {
+        match fs::remove_dir(dir) {
+            Ok(()) => {
+                self.record(dir.clone(), AccessKind::Write, None);
+                Ok(true)
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty | ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            },
+            Err(error) => {
+                self.record(dir.clone(), AccessKind::Write, Some(&error));
+                Err(FileError::io(
+                    "cannot remove the directory",
+                    dir.clone(),
+                    error,
+                ))
+            },
+        }
     }
 
     /// Write the file of the fetch store `stored` to `path`, with the rules of

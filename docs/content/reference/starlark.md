@@ -1209,9 +1209,9 @@ got = fetch(
 )
 ```
 
-`fetch(url, to, ttl = 0, on_failure = "fail", sha256 = None, headers = None)` writes one file of a remote source to `to`
-and returns a [`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
-Kizz fetches the file itself, keeps its content in the fetch store of the cache, and writes the destination from there.
+`fetch(url, to, ttl = 0, on_failure = "fail", sha256 = None, headers = None, match = None)` writes one file of a remote source to
+`to`, or mirrors a tree into the directory `to`, and returns a [`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
+Kizz fetches the content itself, keeps it in the fetch store of the cache, and writes the destination from there.
 
 * Parameters: `url` and `to`, strings, given positionally or by name; the others by name only.
 * Where it works: in a task, and at the top level of a module while it loads,
@@ -1238,12 +1238,17 @@ Kizz fetches the file itself, keeps its content in the fetch store of the cache,
 * The content is copied from the store in parts, never read whole into memory.
 * Two `fetch()` calls in one build that write one file from different sources fail the later call,
   with a message that names both sources and both calls; the same source may write one file from any number of calls.
+  A file inside a directory that a `fetch()` of the same build mirrors fails the later of the two calls,
+  with a message that names both calls, as two overlapping mirrors do.
   Paths are compared with `.` and `..` collapsed, without following symbolic links, so `a/../b` and `b` are one file.
 * A URL with a fragment, after `#`, fails the task with a message that points at the keyword arguments `ttl` and `on_failure`.
   The `${VAR}` expansion of a `load` URL's fragment does not exist in `fetch()`;
   read the caller's environment with [`env.caller()`](@/reference/starlark.md#env-caller).
-* A tree, a `git+` or `s3` URL whose path ends in `/`, fails the task: trees arrive with mirroring, which kizz does not do yet.
+* A tree, a `git+` or `s3` URL whose path ends in `/`, is mirrored into the directory `to`,
+  as [Mirroring a tree](@/reference/starlark.md#mirroring-a-tree) says.
   An `https` or `http` URL is always one file, a trailing `/` included.
+  A `git+` or `s3` URL without the trailing `/` whose upstream is a tree, or one with it whose upstream is a file,
+  fails the task with a message that says to add or remove the trailing `/`.
 * Errors: an argument that its parameter does not accept, which the message names with the value and what is accepted;
   a URL that kizz cannot use; a destination that cannot be named or written; and a check or a download that fails,
   as [`on_failure`](@/reference/starlark.md#on-failure-1) says.
@@ -1270,6 +1275,8 @@ The destination, relative to the task directory unless absolute.
 * Any other `to` names the file, which renames it, and with it every `https` or `http` URL works.
   A `to` that names an existing directory without the trailing `/` fails the task.
 * A `to` that ends in `/` fails the task when the file's path in it is an existing directory, which the message names as in the way.
+* For a tree, `to` is the directory of the mirror, with or without a trailing `/`.
+  Its path is compared with `.` and `..` collapsed, without following symbolic links.
 
 ### `ttl`
 
@@ -1312,6 +1319,95 @@ fetch(
 * Their values are never stored, printed, shown in an error or in the result, or part of any hash or of the source's identity.
 * A value that is not a dict of strings fails the task, with a message that names the types and no value.
 
+### `match`
+
+`None`, the default, or a list of patterns that select the files of a tree to mirror.
+
+```starlark
+fetch(
+    "git+https://git.example.com/org/arch.git//docs/?ref=main",
+    "vendor/arch-docs/",
+    match=["**/*.md", "**/*.svg"],
+)
+```
+
+* The patterns have the forms of [`ignore`](@/reference/starlark.md#ignore): a literal path, a glob,
+  or a regular expression after `re:`.
+  They are anchored at the root of the fetched tree and matched against each file's path relative to it,
+  which is also what a `re:` pattern sees, such as `re:^img/.*\.svg$`.
+  `*` and `?` stay within one path component, and `**` crosses components, so `*.md` takes only the files at the root.
+* A file that matches no pattern is skipped, which is not a failure, and its content is never downloaded.
+* `None`, or no `match`, takes every file; an empty list fails the task.
+* A pattern that is absolute or starts with `~/` fails the task, because patterns are relative to the fetched tree;
+  a malformed glob or regular expression fails it with the pattern error of `ignore`.
+* `match` on a single-file source fails the task, and so does a `match` that is not a list of strings.
+
+### Mirroring a tree
+
+A tree's files are mirrored into the directory `to`: the directory holds exactly the files of the tree that pass `match`.
+
+* A missing directory is created, and a `to` that exists as a file fails the task.
+* The whole plan is computed and checked before anything is written, on every call, not only when upstream changed.
+  Each file in the directory gets the action of this table, where a recorded file is one that an earlier fetch wrote,
+  as the cache's record of the mirror says:
+
+| File in the destination | Recorded by an earlier fetch | No record |
+| --- | --- | --- |
+| Same content as upstream | Nothing to do | Adopt it into the record |
+| In upstream, content differs | Overwrite, with a warning if it was edited locally since it was fetched | Overwrite |
+| Not in upstream, or filtered out | Delete | Stop and complain |
+| Recorded file is missing locally | Restore | n/a |
+
+* A recorded file was edited locally when its content differs from what the fetch wrote.
+  Overwriting it prints a warning in kizz's warning style that names it, repeated in the summary.
+* When the mirror would have to delete a file that no fetch wrote, the task fails at that call, nothing is written or deleted,
+  and the message names every such file.
+  Other tasks still run.
+  Move or remove the files, and the next build mirrors the tree.
+* Deletions are recorded as writes and are changes, as written files are,
+  so the task is the last writer of what it wrote and removed, and a pass that changed the mirror does work.
+  The record of the mirror is written before the first change and again after the files,
+  and a call that fails part way stores what it did, so the record names every file and directory that kizz wrote;
+  after a call that was interrupted (the process killed, the machine stopped) it may also name files
+  that the call was about to write.
+  The next build neither stops on a file that the failed call wrote nor leaves behind a directory that it created,
+  and a file the interrupted call had not yet overwritten keeps its recorded hash, so it draws no warning of a local edit.
+* The paths in the cache's records, of the tree's entries and of the mirror's files and directories,
+  are checked by the same rules as the paths of a new listing before anything is written or deleted,
+  so a damaged cache cannot make a mirror write or delete outside its directory; such a path fails the task and is named.
+* A directory that the fetch created is removed when its last fetched file is gone.
+  A directory that existed before, or that still holds a fetched file, is kept, and so is the mirror's own directory.
+* When upstream turns a directory into a file,
+  a directory that the fetch created and that holds only fetched files and directories the fetch created is removed
+  and the file is written.
+  A directory that existed before the fetch, or that holds anything else, fails the task before anything is written,
+  with a message that names it.
+* A symbolic link, or another file that is not a regular file, at a path that the mirror writes is replaced by the file,
+  never written through, unlike the destination of a single-file `fetch()`.
+  A symbolic link elsewhere in the directory, a link to a directory included, is a file that no fetch wrote,
+  so the mirror stops on it, and nothing is ever written or deleted through it.
+* A changed `match` or `ref` continues the same mirror: files that no longer belong are deleted, new ones written,
+  and the record names the new source.
+* A mirror inside another mirror's directory, or holding one, fails the task with a message that names both:
+  another call of the same build, with its call site, or a mirror that an earlier build recorded.
+  Two calls of one build that mirror different sources into one directory fail the later call;
+  one source may be mirrored into one directory by any number of calls.
+  A single-file `fetch()` into a directory that the same build mirrors fails the later of the two calls, naming both.
+  A single file that `fetch()` writes into a directory that an earlier build mirrored is a file that no fetch of the mirror wrote,
+  so the mirror's next call stops on it.
+* A symbolic link or a git submodule that passes `match` fails the task, with a message that names each and its kind;
+  leave them out with `match`.
+  A `git+` file's executable bit is kept, and a change of that bit alone is applied.
+  An entry path with a `..` component, an absolute path, an empty segment, a NUL,
+  a newline or a backslash fails the task before anything is written.
+* The tree's check is the git tree ID at the path, or the S3 listing; listing a tree downloads no file content.
+  Content is downloaded only for a file that passes `match` and is not in the store yet, all at once,
+  so after one upstream file changes only that file is downloaded.
+* A file of the mirror that was deleted is written again from the store, with no request upstream when no check is due.
+* `sha256` is for single files only, and fails the task with a tree.
+* Keep mirrors out of Git, and keep other files out of a mirrored directory.
+  The record of a mirror lives in the cache, so with a new cache every file is in the "No record" column.
+
 ### The result, `fetch_result`
 
 `fetch()` returns a value of the type `fetch_result`, which prints as
@@ -1320,15 +1416,17 @@ Any other attribute is an error.
 
 #### `path`
 
-The absolute path of the destination file.
+The absolute path of the destination file, or of a tree's directory.
 
 #### `files`
 
-The names of the files written, sorted: for one file, a list of its name.
+The names of the files written, sorted: for one file, a list of its name; for a tree,
+the paths relative to the directory of every file that the mirror now holds.
 
 #### `changed`
 
-Whether this call created or changed the destination, such as the first fetch or a file restored after it was deleted.
+Whether this call created or changed the destination, such as the first fetch or a file restored after it was deleted; for a tree,
+whether it created, changed or removed any file.
 
 #### `revision`
 

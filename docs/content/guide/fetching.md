@@ -5,9 +5,10 @@ weight = 8
 
 Kizz can read Starlark modules and single files from other places than the project: a web server, GitHub,
 a git repository or an S3 bucket.
-This page shows how to share build code that way, and how to bring a file into the project.
+This page shows how to share build code that way, how to bring a file into the project, and how to mirror a tree of files.
 The [Starlark reference](@/reference/starlark.md#remote-modules) gives every rule of remote modules,
-and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching a file.
+and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching a file
+and [of mirroring a tree](@/reference/starlark.md#mirroring-a-tree).
 
 ## Remote modules
 
@@ -48,6 +49,29 @@ run("validate", "--schema", schema.path, "api.yaml")
   and a pinned file is never checked again once it is in the cache.
 * `headers={"Authorization": "Bearer " + env.caller("TOKEN")}` adds request headers to an `https` or `http` request.
   Kizz never stores or prints them, and drops them on a redirect to another origin: another scheme, host or port.
+
+## Mirroring a tree
+
+A `git+` or `s3` URL whose path ends in `/` names a tree, and `fetch()` mirrors it into a directory:
+
+```starlark
+fetch(
+    "git+https://git.example.com/org/arch.git//docs/?ref=main",
+    "vendor/arch-docs/",
+    match=["**/*.md", "**/*.svg"],
+)
+```
+
+* `match` picks the files by their paths in the tree, here every Markdown and SVG file at any depth.
+  Only those files are downloaded, and only when they changed.
+* The directory then holds exactly those files: a file that disappears upstream, or that a changed `match` leaves out, is deleted,
+  and a directory that the fetch created goes with its last file.
+* Kizz keeps the list of the files it wrote in the cache.
+  A file in the directory that no fetch wrote, and that the mirror would have to delete,
+  stops the task with a message that names it, and nothing is changed; move it out and build again.
+* A file that you edited in the mirror is overwritten when upstream changes it, with a warning that names it.
+
+Keep mirrors out of Git, for example with the directory in `.gitignore`, and keep other files out of a mirrored directory.
 
 ## Checking less often, and working through outages
 
