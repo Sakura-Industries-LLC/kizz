@@ -149,4 +149,6 @@ kizz build --offline ci
 
 If the cache was emptied, for example by `kizz cache reset`, and a build then complains about files it fetched before,
 remove the fetched files and directories and build again online to fetch them afresh.
+A reset that would leave a mirror's files untracked asks whether to delete them or keep them;
+[cleaning up mirrors](@/guide/caching.md#cleaning-up-mirrors) explains `--remove-mirrors` and `--keep-mirrors`.
 The [command-line reference](@/reference/command-line.md#offline) gives every rule of `--offline`.

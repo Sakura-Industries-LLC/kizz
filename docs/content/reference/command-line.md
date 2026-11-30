@@ -498,7 +498,8 @@ kizz cache reset ...
 ```
 
 Both take the cache lock first, so neither runs during a build, and each waits and says what it waits for.
-They change cache entries only, never project files.
+They change cache entries only, never project files, with one exception:
+`kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 `kizz cache` without one of them is a command-line error, with status 2.
 [Caching](@/guide/caching.md) explains what the cache holds.
 
@@ -554,19 +555,37 @@ Wipes every cache entry of the tasks under a path, or the whole cache with `--al
 after it shows what it will remove and asks for confirmation.
 
 ```text
-kizz cache reset [--yes] [<path>]
-kizz cache reset --all [--yes]
+kizz cache reset [--yes] [--remove-mirrors | --keep-mirrors] [<path>]
+kizz cache reset --all [--yes] [--remove-mirrors | --keep-mirrors]
 ```
 
 * A path reset removes the step records, step positions, task records and learned order of the tasks under the path,
-  and the last-writer entries of paths under it.
+  the last-writer entries of paths under it, and the destination records of the mirrors at the path and under it.
   A step record that tasks outside the path also own is kept, without the tasks under it.
+  Source records and fetched content are kept, because builds share them by URL.
 * `--all` wipes the whole cache, also one of another schema version or one that kizz refuses to use because of its identity.
 * Each reset first prints what it will remove: the number of tasks, and of the entries of each family.
 * It then asks `Remove these entries? [y/N]` on standard error and reads the answer from standard input.
   `y` or `yes`, in any case, goes ahead; any other answer removes nothing.
 * Unless standard input and standard error are both terminals, a reset refuses to run without `--yes`.
 * When there is nothing to remove, it says so and asks nothing.
+
+A reset that removes the destination record of a mirror whose files are still in the project would leave those files untracked,
+so it needs a choice:
+
+* It lists each such mirror: its directory, its source, how many recorded files still hold the fetched content,
+  how many changed since they were fetched, each of those on a line of its own after `changed since fetched:`,
+  and how many directories that the fetch created would end up empty.
+  A recorded path that is not a valid mirror path is listed after `rejected, never deleted:`.
+* With `--remove-mirrors`, it deletes those files and directories; with `--keep-mirrors`, it leaves them in place, untracked.
+* On a terminal without either option, it asks `Remove these entries and leave the mirrored files in place, untracked? [y/N]`
+  instead; any answer but yes removes nothing.
+* With `--yes`, or without a terminal, one of the two options is required,
+  and without one the reset exits with status 2 and names both.
+* A mirror whose files are all gone leaves nothing behind and needs no option,
+  and an option given when no mirror is left changes nothing.
+* Vendored directories and files fetched one at a time have no destination record, so a reset never touches them.
+* A recorded file below a symbolic link, or below anything else that is not a real directory, counts as gone.
 
 ### `PATH`
 
@@ -585,6 +604,34 @@ It is off by default.
 Skips the confirmation, so the reset goes ahead at once, also without a terminal.
 It is off by default.
 
+### `--remove-mirrors`
+
+Also deletes the files of the mirrors whose destination records the reset removes: only the files that the record lists,
+also one changed since it was fetched, and every directory that the fetch created and that ends up empty.
+A file that no fetch wrote stays, and so does every directory that holds one.
+
+* A recorded path must be a valid mirror path: relative, with no `.` or `..` component, no empty segment, and no NUL,
+  newline or backslash.
+  When the destination record of a mirror holds a path that is not, the reset is refused with status 2 before it asks,
+  deletes anything or removes any entry, and the message names the mirror, its source and each such path.
+* A path below a symbolic link, or below anything else that is not a real directory, is never deleted,
+  and neither is a created directory that is no longer a real directory; this is checked again just before each deletion.
+* The files are deleted before any entry is removed: when one cannot be deleted, the reset stops with status 2,
+  names it and how many files and directories it deleted before it, and removes no entry,
+  so the records still list the files that remain.
+* With `--all`, it is refused, with status 2, for a cache of another schema version or identity, or without an identity,
+  because its paths describe another machine; such a cache needs no mirror option.
+
+It cannot be combined with `--keep-mirrors`, which is an error with status 2.
+It is off by default.
+
+### `--keep-mirrors`
+
+Leaves the files of the mirrors whose destination records the reset removes in place, untracked.
+The next build that fetches into such a mirror treats them as files with no record: those that hold upstream's content are adopted,
+others are overwritten, and a file that upstream does not have stops the task.
+It is off by default.
+
 ### `-h`, `--help`
 
 Prints the help of `kizz cache reset` and exits with 0.
@@ -593,14 +640,21 @@ Prints the help of `kizz cache reset` and exits with 0.
 
 * First, `kizz cache reset wipes every entry for the tasks under` and the path, or with `--all`,
   `kizz cache reset --all wipes the whole cache at` and the cache directory, then the tasks and entries.
-* Then `removed` and the entries of each family, or with `--all`, `wiped the whole cache: removed` and the entries.
+* With mirrors whose files are in the project, `the reset removes the destination record of` and the number of mirrors,
+  then a line for each mirror and its changed files, then what `--remove-mirrors` or `--keep-mirrors` does with them.
+* With `--remove-mirrors`, `deleted`, the number of mirrored files and directories it deleted, and the number of mirrors.
+* Then `removed` and the entries of each family, destination records included, or with `--all`,
+  `wiped the whole cache: removed` and the entries.
 * When the answer is not yes, `reset declined; nothing was removed` instead.
 
 ### Exit statuses
 
 * 0 when the reset finished, also when the answer declined it or there was nothing to remove.
 * 2 for a path with `--all`, for a missing terminal without `--yes`, for an answer that cannot be read,
-  and for a cache that cannot be located, locked, opened or changed.
+  for both mirror options together, for mirrors that would be left without a mirror option where none can be asked for,
+  for `--remove-mirrors` on a cache that kizz cannot read as its own,
+  for `--remove-mirrors` when a destination record holds a path that is not a valid mirror path,
+  for a mirrored file or directory that cannot be deleted, and for a cache that cannot be located, locked, opened or changed.
 
 ### Examples
 

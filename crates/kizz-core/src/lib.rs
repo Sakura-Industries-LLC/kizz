@@ -101,7 +101,10 @@ pub use build::{
     ProgramWrite, TaskResult, UncheckedStep, build, learned_order, pass_limit, task_id, task_label,
 };
 pub use check::{Checked, RACY_WINDOW_NANOS, check};
-pub use cleanup::{Cleaned, ResetPlan, clean, plan_reset};
+pub use cleanup::{
+    Cleaned, MirrorFiles, MirrorRemovalError, RemovedMirrorFiles, ResetPlan, all_mirrors, clean,
+    plan_reset,
+};
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
 pub use dotenv::DotenvError;
 pub use engine::{Engine, NoStepEvents, StepConnections, StepEvents, TaskSteps, UnknownCalls};

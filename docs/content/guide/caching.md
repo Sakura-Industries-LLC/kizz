@@ -239,7 +239,8 @@ a remote module cannot be loaded.
 ## Cleaning up the cache
 
 The cache only grows during builds.
-These commands clean it up; they change cache entries only, never project files.
+These commands clean it up; they change cache entries only, never project files,
+except for the one case of [mirrors](#cleaning-up-mirrors) below.
 
 * `kizz cache clean` removes the entries about files and dependencies that existed when kizz recorded them but no longer exist.
   A step record that depends on such a file is removed as a whole.
@@ -255,6 +256,40 @@ Both resets show what they will remove and ask for confirmation first.
 checked 7 recorded paths; 0 no longer exist
 nothing to remove: no cache entry is about a file that no longer exists
 ```
+
+### Cleaning up mirrors
+
+A mirror that `fetch()` keeps in the project has a destination record in the cache:
+the files it wrote and the directories it created.
+
+* `kizz cache clean` removes the destination record of a mirror whose directory no longer exists,
+  and the fetched content that no source record references; it never touches the project.
+* `kizz cache reset [path]` removes the destination records of the mirrors at the path and under it,
+  and keeps the source records and the fetched content, which builds share by URL.
+  `kizz cache reset --all` removes them all with the rest of the cache.
+
+A reset that removes the record of a mirror whose files are still in the project would leave them untracked,
+so it asks you to choose, and it lists each such mirror and its files that changed since they were fetched:
+
+* `--remove-mirrors` deletes only the mirror's recorded files, changed ones included,
+  and the directories that the fetch created and that end up empty.
+  A file that no fetch wrote stays, with the directories that hold it.
+  It never deletes a path below a symbolic link or below anything else that is not a real directory.
+  A record that holds a path that is not a valid mirror path, such as an absolute one or one with `..`,
+  stops the reset with status 2 before anything is deleted or removed, and the message names those paths.
+  When a file cannot be deleted, the reset stops with status 2, says what it already deleted, and removes no entry.
+  This is the one case where a cache command changes project files.
+* `--keep-mirrors` leaves the files in place, untracked.
+  The next build that fetches there adopts the files that hold upstream's content, overwrites the others,
+  and stops at a file that upstream does not have.
+* On a terminal without either option, the question asks whether to leave the mirrored files untracked,
+  and "no" cancels the whole reset.
+* With `--yes`, or without a terminal, one of the options is required.
+
+Vendored trees and files fetched one at a time have no destination record, so no reset touches them.
+A cache of another machine, user or schema version is wiped without a mirror option, and `--remove-mirrors` is refused for it,
+because its paths describe another machine.
+The [command-line reference](@/reference/command-line.md#kizz-cache-reset) gives every rule.
 
 ## Explanations
 

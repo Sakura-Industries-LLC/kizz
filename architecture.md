@@ -1033,7 +1033,12 @@ A reset that removes destination records would leave the files of those mirrors 
 * `--remove-mirrors` also deletes the files of the mirrors whose destination records the reset removes.
   It deletes only recorded files, and the directories that the fetch created that end up empty; stray files stay.
   Recorded files that were edited locally are deleted too, and listed separately as "changed since fetched".
-  Files are deleted first, then the records, so a deletion that fails leaves the record, and kizz says what remains.
+  Files are deleted first, then the records, so a deletion that fails stops the reset with status 2, removes no record,
+  and kizz says what it already deleted and what remains.
+  A recorded path that breaks the entry path rules of [Mirroring a tree](#mirroring-a-tree)
+  (absolute, a `.` or `..` component, an empty segment, a NUL, a newline or a backslash)
+  is never deleted: `--remove-mirrors` refuses such a record with status 2 before anything is deleted or removed, naming the paths.
+  A path below a symbolic link or anything else that is not a real directory is never deleted either.
 * `--keep-mirrors` leaves those files in place, untracked.
   The next build treats them by the "No record" column of [Mirroring a tree](#mirroring-a-tree).
 * With a terminal and neither option, the confirmation lists the mirrors and asks explicitly whether to leave them untracked.

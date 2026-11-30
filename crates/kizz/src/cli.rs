@@ -103,8 +103,19 @@ impl Cli {
             Command::Why { path, cached } => crate::why::run(path.as_deref(), cached, self.verbose),
             Command::List { targets } => crate::list::run(targets.as_deref()),
             Command::Cache(CacheCommand::Clean) => crate::cache::clean(),
-            Command::Cache(CacheCommand::Reset { all, yes, path }) => {
-                crate::cache::reset(path.as_deref(), all, yes)
+            Command::Cache(CacheCommand::Reset {
+                all,
+                yes,
+                remove_mirrors,
+                keep_mirrors,
+                path,
+            }) => {
+                crate::cache::reset(
+                    path.as_deref(),
+                    all,
+                    yes,
+                    crate::cache::MirrorChoice::of(remove_mirrors, keep_mirrors),
+                )
             },
             Command::Execute {
                 output,
@@ -441,6 +452,16 @@ pub enum CacheCommand {
         /// Skip the confirmation.
         #[bpaf(long)]
         yes: bool,
+
+        /// Also delete the recorded files of the mirrors whose records the reset
+        /// removes.
+        #[bpaf(long)]
+        remove_mirrors: bool,
+
+        /// Leave the files of the mirrors whose records the reset removes in place,
+        /// untracked.
+        #[bpaf(long)]
+        keep_mirrors: bool,
 
         /// Wipe the entries for tasks under this path; the current directory by
         /// default.
@@ -793,7 +814,9 @@ mod tests {
         assert!(message.contains("is not valid UTF-8"), "{message}");
     }
 
-    /// `kizz cache clean` and `kizz cache reset` parse with their options.
+    /// `kizz cache clean` and `kizz cache reset` parse with their options, the
+    /// mirror options included; both mirror options together parse, and the reset
+    /// refuses them as contradicting each other.
     #[test]
     fn parses_cache_commands() {
         assert!(matches!(
@@ -801,16 +824,32 @@ mod tests {
             Command::Cache(CacheCommand::Clean)
         ));
         match parse(&["cache", "reset", "--all", "--yes"]).command {
-            Command::Cache(CacheCommand::Reset { all, yes, path }) => {
-                assert!(all && yes);
+            Command::Cache(CacheCommand::Reset {
+                all,
+                yes,
+                remove_mirrors,
+                keep_mirrors,
+                path,
+            }) => {
+                assert!(all && yes && !remove_mirrors && !keep_mirrors);
                 assert_eq!(path, None);
             },
             other => panic!("expected cache reset, got {other:?}"),
         }
         match parse(&["cache", "reset", "project"]).command {
-            Command::Cache(CacheCommand::Reset { all, yes, path }) => {
+            Command::Cache(CacheCommand::Reset { all, yes, path, .. }) => {
                 assert!(!all && !yes);
                 assert_eq!(path, Some(PathBuf::from("project")));
+            },
+            other => panic!("expected cache reset, got {other:?}"),
+        }
+        match parse(&["cache", "reset", "--remove-mirrors", "--keep-mirrors"]).command {
+            Command::Cache(CacheCommand::Reset {
+                remove_mirrors,
+                keep_mirrors,
+                ..
+            }) => {
+                assert!(remove_mirrors && keep_mirrors);
             },
             other => panic!("expected cache reset, got {other:?}"),
         }
