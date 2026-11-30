@@ -91,7 +91,8 @@ use crate::{
     explain::{StepDecision, TaskIdentity},
     run::RunObservations,
     runtime::{
-        PrintSink, ProgramLoad, RemoteLoads, TaskFailure, TaskInfo, TaskProgram, UncheckedExit,
+        PrintSink, ProgramLoad, RemoteLoads, TaskFailure, TaskInfo, TaskProgram, TaskRun,
+        UncheckedExit,
     },
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
 };
@@ -432,6 +433,21 @@ impl Builder<'_> {
             Some(remote),
         )
     }
+
+    /// Run `program` with `executor`, its `fetch()` calls through the engine's fetch
+    /// cache, with the build's caller environment and print sink.
+    fn run_program(
+        &self,
+        program: TaskProgram,
+        executor: &dyn StepExecutor,
+    ) -> TaskRun {
+        program.run_fetching(
+            self.caller,
+            executor,
+            self.print,
+            Some(self.engine.fetch_cache()),
+        )
+    }
 }
 
 impl Builder<'_> {
@@ -471,7 +487,7 @@ impl Builder<'_> {
                     steps: &steps,
                     engine: self.engine,
                 };
-                let run = program.run(self.caller, &executor, self.print);
+                let run = self.run_program(program, &executor);
                 accesses.merge(run.accesses);
                 changes.merge(run.changes);
                 if let (Some(outcomes), Some(noted)) = (outcomes.as_mut(), run.outcomes) {

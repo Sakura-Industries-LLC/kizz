@@ -92,6 +92,10 @@ const TASK_OPTIONS: &str = "Task options";
 /// attributes of its result.
 const RUN: &str = "run()";
 
+/// The written name of `fetch()`, whose section holds its parameters and the
+/// attributes of its result.
+const FETCH: &str = "fetch()";
+
 /// The words of a help text that mark a command or an option as planned.
 const NOT_IMPLEMENTED: &str = "not implemented yet";
 
@@ -280,7 +284,7 @@ fn missing(
 }
 
 /// The problems of the Starlark reference `text`, named `page`, for the globals,
-/// members, `run()` parameters and result attributes of `names`.
+/// members, `run()` and `fetch()` parameters and result attributes of `names`.
 fn check_starlark(
     page: &str,
     text: &str,
@@ -327,6 +331,25 @@ fn check_starlark(
                 page,
                 &format!("the `{RUN}` result attribute `{attribute}`"),
                 &format!("a level 4 heading named `{attribute}` under `{RUN}`"),
+            ));
+        }
+    }
+    let fetch = named_section(&headings, 2, FETCH).unwrap_or_default();
+    for parameter in &names.fetch_parameters {
+        if !has_entry(fetch.iter().copied(), 3, parameter) {
+            problems.push(missing(
+                page,
+                &format!("the `{FETCH}` parameter `{parameter}`"),
+                &format!("a level 3 heading named `{parameter}` under `{FETCH}`"),
+            ));
+        }
+    }
+    for attribute in &names.fetch_result_attributes {
+        if !has_entry(fetch.iter().copied(), 4, attribute) {
+            problems.push(missing(
+                page,
+                &format!("the `{FETCH}` result attribute `{attribute}`"),
+                &format!("a level 4 heading named `{attribute}` under `{FETCH}`"),
             ));
         }
     }
@@ -1339,6 +1362,10 @@ fn the_reference_covers_the_starlark_runtime() -> io::Result<()> {
     );
     assert!(
         !names.run_parameters.is_empty() && !names.result_attributes.is_empty(),
+        "{names:?}"
+    );
+    assert!(
+        !names.fetch_parameters.is_empty() && !names.fetch_result_attributes.is_empty(),
         "{names:?}"
     );
     assert_none(&check_starlark(STARLARK, &read_page(STARLARK)?, &names));

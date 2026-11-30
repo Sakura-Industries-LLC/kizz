@@ -1,0 +1,319 @@
+// Copyright (c) 2026 Sakura Industries LLC.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! End-to-end tests of `fetch()` for single files: the built `kizz` fetches a
+//! file from a loopback HTTP server that the test runs, and a command reads it.
+//!
+//! Every run of `kizz` gets a cache in a temporary directory and an explicit
+//! environment. No test reaches the network: the server listens on `127.0.0.1`.
+
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "test code: the tests assert, lock and start the server's thread"
+)]
+
+use std::{
+    error::Error,
+    fs,
+    io::{self, Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+};
+
+use tempfile::TempDir;
+
+/// The result of a test or a test helper.
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// The global options of every run: no color and no banner.
+const PLAIN: [&str; 3] = ["--color", "never", "--no-banner"];
+
+/// The longest request head that the server reads.
+const LONGEST_HEAD: usize = 64 * 1024;
+
+/// What the loopback server serves, and the requests it received.
+#[derive(Debug, Default)]
+struct Served {
+    /// The body of every answer.
+    body: String,
+    /// The `ETag` of the body, quotes included.
+    etag: String,
+    /// The path of each request, with its `If-None-Match` header, in order.
+    requests: Vec<(String, Option<String>)>,
+}
+
+/// A loopback HTTP server that serves one body at every path, with a
+/// `Content-Disposition` that names another file: 304 to a request whose
+/// `If-None-Match` names the current `ETag`, and a redirect to
+/// `/files/served-name.bin` for every path under `/redirect/`. It runs until the
+/// test executable ends.
+struct Server {
+    /// The port on `127.0.0.1`.
+    port: u16,
+    /// What it serves, and its log.
+    served: Arc<Mutex<Served>>,
+}
+
+impl Server {
+    /// A server that serves `body` with the `ETag` `etag`.
+    fn start(
+        body: &str,
+        etag: &str,
+    ) -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let served = Arc::new(Mutex::new(Served {
+            body: body.to_owned(),
+            etag: etag.to_owned(),
+            requests: Vec::new(),
+        }));
+        let state = Arc::clone(&served);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                // A connection that fails only fails its own request.
+                let _answered: io::Result<()> = answer(&mut stream, &state);
+            }
+        });
+        Ok(Self { port, served })
+    }
+
+    /// Serve `body` with the `ETag` `etag` from now on.
+    fn change(
+        &self,
+        body: &str,
+        etag: &str,
+    ) {
+        let mut served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+        body.clone_into(&mut served.body);
+        etag.clone_into(&mut served.etag);
+    }
+
+    /// The path and the `If-None-Match` header of each request so far.
+    fn requests(&self) -> Vec<(String, Option<String>)> {
+        self.served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .requests
+            .clone()
+    }
+
+    /// The URL of `path` on the server.
+    fn url(
+        &self,
+        path: &str,
+    ) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+}
+
+/// Read one request from `stream`, log it in `state`, and answer it.
+fn answer(
+    stream: &mut TcpStream,
+    state: &Mutex<Served>,
+) -> io::Result<()> {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > LONGEST_HEAD || stream.read(&mut byte)? == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        head.extend_from_slice(&byte);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let path = text
+        .split(' ')
+        .nth(1)
+        .map_or_else(String::new, str::to_owned);
+    let matching = text
+        .split("\r\n")
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("if-none-match"))
+        .map(|(_, value)| value.trim().to_owned());
+    let reply = {
+        let mut served = state.lock().unwrap_or_else(PoisonError::into_inner);
+        served.requests.push((path.clone(), matching.clone()));
+        if path.starts_with("/redirect/") {
+            "HTTP/1.1 302 Found\r\nLocation: /files/served-name.bin\r\nContent-Length: \
+             0\r\nConnection: close\r\n\r\n"
+                .to_owned()
+        } else if matching.as_deref() == Some(served.etag.as_str()) {
+            format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {}\r\nContent-Length: 0\r\nConnection: \
+                 close\r\n\r\n",
+                served.etag
+            )
+        } else {
+            format!(
+                "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Disposition: attachment; \
+                 filename=\"server-name.bin\"\r\nContent-Length: {}\r\nConnection: \
+                 close\r\n\r\n{}",
+                served.etag,
+                served.body.len(),
+                served.body
+            )
+        }
+    };
+    stream.write_all(reply.as_bytes())?;
+    stream.flush()
+}
+
+/// What one run of `kizz` produced.
+#[derive(Debug)]
+struct Run {
+    /// The exit code, or `None` when a signal killed the process.
+    status: Option<i32>,
+    /// Standard output, with invalid UTF-8 replaced.
+    stdout: String,
+    /// Standard error, with invalid UTF-8 replaced.
+    stderr: String,
+}
+
+/// A project, a cache and a home directory, each in a temporary directory.
+struct Project {
+    /// The project directory.
+    _dir: TempDir,
+    /// The project directory, with every symbolic link resolved.
+    root: PathBuf,
+    /// The cache directory.
+    cache: TempDir,
+    /// The home directory of `kizz`.
+    home: TempDir,
+}
+
+impl Project {
+    /// An empty project, an empty cache and an empty home.
+    fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        Ok(Self {
+            _dir: dir,
+            root,
+            cache: tempfile::tempdir()?,
+            home: tempfile::tempdir()?,
+        })
+    }
+
+    /// Write the `kizz.md` of the project with one task, `Use`, of target `ci`,
+    /// whose body follows `env.inherit("PATH")`.
+    fn kizz_md(
+        &self,
+        body: &str,
+    ) -> TestResult {
+        fs::write(
+            self.root.join("kizz.md"),
+            format!("# Use\n\n```starlark ci\nenv.inherit(\"PATH\")\n{body}\n```\n"),
+        )?;
+        Ok(())
+    }
+
+    /// Run `kizz build ci` in the project, with an explicit environment: the cache,
+    /// the test's `PATH` and a home of its own.
+    fn build(&self) -> TestResult<Run> {
+        let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+            .args(PLAIN)
+            .args(["build", "ci"])
+            .env_clear()
+            .env("KIZZ_CACHE_DIR", self.cache.path())
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()?;
+        Ok(Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    /// The content of `relative` in the project.
+    fn read(
+        &self,
+        relative: &str,
+    ) -> TestResult<String> {
+        Ok(fs::read_to_string(self.root.join(relative))?)
+    }
+}
+
+/// A task that fetches a file over `http` from a loopback server and runs a command
+/// that reads it builds; the second build makes one conditional request and runs
+/// nothing; after the server's content changes, the next build writes the new
+/// content and runs the command again.
+#[test]
+fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
+    let server = Server::start("one\n", "\"v1\"")?;
+    let project = Project::new()?;
+    let url = server.url("/data/input.txt");
+    project.kizz_md(&format!(
+        "fetch(\"{url}\", \"build/\")\nrun(\"cat\", \"build/input.txt\")"
+    ))?;
+
+    let first = project.build()?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert!(
+        first.stdout.contains("ran `cat build/input.txt`"),
+        "{first:?}"
+    );
+    assert_eq!(project.read("build/input.txt")?, "one\n");
+    assert!(!first.stderr.contains("error"), "{first:?}");
+
+    let second = project.build()?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        second.stdout.contains("0 commands ran, 1 cached"),
+        "{second:?}"
+    );
+    let conditional: Vec<(String, Option<String>)> = server
+        .requests()
+        .into_iter()
+        .filter(|(_, matching)| matching.is_some())
+        .collect();
+    assert_eq!(conditional, [(
+        "/data/input.txt".to_owned(),
+        Some("\"v1\"".to_owned())
+    )]);
+
+    server.change("two\n", "\"v2\"");
+    let third = project.build()?;
+    assert_eq!(third.status, Some(0), "{third:?}");
+    assert!(
+        third.stdout.contains("ran `cat build/input.txt`"),
+        "{third:?}"
+    );
+    assert_eq!(project.read("build/input.txt")?, "two\n");
+    Ok(())
+}
+
+/// A `to` that ends in `/` names the file by the last segment of the URL as
+/// written, not by the redirect target or the name that the server sends.
+#[test]
+fn the_file_name_comes_from_the_url_as_written() -> TestResult {
+    let server = Server::start("body\n", "\"v1\"")?;
+    let project = Project::new()?;
+    let url = server.url("/redirect/asked.txt");
+    project.kizz_md(&format!("fetch(\"{url}\", \"got/\")"))?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(project.read("got/asked.txt")?, "body\n");
+    let names: Vec<String> = fs::read_dir(project.root.join("got"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(names, ["asked.txt"]);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|(path, _)| path == "/files/served-name.bin"),
+        "{:?}",
+        server.requests()
+    );
+    Ok(())
+}

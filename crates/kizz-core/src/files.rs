@@ -22,6 +22,15 @@
 //! with command output. JSON is written in a stable form: object keys sorted by their
 //! UTF-8 bytes, `indent` spaces per level, and a trailing newline.
 //!
+//! A file of the fetch store reaches its destination through
+//! [`Files::write_stored`], with the same rules as a write: nothing is written when
+//! the destination already holds the content, which is compared by size and by a
+//! hash that is computed while the file is read in parts, never by loading either
+//! file whole; otherwise the content is copied from a reader in parts of
+//! [`COPY_BUFFER`] bytes into a new file beside the destination, which is renamed
+//! over it, so memory stays bounded and a failed copy leaves the destination as it
+//! was.
+//!
 //! For the observation report of `kizz run --output`, the operations can also note
 //! how each access ended ([`Files::noting`]): into [`AccessOutcomes`], `ok` for an
 //! access whose operation succeeded, and otherwise the number of the system's
@@ -38,14 +47,212 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read, Write as _},
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 
 use globset::{GlobBuilder, GlobMatcher};
 use kizz_trace::{AbsolutePath, AccessKind, Accesses, Observations, Outcome};
 use serde::ser::Error as _;
+use sha2::{Digest as _, Sha256};
+
+/// The size of the buffer through which [`Files::write_stored`] copies a file and
+/// hashes a destination: the most of either that is in memory at once.
+pub const COPY_BUFFER: usize = 64 * 1024;
+
+/// The number of the next temporary file that [`Files::write_stored`] makes, so
+/// that two copies in one process never pick the same name.
+static NEXT_COPY: AtomicU64 = AtomicU64::new(0);
+
+/// A file of the fetch store that [`Files::write_stored`] copies to a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredFile {
+    /// The size of the content in bytes.
+    pub size: u64,
+    /// The BLAKE3 hash of the content.
+    pub blake3: [u8; 32],
+    /// Whether the destination is made executable.
+    pub executable: bool,
+}
+
+/// What the destination of [`Files::write_stored`] holds.
+enum Holds {
+    /// The content and the executable bit of the stored file.
+    Same,
+    /// The content, with the other executable bit.
+    OtherMode,
+    /// Something else, or nothing.
+    Other,
+}
+
+/// Whether the mode `mode` makes a file executable: its owner may execute it.
+const fn is_executable(mode: u32) -> bool {
+    mode & 0o100 != 0
+}
+
+/// `mode` made executable wherever it is readable, or not executable at all.
+const fn with_executable(
+    mode: u32,
+    executable: bool,
+) -> u32 {
+    if executable {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    }
+}
+
+/// What the file at `path` holds compared with `stored`: its size first, then the
+/// BLAKE3 hash of its content, read in parts of [`COPY_BUFFER`] bytes, then its
+/// executable bit. A path that is missing, not a regular file or unreadable holds
+/// something else.
+fn holds(
+    path: &Path,
+    stored: &StoredFile,
+) -> Holds {
+    let Ok(metadata) = fs::metadata(path) else {
+        return Holds::Other;
+    };
+    if !metadata.is_file() || metadata.len() != stored.size {
+        return Holds::Other;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return Holds::Other;
+    };
+    let mut hasher = blake3::Hasher::new();
+    if copy_in_parts(file, &mut hasher).is_err() || *hasher.finalize().as_bytes() != stored.blake3 {
+        return Holds::Other;
+    }
+    if is_executable(metadata.permissions().mode()) == stored.executable {
+        Holds::Same
+    } else {
+        Holds::OtherMode
+    }
+}
+
+/// Copy everything that `reader` gives into `writer`, in parts of at most
+/// [`COPY_BUFFER`] bytes, and return the number of bytes copied.
+fn copy_in_parts(
+    mut reader: impl Read,
+    writer: &mut impl io::Write,
+) -> io::Result<u64> {
+    let mut buffer = vec![0_u8; COPY_BUFFER];
+    let mut copied: u64 = 0;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(copied),
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let part = buffer.get(..read).ok_or_else(|| {
+            io::Error::other("the reader reported more bytes than its buffer holds")
+        })?;
+        writer.write_all(part)?;
+        copied = copied.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+    }
+}
+
+/// A SHA-256 hasher that [`copy_in_parts`] can write into.
+struct Sha256Writer(Sha256);
+
+impl io::Write for Sha256Writer {
+    fn write(
+        &mut self,
+        buf: &[u8],
+    ) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The file that a write of `path` writes: `path` itself, or, when it is a symbolic
+/// link, the file the chain of links ends at, as opening `path` for writing
+/// follows it. A chain longer than 40 links is an error, as the system's own limit
+/// makes it.
+fn write_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let link = fs::read_link(&target)?;
+                let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+                target = parent.join(link);
+            },
+            _ => return Ok(target),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} is a chain of more than 40 symbolic links",
+        path.display()
+    )))
+}
+
+/// Copy the content that `open` gives, which must be `stored`, into a new file
+/// beside the file that `path` names, with the executable bit of `stored`, and
+/// rename it over that file; when `path` is a symbolic link, the file is the link's
+/// target, so the content is written through the link, as a plain write does.
+/// A failed copy removes the new file and leaves `path` as it was.
+fn copy_into<R: Read>(
+    path: &Path,
+    stored: &StoredFile,
+    open: impl FnOnce() -> io::Result<R>,
+) -> io::Result<()> {
+    let path = &write_target(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let number = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{name}.kizz-fetch.{}.{number}",
+        std::process::id()
+    ));
+    let copied =
+        copy_to_new_file(&temporary, stored, open).and_then(|()| fs::rename(&temporary, path));
+    if copied.is_err() {
+        // The copy already failed; a temporary file that cannot be removed only
+        // stays behind, and the copy's own error is the one that matters.
+        let _ignored = fs::remove_file(&temporary);
+    }
+    copied
+}
+
+/// Copy the content that `open` gives, which must be `stored`, into the new file
+/// `temporary`, with the executable bit of `stored`.
+fn copy_to_new_file<R: Read>(
+    temporary: &Path,
+    stored: &StoredFile,
+    open: impl FnOnce() -> io::Result<R>,
+) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)?;
+    let size = copy_in_parts(open()?, &mut file)?;
+    if size != stored.size {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "the stored content has {size} bytes, but its record says {}",
+                stored.size
+            ),
+        ));
+    }
+    file.flush()?;
+    let mode = file.metadata()?.permissions().mode();
+    file.set_permissions(fs::Permissions::from_mode(with_executable(
+        mode,
+        stored.executable,
+    )))
+}
 
 /// A file operation that failed.
 #[derive(Debug, thiserror::Error)]
@@ -379,6 +586,38 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// The SHA-256 hash of the file at `path`, read in parts of [`COPY_BUFFER`]
+    /// bytes, or `None` when it is missing; the file is recorded as read, or probed
+    /// when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileError`] when the file exists but cannot be read.
+    pub fn sha256_if_present(
+        &mut self,
+        path: &AbsolutePath,
+    ) -> Result<Option<[u8; 32]>, FileError> {
+        let hashed = fs::File::open(path).and_then(|file| {
+            let mut hasher = Sha256Writer(Sha256::new());
+            copy_in_parts(file, &mut hasher)?;
+            Ok(hasher.0.finalize().into())
+        });
+        match hashed {
+            Ok(hash) => {
+                self.record(path.clone(), AccessKind::Read, None);
+                Ok(Some(hash))
+            },
+            Err(error) if is_missing(&error) => {
+                self.record(path.clone(), AccessKind::Probe, Some(&error));
+                Ok(None)
+            },
+            Err(error) => {
+                self.record(path.clone(), AccessKind::Read, Some(&error));
+                Err(FileError::io("cannot read", path.clone(), error))
+            },
+        }
+    }
+
     /// Read the bytes of the file at `path`.
     ///
     /// # Errors
@@ -435,31 +674,91 @@ impl<'a> Files<'a> {
             self.record(path, AccessKind::Write, None);
             return Ok(false);
         }
-        if let Some(parent) = path.as_path().parent() {
-            let missing: Vec<AbsolutePath> = parent
-                .ancestors()
-                .take_while(|dir| fs::symlink_metadata(dir).is_err())
-                .filter_map(|dir| AbsolutePath::new(dir).ok())
-                .collect();
-            if !missing.is_empty() {
-                let created = fs::create_dir_all(parent);
-                for dir in missing {
-                    self.record(dir, AccessKind::Write, created.as_ref().err());
-                }
-                if let Err(error) = created {
-                    self.record(path.clone(), AccessKind::Write, Some(&error));
-                    return Err(FileError::io(
-                        "cannot create the parent directories of",
-                        path.clone(),
-                        error,
-                    ));
-                }
-            }
-        }
+        self.create_parents(&path)?;
         let written = fs::write(&path, content);
         self.record(path.clone(), AccessKind::Write, written.as_ref().err());
         written.map_err(|error| FileError::io("cannot write", path.clone(), error))?;
         self.changes.record(path, now_nanos());
+        Ok(true)
+    }
+
+    /// Create the missing parent directories of `path`, recording a write of each,
+    /// with the outcome of creating them; when that fails, `path` is recorded as
+    /// written with the error.
+    fn create_parents(
+        &mut self,
+        path: &AbsolutePath,
+    ) -> Result<(), FileError> {
+        let Some(parent) = path.as_path().parent() else {
+            return Ok(());
+        };
+        let missing: Vec<AbsolutePath> = parent
+            .ancestors()
+            .take_while(|dir| fs::symlink_metadata(dir).is_err())
+            .filter_map(|dir| AbsolutePath::new(dir).ok())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let created = fs::create_dir_all(parent);
+        for dir in missing {
+            self.record(dir, AccessKind::Write, created.as_ref().err());
+        }
+        if let Err(error) = created {
+            self.record(path.clone(), AccessKind::Write, Some(&error));
+            return Err(FileError::io(
+                "cannot create the parent directories of",
+                path.clone(),
+                error,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Write the file of the fetch store `stored` to `path`, with the rules of
+    /// [`Files::write_bytes`]: unless the file already holds its content, compared
+    /// by size and BLAKE3 hash while the file is read in parts, the content that
+    /// `open` gives is copied in parts of [`COPY_BUFFER`] bytes into a new file
+    /// beside `path`, which is renamed over it; parent directories are created and
+    /// recorded, a `write` of `path` is recorded either way, and a written file is
+    /// noted as changed. The executable bit of `stored` is applied: a file that holds
+    /// the content with the other bit gets the bit, which is a change too. Returns
+    /// whether the file changed. `open` is called only when the content is copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileError`] when a directory cannot be created, or the content
+    /// cannot be read, copied, or renamed into place; `path` is then as it was.
+    pub fn write_stored<R: Read>(
+        &mut self,
+        path: &AbsolutePath,
+        stored: &StoredFile,
+        open: impl FnOnce() -> io::Result<R>,
+    ) -> Result<bool, FileError> {
+        match holds(path.as_path(), stored) {
+            Holds::Same => {
+                self.record(path.clone(), AccessKind::Write, None);
+                return Ok(false);
+            },
+            Holds::OtherMode => {
+                let changed = fs::metadata(path).and_then(|metadata| {
+                    let mode = with_executable(metadata.permissions().mode(), stored.executable);
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                });
+                self.record(path.clone(), AccessKind::Write, changed.as_ref().err());
+                changed.map_err(|error| {
+                    FileError::io("cannot change the mode of", path.clone(), error)
+                })?;
+                self.changes.record(path.clone(), now_nanos());
+                return Ok(true);
+            },
+            Holds::Other => {},
+        }
+        self.create_parents(path)?;
+        let written = copy_into(path.as_path(), stored, open);
+        self.record(path.clone(), AccessKind::Write, written.as_ref().err());
+        written.map_err(|error| FileError::io("cannot write", path.clone(), error))?;
+        self.changes.record(path.clone(), now_nanos());
         Ok(true)
     }
 
@@ -773,12 +1072,221 @@ fn write_json_value(
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use std::{fs, io, path::Path};
+    use std::{
+        cell::Cell,
+        fs,
+        io::{self, Read},
+        os::unix::fs::PermissionsExt as _,
+        path::Path,
+    };
 
     use kizz_trace::{AbsolutePath, AccessKind, Accesses};
     use serde_json::json;
 
-    use super::{AccessOutcomes, FileChanges, Files, repeated, stable_json};
+    use super::{
+        AccessOutcomes, COPY_BUFFER, FileChanges, Files, StoredFile, repeated, stable_json,
+    };
+
+    /// The stored form of `content`, executable or not.
+    fn stored(
+        content: &[u8],
+        executable: bool,
+    ) -> StoredFile {
+        StoredFile {
+            size: u64::try_from(content.len()).unwrap(),
+            blake3: *blake3::hash(content).as_bytes(),
+            executable,
+        }
+    }
+
+    /// A reader of `content` that notes the largest buffer it was asked to fill in
+    /// `largest`, and fails once `fail_after` bytes were read, if given.
+    struct PartReader<'c> {
+        /// The content and how much of it was read.
+        content: io::Cursor<Vec<u8>>,
+        /// The largest buffer asked for so far.
+        largest: &'c Cell<usize>,
+        /// Fail once this many bytes were read.
+        fail_after: Option<u64>,
+    }
+
+    impl Read for PartReader<'_> {
+        fn read(
+            &mut self,
+            buffer: &mut [u8],
+        ) -> io::Result<usize> {
+            self.largest.set(self.largest.get().max(buffer.len()));
+            if self
+                .fail_after
+                .is_some_and(|after| self.content.position() >= after)
+            {
+                return Err(io::Error::other("the store went away"));
+            }
+            self.content.read(buffer)
+        }
+    }
+
+    /// A stored file is written with its parents, recorded and noted as changed; a
+    /// destination that holds it is not touched and its content is never read from
+    /// the store; an edited or deleted destination is written again; and the
+    /// executable bit is applied, alone when only the bit differs.
+    #[test]
+    fn stored_files_are_written_only_when_the_destination_differs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = AbsolutePath::new(root.path()).unwrap();
+        let path = dir.join("a/b/tool");
+        let content = b"#!/bin/sh\necho hi\n";
+        let mut accesses = Accesses::new();
+        let mut changes = FileChanges::new();
+        let mut files = Files::new(&dir, &mut accesses, &mut changes);
+        let open = || io::Result::Ok(io::Cursor::new(content.to_vec()));
+        let never = || -> io::Result<io::Cursor<Vec<u8>>> { panic!("the store was read") };
+
+        assert!(
+            files
+                .write_stored(&path, &stored(content, true), open)
+                .unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), content);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o100, 0o100, "{mode:o}");
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            !files
+                .write_stored(&path, &stored(content, true), never)
+                .unwrap()
+        );
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
+
+        assert!(
+            files
+                .write_stored(&path, &stored(content, false), never)
+                .unwrap()
+        );
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0, "{mode:o}");
+
+        fs::write(&path, "edited").unwrap();
+        assert!(
+            files
+                .write_stored(&path, &stored(content, false), open)
+                .unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), content);
+        fs::remove_file(&path).unwrap();
+        assert!(
+            files
+                .write_stored(&path, &stored(content, false), open)
+                .unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert_eq!(shown(root.path(), &accesses), [
+            ("a".to_owned(), "write".to_owned()),
+            ("a/b".to_owned(), "write".to_owned()),
+            ("a/b/tool".to_owned(), "write".to_owned()),
+        ]);
+        assert_eq!(changes.paths(), [path]);
+        assert_eq!(fs::read_dir(root.path().join("a/b")).unwrap().count(), 1);
+    }
+
+    /// A file larger than the copy buffer goes through a reader in parts of at
+    /// most [`COPY_BUFFER`] bytes, so memory stays bounded; a reader that fails
+    /// part way leaves the destination as it was and no temporary file behind.
+    #[test]
+    fn a_large_stored_file_is_copied_in_bounded_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = AbsolutePath::new(root.path()).unwrap();
+        let path = dir.join("big.bin");
+        let content: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(COPY_BUFFER.saturating_mul(5).saturating_add(7))
+            .collect();
+        let mut accesses = Accesses::new();
+        let mut changes = FileChanges::new();
+        let mut files = Files::new(&dir, &mut accesses, &mut changes);
+        let largest = Cell::new(0);
+        let open = |fail_after: Option<u64>| {
+            let largest = &largest;
+            let content = content.clone();
+            move || {
+                io::Result::Ok(PartReader {
+                    content: io::Cursor::new(content),
+                    largest,
+                    fail_after,
+                })
+            }
+        };
+        fs::write(&path, "old").unwrap();
+        let half = u64::try_from(COPY_BUFFER).unwrap().saturating_mul(2);
+        let error = files
+            .write_stored(&path, &stored(&content, false), open(Some(half)))
+            .unwrap_err();
+        assert!(error.to_string().contains("the store went away"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+        assert!(
+            files
+                .write_stored(&path, &stored(&content, false), open(None))
+                .unwrap()
+        );
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert!(largest.get() > 0);
+        assert!(largest.get() <= COPY_BUFFER, "{}", largest.get());
+    }
+
+    /// A destination that is a symbolic link is written through the link, as
+    /// `fs.write` writes: the link stays, its target (also through a chain of links
+    /// and a relative link) gets the content, and no temporary file is left beside
+    /// either; a dangling link whose target can be created gets it, and one whose
+    /// target's directory is missing fails, as `fs.write` does.
+    #[test]
+    fn a_stored_file_is_written_through_a_symbolic_link() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = AbsolutePath::new(root.path()).unwrap();
+        fs::create_dir(root.path().join("real")).unwrap();
+        fs::write(root.path().join("real/target.txt"), "old").unwrap();
+        std::os::unix::fs::symlink("real/target.txt", root.path().join("middle")).unwrap();
+        std::os::unix::fs::symlink("middle", root.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("real/new.txt", root.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink("gone/new.txt", root.path().join("broken")).unwrap();
+        let content = b"fetched";
+        let mut accesses = Accesses::new();
+        let mut changes = FileChanges::new();
+        let mut files = Files::new(&dir, &mut accesses, &mut changes);
+        let open = || io::Result::Ok(io::Cursor::new(content.to_vec()));
+
+        assert!(
+            files
+                .write_stored(&dir.join("link"), &stored(content, false), open)
+                .unwrap()
+        );
+        assert!(
+            fs::symlink_metadata(root.path().join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(root.path().join("real/target.txt")).unwrap(),
+            content
+        );
+        assert_eq!(fs::read_dir(root.path().join("real")).unwrap().count(), 1);
+
+        assert!(
+            files
+                .write_stored(&dir.join("dangling"), &stored(content, false), open)
+                .unwrap()
+        );
+        assert_eq!(fs::read(root.path().join("real/new.txt")).unwrap(), content);
+
+        let error = files
+            .write_stored(&dir.join("broken"), &stored(content, false), open)
+            .unwrap_err();
+        assert!(error.to_string().contains("broken"), "{error}");
+        assert!(!root.path().join("gone").exists());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 5);
+    }
 
     /// The observations of `outcomes`, with `ENOENT` for the error number 2, as
     /// `(path relative to root, "KIND OUTCOMES; ...")` pairs.

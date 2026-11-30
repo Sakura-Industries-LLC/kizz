@@ -27,6 +27,7 @@ Kizz adds these names to Starlark's standard built-in functions:
 * [`run()`](@/reference/starlark.md#run) runs a command and returns its result.
 * [`env`](@/reference/starlark.md#env-1) reads the caller environment and builds the task environment.
 * [`fs`](@/reference/starlark.md#fs) reads and writes files and JSON, and inspects the file system.
+* [`fetch()`](@/reference/starlark.md#fetch) writes one file of a remote source into the project.
 * [`task`](@/reference/starlark.md#task) describes the running task.
 * [`json`](@/reference/starlark.md#json) converts between values and JSON text, from the `starlark` crate.
 * [`print()`](@/reference/starlark.md#print) prints a line with the task's prefix, from the `starlark` crate.
@@ -41,7 +42,7 @@ A program runs in one of two places:
   and once under `kizz run`.
   Every function on this page works there.
 * While a module loads: each `load()` evaluates the module's top-level code once for the task that loads it, outside the task.
-  There, `fs`, `env.read()`, `task`, `json`, `print()` and `fail()` work,
+  There, `fs`, `fetch()`, `env.read()`, `task`, `json`, `print()` and `fail()` work,
   and `run()` and every other `env` function fail the task with an error such
   as `run() cannot be called while the module /path/lib.star is being loaded, outside any task`.
   Functions that a module defines and a task calls act on that task, so their `run()`, `env` and `fs` calls belong to it.
@@ -1194,6 +1195,154 @@ It says what a check does when upstream gives no answer.
   So under `fail`, a later load of the same module in the same build fails too,
   even one with a `ttl` under which its stored copy would be fresh.
 * Other tasks still run: a task that fails to load a module fails alone.
+
+## `fetch()`
+
+```starlark
+got = fetch(
+    "https://example.com/schemas/v2/api.json",
+    "build/schemas/",
+    ttl=0,
+    on_failure="fail",
+    sha256=None,
+    headers=None,
+)
+```
+
+`fetch(url, to, ttl = 0, on_failure = "fail", sha256 = None, headers = None)` writes one file of a remote source to `to`
+and returns a [`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
+Kizz fetches the file itself, keeps its content in the fetch store of the cache, and writes the destination from there.
+
+* Parameters: `url` and `to`, strings, given positionally or by name; the others by name only.
+* Where it works: in a task, and at the top level of a module while it loads,
+  where the file belongs to the task that loads the module.
+  While a module loads, `env.caller()` fails, so a `fetch()` there cannot take its `ttl` or `headers` from the caller's environment;
+  call it from a function that the task calls instead.
+  Files are fetched only in a build, under `kizz build` or `kizz run`, through the build's fetch cache.
+* Returns: a `fetch_result`.
+* Tracks: a write of the destination, whether or not its content changed, and a write of each parent directory that it created,
+  as [`fs.write()`](@/reference/starlark.md#fs-write) does.
+  `fetch()` is not a step: it has no step key, it is not traced, and it does not change the positions of the task's `run()` steps.
+  A command that reads the file has it as an input like any other file,
+  so the command runs again when the file changes and stays cached when it does not.
+* Side effects: creates the missing parent directories, and replaces the destination when its content differs.
+  Such a write is a change, which makes the task the file's last writer and gives the build another pass.
+  A destination that already holds the content is not written, so it keeps its timestamps.
+  A destination that is a symbolic link is written through the link to its target, as `fs.write()` writes,
+  and a link whose target cannot be written fails the task, as it does for `fs.write()`.
+* The source is checked upstream as the [rules of remote modules](@/reference/starlark.md#remote-modules) say: once per build,
+  not within [`ttl`](@/reference/starlark.md#ttl-1), never again for an immutable source,
+  and with the same comparison for each scheme.
+  A destination that was deleted or edited in the project is written again from the store,
+  with no request upstream when no check is due.
+* The content is copied from the store in parts, never read whole into memory.
+* Two `fetch()` calls in one build that write one file from different sources fail the later call,
+  with a message that names both sources and both calls; the same source may write one file from any number of calls.
+  Paths are compared with `.` and `..` collapsed, without following symbolic links, so `a/../b` and `b` are one file.
+* A URL with a fragment, after `#`, fails the task with a message that points at the keyword arguments `ttl` and `on_failure`.
+  The `${VAR}` expansion of a `load` URL's fragment does not exist in `fetch()`;
+  read the caller's environment with [`env.caller()`](@/reference/starlark.md#env-caller).
+* A tree, a `git+` or `s3` URL whose path ends in `/`, fails the task: trees arrive with mirroring, which kizz does not do yet.
+  An `https` or `http` URL is always one file, a trailing `/` included.
+* Errors: an argument that its parameter does not accept, which the message names with the value and what is accepted;
+  a URL that kizz cannot use; a destination that cannot be named or written; and a check or a download that fails,
+  as [`on_failure`](@/reference/starlark.md#on-failure-1) says.
+  Each fails the task.
+
+### `url`
+
+The source, in one of the [schemes](@/reference/starlark.md#schemes) of remote modules.
+
+* `https` and `http` URLs, their query included, are sent as written.
+* A file read through `github://` is never executable, because the GitHub API gives no file mode;
+  a `git+` file keeps its executable bit, which the destination takes.
+  `https`, `http` and `s3` files are never executable.
+
+### `to`
+
+The destination, relative to the task directory unless absolute.
+
+* A `to` that ends in `/` is a directory, and the file keeps its name: the last segment of the URL's path as written,
+  percent-decoded; for `github` and `git+` URLs, the last segment of the path in the repository; for `s3`, of the key.
+  A redirect target or a name that the server sends never names the file.
+* A URL whose path has no last segment that can name a file, such as `https://example.com/`,
+  `https://example.com` or `https://example.com/download/latest/`, fails with a message that asks for a file name.
+* Any other `to` names the file, which renames it, and with it every `https` or `http` URL works.
+  A `to` that names an existing directory without the trailing `/` fails the task.
+* A `to` that ends in `/` fails the task when the file's path in it is an existing directory, which the message names as in the way.
+
+### `ttl`
+
+An integer of 0 or more seconds; the default is 0, which checks the source once per build.
+With more than 0, a source whose last successful check is at most that many seconds old is not checked, and the stored copy is used.
+It works as the [`ttl` of a `load`](@/reference/starlark.md#ttl) does,
+and a value that is not an integer of 0 or more fails the task.
+
+### `on_failure`
+
+`"fail"`, the default, `"warn"` or `"reuse"`: what a check does when upstream gives no answer and the store holds a copy,
+as the [`on_failure` of a `load`](@/reference/starlark.md#on-failure) says.
+`warn` prints a warning in kizz's warning style, once per build, and repeats it in the summary; `reuse` prints nothing.
+A failed check is remembered for the rest of the build, so under `"fail"` a later use of the same source in the build fails too,
+even one whose `ttl` would keep the stored copy fresh.
+Any other value fails the task.
+
+### `sha256`
+
+`None`, the default, or the SHA-256 hash of the content as 64 hexadecimal digits.
+
+* Content with another hash fails the task with a message that names both hashes, and the destination is left as it was.
+* A source with `sha256` is immutable: once the store holds content with that hash, it is never checked again, whatever `ttl` says.
+* A value that is not 64 hexadecimal digits fails the task before any request.
+
+### `headers`
+
+`None`, the default, or a dict of strings: extra request headers, such as an authorization header read with `env.caller()`:
+
+```starlark
+fetch(
+    "https://artifacts.example.com/team/tool.tar.gz",
+    "build/tool.tar.gz",
+    headers={"Authorization": "Bearer " + env.caller("ARTIFACTS_TOKEN")},
+)
+```
+
+* Only for `https` and `http` URLs; on any other scheme, `headers` fails the task with a message that says so.
+* The headers go to the URL's own origin only: a redirect to another origin, another scheme, host or port, is followed without them.
+* Their values are never stored, printed, shown in an error or in the result, or part of any hash or of the source's identity.
+* A value that is not a dict of strings fails the task, with a message that names the types and no value.
+
+### The result, `fetch_result`
+
+`fetch()` returns a value of the type `fetch_result`, which prints as
+`fetch_result(path="/work/build/schemas/api.json", files=["api.json"], changed=True, revision="\"v2\"", checked=True, stale=False)`.
+Any other attribute is an error.
+
+#### `path`
+
+The absolute path of the destination file.
+
+#### `files`
+
+The names of the files written, sorted: for one file, a list of its name.
+
+#### `changed`
+
+Whether this call created or changed the destination, such as the first fetch or a file restored after it was deleted.
+
+#### `revision`
+
+The revision of the content: the commit ID for `github` and `git+` sources, the `ETag` for `https`, `http` and `s3`,
+or `None` when the server gave none.
+
+#### `checked`
+
+Whether upstream was checked in this build, by this call or by an earlier use of the same source.
+A source that was fresh by `ttl`, or immutable, was not checked.
+
+#### `stale`
+
+Whether a stored copy was used after a check that failed under `"warn"` or `"reuse"`.
 
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"
 [starlark-dialect]: https://docs.rs/starlark/0.14.2/starlark/syntax/struct.Dialect.html "Dialect, in the starlark crate"

@@ -112,7 +112,10 @@ pub use fetch::{
     AtCommit, Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched,
     LoadNotice, SystemClock, UpdateOutcome, WallClock,
 };
-pub use files::{AccessOutcomes, ChangedFile, FileChanges, FileError, Files, stable_json};
+pub use files::{
+    AccessOutcomes, COPY_BUFFER, ChangedFile, FileChanges, FileError, Files, StoredFile,
+    stable_json,
+};
 pub use key::{KeyError, Occurrences, STEP_KEY_CONTEXT, step_key};
 pub use lookup::{
     NoPathError, PATH_VARIABLE, ProgramLookup, ProgramSearch, check_path, find_program,

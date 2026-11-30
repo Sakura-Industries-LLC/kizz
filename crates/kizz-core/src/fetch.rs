@@ -65,8 +65,9 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt,
+    fmt, fs,
     io::{self, Read as _},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, TryLockError},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -101,6 +102,9 @@ const WARNINGS: &str = "the build's fetch warnings";
 
 /// What the fetch cache's field `notices` holds, as a [`LockError`] names it.
 const NOTICES: &str = "the build's notices of remote modules";
+
+/// What the fetch cache's field `destinations` holds, as a [`LockError`] names it.
+const DESTINATIONS: &str = "the build's destination files of `fetch()`";
 
 /// The wall clock that ages the checks of the fetch store.
 ///
@@ -310,6 +314,17 @@ pub enum LoadNotice {
         /// The option's built-in default, as the fragment writes it.
         default: &'static str,
     },
+    /// The build is offline, the fetch store holds no copy of a `fetch()` source,
+    /// and its destination exists, so it is used as it is, unverified, and nothing
+    /// is recorded.
+    Unverified {
+        /// The `fetch()` call: the file that holds it and its line.
+        site: String,
+        /// The source's display form, which holds no credential.
+        url: String,
+        /// The destination file.
+        path: String,
+    },
 }
 
 impl fmt::Display for LoadNotice {
@@ -349,6 +364,13 @@ impl fmt::Display for LoadNotice {
                      `${{{variable}}}`, which is unset or empty in the caller environment, so \
                      `{option}` takes its built-in default, {default}; write \
                      `${{{variable}:-<value>}}` to give it a default"
+                )
+            },
+            Self::Unverified { site, url, path } => {
+                write!(
+                    f,
+                    "{site}: the build is offline and the fetch store holds no copy of `{url}`, \
+                     so {path} is used as it is and cannot be verified"
                 )
             },
         }
@@ -452,6 +474,37 @@ pub enum FetchCacheError {
     /// The memo stayed locked.
     #[error(transparent)]
     Lock(#[from] LockError),
+    /// Two `fetch()` calls of the build write one destination file from different
+    /// sources.
+    #[error(
+        "{path} is the destination of two `fetch()` calls of this build with different \
+         sources: `{first_url}` at {first_site}, and `{url}` at {site}; give each source its \
+         own destination"
+    )]
+    DestinationTaken {
+        /// The destination file.
+        path: String,
+        /// The display form of the source of the first call.
+        first_url: String,
+        /// The first call: the file that holds it and its line.
+        first_site: String,
+        /// The display form of the source of this call.
+        url: String,
+        /// This call.
+        site: String,
+    },
+}
+
+/// A destination file that a `fetch()` of the build writes, with the source and
+/// the call that first named it.
+#[derive(Debug, Clone)]
+struct Claim {
+    /// The source's canonical URL.
+    canonical: String,
+    /// The source's display form.
+    url: String,
+    /// The call: the file that holds it and its line.
+    site: String,
 }
 
 impl FetchCacheError {
@@ -547,6 +600,9 @@ pub struct FetchCache<'a> {
     warnings: Mutex<Vec<FetchWarning>>,
     /// The notices of remote `load()`s, each once, in order.
     notices: Mutex<Vec<LoadNotice>>,
+    /// The destination files of the build's `fetch()` calls, each with the first
+    /// source and call that named it.
+    destinations: Mutex<HashMap<PathBuf, Claim>>,
 }
 
 impl fmt::Debug for FetchCache<'_> {
@@ -583,6 +639,7 @@ impl<'a> FetchCache<'a> {
             slots: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
+            destinations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -663,6 +720,57 @@ impl<'a> FetchCache<'a> {
             notices.push(notice);
         }
         Ok(())
+    }
+
+    /// Note that the `fetch()` call at `site` writes the destination file `path`
+    /// from `source`, unless another call of the build writes it from a different
+    /// source, so a build cannot move a file between two sources in every pass. The
+    /// same source may write one file from any number of calls. Destinations are
+    /// compared by their lexical form, with `.` and `..` collapsed, so
+    /// `a/../b` and `b` are one file.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchCacheError::DestinationTaken`] naming both sources and both calls, or
+    /// a [`LockError`] when the destinations stay locked.
+    pub fn claim_destination(
+        &self,
+        path: &Path,
+        source: &Source,
+        site: &str,
+    ) -> Result<(), FetchCacheError> {
+        let path = lexical(path);
+        let mut destinations = self.lock(&self.destinations, DESTINATIONS)?;
+        let claim = destinations.entry(path.clone()).or_insert_with(|| {
+            Claim {
+                canonical: source.canonical().to_owned(),
+                url: source.display().to_owned(),
+                site: site.to_owned(),
+            }
+        });
+        if claim.canonical == source.canonical() {
+            return Ok(());
+        }
+        Err(FetchCacheError::DestinationTaken {
+            path: path.display().to_string(),
+            first_url: claim.url.clone(),
+            first_site: claim.site.clone(),
+            url: source.display().to_owned(),
+            site: site.to_owned(),
+        })
+    }
+
+    /// The content file of the file `file` of a source record, open for reading, so
+    /// that its content can be streamed to a destination.
+    ///
+    /// # Errors
+    ///
+    /// A [`ContentError`] when the content file cannot be opened.
+    pub fn open_file(
+        &self,
+        file: &FileContent,
+    ) -> Result<fs::File, ContentError> {
+        self.store.fetch_files().open(&file.hashes.blake3)
     }
 
     /// The content of the file `file` of a source record, read whole, as a remote
@@ -1301,6 +1409,25 @@ fn download(
         size: stored.size,
         executable: info.executable,
     })
+}
+
+/// `path` with `.` components dropped and each `..` removing the component before
+/// it, without asking the file system; `..` at the root stays at the root.
+fn lexical(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                // At the root, `..` is the root again, so nothing is removed.
+                result.pop();
+            },
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
+                result.push(component);
+            },
+        }
+    }
+    result
 }
 
 /// The key of the repository and `ref` of a `github` or `git+` source whose `ref`
