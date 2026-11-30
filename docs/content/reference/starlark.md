@@ -1209,8 +1209,9 @@ got = fetch(
 )
 ```
 
-`fetch(url, to, ttl = 0, on_failure = "fail", sha256 = None, headers = None, match = None)` writes one file of a remote source to
-`to`, or mirrors a tree into the directory `to`, and returns a [`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
+`fetch(url, to, ttl = 0, on_failure = "fail", sha256 = None, headers = None, match = None, vendor = False)` writes one file of a
+remote source to `to`, or mirrors a tree into the directory `to`, and returns a
+[`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
 Kizz fetches the content itself, keeps it in the fetch store of the cache, and writes the destination from there.
 
 * Parameters: `url` and `to`, strings, given positionally or by name; the others by name only.
@@ -1342,6 +1343,14 @@ fetch(
   a malformed glob or regular expression fails it with the pattern error of `ignore`.
 * `match` on a single-file source fails the task, and so does a `match` that is not a list of strings.
 
+### `vendor`
+
+`False`, the default, or `True`: keep the record of a tree's mirror in the file `.kizz.vendor` in the mirror's directory,
+for a mirror that the project commits, as [Vendoring](@/reference/starlark.md#vendoring) says.
+
+* `vendor` is for trees only: `vendor=True` on a single-file source fails the task before any request.
+* A value that is not a bool fails the task.
+
 ### Mirroring a tree
 
 A tree's files are mirrored into the directory `to`: the directory holds exactly the files of the tree that pass `match`.
@@ -1349,7 +1358,7 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
 * A missing directory is created, and a `to` that exists as a file fails the task.
 * The whole plan is computed and checked before anything is written, on every call, not only when upstream changed.
   Each file in the directory gets the action of this table, where a recorded file is one that an earlier fetch wrote,
-  as the cache's record of the mirror says:
+  as the mirror's record says: the cache's record, or `.kizz.vendor` for a [vendored](@/reference/starlark.md#vendoring) mirror:
 
 | File in the destination | Recorded by an earlier fetch | No record |
 | --- | --- | --- |
@@ -1368,10 +1377,18 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
   so the task is the last writer of what it wrote and removed, and a pass that changed the mirror does work.
   The record of the mirror is written before the first change and again after the files,
   and a call that fails part way stores what it did, so the record names every file and directory that kizz wrote;
-  after a call that was interrupted (the process killed, the machine stopped) it may also name files
-  that the call was about to write.
+  after a call that was interrupted, with kizz stopped or killed, it may also name files that the call was about to write.
   The next build neither stops on a file that the failed call wrote nor leaves behind a directory that it created,
   and a file the interrupted call had not yet overwritten keeps its recorded hash, so it draws no warning of a local edit.
+* The record survives kizz being interrupted or killed.
+  After a power loss or an operating-system crash, the record of the last call may be lost,
+  and the next build then treats that call's files as the "No record" column says:
+  it adopts the files that hold upstream's content and stops on any other file.
+* Each file is written to a temporary file beside it, named `.<name>.kizz-fetch.<pid>.<n>`, which is then renamed over it.
+  Such a temporary file that a killed kizz left, in a mirror's directory or beside the destination of a single-file `fetch()`,
+  is removed by the next call before it looks for files that no fetch wrote, with no warning;
+  one that the running kizz is writing is left alone.
+  A file whose name only resembles that form is a file that no fetch wrote.
 * The paths in the cache's records, of the tree's entries and of the mirror's files and directories,
   are checked by the same rules as the paths of a new listing before anything is written or deleted,
   so a damaged cache cannot make a mirror write or delete outside its directory; such a path fails the task and is named.
@@ -1405,8 +1422,44 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
   so after one upstream file changes only that file is downloaded.
 * A file of the mirror that was deleted is written again from the store, with no request upstream when no check is due.
 * `sha256` is for single files only, and fails the task with a tree.
-* Keep mirrors out of Git, and keep other files out of a mirrored directory.
-  The record of a mirror lives in the cache, so with a new cache every file is in the "No record" column.
+* Keep mirrors out of Git, unless they are [vendored](@/reference/starlark.md#vendoring),
+  and keep other files out of a mirrored directory.
+  The record of a mirror that is not vendored lives in the cache, so with a new cache every file is in the "No record" column.
+
+### Vendoring
+
+`fetch(..., vendor=True)` keeps a mirror that the project commits.
+Its record is the file `.kizz.vendor` in the mirror's directory, in place of the cache's record:
+"a list of all files which should be in this vendored tree now, synced with the last vendor operation".
+
+* `.kizz.vendor` has one line per file of the mirror: the 64 lowercase hexadecimal digits of the file's SHA-256 hash, two spaces,
+  and the file's path relative to the directory.
+  The lines are sorted by path in byte order, and the file ends with a newline.
+  So `sha256sum --check .kizz.vendor`, run in the directory, verifies the tree.
+* It holds no URL, no revision and no time, so it changes only when the vendored content changes.
+  No path needs the escapes of `sha256sum`, because an entry path with a newline or a backslash fails the task.
+* With `vendor=True` the file is the record and wins over the cache:
+  the cache's record of the directory is neither read nor written.
+  Without the file yet, every file is in the "No record" column: a file that holds upstream's content is adopted,
+  and any other file stops the task; the file is then created.
+* A recorded file is one that `.kizz.vendor` lists, and it was edited locally when its SHA-256 hash differs from the listed one.
+  A directory that holds a listed file counts as created by the fetch, so it is removed when its last file is gone.
+* The file is written after the tree's files, as they are written, and only when its content changes.
+  An unchanged vendored tree keeps its timestamps and the file's, a moved `ref` that changes no selected file leaves the file alone,
+  and a content change rewrites exactly the lines of the files that changed.
+* `.kizz.vendor` in the directory's root is never mirrored, never deleted by the mirror, never matched by `match`,
+  and never in `files`.
+  An upstream file of that name at the root of the tree fails the task, and one deeper in the tree is an ordinary file.
+* A malformed `.kizz.vendor` fails the task with a message that names the line: a hash that is not 64 lowercase hexadecimal digits,
+  a separator other than two spaces, a path that the entry path rules reject, a path given twice, lines out of order,
+  or a last line without a newline.
+  Only the lowercase digits that kizz writes are read, so a hash with an uppercase digit is malformed,
+  although `sha256sum --check` would accept it.
+* A mirror without `vendor=True` that finds a `.kizz.vendor` in its root stops on it, as on any file that no fetch wrote,
+  with a message that suggests `vendor=True`.
+* Put a vendoring `fetch()` in a task with a name and no targets, run it with `kizz run <name>`, and commit the result,
+  so that `kizz build` in CI never rewrites committed files.
+  The [guide](@/guide/fetching.md#vendoring) shows how.
 
 ### The result, `fetch_result`
 
@@ -1421,7 +1474,7 @@ The absolute path of the destination file, or of a tree's directory.
 #### `files`
 
 The names of the files written, sorted: for one file, a list of its name; for a tree,
-the paths relative to the directory of every file that the mirror now holds.
+the paths relative to the directory of every file that the mirror now holds, never `.kizz.vendor`.
 
 #### `changed`
 

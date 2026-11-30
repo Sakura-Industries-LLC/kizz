@@ -339,6 +339,18 @@ pub enum LoadNotice {
         /// The file that was overwritten.
         path: String,
     },
+    /// The build is offline, and a file of a vendored mirror does not match the
+    /// mirror's `.kizz.vendor`.
+    VendorMismatch {
+        /// The `fetch()` call: the file that holds it and its line.
+        site: String,
+        /// The source's display form, which holds no credential.
+        url: String,
+        /// The file.
+        path: String,
+        /// What does not match.
+        problem: String,
+    },
 }
 
 impl fmt::Display for LoadNotice {
@@ -392,6 +404,18 @@ impl fmt::Display for LoadNotice {
                     f,
                     "{site}: {path} was edited since `{url}` was mirrored into it, and it changed \
                      upstream too, so the mirror overwrote the local edit"
+                )
+            },
+            Self::VendorMismatch {
+                site,
+                url,
+                path,
+                problem,
+            } => {
+                write!(
+                    f,
+                    "{site}: the build is offline, and {path} does not match `.kizz.vendor` of \
+                     the vendored mirror of `{url}`: {problem}"
                 )
             },
         }

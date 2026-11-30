@@ -5,10 +5,11 @@ weight = 8
 
 Kizz can read Starlark modules and single files from other places than the project: a web server, GitHub,
 a git repository or an S3 bucket.
-This page shows how to share build code that way, how to bring a file into the project, and how to mirror a tree of files.
+This page shows how to share build code that way, how to bring a file into the project, how to mirror a tree of files,
+and how to vendor a tree: keep its mirror in the project's Git repository.
 The [Starlark reference](@/reference/starlark.md#remote-modules) gives every rule of remote modules,
-and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching a file
-and [of mirroring a tree](@/reference/starlark.md#mirroring-a-tree).
+and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching a file,
+[of mirroring a tree](@/reference/starlark.md#mirroring-a-tree) and [of vendoring](@/reference/starlark.md#vendoring).
 
 ## Remote modules
 
@@ -72,6 +73,37 @@ fetch(
 * A file that you edited in the mirror is overwritten when upstream changes it, with a warning that names it.
 
 Keep mirrors out of Git, for example with the directory in `.gitignore`, and keep other files out of a mirrored directory.
+A mirror that you do want in Git is a vendored one.
+
+## Vendoring
+
+`vendor=True` keeps a mirror that the project commits, such as documentation or schemas that must build without the network:
+
+````markdown
+## Vendor the architecture docs
+
+```starlark name=vendor-arch-docs
+fetch(
+    "git+https://git.example.com/org/arch.git//docs/?ref=main",
+    "vendor/arch-docs/",
+    match=["**/*.md", "**/*.svg"],
+    vendor=True,
+)
+```
+````
+
+* Kizz keeps the list of the vendored files in `vendor/arch-docs/.kizz.vendor`, with the SHA-256 hash of each,
+  instead of in the cache, and commits nothing itself: commit the directory with its `.kizz.vendor`.
+  The file holds no URL, revision or time, so it changes only when the vendored files change,
+  and `sha256sum --check .kizz.vendor` in the directory checks the files.
+* Give the task a name and no targets, and run it with `kizz run vendor-arch-docs` when you want to take upstream's changes;
+  review the diff and commit it.
+  `kizz build` never runs the task, so a build in CI never rewrites committed files.
+* The mirror rules hold with `.kizz.vendor` as the record: a vendored file that upstream removed is deleted,
+  one you edited is overwritten with a warning when upstream changed it,
+  and a file that `.kizz.vendor` does not list stops the task, which names it.
+* A fresh clone works with an empty cache: files that match upstream are kept as they are.
+* Without `vendor=True`, a mirror that finds a `.kizz.vendor` stops and suggests `vendor=True`.
 
 ## Checking less often, and working through outages
 

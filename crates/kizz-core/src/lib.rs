@@ -55,6 +55,7 @@
 //!   check does, and keeps what it fetched in the fetch store.
 //! * [`mirror`]: mirroring a fetched tree into a destination directory, the plan of every
 //!   call checked in full before anything is written.
+//! * [`vendor`]: the `.kizz.vendor` file of a vendored mirror, which is its record.
 //! * [`cleanup`]: the entries `kizz cache clean` removes because their files are gone,
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
@@ -91,6 +92,7 @@ pub mod states;
 pub mod step;
 pub mod targets;
 pub mod tasks;
+pub mod vendor;
 pub mod warning;
 pub mod why;
 

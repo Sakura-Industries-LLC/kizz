@@ -1112,6 +1112,34 @@ struct FetchArguments<'v, 'a> {
     headers: Option<Value<'v>>,
     /// `match`.
     matching: Option<Value<'v>>,
+    /// `vendor`.
+    vendor: bool,
+}
+
+/// The `match` of a `fetch()` of `source` with `arguments`, for a tree; `None` for a
+/// file, which takes neither `match` nor `vendor`.
+fn tree_match(
+    source: &Source,
+    arguments: FetchArguments<'_, '_>,
+) -> Result<Option<TreeMatch>, RunError> {
+    let patterns = fetch_match(arguments.matching)?;
+    if source.kind() == SourceKind::Tree {
+        return TreeMatch::new(patterns.as_deref())
+            .map(Some)
+            .map_err(RunError::Fetch);
+    }
+    let shown = source.display();
+    let given = if patterns.is_some() {
+        "match"
+    } else if arguments.vendor {
+        "vendor"
+    } else {
+        return Ok(None);
+    };
+    Err(RunError::Fetch(format!(
+        "`{given}` is for trees only, and `{shown}` names one file; a `git+` or `s3` URL whose \
+         path ends in `/` names a tree"
+    )))
 }
 
 /// Fetch `url` to `to` for the program that `eval` evaluates, with the keyword
@@ -1128,8 +1156,8 @@ struct FetchArguments<'v, 'a> {
 /// a notice, or checked against `sha256` when given), and nothing is recorded in
 /// the store.
 ///
-/// A tree source is mirrored into `to` by [`fetch_tree`]; `match` on a file source
-/// fails.
+/// A tree source is mirrored into `to` by [`fetch_tree`]; `match` and `vendor` on a
+/// file source fail.
 fn fetch_file(
     eval: &Evaluator<'_, '_, '_>,
     url: &str,
@@ -1148,18 +1176,8 @@ fn fetch_file(
     )
     .map_err(starlark::Error::new_other)?;
     let source = fetch_source(url, &options).map_err(starlark::Error::new_other)?;
-    let patterns = fetch_match(arguments.matching).map_err(starlark::Error::new_other)?;
+    let matcher = tree_match(&source, arguments).map_err(starlark::Error::new_other)?;
     let shown = source.display().to_owned();
-    let matcher = if source.kind() == SourceKind::Tree {
-        Some(TreeMatch::new(patterns.as_deref()).map_err(fail)?)
-    } else if patterns.is_some() {
-        return Err(fail(format!(
-            "`match` is for trees only, and `{shown}` names one file; a `git+` or `s3` URL whose \
-             path ends in `/` names a tree"
-        )));
-    } else {
-        None
-    };
     let Some(fetch) = fetch else {
         return Err(fail(format!(
             "`{shown}` cannot be fetched here: files are fetched only in a build, through its \
@@ -1167,7 +1185,16 @@ fn fetch_file(
         )));
     };
     if let Some(matcher) = matcher {
-        return fetch_tree(eval, fetch, dir, to, &source, &options, &matcher);
+        return fetch_tree(
+            eval,
+            fetch,
+            dir,
+            to,
+            &source,
+            &options,
+            &matcher,
+            arguments.vendor,
+        );
     }
     let (path, name) = fetch_destination(dir, to, &source).map_err(starlark::Error::new_other)?;
     let site = fetch_site(eval);
@@ -1175,7 +1202,10 @@ fn fetch_file(
         .claim_destination(path.as_path(), &source, &site)
         .map_err(|error| fail(error.to_string()))?;
     let fetched = match fetch.update(&source, &options) {
-        Ok(UpdateOutcome::Current(fetched)) => *fetched,
+        Ok(UpdateOutcome::Current(fetched)) => {
+            mirror::remove_temporaries_beside(&path).map_err(fail)?;
+            *fetched
+        },
         Ok(UpdateOutcome::NotStoredOffline) => {
             return fetch_offline_never_stored(
                 eval,
@@ -1224,14 +1254,22 @@ fn fetch_file(
 
 /// Mirror the tree `source` into the directory `to`, relative to `dir` unless
 /// absolute, for the `fetch()` call that `eval` makes, with the entries that pass
-/// `matcher`, and return the call's result.
+/// `matcher`, and return the call's result; a `vendor` mirror keeps its record in
+/// its `.kizz.vendor`.
 ///
 /// The directory is compared and recorded by its lexical form, with `.` and `..`
 /// collapsed. It must not be a file, and it must not lie inside another mirror or
 /// hold one. The source is brought up to date through the build's fetch cache, and
 /// the whole mirror plan is computed and checked before anything is written
-/// ([`mirror::plan`]). Offline, with no stored copy, an existing directory is used
-/// as it is, with a notice, and nothing is recorded; a missing one fails.
+/// ([`mirror::plan`]). Offline, a vendored mirror that has its `.kizz.vendor` is
+/// verified against it and nothing is written ([`fetch_vendored_offline`]); with
+/// no stored copy, an existing directory is used as it is, with a notice, and
+/// nothing is recorded; a missing one fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call's context, its source and destination, and the keyword arguments \
+              that a tree takes"
+)]
 fn fetch_tree(
     eval: &Evaluator<'_, '_, '_>,
     fetch: &FetchCache<'_>,
@@ -1240,6 +1278,7 @@ fn fetch_tree(
     source: &Source,
     options: &FetchOptions,
     matcher: &TreeMatch,
+    vendor: bool,
 ) -> starlark::Result<FetchResult> {
     let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
     let shown = source.display().to_owned();
@@ -1260,6 +1299,12 @@ fn fetch_tree(
     fetch
         .claim_mirror(path.as_path(), source, &site)
         .map_err(|error| fail(error.to_string()))?;
+    if vendor
+        && fetch.is_offline()
+        && let Some(result) = fetch_vendored_offline(fetch, &path, &site, &shown)?
+    {
+        return Ok(result);
+    }
     let fetched = match fetch.update(source, options) {
         Ok(UpdateOutcome::Current(fetched)) => *fetched,
         Ok(UpdateOutcome::NotStoredOffline) => {
@@ -1287,7 +1332,8 @@ fn fetch_tree(
         },
         Err(error) => return Err(fail(error.to_string())),
     };
-    let plan = mirror::plan(fetch, source, &path, &fetched.record, matcher).map_err(fail)?;
+    let plan =
+        mirror::plan(fetch, source, &path, &fetched.record, matcher, vendor).map_err(fail)?;
     let files = plan.files();
     let changed = with_files(eval, "fetch()", |operations| {
         plan.apply(operations, fetch, source, &site)
@@ -1301,6 +1347,41 @@ fn fetch_tree(
         checked: fetched.decision.checked(),
         stale: fetched.decision.stale(),
     })
+}
+
+/// The result of an offline `fetch()` of `shown` with `vendor=True`, at `site`,
+/// into `path`, when it has a `.kizz.vendor`: the directory is verified against
+/// the file, each mismatch is a notice, and nothing is written; `None` without the
+/// file. The result lists the files of `.kizz.vendor`, and it is stale when a file
+/// does not match.
+fn fetch_vendored_offline(
+    fetch: &FetchCache<'_>,
+    path: &AbsolutePath,
+    site: &str,
+    shown: &str,
+) -> starlark::Result<Option<FetchResult>> {
+    let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
+    let Some(verified) = mirror::verify_vendored(path).map_err(fail)? else {
+        return Ok(None);
+    };
+    for (file, problem) in &verified.mismatches {
+        fetch
+            .notify(LoadNotice::VendorMismatch {
+                site: site.to_owned(),
+                url: shown.to_owned(),
+                path: file.clone(),
+                problem: (*problem).to_owned(),
+            })
+            .map_err(starlark::Error::new_other)?;
+    }
+    Ok(Some(FetchResult {
+        path: path.to_string(),
+        stale: !verified.mismatches.is_empty(),
+        files: verified.files,
+        changed: false,
+        revision: None,
+        checked: false,
+    }))
 }
 
 /// The value `fetch()` returns, of the Starlark type `fetch_result`, with the
@@ -1690,11 +1771,12 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// content's hash required and the source immutable, and `headers` adds request
     /// headers to an `https` or `http` request, which are never stored or printed. A
     /// tree is mirrored into the directory `to`, with the files whose paths in the
-    /// tree pass the patterns of `match`.
+    /// tree pass the patterns of `match`; with `vendor`, the mirror's record is its
+    /// `.kizz.vendor`, for a mirror that the project commits.
     #[expect(
         clippy::too_many_arguments,
-        reason = "fetch() takes every parameter that \"Fetching a file\" and \"Mirroring a \
-                  tree\" list, as Starlark keywords"
+        reason = "fetch() takes every parameter that \"Fetching a file\", \"Mirroring a \
+                  tree\" and \"Vendoring\" list, as Starlark keywords"
     )]
     fn fetch<'v>(
         url: &str,
@@ -1704,6 +1786,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] sha256: NoneOr<&str>,
         #[starlark(require = named)] headers: Option<Value<'v>>,
         #[starlark(require = named)] r#match: Option<Value<'v>>,
+        #[starlark(require = named, default = false)] vendor: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let result = fetch_file(eval, url, to, FetchArguments {
@@ -1712,6 +1795,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             sha256: sha256.into_option(),
             headers,
             matching: r#match,
+            vendor,
         })?;
         Ok(eval.heap().alloc(result))
     }
@@ -3898,6 +3982,7 @@ mod names_tests {
             "sha256",
             "headers",
             "match",
+            "vendor",
         ]);
         assert_eq!(names.fetch_result_attributes, [
             "path", "files", "changed", "revision", "checked", "stale"

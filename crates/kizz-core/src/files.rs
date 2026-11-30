@@ -168,6 +168,18 @@ pub fn blake3_of_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// The SHA-256 hash of the content of the file at `path`, read in parts of
+/// [`COPY_BUFFER`] bytes, never whole.
+///
+/// # Errors
+///
+/// The error of opening or reading the file.
+pub fn sha256_of_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256Writer(Sha256::new());
+    copy_in_parts(fs::File::open(path)?, &mut hasher)?;
+    Ok(hasher.0.finalize().into())
+}
+
 /// A SHA-256 hasher that [`copy_in_parts`] can write into.
 struct Sha256Writer(Sha256);
 

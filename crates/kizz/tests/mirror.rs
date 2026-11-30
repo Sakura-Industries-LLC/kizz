@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! End to end, mirroring a tree with `fetch()`: the built `kizz` mirrors a
-//! subdirectory of a local git repository through `git+file://` with a `match`.
+//! subdirectory of a local git repository through `git+file://` with a `match`,
+//! and vendors one with `vendor=True` from a task that only `kizz run` runs.
 //!
 //! Every run of `kizz` and of `git` gets an explicit environment: the test's
 //! `PATH`, a home of its own and no system git configuration, and `kizz` a cache in
@@ -181,9 +182,18 @@ impl Fixture {
     /// Run `kizz build ci` in the project, and return its exit code and both
     /// output streams together.
     fn build(&self) -> TestResult<(Option<i32>, String)> {
+        self.kizz(&["build", "ci"])
+    }
+
+    /// Run `kizz` with `arguments` in the project, and return its exit code and
+    /// both output streams together.
+    fn kizz(
+        &self,
+        arguments: &[&str],
+    ) -> TestResult<(Option<i32>, String)> {
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(PLAIN)
-            .args(["build", "ci"])
+            .args(arguments)
             .env_clear()
             .envs(environment(&self.home))
             .env("KIZZ_CACHE_DIR", &self.cache)
@@ -284,5 +294,66 @@ fn a_mirror_follows_a_local_repository() -> TestResult {
     let (status, output) = fixture.build()?;
     assert_eq!(status, Some(0), "{output}");
     assert_eq!(fixture.files("mirror")?, ["a.md", "c.md"]);
+    Ok(())
+}
+
+/// Vendoring end to end: `kizz run vendor-docs`, a task with a name and no
+/// targets, vendors `docs/` of a local repository with `vendor=True` and writes
+/// `.kizz.vendor`; after upstream changes, `kizz build ci` of another task does not
+/// run it and rewrites nothing; the next `kizz run vendor-docs` takes the change.
+#[test]
+fn a_vendoring_task_runs_only_by_its_name() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_upstream("docs/a.md", "a one\n")?;
+    fixture.write_upstream("docs/sub/b.md", "b\n")?;
+    fixture.commit("first")?;
+    let url = format!("git+file://{}//docs/?ref=main", fixture.upstream.display());
+    fs::write(
+        fixture.project.join("kizz.md"),
+        format!(
+            "# Project\n\n## Vendor the docs\n\n```starlark name=vendor-docs\nfetch(\"{url}\", \
+             \"vendored/\", vendor=True)\n```\n\n## Build\n\n```starlark ci\nfs.write(\"out.txt\", \
+             \"built\\n\")\n```\n"
+        ),
+    )?;
+
+    let (status, output) = fixture.kizz(&["run", "vendor-docs"])?;
+    assert_eq!(status, Some(0), "{output}");
+    assert_eq!(fixture.files("vendored")?, [
+        ".kizz.vendor",
+        "a.md",
+        "sub/b.md"
+    ]);
+    let record = fixture.project.join("vendored/.kizz.vendor");
+    let listed = fs::read_to_string(&record)?;
+    let paths: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.split_once("  ").map(|(_, path)| path))
+        .collect();
+    assert_eq!(paths, ["a.md", "sub/b.md"], "{listed}");
+    let modified = fs::metadata(&record)?.modified()?;
+
+    fixture.write_upstream("docs/a.md", "a two\n")?;
+    fixture.commit("second")?;
+    let (status, output) = fixture.build()?;
+    assert_eq!(status, Some(0), "{output}");
+    assert_eq!(
+        fs::read_to_string(fixture.project.join("out.txt"))?,
+        "built\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.project.join("vendored/a.md"))?,
+        "a one\n"
+    );
+    assert_eq!(fs::read_to_string(&record)?, listed);
+    assert_eq!(fs::metadata(&record)?.modified()?, modified);
+
+    let (status, output) = fixture.kizz(&["run", "vendor-docs"])?;
+    assert_eq!(status, Some(0), "{output}");
+    assert_eq!(
+        fs::read_to_string(fixture.project.join("vendored/a.md"))?,
+        "a two\n"
+    );
+    assert_ne!(fs::read_to_string(&record)?, listed);
     Ok(())
 }

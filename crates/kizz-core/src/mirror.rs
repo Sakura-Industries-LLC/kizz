@@ -41,10 +41,24 @@
 //! call was about to write. Every deletion is a `write` access and a change, so the task
 //! is the last writer of what it wrote or removed, and a pass that changed the
 //! mirror does work.
+//!
+//! A vendored mirror, `fetch(..., vendor=True)`, keeps its record in the
+//! `.kizz.vendor` file of its root ([`crate::vendor`]) instead: the fetch store's
+//! destination record of the directory is neither read nor written, the file's
+//! SHA-256 hashes tell whether a recorded file was edited locally, the directories
+//! that hold its files count as created by the fetch, and the file is written after
+//! the tree's files, through [`Files::write_stored`], only when its content changes.
+//! `.kizz.vendor` is never mirrored, deleted or matched; a mirror without `vendor`
+//! that finds one stops on it as on any file that no fetch wrote.
+//!
+//! Kizz's own temporary files, `.<name>.kizz-fetch.<pid>.<n>`, that a killed process
+//! left in the directory are removed while the plan is made, before the check for
+//! files that no fetch wrote; those of the running process are left alone.
 
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -52,16 +66,17 @@ use std::{
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use kizz_fetch::{Source, validate_entry_path};
 use kizz_store::{
-    ContentHashes, DestinationRecord, FileContent, RelativePath, SourceContent, SourceRecord,
-    TreeEntry, TreeEntryKind,
+    ContentHashes, DestinationRecord, FileContent, RelativePath, Sha256Hash, SourceContent,
+    SourceRecord, TreeEntry, TreeEntryKind,
 };
 use kizz_trace::AbsolutePath;
 use regex::bytes::RegexSet;
 
 use crate::{
     fetch::{FetchCache, LoadNotice},
-    files::{Files, StoredFile, blake3_of_file},
+    files::{Files, StoredFile, blake3_of_file, sha256_of_file},
     patterns::{PatternError, REGEX_PREFIX},
+    vendor::{self, VENDOR_FILE, VendorList},
 };
 
 /// The characters that make a `match` pattern a glob.
@@ -204,10 +219,36 @@ enum Local {
     Other,
 }
 
+/// The name of the target and whether the process that wrote it is this one, when
+/// `name` is exactly the name of kizz's temporary file of a write,
+/// `.<name>.kizz-fetch.<pid>.<n>`, with a name that is not empty and a process ID
+/// and a number of decimal digits.
+fn temporary_of(name: &OsStr) -> Option<(&str, bool)> {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let rest = name.to_str()?.strip_prefix('.')?;
+    let (rest, number) = rest.rsplit_once('.')?;
+    let (rest, pid) = rest.rsplit_once('.')?;
+    let target = rest.strip_suffix(".kizz-fetch")?;
+    (digits(number) && digits(pid) && !target.is_empty())
+        .then(|| (target, pid == std::process::id().to_string()))
+}
+
+/// What is under a mirror's directory.
+#[derive(Debug, Default)]
+struct Walked {
+    /// Every path under it, relative to it, with what it is, except kizz's own
+    /// temporary files.
+    local: BTreeMap<PathBuf, Local>,
+    /// Kizz's temporary files that another process left, relative to it.
+    stale: Vec<PathBuf>,
+}
+
 /// Every path under `root`, relative to it, with what it is, without following
-/// symbolic links; empty when `root` is missing.
-fn walk(root: &Path) -> io::Result<BTreeMap<PathBuf, Local>> {
-    let mut found = BTreeMap::new();
+/// symbolic links; empty when `root` is missing. Kizz's temporary files are kept
+/// apart: those of another process as stale, and those of this process, a write
+/// in progress, not at all.
+fn walk(root: &Path) -> io::Result<Walked> {
+    let mut found = Walked::default();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
         let entries = match fs::read_dir(root.join(&relative)) {
@@ -221,20 +262,166 @@ fn walk(root: &Path) -> io::Result<BTreeMap<PathBuf, Local>> {
         };
         for entry in entries {
             let entry = entry?;
-            let path = relative.join(entry.file_name());
+            let name = entry.file_name();
+            let path = relative.join(&name);
             let kind = entry.file_type()?;
             let local = if kind.is_dir() {
                 pending.push(path.clone());
                 Local::Directory
             } else if kind.is_file() {
+                if let Some((_, ours)) = temporary_of(&name) {
+                    if !ours {
+                        found.stale.push(path);
+                    }
+                    continue;
+                }
                 Local::File
             } else {
                 Local::Other
             };
-            found.insert(path, local);
+            found.local.insert(path, local);
         }
     }
     Ok(found)
+}
+
+/// Remove `path`, kizz's temporary file that another process left; one that is
+/// already gone is fine.
+fn remove_temporary(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(format!(
+                "cannot remove {}, a temporary file that an interrupted kizz left: {error}",
+                path.display()
+            ))
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Remove the temporary files of kizz that another process left beside the
+/// single-file destination `path`: those whose name is exactly
+/// `.<name>.kizz-fetch.<pid>.<n>` for the name of `path`.
+///
+/// # Errors
+///
+/// A message when the directory cannot be read or a file cannot be removed.
+pub(crate) fn remove_temporaries_beside(path: &AbsolutePath) -> Result<(), String> {
+    let (Some(parent), Some(name)) = (path.as_path().parent(), path.as_path().file_name()) else {
+        return Ok(());
+    };
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        },
+        Err(error) => return Err(format!("cannot read {}: {error}", parent.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read {}: {error}", parent.display()))?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let entry_name = entry.file_name();
+        if temporary_of(&entry_name)
+            .is_some_and(|(target, ours)| !ours && OsStr::new(target) == name)
+        {
+            remove_temporary(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// What the record of a mirror says of one of its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// Both hashes, from the destination record of the fetch store.
+    Hashes(ContentHashes),
+    /// The SHA-256 hash, from `.kizz.vendor`.
+    Sha256(Sha256Hash),
+}
+
+impl Recorded {
+    /// The SHA-256 hash.
+    const fn sha256(self) -> Sha256Hash {
+        match self {
+            Self::Hashes(hashes) => hashes.sha256,
+            Self::Sha256(hash) => hash,
+        }
+    }
+
+    /// Both hashes, which the destination record holds.
+    const fn hashes(self) -> Option<ContentHashes> {
+        match self {
+            Self::Hashes(hashes) => Some(hashes),
+            Self::Sha256(_) => None,
+        }
+    }
+
+    /// Whether the file at `path`, which the record holds as this, was edited
+    /// locally and differs from `upstream` too: its content has neither hash.
+    fn edited(
+        self,
+        path: &Path,
+        upstream: &ContentHashes,
+    ) -> io::Result<bool> {
+        Ok(match self {
+            Self::Hashes(written) => {
+                let now = blake3_of_file(path)?;
+                now != written.blake3.0 && now != upstream.blake3.0
+            },
+            Self::Sha256(written) => {
+                let now = sha256_of_file(path)?;
+                now != written.0 && now != upstream.sha256.0
+            },
+        })
+    }
+}
+
+/// The record of a mirror before a call: its files and the directories that its
+/// fetches created, relative to its directory; empty without a record.
+#[derive(Debug, Default)]
+struct Previous {
+    /// The recorded files.
+    files: BTreeMap<PathBuf, Recorded>,
+    /// The directories that the fetch created; the empty path is the mirror's own.
+    created: BTreeSet<PathBuf>,
+}
+
+impl Previous {
+    /// The record that the destination record `record` of the fetch store holds.
+    fn of_record(record: DestinationRecord) -> Self {
+        Self {
+            files: record
+                .files
+                .into_iter()
+                .map(|(path, hashes)| (path.0, Recorded::Hashes(hashes)))
+                .collect(),
+            created: record.created_dirs.into_iter().map(|dir| dir.0).collect(),
+        }
+    }
+
+    /// The record that `.kizz.vendor` holds as `list`: its files, and every
+    /// directory that holds one of them, which a vendored mirror counts as created
+    /// by the fetch, since the file names no directory.
+    fn of_vendor(list: VendorList) -> Self {
+        let files: BTreeMap<PathBuf, Recorded> = list
+            .into_iter()
+            .map(|(path, hash)| (PathBuf::from(path), Recorded::Sha256(hash)))
+            .collect();
+        let created = files
+            .keys()
+            .flat_map(|path| path.ancestors().skip(1))
+            .filter(|ancestor| !ancestor.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        Self { files, created }
+    }
 }
 
 /// A file that the mirror holds once the plan is applied.
@@ -270,8 +457,10 @@ pub(crate) struct Plan {
     /// The directories that the fetch created, by earlier calls or by this one,
     /// relative to `dir`; the empty path is `dir` itself.
     created: BTreeSet<PathBuf>,
-    /// The files of the destination record before this call, with their hashes.
-    recorded: BTreeMap<PathBuf, ContentHashes>,
+    /// The files of the mirror's record before this call, with their hashes.
+    recorded: BTreeMap<PathBuf, Recorded>,
+    /// Whether the mirror is vendored: its record is `.kizz.vendor`.
+    vendored: bool,
 }
 
 /// The name of a tree entry kind, for messages.
@@ -294,7 +483,7 @@ fn listed<'p>(paths: impl IntoIterator<Item = &'p PathBuf>) -> String {
 
 /// Why `path`, a path that the store gave for a mirror, breaks the rules of a
 /// listed tree entry path, if it does: the entry path rules, and no `.` component.
-fn path_problem(path: &Path) -> Option<String> {
+pub(crate) fn path_problem(path: &Path) -> Option<String> {
     let Some(text) = path.to_str() else {
         return Some("it is not valid UTF-8".to_owned());
     };
@@ -372,14 +561,11 @@ fn check_destination(
     dir: &AbsolutePath,
     selected: &BTreeMap<&PathBuf, &TreeEntry>,
     local: &BTreeMap<PathBuf, Local>,
-    previous: Option<&DestinationRecord>,
+    previous: &Previous,
+    vendored: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let recorded_file = |path: &Path| {
-        previous.is_some_and(|record| record.files.contains_key(&RelativePath::new(path)))
-    };
-    let created_dir = |path: &Path| {
-        previous.is_some_and(|record| record.created_dirs.contains(&RelativePath::new(path)))
-    };
+    let recorded_file = |path: &Path| previous.files.contains_key(path);
+    let created_dir = |path: &Path| previous.created.contains(path);
     let mut cleared = Vec::new();
     let mut in_the_way = Vec::new();
     for path in selected.keys().copied() {
@@ -425,9 +611,17 @@ fn check_destination(
         .map(|(path, _)| path)
         .collect();
     if !untracked.is_empty() {
+        let hint = if !vendored && untracked.iter().any(|path| *path == Path::new(VENDOR_FILE)) {
+            format!(
+                "; `{VENDOR_FILE}` is the record of a vendored mirror, so if this directory is \
+                 one, give this fetch() `vendor=True`"
+            )
+        } else {
+            String::new()
+        };
         return Err(format!(
             "mirroring `{shown}` into {dir} would delete files that no fetch wrote there: {}; \
-             move or remove them, because a mirrored directory holds only the mirror's files",
+             move or remove them, because a mirrored directory holds only the mirror's files{hint}",
             listed(untracked)
         ));
     }
@@ -435,10 +629,50 @@ fn check_destination(
     Ok(cleared)
 }
 
+/// The record of the mirror into `dir` of the tree whose `entries` the store holds,
+/// shown as `shown`: `.kizz.vendor` for a `vendored` mirror, and otherwise the
+/// destination record of the fetch store, whose paths are checked with the
+/// entries' ([`check_stored_paths`]); the store's record of a vendored mirror is
+/// never read. An upstream file named `.kizz.vendor` at the tree's root is an
+/// error.
+///
+/// # Errors
+///
+/// A message for a rejected path, an upstream `.kizz.vendor`, a malformed
+/// `.kizz.vendor`, or a store that cannot be read.
+fn previous_record(
+    fetch: &FetchCache<'_>,
+    shown: &str,
+    dir: &AbsolutePath,
+    entries: &BTreeMap<RelativePath, TreeEntry>,
+    vendored: bool,
+) -> Result<Previous, String> {
+    let previous = if vendored {
+        check_stored_paths(shown, dir, entries, None)?;
+        vendor::read(dir.as_path())?.map(Previous::of_vendor)
+    } else {
+        let record = fetch
+            .destination(dir.as_path())
+            .map_err(|error| error.to_string())?;
+        check_stored_paths(shown, dir, entries, record.as_ref())?;
+        record.map(Previous::of_record)
+    };
+    if entries.contains_key(&RelativePath::new(VENDOR_FILE)) {
+        return Err(format!(
+            "`{shown}` has a file named `{VENDOR_FILE}` at its root, which kizz never mirrors, \
+             because that name is the record of a vendored mirror; rename or remove it upstream, \
+             or mirror a subdirectory of the tree"
+        ));
+    }
+    Ok(previous.unwrap_or_default())
+}
+
 /// Plan the mirror of the tree `source`, whose record the store now holds as
-/// `record`, into `dir`, with the entries that pass `matcher`, and check the plan.
-/// The content of every entry that passes and is not stored is fetched, in one
-/// batch, once the rest of the plan is known to be acceptable.
+/// `record`, into `dir`, with the entries that pass `matcher`, and check the plan;
+/// a `vendored` mirror's record is its `.kizz.vendor`. Kizz's temporary files that
+/// another process left in `dir` are removed first. The content of every entry
+/// that passes and is not stored is fetched, in one batch, once the rest of the
+/// plan is known to be acceptable.
 ///
 /// # Errors
 ///
@@ -450,6 +684,7 @@ pub(crate) fn plan(
     dir: &AbsolutePath,
     record: &SourceRecord,
     matcher: &TreeMatch,
+    vendored: bool,
 ) -> Result<Plan, String> {
     let shown = source.display();
     let SourceContent::Tree { entries } = &record.content else {
@@ -458,10 +693,7 @@ pub(crate) fn plan(
              URL to fetch the file"
         ));
     };
-    let previous = fetch
-        .destination(dir.as_path())
-        .map_err(|error| error.to_string())?;
-    check_stored_paths(shown, dir, entries, previous.as_ref())?;
+    let previous = previous_record(fetch, shown, dir, entries, vendored)?;
     let selected: BTreeMap<&PathBuf, &TreeEntry> = entries
         .iter()
         .filter(|(path, _)| matcher.matches(path.as_path()))
@@ -479,8 +711,15 @@ pub(crate) fn plan(
             unsupported.join(", ")
         ));
     }
-    let local = walk(dir.as_path()).map_err(|error| format!("cannot read {dir}: {error}"))?;
-    let cleared = check_destination(shown, dir, &selected, &local, previous.as_ref())?;
+    let Walked { mut local, stale } =
+        walk(dir.as_path()).map_err(|error| format!("cannot read {dir}: {error}"))?;
+    for path in &stale {
+        remove_temporary(&dir.as_path().join(path))?;
+    }
+    if vendored {
+        local.remove(Path::new(VENDOR_FILE));
+    }
+    let cleared = check_destination(shown, dir, &selected, &local, &previous, vendored)?;
     let paths: Vec<RelativePath> = selected
         .keys()
         .map(|path| RelativePath::new(*path))
@@ -497,13 +736,6 @@ pub(crate) fn plan(
             "`{shown}`: the store holds no entry list of this tree"
         ));
     };
-    let recorded: BTreeMap<PathBuf, ContentHashes> = previous.as_ref().map_or_default(|record| {
-        record
-            .files
-            .iter()
-            .map(|(path, hashes)| (path.0.clone(), *hashes))
-            .collect()
-    });
     let mut wanted = BTreeMap::new();
     for path in selected.keys() {
         let entry = fetched.get(&RelativePath::new(*path));
@@ -516,12 +748,12 @@ pub(crate) fn plan(
             ));
         };
         let kind = local.get(*path).copied();
-        let edited = match (recorded.get(*path), kind) {
+        let edited = match (previous.files.get(*path), kind) {
             (Some(written), Some(Local::File)) => {
                 let path = dir.as_path().join(path);
-                let now = blake3_of_file(&path)
-                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-                now != written.blake3.0 && now != hashes.blake3.0
+                written
+                    .edited(&path, &hashes)
+                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?
             },
             _ => false,
         };
@@ -533,7 +765,11 @@ pub(crate) fn plan(
             edited,
         });
     }
-    let created = created_dirs(dir, previous, &wanted, &local);
+    let Previous {
+        files: recorded,
+        created,
+    } = previous;
+    let created = created_dirs(dir, created, &wanted, &local);
     let deleted = local
         .into_iter()
         .filter(|(path, kind)| *kind != Local::Directory && !wanted.contains_key(path))
@@ -546,21 +782,21 @@ pub(crate) fn plan(
         cleared,
         created,
         recorded,
+        vendored,
     })
 }
 
 /// The directories that the fetch created, relative to `dir`: those of the
-/// destination record `previous`, `dir` itself when it is missing, and every
+/// mirror's record, `previous`, `dir` itself when it is missing, and every
 /// parent directory of a `wanted` file that is not a directory in `local` now, which
 /// the plan's writes create.
 fn created_dirs(
     dir: &AbsolutePath,
-    previous: Option<DestinationRecord>,
+    previous: BTreeSet<PathBuf>,
     wanted: &BTreeMap<PathBuf, Wanted>,
     local: &BTreeMap<PathBuf, Local>,
 ) -> BTreeSet<PathBuf> {
-    let mut created: BTreeSet<PathBuf> = previous
-        .map_or_default(|record| record.created_dirs.into_iter().map(|dir| dir.0).collect());
+    let mut created = previous;
     if fs::symlink_metadata(dir.as_path()).is_err() {
         created.insert(PathBuf::new());
     }
@@ -592,18 +828,22 @@ fn destination_record<'p>(
 }
 
 impl Plan {
-    /// The relative paths of the files that the mirror holds, sorted.
+    /// The relative paths of the files that the mirror holds, sorted in byte order.
     pub(crate) fn files(&self) -> Vec<String> {
-        self.wanted
+        let mut files: Vec<String> = self
+            .wanted
             .keys()
             .map(|path| path.to_string_lossy().into_owned())
-            .collect()
+            .collect();
+        files.sort();
+        files
     }
 
     /// Carry out the plan through `files`, take each file's content from the store
     /// of `fetch`, warn of each overwritten local edit as the call at `site` of
-    /// `source`, and write the destination record. Returns whether a file was
-    /// created, changed or removed.
+    /// `source`, and write the mirror's record: the destination record, or
+    /// `.kizz.vendor` for a vendored mirror. Returns whether a file was created,
+    /// changed or removed, `.kizz.vendor` included.
     ///
     /// The destination record names every file that kizz wrote on disk and every
     /// directory it created. Before the first change it is written by
@@ -618,6 +858,10 @@ impl Plan {
     /// neither calls a file that kizz wrote untracked nor leaks a directory that it
     /// created.
     ///
+    /// `.kizz.vendor` is written only after the tree's files, and only when its
+    /// content changes; when a change fails, it is written as the disk now is, as
+    /// the destination record would be, if the directory exists.
+    ///
     /// # Errors
     ///
     /// A message for a file operation or a store operation that failed.
@@ -629,10 +873,21 @@ impl Plan {
         site: &str,
     ) -> Result<bool, String> {
         let canonical = source.canonical().to_owned();
-        self.put(fetch, &self.ahead_record(&canonical))?;
+        if !self.vendored {
+            self.put(fetch, &self.ahead_record(&canonical))?;
+        }
         let mut held = self.recorded.clone();
         match self.carry_out(files, fetch, source, site, &mut held) {
             Ok(changed) => {
+                if self.vendored {
+                    let written = self.write_vendor(
+                        files,
+                        self.wanted
+                            .iter()
+                            .map(|(path, wanted)| (path, wanted.hashes.sha256)),
+                    )?;
+                    return Ok(changed || written);
+                }
                 self.put(
                     fetch,
                     &destination_record(
@@ -646,29 +901,71 @@ impl Plan {
                 Ok(changed)
             },
             Err(error) => {
-                let existing: Vec<&PathBuf> = self
-                    .created
-                    .iter()
-                    .filter(|relative| {
-                        fs::symlink_metadata(self.dir.as_path().join(relative))
-                            .is_ok_and(|metadata| metadata.is_dir())
-                    })
-                    .collect();
-                let record = destination_record(
-                    &canonical,
-                    held.iter().map(|(path, hashes)| (path, *hashes)),
-                    existing,
-                );
-                match self.put(fetch, &record) {
+                let (stored, what) = if self.vendored {
+                    let stored = if fs::symlink_metadata(self.dir.as_path())
+                        .is_ok_and(|metadata| metadata.is_dir())
+                    {
+                        self.write_vendor(
+                            files,
+                            held.iter()
+                                .map(|(path, recorded)| (path, recorded.sha256())),
+                        )
+                        .map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    (stored, VENDOR_FILE)
+                } else {
+                    let existing: Vec<&PathBuf> = self
+                        .created
+                        .iter()
+                        .filter(|relative| {
+                            fs::symlink_metadata(self.dir.as_path().join(relative))
+                                .is_ok_and(|metadata| metadata.is_dir())
+                        })
+                        .collect();
+                    let record = destination_record(
+                        &canonical,
+                        held.iter()
+                            .filter_map(|(path, recorded)| Some((path, recorded.hashes()?))),
+                        existing,
+                    );
+                    (self.put(fetch, &record), "the destination record")
+                };
+                match stored {
                     Ok(()) => Err(error),
                     Err(stored) => {
                         Err(format!(
-                            "{error}; the destination record could not be updated either: {stored}"
+                            "{error}; {what} could not be updated either: {stored}"
                         ))
                     },
                 }
             },
         }
+    }
+
+    /// Write `.kizz.vendor` in the plan's directory, listing `listed`, through
+    /// `files`, unless it already holds that content. Returns whether it changed.
+    fn write_vendor<'p>(
+        &self,
+        files: &mut Files<'_>,
+        listed: impl IntoIterator<Item = (&'p PathBuf, Sha256Hash)>,
+    ) -> Result<bool, String> {
+        let list: VendorList = listed
+            .into_iter()
+            .map(|(path, hash)| (path.to_string_lossy().into_owned(), hash))
+            .collect();
+        let text = vendor::render(&list).into_bytes();
+        let stored = StoredFile {
+            size: u64::try_from(text.len()).unwrap_or(u64::MAX),
+            blake3: *blake3::hash(&text).as_bytes(),
+            executable: false,
+        };
+        files
+            .write_stored(&self.dir.join(VENDOR_FILE), &stored, move || {
+                Ok::<_, io::Error>(io::Cursor::new(text))
+            })
+            .map_err(|error| error.to_string())
     }
 
     /// The destination record written before the first change of the plan, for the
@@ -680,7 +977,11 @@ impl Plan {
         &self,
         canonical: &str,
     ) -> DestinationRecord {
-        let mut ahead: BTreeMap<PathBuf, ContentHashes> = self.recorded.clone();
+        let mut ahead: BTreeMap<PathBuf, ContentHashes> = self
+            .recorded
+            .iter()
+            .filter_map(|(path, recorded)| Some((path.clone(), recorded.hashes()?)))
+            .collect();
         for (path, wanted) in &self.wanted {
             ahead.entry(path.clone()).or_insert(wanted.hashes);
         }
@@ -710,7 +1011,7 @@ impl Plan {
         fetch: &FetchCache<'_>,
         source: &Source,
         site: &str,
-        held: &mut BTreeMap<PathBuf, ContentHashes>,
+        held: &mut BTreeMap<PathBuf, Recorded>,
     ) -> Result<bool, String> {
         let dir = self.dir.clone();
         let mut changed = false;
@@ -766,7 +1067,7 @@ impl Plan {
                     fetch.open_file(&content).map_err(io::Error::other)
                 })
                 .map_err(|error| error.to_string())?;
-            held.insert(path.clone(), wanted.hashes);
+            held.insert(path.clone(), Recorded::Hashes(wanted.hashes));
         }
         let created: Vec<PathBuf> = self.created.iter().rev().cloned().collect();
         for relative in created {
@@ -789,7 +1090,8 @@ impl Plan {
 }
 
 /// The relative paths of the files under `dir` that pass `matcher`, sorted, for a
-/// mirror that is used as it is; empty when `dir` is missing.
+/// mirror that is used as it is; empty when `dir` is missing. Kizz's temporary
+/// files and `.kizz.vendor` in the root are not among them.
 ///
 /// # Errors
 ///
@@ -798,15 +1100,79 @@ pub(crate) fn local_files(
     dir: &AbsolutePath,
     matcher: &TreeMatch,
 ) -> Result<Vec<String>, String> {
-    Ok(walk(dir.as_path())
+    let mut files: Vec<String> = walk(dir.as_path())
         .map_err(|error| format!("cannot read {dir}: {error}"))?
+        .local
         .into_iter()
-        .filter(|(path, kind)| *kind != Local::Directory && matcher.matches(path))
+        .filter(|(path, kind)| {
+            *kind != Local::Directory && path != Path::new(VENDOR_FILE) && matcher.matches(path)
+        })
         .map(|(path, _)| path.to_string_lossy().into_owned())
-        .collect())
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
-/// Unit tests for the destination record written before the first change.
+/// A vendored mirror checked against its `.kizz.vendor` without upstream, as an
+/// offline build checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Verified {
+    /// The files that `.kizz.vendor` lists, by their paths relative to the
+    /// directory, in byte order.
+    pub(crate) files: Vec<String>,
+    /// Each file that does not match, by its absolute path, with what is wrong.
+    pub(crate) mismatches: Vec<(String, &'static str)>,
+}
+
+/// Check the vendored mirror `dir` against its `.kizz.vendor`, reading only: a
+/// listed file that is missing, is not a regular file, or whose SHA-256 hash
+/// differs, and a file that the list does not name, are mismatches. `None` when
+/// `dir` has no `.kizz.vendor`. Kizz's temporary files are left alone and are
+/// not mismatches.
+///
+/// # Errors
+///
+/// A message when `.kizz.vendor` is malformed, or a file cannot be read.
+pub(crate) fn verify_vendored(dir: &AbsolutePath) -> Result<Option<Verified>, String> {
+    let Some(list) = vendor::read(dir.as_path())? else {
+        return Ok(None);
+    };
+    let mut local = walk(dir.as_path())
+        .map_err(|error| format!("cannot read {dir}: {error}"))?
+        .local;
+    local.remove(Path::new(VENDOR_FILE));
+    let mut mismatches = Vec::new();
+    for (path, hash) in &list {
+        let absolute = dir.as_path().join(path);
+        let problem = match local.remove(Path::new(path)) {
+            None => Some("it is missing"),
+            Some(Local::File) => {
+                let now = sha256_of_file(&absolute)
+                    .map_err(|error| format!("cannot read {}: {error}", absolute.display()))?;
+                (now != hash.0).then_some("its content differs from its hash in `.kizz.vendor`")
+            },
+            Some(_) => Some("it is not a regular file"),
+        };
+        if let Some(problem) = problem {
+            mismatches.push((absolute.display().to_string(), problem));
+        }
+    }
+    for (path, kind) in local {
+        if kind != Local::Directory {
+            mismatches.push((
+                dir.as_path().join(path).display().to_string(),
+                "`.kizz.vendor` does not list it",
+            ));
+        }
+    }
+    Ok(Some(Verified {
+        files: list.into_keys().collect(),
+        mismatches,
+    }))
+}
+
+/// Unit tests for the destination record written before the first change, and
+/// for the names of kizz's temporary files.
 #[cfg(test)]
 #[allow(
     clippy::disallowed_macros,
@@ -816,13 +1182,14 @@ pub(crate) fn local_files(
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
+        ffi::OsStr,
         path::PathBuf,
     };
 
     use kizz_store::{ContentHash, ContentHashes, RelativePath, Sha256Hash};
     use kizz_trace::AbsolutePath;
 
-    use super::{Plan, Wanted};
+    use super::{Plan, Recorded, Wanted, temporary_of};
 
     /// Hashes that stand for the content `byte`.
     const fn hashes(byte: u8) -> ContentHashes {
@@ -862,10 +1229,11 @@ mod tests {
             cleared: Vec::new(),
             created: BTreeSet::from([path(""), path("sub")]),
             recorded: BTreeMap::from([
-                (path("over.md"), hashes(1)),
-                (path("same.md"), hashes(3)),
-                (path("gone.md"), hashes(5)),
+                (path("over.md"), Recorded::Hashes(hashes(1))),
+                (path("same.md"), Recorded::Hashes(hashes(3))),
+                (path("gone.md"), Recorded::Hashes(hashes(5))),
             ]),
+            vendored: false,
         };
         let record = plan.ahead_record("git+https://h/r.git//d/");
         assert_eq!(record.source, "git+https://h/r.git//d/");
@@ -884,5 +1252,28 @@ mod tests {
             record.created_dirs,
             BTreeSet::from([RelativePath(path("")), RelativePath(path("sub"))])
         );
+    }
+
+    /// Only the exact form `.<name>.kizz-fetch.<pid>.<n>` is a temporary file, with
+    /// its target's name, and the running process's own ID is told apart.
+    #[test]
+    fn temporary_names_are_exact() {
+        let ours = format!(".a.md.kizz-fetch.{}.7", std::process::id());
+        assert_eq!(temporary_of(OsStr::new(&ours)), Some(("a.md", true)));
+        let other = if std::process::id() == 1 { 2 } else { 1 };
+        let theirs = format!(".a b.md.kizz-fetch.{other}.0");
+        assert_eq!(temporary_of(OsStr::new(&theirs)), Some(("a b.md", false)));
+        for name in [
+            ".a.md.kizz-fetch.x1.7",
+            ".a.md.kizz-fetch.1",
+            ".a.md.kizz-fetch.1.",
+            ".a.md.kizz-fetch.1.7x",
+            "..kizz-fetch.1.7",
+            "a.md.kizz-fetch.1.7",
+            ".a.md.kizz-fetched.1.7",
+            ".a.md.kizz-fetch..7",
+        ] {
+            assert_eq!(temporary_of(OsStr::new(name)), None, "{name}");
+        }
     }
 }
