@@ -27,8 +27,9 @@ go_build("./cmd/server")
 * The module may load its siblings by relative paths, such as `load("helper.star", "x")`.
   For a repository they come from the module's own commit, so a module never mixes two versions of its library.
 * A `ref` that is a full commit ID is never checked again once fetched: pin a commit for builds that must not move.
-* When a module changes upstream, the next build prints a warning that names the URL and both revisions,
-  and runs again the commands of the tasks that load it.
+* When a module changes upstream, the next build runs again the commands of the tasks that load it,
+  and ends with the line `warning: 1 remote module that changed; first: <file:line>; details: kizz why <file:line>`;
+  `--verbose` follows it with the whole warning, which names the URL and both revisions.
 * A module is one file.
   An `https` or `http` URL is always one file, whatever its path ends with, so `https://example.com/kizz/latest/` loads one module;
   a `git+` or `s3` URL whose path ends in `/` names a tree, which `load` refuses.
@@ -196,6 +197,8 @@ load("https://example.com/kizz/lint.star#ttl=${LINT_TTL:-3600}&on_failure=warn",
 * `on_failure` applies only when the cache holds a copy and upstream gave no answer, such as a connection or DNS error, a timeout,
   an HTTP 5xx or 429, a rate limit, or a git transport failure.
   `"fail"`, the default, fails the task; `"warn"` uses the stored copy with a warning; `"reuse"` does so silently.
+  A build holds the warnings of `"warn"` until it ends and counts them on one line,
+  `warning: 1 fetch warning; first: kizz.md:3; details: kizz why kizz.md:3`, which `--verbose` follows with each whole warning.
 * A definite answer, such as not found, access denied or a `ref` that does not exist, fails the task whatever `on_failure` says,
   and so does any failure when the cache holds no copy.
 * A failed check is remembered for the rest of the build, and a failed fetch fails only its task.

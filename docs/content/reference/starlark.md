@@ -292,7 +292,9 @@ Use this explicit exception only when tracing prevents a command from working.
 Acknowledge expected network or Unix socket activity, such as a tool downloading dependencies.
 
 * Type and default: a bool, `False` by default.
-* What it does: with `True`, suppresses the warning for observed socket activity.
+* What it does: with `True`, suppresses the warning for observed socket activity,
+  which a build otherwise counts on the line `network or socket connections` among the
+  [warnings](@/reference/command-line.md#warnings).
 * Step key: not part of it.
 * Tracks: socket destinations still appear in observation reports and `kizz why`.
 * Side effects: the command and its caching behave as usual.
@@ -562,11 +564,17 @@ The program checks a result when it:
 `hasattr`, `dir()`, printing the result, and reading `stdout`, `stderr`, `output` or `cached` do not check it.
 A result from the cache counts like any other.
 
-Once a build settles, kizz warns about each unchecked exit in the results that stand, those of each task's latest run,
-and repeats the warning in the summary.
+Once a build settles, kizz warns about each unchecked exit in the results that stand, those of each task's latest run.
 The warning names the task, the command and how it ended, and says that the program never read `rc` or `signal`.
+A build holds these warnings and counts them on one line among the [warnings](@/reference/command-line.md#warnings),
+before the final line, with the first task that left one:
 
-`kizz run` warns once the run ends.
+```text
+warning: 1 unchecked non-zero exit (--fail-unchecked fails it); first: kizz.md:3; details: kizz why kizz.md:3
+```
+
+With `--verbose`, each whole warning follows that line, indented.
+`kizz run` warns once the run ends, and repeats the warning in the summary.
 [`kizz build --fail-unchecked`](@/reference/command-line.md#fail-unchecked)
 and `kizz run --fail-unchecked` make each one fail its task instead.
 In a build, the task's failure block then lists each unchecked command with its working directory,
@@ -1092,8 +1100,16 @@ When to check upstream:
   and a remote module that was never fetched on this machine fails the task with a message that names its URL and says
   that the build is offline.
 
-When a remote module's content differs from what the previous build used, kizz prints a loud notice, once per build,
-however many tasks load the module, and repeats it in the summary:
+When a remote module's content differs from what the previous build used, kizz warns, once per build,
+however many tasks load the module.
+A build holds the warning and counts it on one line among the [warnings](@/reference/command-line.md#warnings),
+with the first task that loads the module:
+
+```text
+warning: 1 remote module that changed; first: kizz.md:3; details: kizz why kizz.md:3
+```
+
+With `--verbose`, the whole warning follows that line, and `kizz run` prints it at once:
 
 ```text
 warning: the remote module `https://example.com/kizz/lint.star` changed since the previous build, from revision "v1" to revision "v2"
@@ -1175,7 +1191,9 @@ The fragment is never sent anywhere and is not part of the module's identity.
 * `${VAR}` takes its value from the caller's environment, the environment that kizz was started with, only: not from a `.env` file,
   and not from the task environment that `env.set()` changes.
 * A variable that is unset or empty, written without `:-default`, gives the option its built-in default,
-  as if the option were not given, and kizz warns, once per `load` statement per build, and again in the summary:
+  as if the option were not given, and kizz warns, once per `load` statement per build;
+  a build counts the warning on the line of fetch warnings among the [warnings](@/reference/command-line.md#warnings),
+  and `--verbose` prints it whole:
 
 ```text
 warning: kizz.md:4: the fragment option `ttl` of the load of `https://example.com/kizz/lint.star` uses `${LINT_TTL}`, which is unset or empty in the caller environment, so `ttl` takes its built-in default, 0; write `${LINT_TTL:-<value>}` to give it a default
@@ -1212,8 +1230,10 @@ It says what a check does when upstream gives no answer.
 * It applies only when the cache holds a copy of the module and upstream gave no answer: a connection, DNS, TLS or timeout error,
   an HTTP 5xx or 429, a rate-limit refusal, or a git transport failure.
 * `fail` fails the task.
-  `warn` uses the stored copy with a loud warning, which the summary repeats,
-  such as ``warning: using the stored copy of `https://example.com/kizz/lint.star` because the check failed: ...``.
+  `warn` uses the stored copy with a warning,
+  such as ``warning: using the stored copy of `https://example.com/kizz/lint.star` because the check failed: ...``: in a build,
+  it is held and counted on the line `fetch warnings` among the [warnings](@/reference/command-line.md#warnings),
+  and `--verbose` prints it whole under that line; `kizz run` prints it at once and repeats it in the summary.
   `reuse` uses the stored copy and prints nothing.
 * A definite answer fails the task whatever the option: not found, gone, access denied other than a rate limit,
   a `ref` that does not exist, or a path that is not in the repository.
@@ -1324,7 +1344,9 @@ and a value that is not an integer of 0 or more fails the task.
 
 `"fail"`, the default, `"warn"` or `"reuse"`: what a check does when upstream gives no answer and the store holds a copy,
 as the [`on_failure` of a `load`](@/reference/starlark.md#on-failure) says.
-`warn` prints a warning in kizz's warning style, once per build, and repeats it in the summary; `reuse` prints nothing.
+`warn` uses the stored copy with a warning, once per build: in a build,
+held and counted on the line of fetch warnings among the [warnings](@/reference/command-line.md#warnings), and in `kizz run`,
+at once and again in the summary; `reuse` prints nothing.
 A failed check is remembered for the rest of the build, so under `"fail"` a later use of the same source in the build fails too,
 even one whose `ttl` would keep the stored copy fresh.
 Any other value fails the task.
@@ -1402,7 +1424,9 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
 | Recorded file is missing locally | Restore | n/a |
 
 * A recorded file was edited locally when its content differs from what the fetch wrote.
-  Overwriting it prints a warning in kizz's warning style that names it, repeated in the summary.
+  Overwriting it prints a warning that names it: in a build,
+  held and counted on the line of fetch warnings among the [warnings](@/reference/command-line.md#warnings), and in `kizz run`,
+  at once and again in the summary.
 * When the mirror would have to delete a file that no fetch wrote, the task fails at that call, nothing is written or deleted,
   and the message names every such file.
   Other tasks still run.

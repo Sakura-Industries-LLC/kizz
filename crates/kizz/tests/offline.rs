@@ -444,7 +444,7 @@ fn offline_with_an_empty_store_falls_back_to_the_destination() -> TestResult {
     )))?;
     fixture.write("in/data.txt", "local\n")?;
 
-    let (status, output) = fixture.build(&["build", "--offline", "ci"])?;
+    let (status, output) = fixture.build(&["--verbose", "build", "--offline", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     let path = fixture.project.join("in/data.txt");
     assert!(
@@ -453,6 +453,13 @@ fn offline_with_an_empty_store_falls_back_to_the_destination() -> TestResult {
              as it is and cannot be verified",
             path.display()
         )),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "\nwarning: 1 fetch warning; first: kizz.md:3; details: kizz why kizz.md:3\n  \
+             kizz.md:5: the build is offline"
+        ),
         "{output}"
     );
     assert_eq!(fixture.read("in/data.txt")?, "local\n");
@@ -537,9 +544,15 @@ fn offline_uses_an_existing_mirror_and_the_next_build_applies_the_table() -> Tes
     fixture.write("mirror/stray.md", "mine\n")?;
 
     fixture.hide_upstream()?;
-    let (status, output) = fixture.build(&["build", "--offline", "ci"])?;
+    let (status, output) = fixture.build(&["--verbose", "build", "--offline", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     assert!(output.contains("cannot be verified"), "{output}");
+    assert!(
+        output.contains(
+            "\nwarning: 1 fetch warning; first: kizz.md:3; details: kizz why kizz.md:3\n"
+        ),
+        "{output}"
+    );
     assert!(output.contains("holds no copy of `git+file://"), "{output}");
     assert_eq!(fixture.read("mirror/sub/b.md")?, "b local\n");
     assert_eq!(fixture.read("mirror/stray.md")?, "mine\n");

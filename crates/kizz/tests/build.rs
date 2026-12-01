@@ -174,6 +174,16 @@ fn cut(command: &str) -> String {
     cut
 }
 
+/// The line of a kind of warning: `warning: <counted>; first: <at>; details: kizz
+/// why <at>`, where `counted` is the count with the kind's text and `at` the
+/// `file:line` of the first task of the kind.
+fn warning_kind(
+    counted: &str,
+    at: &str,
+) -> String {
+    format!("warning: {counted}; first: {at}; details: kizz why {at}")
+}
+
 /// The standard output of the build `run`, which reached its end, with its time
 /// fields removed ([`support::untimed`]) and only the project's paths in the
 /// missing-path lines of its failure blocks ([`project_paths_only`]), after
@@ -1339,9 +1349,11 @@ fn a_malformed_target_expression_is_a_usage_error() -> TestResult {
     Ok(())
 }
 
-/// Warnings are loud, bold and colored, and repeated in the final summary.
+/// A discovery warning belongs to no task, so it is held and printed whole on
+/// standard output, after the `ok:` line and before the final line, once; nothing
+/// goes to standard error. With `--color always`, it is colored.
 #[test]
-fn warnings_are_loud_and_repeated_in_the_summary() -> TestResult {
+fn a_discovery_warning_is_held_and_printed_whole_once() -> TestResult {
     let project = Project::new()?;
     project.write(
         "kizz.md",
@@ -1349,22 +1361,17 @@ fn warnings_are_loud_and_repeated_in_the_summary() -> TestResult {
     )?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
+    let message = "warning: kizz.md:3 (Untagged): this starlark block has neither targets nor a \
+                   name, so it is not a task";
     assert_eq!(
         untimed(&run),
         text(&[
             "ok: 1 task unchanged",
+            message,
             "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
         ])
     );
-    let first = run.stderr.lines().next().unwrap_or_default();
-    let message = first
-        .strip_prefix("warning: ")
-        .ok_or_else(|| format!("no warning first: {run:?}"))?;
-    assert!(message.contains("kizz.md:3 (Untagged)"), "{run:?}");
-    assert_eq!(
-        run.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n")
-    );
+    assert_eq!(run.stderr, "", "{run:?}");
 
     // The same build with `--color always`, and otherwise the same environment.
     let styled = Command::new(env!("CARGO_BIN_EXE_kizz"))
@@ -1375,15 +1382,15 @@ fn warnings_are_loud_and_repeated_in_the_summary() -> TestResult {
         .current_dir(&project.root)
         .stdin(Stdio::null())
         .output()?;
-    let stderr = String::from_utf8_lossy(&styled.stderr);
-    assert_eq!(styled.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains(ESCAPE), "{stderr}");
-    assert!(stderr.contains(message), "{stderr}");
+    let stdout = String::from_utf8_lossy(&styled.stdout);
+    assert_eq!(styled.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains(ESCAPE), "{stdout}");
+    assert!(stdout.contains(message), "{stdout}");
     Ok(())
 }
 
-/// A target expression that selects no task builds nothing and warns about it,
-/// listing the available targets.
+/// A target expression that selects no task builds nothing, and its warning, which
+/// lists the available targets, is printed whole before the final line.
 #[test]
 fn a_target_that_selects_no_task_warns() -> TestResult {
     let project = Project::new()?;
@@ -1392,13 +1399,12 @@ fn a_target_that_selects_no_task_warns() -> TestResult {
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
         untimed(&run),
-        text(&["build succeeded: 0 tasks, 0 failed, 0 ran, 0 cached"])
+        text(&[
+            "warning: `nothing` selects no task under `.`; the available targets are: ci",
+            "build succeeded: 0 tasks, 0 failed, 0 ran, 0 cached",
+        ])
     );
-    let message = "`nothing` selects no task under `.`; the available targets are: ci";
-    assert_eq!(
-        run.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n")
-    );
+    assert_eq!(run.stderr, "", "{run:?}");
     Ok(())
 }
 
@@ -1586,9 +1592,9 @@ fn a_command_that_read_an_extended_attribute_runs_again_when_it_changes() -> Tes
     Ok(())
 }
 
-/// A command that the tracer traces incompletely gets a loud warning, repeated in
-/// the final summary; its result is not cached, so the next build runs it again
-/// and says why.
+/// A command that the tracer traces incompletely gets one warning line, held until
+/// the build ends; its result is not cached, so the next build runs it again, says
+/// why, and warns again, and with `--verbose` the whole warning follows the line.
 #[test]
 fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     let project = Project::new()?;
@@ -1604,40 +1610,47 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
         ),
     )])?;
     let command = format!("{helper} helper_process --exact --test-threads=1");
+    let kind = warning_kind("1 command traced incompletely", "kizz.md:3");
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    assert!(
-        untimed(&first).starts_with(&text(&[
+    assert_eq!(
+        untimed(&first),
+        text(&[
             &task("Odd", "kizz.md:3", 1, NEW, "OK"),
             &step(1, &cut(&command), NEW, "OK"),
-        ])),
+            &kind,
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ]),
         "{first:?}"
     );
-    let line = first.stderr.lines().next().unwrap_or_default();
-    let message = line
-        .strip_prefix("warning: ")
-        .ok_or_else(|| format!("no warning first: {first:?}"))?;
+    assert_eq!(first.stderr, "", "{first:?}");
+
+    let second = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    let shown = untimed(&second);
+    assert!(
+        shown.starts_with("Odd  kizz.md:3  uncacheable: incompletely traced: "),
+        "{second:?}"
+    );
+    let tail: Vec<&str> = shown.lines().rev().take(3).collect();
+    let [last, message, line] = tail.as_slice() else {
+        return Err(format!("too few lines: {second:?}").into());
+    };
+    assert_eq!(
+        *last, "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        "{second:?}"
+    );
+    assert_eq!(*line, kind, "{second:?}");
     assert!(
         message.starts_with(&format!(
-            "`{command}` in . was traced incompletely, so its result was not cached and it runs \
-             again on the next build: a system call used a non-native interface: "
+            "  `{command}` in . was traced incompletely, so its result was not cached and it \
+             runs again on the next build: a system call used a non-native interface: "
         )),
         "{message}"
     );
     assert!(message.contains("x32 interface"), "{message}");
-    assert_eq!(
-        first.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n")
-    );
-
-    let second = project.run("", &["build", "ci"])?;
-    assert_eq!(second.status, Some(0), "{second:?}");
-    assert!(
-        untimed(&second).starts_with("Odd  kizz.md:3  uncacheable: incompletely traced: "),
-        "{second:?}"
-    );
-    assert!(second.stderr.contains("1 warning:\n"), "{second:?}");
+    assert_eq!(second.stderr, "", "{second:?}");
     Ok(())
 }
 
@@ -1922,8 +1935,8 @@ fn make_fifo(path: &Path) -> TestResult {
 
 /// A command that reads a file and then waits on a FIFO, which the test opens only
 /// after it has rewritten that file, so the edit falls inside the run: the result
-/// is not cached, and a loud warning, repeated in the summary, names the command
-/// and the file and says that something else changed it while the command ran.
+/// is not cached, and the build ends with one warning line for it, before the
+/// final line, with nothing on standard error.
 #[test]
 fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResult {
     let project = Project::new()?;
@@ -1947,16 +1960,24 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
     let output = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{rest:?} {stderr}");
+    let shown: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
     let command = format!("sh -c {script}");
-    let message = format!(
-        "something else changed `input` while `{command}` in . ran, after the command read \
-         it, so its result was not cached and it runs again on the next build"
-    );
+    let kind = warning_kind("1 file changed by something else during a run", "kizz.md:3");
     assert_eq!(
-        stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n"),
+        shown,
+        [
+            "done",
+            task("Wait", "kizz.md:3", 1, NEW, "OK").as_str(),
+            step(1, &command, NEW, "OK").as_str(),
+            kind.as_str(),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ],
         "{rest:?}"
     );
+    assert_eq!(stderr, "", "{rest:?}");
     let records = project.step_records()?;
     let record = records.first().ok_or("no record")?;
     assert_eq!(
@@ -1974,11 +1995,13 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
 }
 
 /// A command that connects to a loopback address, here `bash` through `/dev/tcp`
-/// to a listener that the test opens, is cached, and the build warns once, naming
-/// the command and the address, that kizz cannot see what came back, that the
-/// result is still cached, and how to acknowledge it. The record lists the connection,
-/// the next build
-/// is a cache hit without the warning, and `kizz why` lists the connection.
+/// to a listener that the test opens, is cached, and the build ends with one
+/// warning line for it, whose pointer, `kizz why kizz.md:3`, shows the connection;
+/// with `--verbose`, a build of a changed command that connects follows the
+/// line with the whole warning, which names the command and the address, says that
+/// kizz cannot see what came back and that the result is still cached, and how to
+/// acknowledge it. The record lists the connection, and the next build is a cache
+/// hit without the warning.
 #[test]
 fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     let project = Project::new()?;
@@ -1990,21 +2013,20 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
         &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0])"),
     )])?;
     let command = format!("bash -c {script}");
+    let kind = warning_kind("1 network or socket connection", "kizz.md:3");
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    assert!(
-        untimed(&first).starts_with(&text(&[
+    assert_eq!(
+        untimed(&first),
+        text(&[
             &task("Connect", "kizz.md:3", 1, NEW, "OK"),
             &step(1, &command, NEW, "OK"),
-        ])),
-        "{first:?}"
+            &kind,
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
     );
-    let message = format!(
-        "`{command}` in . made socket calls targeting 127.0.0.1:{port}; kizz cannot see what came back, and \
-         its result is still cached; set `network = True` if this is expected"
-    );
-    assert_eq!(first.stderr, format!("warning: {message}\n"), "{first:?}");
+    assert_eq!(first.stderr, "", "{first:?}");
     let records = project.step_records()?;
     let [record] = records.as_slice() else {
         return Err(format!("expected one record, found {records:?}").into());
@@ -2019,18 +2041,52 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(second.stderr, "", "{second:?}");
     assert_eq!(
-        support::final_line(&second.stdout),
-        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        "{second:?}"
+        untimed(&second),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
 
-    let why = project.run("", &["why"])?;
+    // The pointer of the warning line.
+    let pointer = kind
+        .rsplit_once("details: ")
+        .map(|(_, pointer)| pointer)
+        .ok_or("no pointer")?;
+    let arguments: Vec<&str> = pointer.split(' ').skip(1).collect();
+    assert_eq!(arguments, ["why", "kizz.md:3"]);
+    let why = project.run("", &arguments)?;
     assert_eq!(why.status, Some(0), "{why:?}");
     assert!(
         why.stdout
             .contains(&format!("\n    connections: 127.0.0.1:{port}\n")),
         "{why:?}"
     );
+
+    let changed_script = format!("{script}; true");
+    let changed_command = format!("bash -c {changed_script}");
+    project.kizz_md("", &[(
+        "Connect",
+        &format!("run(\"bash\", \"-c\", \"{changed_script}\", expect = [0])"),
+    )])?;
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    let message = format!(
+        "  `{changed_command}` in . made socket calls targeting 127.0.0.1:{port}; kizz cannot see what \
+         came back, and its result is still cached; set `network = True` if this is expected"
+    );
+    let shown = untimed(&verbose);
+    let tail: Vec<&str> = shown.lines().rev().take(3).collect();
+    assert_eq!(
+        tail,
+        [
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+            message.as_str(),
+            kind.as_str(),
+        ],
+        "{verbose:?}"
+    );
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
     drop(listener);
     Ok(())
 }
@@ -2197,12 +2253,42 @@ fn false_unchecked(
     unchecked_false("kizz.md:3 (Ignore)", cached, fail)
 }
 
+/// The last lines of the standard output of the build `run`, without their time
+/// fields: the last `count`, in order.
+fn last_lines(
+    run: &Run,
+    count: usize,
+) -> Vec<String> {
+    let shown = untimed(run);
+    let all: Vec<&str> = shown.lines().collect();
+    all.iter()
+        .skip(all.len().saturating_sub(count))
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
+/// The line of the kind of warning of `count` unchecked non-zero exits, the first
+/// in the task at `at`.
+fn unchecked_kind(
+    count: usize,
+    at: &str,
+) -> String {
+    if count == 1 {
+        warning_kind("1 unchecked non-zero exit (--fail-unchecked fails it)", at)
+    } else {
+        warning_kind(
+            &format!("{count} unchecked non-zero exits (--fail-unchecked fails them)"),
+            at,
+        )
+    }
+}
+
 /// Only the results that stand when the build settles warn: `Use` runs `cat
 /// out.txt` before `Make` writes `out.txt`, so `cat` fails unchecked in pass 1 and
 /// succeeds in pass 2, and `Ignore` ignores `run("false")`. The build settles in two
-/// passes, and its standard error is exactly the warning for `false`, without the
-/// cache note, then the summary with it; the next build prints the same warning
-/// with the cache note.
+/// passes and ends with one warning line, for `false`; with `--verbose`, the next
+/// build follows it with the whole warning, with the cache note. Standard error
+/// stays empty.
 #[test]
 fn only_the_unchecked_exits_that_stand_warn() -> TestResult {
     let project = Project::new()?;
@@ -2215,33 +2301,172 @@ fn only_the_unchecked_exits_that_stand_warn() -> TestResult {
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        support::final_line(&first.stdout),
-        "build succeeded: 3 tasks, 0 failed, 3 ran, 0 cached",
+        last_lines(&first, 2),
+        [
+            unchecked_kind(1, "kizz.md:17"),
+            "build succeeded: 3 tasks, 0 failed, 3 ran, 0 cached".to_owned(),
+        ],
         "{first:?}"
     );
-    let message = unchecked_false("kizz.md:17 (Ignore)", false, false);
-    assert_eq!(
-        first.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n"),
-        "{first:?}"
-    );
+    assert_eq!(first.stderr, "", "{first:?}");
 
-    let second = project.run("", &["build", "ci"])?;
+    let second = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    let message = unchecked_false("kizz.md:17 (Ignore)", true, false);
     assert_eq!(
-        second.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n"),
+        last_lines(&second, 3),
+        [
+            unchecked_kind(1, "kizz.md:17"),
+            format!("  {}", unchecked_false("kizz.md:17 (Ignore)", true, false)),
+            "build succeeded: 3 tasks, 0 failed, 0 ran, 3 cached".to_owned(),
+        ],
         "{second:?}"
+    );
+    assert_eq!(second.stderr, "", "{second:?}");
+    Ok(())
+}
+
+/// Two tasks that each leave a non-zero exit unchecked share one warning line, with
+/// the count 2 and the `file:line` of the first; with `--verbose`, the two whole
+/// warnings follow it, each with the text that names its task.
+#[test]
+fn unchecked_exits_of_two_tasks_share_one_line() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[
+        ("Ignore", "run(\"false\")"),
+        ("Also", "run(\"false\", \"also\")"),
+    ])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        untimed(&run),
+        text(&[
+            &task("Ignore", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "false", NEW, "OK"),
+            &task("Also", "kizz.md:10", 1, NEW, "OK"),
+            &step(1, "false also", NEW, "OK"),
+            &unchecked_kind(2, "kizz.md:3"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
+        ])
+    );
+    assert_eq!(run.stderr, "", "{run:?}");
+
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert_eq!(
+        untimed(&verbose),
+        owned_text(&[
+            task("Ignore", "kizz.md:3", 1, "unchanged", "OK"),
+            task("Also", "kizz.md:10", 1, "unchanged", "OK"),
+            unchecked_kind(2, "kizz.md:3"),
+            format!("  {}", unchecked_false("kizz.md:3 (Ignore)", true, false)),
+            format!(
+                "  {}",
+                unchecked_false("kizz.md:10 (Also)", true, false)
+                    .replace("`false`", "`false also`")
+            ),
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached".to_owned(),
+        ])
+    );
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
+    Ok(())
+}
+
+/// The project of the tasks `Stamp`, which appends to `shared.txt` on every build,
+/// `Check`, which reads it, and `extra` after them; built three times, so the third
+/// build runs `Check` again for the same self-inflicted reason as the second.
+/// Returns the project and the third build.
+fn self_inflicted_builds(extra: &[(&str, &str)]) -> TestResult<(Project, Run)> {
+    let project = Project::new()?;
+    let mut tasks = vec![
+        (
+            "Stamp",
+            "run(\"sh\", \"-c\", \"echo x >> shared.txt\", always = True)",
+        ),
+        ("Check", "run(\"cat\", \"shared.txt\")"),
+    ];
+    tasks.extend_from_slice(extra);
+    project.kizz_md("", &tasks)?;
+    for _ in 0..2 {
+        let run = project.run("", &["build", "ci"])?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+    }
+    let third = project.run("", &["build", "ci"])?;
+    assert_eq!(third.status, Some(0), "{third:?}");
+    assert_eq!(third.stderr, "", "{third:?}");
+    Ok((project, third))
+}
+
+/// A step that re-runs in consecutive builds for the same self-inflicted reason
+/// gets one warning line, whose pointer, `kizz why kizz.md:10`, shows the warning.
+#[test]
+fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
+    let (project, third) = self_inflicted_builds(&[])?;
+    assert_eq!(
+        untimed(&third),
+        text(&[
+            &task("Stamp", "kizz.md:3", 1, "always", "OK"),
+            &step(1, "sh -c echo x >> shared.txt", "always", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed: shared.txt", "OK"),
+            &step(1, "cat shared.txt", "changed: shared.txt", "OK"),
+            &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
+        ]),
+        "{third:?}"
+    );
+    let why = project.run("", &["why", "kizz.md:10"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stderr.contains(
+            "warning: step 1 of kizz.md:10 (Check) (`cat shared.txt`) re-ran in consecutive \
+             builds for the same self-inflicted reason"
+        ),
+        "{why:?}"
     );
     Ok(())
 }
 
+/// A build with three kinds of warning prints their three lines in the order of
+/// the kinds, not in the order they occurred: the self-inflicted rerun of `Check`
+/// comes first, then the connection of `Connect`, then the unchecked exit of
+/// `Ignore`, which warns once the build settles.
+#[test]
+fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let connect = format!(
+        "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", expect = [0], always = \
+         True)"
+    );
+    let (_project, third) =
+        self_inflicted_builds(&[("Connect", &connect), ("Ignore", "run(\"false\")")])?;
+    let command = format!("bash -c exec 3<>/dev/tcp/127.0.0.1/{port}");
+    assert_eq!(
+        untimed(&third),
+        text(&[
+            &task("Stamp", "kizz.md:3", 1, "always", "OK"),
+            &step(1, "sh -c echo x >> shared.txt", "always", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed: shared.txt", "OK"),
+            &step(1, "cat shared.txt", "changed: shared.txt", "OK"),
+            &task("Connect", "kizz.md:17", 1, "always", "OK"),
+            &step(1, &command, "always", "OK"),
+            "ok: 1 task unchanged",
+            &unchecked_kind(1, "kizz.md:24"),
+            &warning_kind("1 network or socket connection", "kizz.md:17"),
+            &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
+            "build succeeded: 4 tasks, 0 failed, 3 ran, 1 cached",
+        ]),
+        "{third:?}"
+    );
+    assert_eq!(third.stderr, "", "{third:?}");
+    drop(listener);
+    Ok(())
+}
+
 /// When a task that ignores `run("false")` runs before a task that calls `fail()`,
-/// standard output ends with the later task's block, with the Starlark location
-/// and message and no `command:`, `cwd:`, `exit:` or `output:` line, then the
-/// final line; standard error holds the warning for `false`, which comes after the
-/// last pass, then the summary of warnings.
+/// standard output holds the progress lines, then the later task's block, with the
+/// Starlark location and message and no `command:`, `cwd:`, `exit:` or `output:`
+/// line, then the warning line for `false`, which comes after the last pass, then
+/// the final line; standard error is empty.
 #[test]
 fn the_unchecked_warning_comes_after_the_last_pass() -> TestResult {
     let project = Project::new()?;
@@ -2262,14 +2487,10 @@ fn the_unchecked_warning_comes_after_the_last_pass() -> TestResult {
         12,
         "fail(\"stopped on purpose\")",
     ));
+    expected.push(unchecked_kind(1, "kizz.md:3"));
     expected.push("build failed: 2 tasks, 1 failed, 2 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
-    let message = false_unchecked(false, false);
-    assert_eq!(
-        run.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n"),
-        "{run:?}"
-    );
+    assert_eq!(run.stderr, "", "{run:?}");
     Ok(())
 }
 
@@ -2297,44 +2518,44 @@ fn ignore_block(cached: bool) -> Vec<String> {
     ])
 }
 
-/// A task that runs `false` and ignores the result builds with exit status 0, with
-/// one loud warning that names the task, the command and how it ended, repeated in
-/// the summary; the next build, whose result comes from the cache, warns again. The
+/// A task that runs `false` and ignores the result builds with exit status 0 and
+/// one warning line; with `--verbose`, the next build, whose result comes from the
+/// cache, follows the line with the whole warning, which names the task, the
+/// command and how it ended, and says that the result came from the cache. The
 /// same build with `--fail-unchecked` exits with status 1 and its block lists the
-/// command, its exit status and its captured output, and so does a fresh build with
-/// it.
+/// command, its exit status and its captured output, then the warning line, and so
+/// does a fresh build with it. Standard error stays empty.
 #[test]
 fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[("Ignore", "run(\"false\")")])?;
+    let kind = unchecked_kind(1, "kizz.md:3");
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    let message = false_unchecked(false, false);
     assert_eq!(
-        first.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n"),
-        "{first:?}"
+        untimed(&first),
+        text(&[
+            &task("Ignore", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "false", NEW, "OK"),
+            &kind,
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
     );
-    assert_eq!(
-        support::final_line(&first.stdout),
-        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
-        "{first:?}"
-    );
+    assert_eq!(first.stderr, "", "{first:?}");
 
-    let second = project.run("", &["build", "ci"])?;
+    let second = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    let message = false_unchecked(true, false);
     assert_eq!(
-        second.stderr,
-        format!("warning: {message}\n1 warning:\n  {message}\n"),
-        "{second:?}"
+        untimed(&second),
+        owned_text(&[
+            task("Ignore", "kizz.md:3", 1, "unchanged", "OK"),
+            kind.clone(),
+            format!("  {}", false_unchecked(true, false)),
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached".to_owned(),
+        ])
     );
-    assert_eq!(
-        support::final_line(&second.stdout),
-        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        "{second:?}"
-    );
+    assert_eq!(second.stderr, "", "{second:?}");
 
     let failing = project.run("", &["build", "--fail-unchecked", "ci"])?;
     assert_eq!(failing.status, Some(1), "{failing:?}");
@@ -2343,12 +2564,7 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
     let fresh_run = fresh.run("", &["build", "--fail-unchecked", "ci"])?;
     assert_eq!(fresh_run.status, Some(1), "{fresh_run:?}");
     for (run, cached) in [(&failing, true), (&fresh_run, false)] {
-        let message = false_unchecked(cached, true);
-        assert_eq!(
-            run.stderr,
-            format!("warning: {message}\n1 warning:\n  {message}\n"),
-            "{run:?}"
-        );
+        assert_eq!(run.stderr, "", "{run:?}");
         let block = ignore_block(cached);
         let shown: Vec<String> = untimed(run)
             .lines()
@@ -2356,6 +2572,7 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
             .map(str::to_owned)
             .collect();
         let mut expected = block;
+        expected.push(kind.clone());
         expected.push(support::final_line(&run.stdout));
         assert_eq!(shown, expected, "{run:?}");
         assert!(
@@ -2368,7 +2585,7 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
 
 /// With `--fail-unchecked`, the block of a task that leaves a command's non-zero
 /// exit unchecked shows the command's captured output, each stream in its own
-/// section; nothing but the warning goes to standard error.
+/// section, and the warning line follows it; standard error is empty.
 #[test]
 fn fail_unchecked_prints_the_captured_output() -> TestResult {
     let project = Project::new()?;
@@ -2395,13 +2612,11 @@ fn fail_unchecked_prints_the_captured_output() -> TestResult {
             "  complained",
             "error: the task program left a non-zero exit unchecked, and `kizz build \
              --fail-unchecked` makes that fail the task",
+            &unchecked_kind(1, "kizz.md:3"),
             "build failed: 1 task, 1 failed, 1 ran, 0 cached",
         ])
     );
-    assert!(
-        run.stderr.starts_with("warning: kizz.md:3 (Noisy) left "),
-        "{run:?}"
-    );
+    assert_eq!(run.stderr, "", "{run:?}");
     Ok(())
 }
 
@@ -2750,10 +2965,83 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
     Ok(())
 }
 
+/// While a later task still runs, standard output holds the line of a task that
+/// made a connection and no warning line: the warning line arrives only after the
+/// last task's line, just before the final line.
+#[test]
+fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
+    let project = Project::new()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    project.kizz_md("", &[
+        (
+            "Connect",
+            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0])"),
+        ),
+        (
+            "Hold",
+            "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
+             sleep 0.1; i=$((i + 1)); done\", stream = True)",
+        ),
+    ])?;
+    let mut child = project
+        .command("", &["build", "ci"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("no standard output")?;
+    let mut output = BufReader::new(stdout).lines();
+    let mut before = Vec::new();
+    loop {
+        let line = output
+            .next()
+            .ok_or("kizz ended before its command started")??;
+        if line == "started" {
+            break;
+        }
+        before.push(support::untimed_line(&line).to_owned());
+    }
+    assert_eq!(before, [
+        task("Connect", "kizz.md:3", 1, NEW, "OK"),
+        step(1, &format!("bash -c {script}"), NEW, "OK"),
+    ]);
+    project.write("go", "")?;
+    let rest: Vec<String> = output.collect::<Result<_, _>>()?;
+    let finished = child.wait_with_output()?;
+    assert_eq!(finished.status.code(), Some(0), "{rest:?}");
+    let shown: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
+    let hold = shown
+        .iter()
+        .position(|line| line.starts_with("Hold  kizz.md:10  "))
+        .ok_or("no line of Hold")?;
+    let warning = shown
+        .iter()
+        .position(|line| line.starts_with("warning"))
+        .ok_or("no warning line")?;
+    assert!(hold < warning, "{rest:?}");
+    assert_eq!(
+        shown.get(warning..),
+        Some(
+            &[
+                warning_kind("1 network or socket connection", "kizz.md:3").as_str(),
+                "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
+            ][..]
+        ),
+        "{rest:?}"
+    );
+    drop(listener);
+    Ok(())
+}
+
 /// `run("false", expect = [1])` accepts the exit, a task that reads `rc` checks
 /// it, and a task that writes `json.encode(result)` with `fs.write`, or the result
-/// with `fs.write_json`, encodes it, which checks it: none warns, and
-/// `--fail-unchecked` fails none. The files hold the result's attributes.
+/// with `fs.write_json`, encodes it, which checks it: none warns, so no line of
+/// standard output starts with `warning`, and `--fail-unchecked` fails none. The
+/// files hold the result's attributes.
 #[test]
 fn checked_exits_warn_about_nothing() -> TestResult {
     let project = Project::new()?;
@@ -2780,6 +3068,10 @@ fn checked_exits_warn_about_nothing() -> TestResult {
         assert_eq!(run.status, Some(0), "{args:?}: {run:?}");
         assert_eq!(run.stderr, "", "{args:?}: {run:?}");
         let _final = support::final_line(&run.stdout);
+        assert!(
+            !run.stdout.lines().any(|line| line.starts_with("warning")),
+            "{args:?}: {run:?}"
+        );
     }
     assert_eq!(
         fs::read_to_string(project.root.join("encoded.json"))?,

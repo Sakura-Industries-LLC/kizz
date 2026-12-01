@@ -47,9 +47,9 @@ run("echo", "hello,", who, expect = [0])
 ````
 
 Kizz writes the lines of its commands to standard output, and its errors, warnings and questions to standard error;
-the failures of a build are reported on standard output, once, when it ends.
-An error starts with `error:` and a warning with `warning:`, and most warnings are repeated in a summary at the end.
-Socket activity warnings appear only once per step.
+the failures and warnings of a build are reported on standard output, once, when it ends.
+An error starts with `error:` and a warning with `warning:`.
+Outside a build, most warnings are repeated in a summary at the end; socket activity warnings appear only once per step.
 A write that fails, such as one to a closed pipe, is dropped, and kizz goes on with the exit status that its work gives.
 
 Exit statuses that the commands share:
@@ -154,11 +154,12 @@ kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
 4. It runs the selected tasks in passes until a pass runs no command and no task program changes a file,
    as [the kizz.md page](@/guide/kizz-md.md) explains.
    A failed task does not stop the build: every pass tries every selected task.
-5. It prints the line that counts the fully cached tasks, the unchecked exits that stand, how the build ended and the final line,
+5. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
    then releases and deletes the lock file.
 
 A configuration error in any `kizz.md` under the current directory stops the build before any task runs.
-A target that selects no task is a warning that lists the available targets, and the build succeeds with no task.
+A target that selects no task is a warning, printed whole before the final line, that lists the available targets,
+and the build succeeds with no task.
 
 ### `TARGETS`
 
@@ -186,16 +187,19 @@ and [Seeing what was fetched](@/guide/fetching.md#seeing-what-was-fetched) every
 
 Caches the results of commands that made a system call that the tracer does not know.
 By default such a result is not cached, so the command runs again on the next build.
-Either way, kizz warns about each such command, naming each unknown call by its number.
+Either way, kizz warns about each such command, naming each unknown call by its number:
+the line `system calls the tracer does not know (cached only with --cache-unknown-syscalls)` among the [warnings](#warnings) of the
+build counts them.
 The option is not part of a step's key, so a result cached with it is reused by later builds with or without it.
 
 ### `--fail-unchecked`
 
 Fails a task whose program leaves a non-zero exit or a signal unchecked: the command's `run()` has no `expect`,
 and the program never read the result's `rc` or `signal` and never encoded the result.
-The task fails when its program ends, and kizz prints each unchecked command, how it ended and its captured output.
+The task fails when its program ends, and its failure block lists each unchecked command, how it ended and its captured output.
 By default, such an exit does not fail the task, and kizz warns about it once the build settles,
-for each unchecked exit in the results that stand.
+for each unchecked exit in the results that stand:
+the line `unchecked non-zero exits (--fail-unchecked fails them)` among the [warnings](#warnings) of the build counts them.
 The option is off by default; [the kizz.md page](@/guide/kizz-md.md) explains how a program checks a result.
 
 ### `--offline`
@@ -237,8 +241,8 @@ Prints the help of `kizz build` and exits with 0.
 
 ### Output
 
-Standard output holds the progress lines, the failure blocks and the final line;
-[Output of a build](#output-of-a-build) and [Failures](#failures) below explain them.
+Standard output holds the progress lines, the failure blocks, the warnings and the final line;
+[Output of a build](#output-of-a-build), [Failures](#failures) and [Warnings](#warnings) below explain them.
 
 * For each run of a task that ran, when that run ends, the task line,
   then one step line for each fetch that changed files and each command that ran.
@@ -256,24 +260,19 @@ Standard output holds the progress lines, the failure blocks and the final line;
   and a tracer failure get their step line, with `FAIL`.
 * What each task program prints with `print`, after its task's name, else its heading, else its `kizz.md` and line.
 * Nothing about a failure while the build runs, beyond `FAIL` on its task and step lines.
-* Loud warnings, on standard error: a command traced incompletely, with the reason;
-  a file that something else changed while a command ran, after the command read it;
-  a command that made system calls that the tracer does not know;
-  a command with observed network or Unix socket activity unless it sets `network = True`;
-  and a step that runs again in consecutive builds for a reason that it causes itself.
-* Once the build settles, a warning for each unchecked exit in the results that stand, which names the task, the command,
-  how it ended, and whether the result came from the cache.
+* Nothing about a warning while the build runs.
 * After the `ok:` line, on standard output, one block for each task failing when the build ends,
   in the order in which the tasks failed in the last pass; [Failures](#failures) below describes it.
   A task that failed in an earlier pass and succeeds when the build ends has no block.
 * When the build did not settle, on standard output where the blocks are, why it did not.
+* After the blocks and before the final line, on standard output, the warnings: those that belong to no task whole,
+  then one line for each kind of warning that occurred; [Warnings](#warnings) below describes them.
 * The final line, always the last line of standard output: `build succeeded`, `build failed`,
   `build did not settle` or `build interrupted`, then `: T tasks, F failed, R ran, C cached`,
   `; intermediate failures: N` when tasks failed in an earlier pass and succeed when the build ends,
   and the time of the whole build.
   The counts are of tasks: T the selected tasks, F those failing when the build ends, R those that ran in any pass,
   and C the fully cached ones.
-* At the end, the count and text of warnings other than socket activity warnings, on standard error.
 
 #### Output of a build
 
@@ -355,6 +354,41 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 When the build has not settled after one more pass than it has tasks, kizz stops, says what the last pass still did,
 and names the inputs that kept changing and who wrote them, the files that task programs kept changing,
 or else the tasks that kept running commands, on standard output, where the blocks are.
+
+#### Warnings
+
+Warnings are held too, never printed while the build runs.
+When it ends, after the failure blocks and before the final line, on standard output,
+each warning that belongs to no task is printed whole, `warning: <message>`: the discovery warnings,
+such as the one for a block with neither a target nor a name, and a target expression that selects no task.
+Then each kind of warning that occurred has one line, in this order:
+
+```text
+warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
+```
+
+| Kind text | Warnings of the kind |
+| --- | --- |
+| `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
+| `network or socket connection(s)` | Each command with network or Unix socket activity, unless it sets `network = True`: each address or socket, and that kizz cannot see what came back. |
+| `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself. |
+| `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
+| `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. |
+| `system call(s) the tracer does not know (cached only with --cache-unknown-syscalls)` | Each command that made system calls that the tracer does not know, with their numbers, and whether its result was cached. |
+| `fetch warning(s)` | Each stored copy that the `"warn"` failure policy used, and the other notices of fetches and remote modules: a destination used unverified offline, a mirror file overwritten after a local edit, a vendored file that does not match, and a fragment option that took its built-in default. |
+| `remote module(s) that changed` | Each remote module whose content changed since the previous build, with its URL and revisions. |
+
+* `N` counts the warnings of the kind, each once per step and build, and the kind text is singular when N is 1.
+* `first:` is the `kizz.md` and line of the first task that warned of the kind, and `kizz why <file:line>` shows that task.
+* With `--verbose`, every warning of the kind follows its line whole, indented by two spaces.
+* No warning is repeated after the build.
+
+For example, two tasks that leave a non-zero exit unchecked:
+
+```text
+warning: 2 unchecked non-zero exits (--fail-unchecked fails them); first: kizz.md:3; details: kizz why kizz.md:3
+build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached  0.1s
+```
 
 On Ctrl-C, kizz starts nothing new, and the running command receives the interrupt once.
 For a traced command, kizz kills whatever still runs 2 seconds later, and the command's result is not cached.

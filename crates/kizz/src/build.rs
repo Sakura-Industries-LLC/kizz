@@ -32,38 +32,47 @@
 //! later has none, and counts as an intermediate failure. A build that does not
 //! settle says why in the same place, on standard output. The final line,
 //! `VERDICT: T tasks, F failed, R ran, C cached[; intermediate failures: N]  time`,
-//! is the last line of standard output. Warnings are loud, on standard error, and
-//! repeated in a summary on standard error after the build. Among them: a command
-//! traced incompletely, which
-//! names the reason, such as a system call that kizz cannot trace; a command during
-//! whose run something else changed a file after the command read it; a command
-//! that made system calls that the tracer does not know, once per step and build,
-//! which says whether its result was cached, and without `--cache-unknown-syscalls`
-//! that the command runs again on the next build; and a command that connected to
-//! the network or to Unix sockets, once per step and build, which names each
-//! address or socket, says that kizz cannot see what came back and that the result
-//! is still cached, and that `always = True` runs a command on every build. A
-//! command that rewrote its own input gets no warning, because its reason says so,
-//! and a cache hit warns about none of these. Remote `load()`s add three more, each
-//! once per build: a remote module whose content changed since the previous build,
-//! with its URL and its old and new revision; a fragment option that took its
-//! built-in default because the variable it uses is unset or empty, with the load's
-//! file and line; and a stored copy that the `"warn"` failure policy used because
-//! upstream gave no answer.
+//! is the last line of standard output. Warnings are held too: none is printed while
+//! the build runs. When the build ends, after the failure blocks and before the final
+//! line, on standard output, each warning that belongs to no task is printed whole,
+//! `warning: <message>`: the discovery warnings and a target expression that selects
+//! no task. Then one line for each kind of warning that occurred, in the fixed order
+//! of [`WarningKind`], with its count, the `file:line` of the first task of that kind
+//! and a pointer to `kizz why` ([`warning_line`]):
+//! `warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>`.
+//! With `--verbose`, every warning of the kind follows its line whole, indented by
+//! two spaces. No warning is repeated after the build.
+//!
+//! The kinds, in order: unchecked non-zero exits; network or socket connections;
+//! self-inflicted reruns, steps that re-ran in consecutive builds for the same
+//! self-inflicted reason; commands traced incompletely, such as by a system call
+//! that kizz cannot trace; files changed by something else during a run, after the
+//! command read them; system calls the tracer does not know, once per step and
+//! build, whose whole warning says whether the result was cached and, without
+//! `--cache-unknown-syscalls`, that the command runs again on the next build; fetch
+//! warnings: a stored copy that the `"warn"` failure policy used because upstream
+//! gave no answer, and the other notices of fetches and remote `load()`s (a
+//! destination used unverified offline, a mirror file overwritten, a vendored file
+//! that does not match, a fragment option that took its built-in default); and
+//! remote modules whose content changed since the previous build. A connection
+//! warning, once per step and build, names each address or socket, says that kizz
+//! cannot see what came back and that the result is still cached, and that
+//! `network = True` acknowledges it. A command that rewrote its own input gets no
+//! warning, because its reason says so, and a cache hit warns about none of these.
 //!
 //! Once the build settles, a step whose non-zero exit or signal its task program
 //! left unchecked, with no `expect` and without reading `rc` or `signal` or
-//! encoding the result, gets a loud warning, which names the task, the command and
-//! how it ended ("Exit codes and failure"). Only the results that stand warn, each
+//! encoding the result, gets a warning, which names the task, the command and how
+//! it ended ("Exit codes and failure"). Only the results that stand warn, each
 //! task's latest run in the build ([`BuildReport::unchecked`]), so a result that a
-//! later pass replaced never warns; the warnings come after the last pass, before
-//! the lines that say how the build ended, each step once, and the summary repeats
-//! them. A warning says that the result came from the cache only when the build ran
-//! no command under the step's key, so a result replayed from the cache of an
-//! earlier build warns again with that note. A build that does not settle, or that
-//! is interrupted, warns about no unchecked exit. With `--fail-unchecked`, such a
-//! task fails when its program ends, and its failure prints each unchecked command,
-//! its exit status and its captured output, as for an unexpected exit.
+//! later pass replaced never warns. A warning says that the result came from the
+//! cache only when the build ran no command under the step's key, so a result
+//! replayed from the cache of an earlier build warns again with that note. A build
+//! that does not settle, or that is interrupted, warns about no unchecked exit.
+//! With `--fail-unchecked`, such a task fails when its program ends, and its
+//! failure block lists each unchecked command, its exit status and its captured
+//! output. `kizz run` without `--quiet` prints its warnings as they come, on
+//! standard error, and repeats them in a summary.
 //!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
@@ -104,9 +113,10 @@ use std::{
 };
 
 use kizz_core::{
-    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, LoadError, PrintSink,
-    ProgramWrite, Project, Render, StepConnections, StepDecision, TargetExpr, TaskFailure,
-    TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load,
+    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, LoadError, LoadNotice,
+    PrintSink, ProgramWrite, Project, Render, StepConnections, StepDecision, TargetExpr,
+    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build,
+    load,
     progress::{self, BuildCounts},
     task_id, task_label,
 };
@@ -341,21 +351,24 @@ fn build_selected(
     let Some(project) = load_project(cwd, &pool) else {
         return USAGE_ERROR;
     };
-    let mut warnings = print_warnings(&project.warnings);
+    // Warnings that belong to no task are held, and printed whole when the build
+    // ends, before the line of each kind.
+    let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
-        let message = format!(
+        loose.push(format!(
             "`{expression}` selects no task under `.`; {}",
             available_targets(&project)
-        );
-        ui::print_warning(&message);
-        warnings.push(message);
+        ));
     }
     let mut tasks = Vec::with_capacity(selected.len());
     for chosen in &selected {
         match TaskInfo::new(chosen.task, &chosen.selected) {
             Ok(task) => tasks.push(task),
             Err(error) => {
+                for message in &loose {
+                    ui::print_warning(message);
+                }
                 ui::print_error(&error.to_string());
                 return USAGE_ERROR;
             },
@@ -390,18 +403,18 @@ fn build_selected(
         options,
         &engine,
         store,
-        warnings,
+        Vec::new(),
         "kizz build",
-    );
-    let status = match build(&engine, &tasks, &caller, &output, &output) {
+    )
+    .holding_warnings(loose);
+    match build(&engine, &tasks, &caller, &output, &output) {
         Ok(report) => output.finish(&report),
         Err(error) => {
             ui::print_error(&format!("cannot use the cache: {error}"));
+            output.print_held_warnings();
             USAGE_ERROR
         },
-    };
-    ui::print_warning_summary(&output.take_warnings());
-    status
+    }
 }
 
 /// The worker pool of a command, which runs its parallel work, or `None` after
@@ -515,6 +528,123 @@ fn pass_line(
     )
 }
 
+/// A kind of warning of a build, which has one line when the build ends; the kinds
+/// are declared, and their lines printed, in their fixed order ("Warnings").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarningKind {
+    /// A non-zero exit or signal that its task program left unchecked.
+    Unchecked,
+    /// A command that connected to the network or to Unix sockets.
+    Connections,
+    /// A step that re-ran in consecutive builds for the same self-inflicted reason.
+    SelfInflicted,
+    /// A command that was traced incompletely.
+    Incomplete,
+    /// A file that something other than the command changed while it ran.
+    ChangedOutside,
+    /// A command that made system calls that the tracer does not know.
+    UnknownCalls,
+    /// A warning of a fetch: the `"warn"` failure policy, and the other notices of
+    /// fetches and remote `load()`s.
+    Fetch,
+    /// A remote module whose content changed since the previous build.
+    RemoteModule,
+}
+
+impl WarningKind {
+    /// Every kind, in the order of their lines.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Unchecked,
+        Self::Connections,
+        Self::SelfInflicted,
+        Self::Incomplete,
+        Self::ChangedOutside,
+        Self::UnknownCalls,
+        Self::Fetch,
+        Self::RemoteModule,
+    ];
+
+    /// The count `count` of warnings of the kind with the kind's text, singular
+    /// when `count` is 1, such as `2 unchecked non-zero exits (--fail-unchecked
+    /// fails them)`.
+    pub(crate) fn counted(
+        self,
+        count: usize,
+    ) -> String {
+        let one = count == 1;
+        match self {
+            Self::Unchecked => {
+                format!(
+                    "{} (--fail-unchecked fails {})",
+                    ui::count(count, "unchecked non-zero exit"),
+                    if one { "it" } else { "them" }
+                )
+            },
+            Self::Connections => ui::count(count, "network or socket connection"),
+            Self::SelfInflicted => ui::count(count, "self-inflicted rerun"),
+            Self::Incomplete => {
+                ui::count_as(
+                    count,
+                    "command traced incompletely",
+                    "commands traced incompletely",
+                )
+            },
+            Self::ChangedOutside => {
+                ui::count_as(
+                    count,
+                    "file changed by something else during a run",
+                    "files changed by something else during a run",
+                )
+            },
+            Self::UnknownCalls => {
+                format!(
+                    "{} (cached only with --cache-unknown-syscalls)",
+                    ui::count_as(
+                        count,
+                        "system call the tracer does not know",
+                        "system calls the tracer does not know",
+                    )
+                )
+            },
+            Self::Fetch => ui::count(count, "fetch warning"),
+            Self::RemoteModule => {
+                ui::count_as(
+                    count,
+                    "remote module that changed",
+                    "remote modules that changed",
+                )
+            },
+        }
+    }
+}
+
+/// The line of the kind `kind` of warning, which occurred `count` times, first in
+/// the task at `first`, a `file:line`: `warning: <N> <kind text>; first:
+/// <file:line>; details: kizz why <file:line>`, or `warning: <N> <kind text>` when
+/// no task of the kind is known.
+pub(crate) fn warning_line(
+    kind: WarningKind,
+    count: usize,
+    first: Option<&str>,
+) -> String {
+    let counted = kind.counted(count);
+    match first {
+        Some(first) => format!("warning: {counted}; first: {first}; details: kizz why {first}"),
+        None => format!("warning: {counted}"),
+    }
+}
+
+/// A warning of a build, held until the build ends.
+#[derive(Debug, Clone)]
+struct HeldWarning {
+    /// Its kind.
+    kind: WarningKind,
+    /// The `file:line` of its task, when it belongs to one.
+    location: Option<String>,
+    /// The whole warning.
+    message: String,
+}
+
 /// A step of a task as the build output tells steps apart: the task, the position
 /// of the step in the task's run, and its command.
 type StepId = (TaskId, u32, String);
@@ -592,8 +722,18 @@ pub(crate) struct Output<'a> {
     fetch_shown: Cell<usize>,
     /// How many of the engine's notices of remote `load()`s are printed.
     notices_shown: Cell<usize>,
-    /// Every warning printed, for the final summary.
+    /// Every warning printed, for the final summary of `kizz run`.
     warnings: Cell<Vec<String>>,
+    /// Whether warnings are held until the build ends and printed one line per
+    /// kind, as `kizz build` prints them, rather than printed as they come.
+    hold: bool,
+    /// The held warnings that belong to no task, printed whole.
+    loose: Cell<Vec<String>>,
+    /// The held warnings of tasks, in the order they occurred.
+    held: Cell<Vec<HeldWarning>>,
+    /// The `file:line` of the task whose run ended last, to which the warnings of
+    /// the engine found after it belong: tasks run one at a time.
+    current: Cell<Option<String>>,
     /// The first error of engine state that stayed locked when the warnings were
     /// read, if any.
     unreadable: Cell<Option<LockError>>,
@@ -641,6 +781,10 @@ impl<'a> Output<'a> {
             fetch_shown: Cell::new(0),
             notices_shown: Cell::new(0),
             warnings: Cell::new(warnings),
+            hold: false,
+            loose: Cell::new(Vec::new()),
+            held: Cell::new(Vec::new()),
+            current: Cell::new(None),
             unreadable: Cell::new(None),
             fetches_seen: Cell::new(BTreeSet::new()),
             failures: Cell::new(BTreeMap::new()),
@@ -648,6 +792,18 @@ impl<'a> Output<'a> {
             prints: Cell::new(BTreeMap::new()),
             started: Instant::now(),
         }
+    }
+
+    /// This output, with its warnings held until the build ends and printed one
+    /// line per kind ([`Output::print_held_warnings`]), starting with `loose`, the
+    /// warnings that belong to no task.
+    pub(crate) fn holding_warnings(
+        mut self,
+        loose: Vec<String>,
+    ) -> Self {
+        self.hold = true;
+        self.loose = Cell::new(loose);
+        self
     }
 
     /// Every warning printed so far, for the final summary, which this takes.
@@ -706,6 +862,9 @@ impl BuildEvents for Output<'_> {
         update(&self.prints, |prints| {
             prints.insert(task_id(&result.task), printed);
         });
+        // The warnings that the engine added during this run belong to its task.
+        self.current
+            .set(Some(progress::file_line(&self.render, &result.task)));
         if let Err(error) = self.check_warnings() {
             // Only the first such error of the build is printed.
             self.unreadable(&error);
@@ -797,14 +956,15 @@ impl Output<'_> {
         })
     }
 
-    /// Print, loudly, each warning the engine added since the last check: steps
-    /// that re-ran in consecutive builds for the same self-inflicted reason, runs
-    /// that were traced incompletely, runs in which something other than the
-    /// command changed a file after the command read it, runs that made system
-    /// calls that the tracer does not know, runs that made connections, each step
-    /// once per build, and the notices of remote `load()`s and the warnings of the
-    /// `"warn"` failure policy, each once per build. Unchecked exits warn only once
-    /// the build settles, in [`Output::finish`].
+    /// Take each warning the engine added since the last check, as
+    /// [`Output::note`] takes it: steps that re-ran in consecutive builds for the
+    /// same self-inflicted reason, runs that were traced incompletely, runs in
+    /// which something other than the command changed a file after the command
+    /// read it, runs that made system calls that the tracer does not know, runs
+    /// that made connections, each step once per build, and the notices of remote
+    /// `load()`s and the warnings of the `"warn"` failure policy, each once per
+    /// build. Unchecked exits warn only once the build settles, in
+    /// [`Output::finish`].
     ///
     /// # Errors
     ///
@@ -813,14 +973,14 @@ impl Output<'_> {
     pub(crate) fn check_warnings(&self) -> Result<(), LockError> {
         let repeated = self.engine.warnings()?;
         for warning in repeated.iter().skip(self.repeated_shown.get()) {
-            self.warn(self.render.repeated(warning));
+            self.note(WarningKind::SelfInflicted, self.render.repeated(warning));
         }
         self.repeated_shown.set(repeated.len());
         for (key, why) in self.engine.not_cached()? {
             match why {
                 NotCachedReason::Incomplete { detail } => {
                     if !self.engine.was_untraced(&key)? && first_time(&self.incomplete_shown, key) {
-                        self.warn(self.incomplete(&key, &detail));
+                        self.note(WarningKind::Incomplete, self.incomplete(&key, &detail));
                     }
                 },
                 NotCachedReason::ChangedAfterRead { files } => {
@@ -832,7 +992,10 @@ impl Output<'_> {
                         .map(|file| file.path.as_path())
                         .collect();
                     if !outside.is_empty() && first_time(&self.changed_shown, key) {
-                        self.warn(self.changed_outside(&key, &outside));
+                        self.note(
+                            WarningKind::ChangedOutside,
+                            self.changed_outside(&key, &outside),
+                        );
                     }
                 },
                 NotCachedReason::Signaled { .. }
@@ -844,26 +1007,98 @@ impl Output<'_> {
         }
         for calls in self.engine.unknown_system_calls()? {
             if first_time(&self.unknown_shown, calls.key) {
-                self.warn(self.unknown_calls(&calls));
+                self.note(WarningKind::UnknownCalls, self.unknown_calls(&calls));
             }
         }
         for made in self.engine.connections()? {
             if first_time(&self.connections_shown, made.key) {
-                // Socket destinations can make this warning long. Print it only here.
-                ui::print_warning(&self.connected(&made));
+                self.note(WarningKind::Connections, self.connected(&made));
             }
         }
         let notices = self.engine.load_notices()?;
         for notice in notices.iter().skip(self.notices_shown.get()) {
-            self.warn(notice.to_string());
+            let kind = if matches!(notice, LoadNotice::ModuleChanged { .. }) {
+                WarningKind::RemoteModule
+            } else {
+                WarningKind::Fetch
+            };
+            self.note(kind, notice.to_string());
         }
         self.notices_shown.set(notices.len());
         let fetch_warnings = self.engine.fetch_warnings()?;
         for warning in fetch_warnings.iter().skip(self.fetch_shown.get()) {
-            self.warn(warning.to_string());
+            self.note(WarningKind::Fetch, warning.to_string());
         }
         self.fetch_shown.set(fetch_warnings.len());
         Ok(())
+    }
+
+    /// Take the warning `message` of the kind `kind`, which belongs to the task
+    /// whose run ended last: held for the end of the build when this output holds
+    /// warnings; otherwise printed loudly at once, and kept for the final summary
+    /// unless it names connections, whose socket destinations can make it long.
+    fn note(
+        &self,
+        kind: WarningKind,
+        message: String,
+    ) {
+        let location = self.current.take();
+        self.current.set(location.clone());
+        self.hold_or_warn(kind, location, message);
+    }
+
+    /// Take the warning `message` of the kind `kind`, of the task at `location`,
+    /// as [`Output::note`] does.
+    fn hold_or_warn(
+        &self,
+        kind: WarningKind,
+        location: Option<String>,
+        message: String,
+    ) {
+        if self.hold {
+            update(&self.held, |held| {
+                held.push(HeldWarning {
+                    kind,
+                    location,
+                    message,
+                });
+            });
+        } else if kind == WarningKind::Connections {
+            ui::print_warning(&message);
+        } else {
+            self.warn(message);
+        }
+    }
+
+    /// Print the held warnings, when this output holds them, on standard output:
+    /// those that belong to no task, whole, then one line for each kind that
+    /// occurred, in the order of [`WarningKind::ALL`], with its count and the
+    /// `file:line` of its first task ([`warning_line`]); with `--verbose`, each
+    /// warning of the kind follows its line whole, indented by two spaces.
+    pub(crate) fn print_held_warnings(&self) {
+        if !self.hold {
+            return;
+        }
+        for message in self.loose.take() {
+            ui::print_warning_line(&format!("warning: {message}"));
+        }
+        let held = self.held.take();
+        for kind in WarningKind::ALL {
+            let of_kind: Vec<&HeldWarning> =
+                held.iter().filter(|warning| warning.kind == kind).collect();
+            if of_kind.is_empty() {
+                continue;
+            }
+            let first = of_kind
+                .iter()
+                .find_map(|warning| warning.location.as_deref());
+            ui::print_warning_line(&warning_line(kind, of_kind.len(), first));
+            if self.options.verbose {
+                for warning in of_kind {
+                    ui::print_warning_line(&format!("  {}", warning.message));
+                }
+            }
+        }
     }
 
     /// The command of the step `key` as warnings name it: its arguments and its
@@ -1037,9 +1272,9 @@ impl Output<'_> {
     }
 
     /// Print the fully cached tasks, then the block of each task failing when the
-    /// build ends, then why a build that did not settle did not, then the unchecked
-    /// exits that stand, then the interruption notice of an interrupted build, and
-    /// the final line; return the exit status.
+    /// build ends, then why a build that did not settle did not, then the held
+    /// warnings, the unchecked exits that stand among them, then the interruption
+    /// notice of an interrupted build, and the final line; return the exit status.
     fn finish(
         &self,
         report: &BuildReport,
@@ -1057,8 +1292,18 @@ impl Output<'_> {
             self.not_settled(*limit, changing, written, worked);
         }
         for step in report.unchecked() {
-            self.warn(self.unchecked(&step));
+            let location = format!(
+                "{}:{}",
+                self.render.path(&step.task.task.file),
+                step.task.line
+            );
+            self.hold_or_warn(
+                WarningKind::Unchecked,
+                Some(location),
+                self.unchecked(&step),
+            );
         }
+        self.print_held_warnings();
         let status = match &report.outcome {
             BuildOutcome::Succeeded => 0,
             BuildOutcome::Failed { .. } | BuildOutcome::NotSettled { .. } => TASK_FAILED,
@@ -1247,9 +1492,50 @@ mod tests {
     };
 
     use super::{
-        EngineOptions, Options, Output, SIGNAL_LIMIT, USAGE_ERROR, first_time, interrupt_signals,
-        pass_line, update, with_interrupts,
+        EngineOptions, Options, Output, SIGNAL_LIMIT, USAGE_ERROR, WarningKind, first_time,
+        interrupt_signals, pass_line, update, warning_line, with_interrupts,
     };
+
+    /// The kinds of warning have their lines in the fixed order of the spec, and
+    /// each line counts its warnings in the singular for one and in the plural
+    /// otherwise, with the `file:line` of the first task and the pointer to `kizz
+    /// why`, or neither when no task of the kind is known.
+    #[test]
+    fn warning_lines_follow_the_kind_order_and_count_their_warnings() {
+        let one: Vec<String> = WarningKind::ALL
+            .iter()
+            .map(|kind| warning_line(*kind, 1, Some("kizz.md:3")))
+            .collect();
+        let pointer = "; first: kizz.md:3; details: kizz why kizz.md:3";
+        assert_eq!(one, [
+            format!("warning: 1 unchecked non-zero exit (--fail-unchecked fails it){pointer}"),
+            format!("warning: 1 network or socket connection{pointer}"),
+            format!("warning: 1 self-inflicted rerun{pointer}"),
+            format!("warning: 1 command traced incompletely{pointer}"),
+            format!("warning: 1 file changed by something else during a run{pointer}"),
+            format!(
+                "warning: 1 system call the tracer does not know (cached only with \
+                 --cache-unknown-syscalls){pointer}"
+            ),
+            format!("warning: 1 fetch warning{pointer}"),
+            format!("warning: 1 remote module that changed{pointer}"),
+        ]);
+        let two: Vec<String> = WarningKind::ALL
+            .iter()
+            .map(|kind| warning_line(*kind, 2, None))
+            .collect();
+        assert_eq!(two, [
+            "warning: 2 unchecked non-zero exits (--fail-unchecked fails them)",
+            "warning: 2 network or socket connections",
+            "warning: 2 self-inflicted reruns",
+            "warning: 2 commands traced incompletely",
+            "warning: 2 files changed by something else during a run",
+            "warning: 2 system calls the tracer does not know (cached only with \
+             --cache-unknown-syscalls)",
+            "warning: 2 fetch warnings",
+            "warning: 2 remote modules that changed",
+        ]);
+    }
 
     /// A signal that `signal_hook` would panic on is an error before any
     /// registration: a forbidden signal, zero, a negative number, and a number at

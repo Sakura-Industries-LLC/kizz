@@ -47,6 +47,8 @@ struct Served {
     etag: String,
     /// The path of each request, with its `If-None-Match` header, in order.
     requests: Vec<(String, Option<String>)>,
+    /// Whether every answer is `503 Service Unavailable`, which is no answer.
+    unavailable: bool,
 }
 
 /// A loopback HTTP server that serves one body at every path, with a
@@ -73,6 +75,7 @@ impl Server {
             body: body.to_owned(),
             etag: etag.to_owned(),
             requests: Vec::new(),
+            unavailable: false,
         }));
         let state = Arc::clone(&served);
         thread::spawn(move || {
@@ -96,6 +99,14 @@ impl Server {
         let mut served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
         body.clone_into(&mut served.body);
         etag.clone_into(&mut served.etag);
+    }
+
+    /// Answer every request with `503 Service Unavailable` from now on.
+    fn make_unavailable(&self) {
+        self.served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unavailable = true;
     }
 
     /// The path and the `If-None-Match` header of each request so far.
@@ -142,7 +153,10 @@ fn answer(
     let reply = {
         let mut served = state.lock().unwrap_or_else(PoisonError::into_inner);
         served.requests.push((path.clone(), matching.clone()));
-        if path.starts_with("/redirect/") {
+        if served.unavailable {
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned()
+        } else if path.starts_with("/redirect/") {
             "HTTP/1.1 302 Found\r\nLocation: /files/served-name.bin\r\nContent-Length: \
              0\r\nConnection: close\r\n\r\n"
                 .to_owned()
@@ -309,6 +323,45 @@ fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
         "{third:?}"
     );
     assert_eq!(project.read("build/input.txt")?, "two\n");
+    Ok(())
+}
+
+/// Under the `"warn"` failure policy, a check that upstream does not answer uses
+/// the stored copy, and the build ends with one fetch warning line, before the
+/// final line, with nothing on standard error; with `--verbose`, the whole warning,
+/// which names the URL, follows it.
+#[test]
+fn a_stored_copy_used_under_warn_has_one_warning_line() -> TestResult {
+    let server = Server::start("one\n", "\"v1\"")?;
+    let project = Project::new()?;
+    let url = server.url("/data/input.txt");
+    project.kizz_md(&format!(
+        "fetch(\"{url}\", \"build/\", ttl=0, on_failure=\"warn\")\nrun(\"cat\", \
+         \"build/input.txt\")"
+    ))?;
+    let first = project.build()?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    server.make_unavailable();
+    let kind = "warning: 1 fetch warning; first: kizz.md:3; details: kizz why kizz.md:3";
+    let second = project.build()?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert_eq!(
+        untimed(&second),
+        format!(
+            "ok: 1 task unchanged\n{kind}\nbuild succeeded: 1 task, 0 failed, 0 ran, 1 cached\n"
+        ),
+        "{second:?}"
+    );
+    assert_eq!(second.stderr, "", "{second:?}");
+    assert_eq!(project.read("build/input.txt")?, "one\n");
+
+    let verbose = project.kizz(&["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    let shown = untimed(&verbose);
+    let whole = format!("  using the stored copy of `{url}` because the check failed: ");
+    assert!(shown.contains(&format!("\n{kind}\n{whole}")), "{verbose:?}");
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
     Ok(())
 }
 

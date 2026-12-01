@@ -155,6 +155,13 @@ pub(crate) fn print_warning(message: &str) {
     ));
 }
 
+/// Print a held warning line of a build to standard output, in yellow: a warning
+/// that belongs to no task, the line of a kind of warning, or, with `--verbose`, a
+/// whole warning under it; `line` is already prefixed.
+pub(crate) fn print_warning_line(line: &str) {
+    out(format_args!("{}\n", style(line).yellow()));
+}
+
 /// Print to standard error that the command waits for the cache lock, and who
 /// holds it.
 pub(crate) fn print_waiting(holder: &str) {

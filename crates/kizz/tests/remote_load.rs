@@ -269,9 +269,9 @@ impl Project {
 
 /// A task that loads a module over `http` from a loopback server builds; a second
 /// build makes one conditional request, which the server answers with 304, and
-/// runs nothing; after the module changes on the server, the next build prints the
-/// notice that names the URL and both revisions, repeats it in the summary, and
-/// runs the task's command again because its program changed.
+/// runs nothing; after the module changes on the server, the next build runs the
+/// task's command again because its program changed, and ends with the one warning
+/// line of a remote module that changed, before the final line.
 #[test]
 fn a_module_over_http_is_loaded_checked_and_noticed_when_it_changes() -> TestResult {
     let server = Server::start("greeting = \"one\"\n", "\"v1\"")?;
@@ -305,21 +305,15 @@ fn a_module_over_http_is_loaded_checked_and_noticed_when_it_changes() -> TestRes
     server.change("greeting = \"two\"\n", "\"v2\"");
     let third = project.build()?;
     assert_eq!(third.status, Some(0), "{third:?}");
-    assert!(
-        third
-            .stdout
-            .contains("\n  step 1  echo two  program changed  OK"),
+    // The notice of the changed module is held, and its kind has one line.
+    assert_eq!(
+        support::untimed(&third.stdout),
+        "Use  kizz.md:3  program changed  OK\n  step 1  echo two  program changed  OK\nwarning: 1 \
+         remote module that changed; first: kizz.md:3; details: kizz why kizz.md:3\nbuild \
+         succeeded: 1 task, 0 failed, 1 ran, 0 cached\n",
         "{third:?}"
     );
-    let notice = format!(
-        "the remote module `{url}` changed since the previous build, from revision \"v1\" to \
-         revision \"v2\""
-    );
-    assert!(
-        third.stderr.contains(&format!("warning: {notice}\n")),
-        "{third:?}"
-    );
-    assert_eq!(third.stderr.matches(&notice).count(), 2, "{third:?}");
+    assert_eq!(third.stderr, "", "{third:?}");
     Ok(())
 }
 
