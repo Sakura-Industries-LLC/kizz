@@ -1243,6 +1243,8 @@ mod tests {
                         } else {
                             Verdict::Cached
                         },
+                        duration_nanos: None,
+                        previous_duration_nanos: None,
                     }
                 })
                 .collect(),
@@ -1251,6 +1253,9 @@ mod tests {
             changed: Vec::new(),
             unchecked: Vec::new(),
             fetches: Vec::new(),
+            fetch_nanos: Vec::new(),
+            duration_nanos: 0,
+            failed_step: None,
         }
     }
 

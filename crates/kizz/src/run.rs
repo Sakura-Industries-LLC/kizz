@@ -566,6 +566,8 @@ mod tests {
             position: 2,
             command: "tool a b".to_owned(),
             verdict: Verdict::Cached,
+            duration_nanos: None,
+            previous_duration_nanos: None,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

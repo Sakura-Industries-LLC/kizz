@@ -71,6 +71,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use allocative::Allocative;
@@ -260,6 +261,9 @@ impl fmt::Display for ProgramHash {
 pub struct UnexpectedExit {
     /// The step's argument vector.
     pub argv: Vec<String>,
+    /// The step's working directory: the task directory, or its `run()`'s `cwd=`
+    /// resolved against it.
+    pub cwd: AbsolutePath,
     /// How the command ended.
     pub termination: Termination,
     /// The acceptable exit codes.
@@ -314,6 +318,9 @@ pub struct UncheckedExit {
     pub position: u32,
     /// The step's argument vector.
     pub argv: Vec<String>,
+    /// The step's working directory: the task directory, or its `run()`'s `cwd=`
+    /// resolved against it.
+    pub cwd: AbsolutePath,
     /// How the command ended: never with exit code 0.
     pub termination: Termination,
     /// The command's raw captured output.
@@ -701,6 +708,9 @@ struct TaskState<'a> {
     /// The number of `run()` calls that reached the executor so far, which is the
     /// position of the next step in the task's run.
     started: Cell<u32>,
+    /// The position of the step whose `run()` failed the program, by an exit
+    /// status that `expect` did not accept or by a failure of the executor.
+    failed_step: Cell<Option<u32>>,
     /// The steps that exited with a non-zero code or were killed by a signal and
     /// had no `expect`, in the order they ran, each with whether the program
     /// checked its result.
@@ -710,6 +720,8 @@ struct TaskState<'a> {
     fetch: Option<&'a FetchCache<'a>>,
     /// The fetches of the program, in the order it made them.
     fetches: Cell<Vec<FetchExplanation>>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    fetch_nanos: Cell<Vec<u64>>,
 }
 
 /// A step that is unchecked unless the program checks its result before it ends:
@@ -742,6 +754,8 @@ struct LoadingModule<'a> {
     fetch: Option<&'a FetchCache<'a>>,
     /// The fetches of the module's top-level code, in the order it made them.
     fetches: Cell<Vec<FetchExplanation>>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    fetch_nanos: Cell<Vec<u64>>,
 }
 
 /// The error for `call`, a function that needs the running task, when `eval`
@@ -876,6 +890,28 @@ fn note_fetch(
         return;
     };
     cells::update(cell, |fetches| fetches.push(explanation));
+}
+
+/// Give each fetch that the program that `eval` evaluates noted since the
+/// `fetch()` call that began at `started`, and that has no time yet, the time
+/// since then, so the times stay in step with the fetches.
+fn time_fetches(
+    eval: &Evaluator<'_, '_, '_>,
+    started: Instant,
+) {
+    let Some(extra) = eval.extra else {
+        return;
+    };
+    let (fetches, times) = if let Some(state) = extra.downcast_ref::<TaskState>() {
+        (&state.fetches, &state.fetch_nanos)
+    } else if let Some(loading) = extra.downcast_ref::<LoadingModule>() {
+        (&loading.fetches, &loading.fetch_nanos)
+    } else {
+        return;
+    };
+    let count = cells::update(fetches, |fetches| fetches.len());
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    cells::update(times, |times| times.resize(count.max(times.len()), nanos));
 }
 
 /// The explanation of a fetch of `kind` from `source` that used what it found
@@ -1789,10 +1825,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         };
         let position = state.started.get();
         state.started.set(position.saturating_add(1));
-        let outcome = state
-            .executor
-            .execute(&step)
-            .map_err(|error| starlark::Error::new_other(RunError::from(error)))?;
+        let outcome = state.executor.execute(&step).map_err(|error| {
+            state.failed_step.set(Some(position));
+            starlark::Error::new_other(RunError::from(error))
+        })?;
         if let Some(expect) = &step.expect
             && !matches!(outcome.termination, Termination::Exited(code) if expect.contains(&code))
         {
@@ -1800,8 +1836,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
                 command: step.command(),
                 termination: outcome.termination,
             };
+            state.failed_step.set(Some(position));
             state.unexpected.set(Some(UnexpectedExit {
                 argv: step.argv,
+                cwd: step.cwd,
                 termination: outcome.termination,
                 expect: expect.clone(),
                 output: outcome.output,
@@ -1814,6 +1852,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
                 exit: UncheckedExit {
                     position,
                     argv: step.argv,
+                    cwd: step.cwd,
                     termination: outcome.termination,
                     output: outcome.output,
                     cached: outcome.cached,
@@ -1852,14 +1891,17 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] vendor: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let result = fetch_file(eval, url, to, FetchArguments {
+        let started = Instant::now();
+        let fetched = fetch_file(eval, url, to, FetchArguments {
             ttl,
             on_failure,
             sha256: sha256.into_option(),
             headers,
             matching: r#match,
             vendor,
-        })?;
+        });
+        time_fetches(eval, started);
+        let result = fetched?;
         Ok(eval.heap().alloc(result))
     }
 }
@@ -2905,6 +2947,8 @@ struct ModuleLoader<'a> {
     /// The fetches of the program's loading, remote modules and the `fetch()` calls
     /// of the modules' top-level code, in the order they were made.
     fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    fetch_nanos: Vec<u64>,
 }
 
 impl ModuleLoader<'_> {
@@ -3038,12 +3082,15 @@ impl ModuleLoader<'_> {
                 "the module `{canonical}` loads itself, directly or indirectly"
             )));
         }
+        let started = Instant::now();
         let (fetched, text) = fetch_module(remote, &source, &options, site)?;
         self.fetches.push(fetched.explanation(
             &canonical,
             FetchKind::Module,
             FileCounts::default(),
         ));
+        self.fetch_nanos
+            .push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let revision = fetched.record.revision.clone();
         let module = RemoteModule {
             at_commit: fetched
@@ -3097,6 +3144,7 @@ impl ModuleLoader<'_> {
             self.outcomes.as_mut(),
             self.remote.map(|remote| remote.fetch),
             &mut self.fetches,
+            &mut self.fetch_nanos,
         )
     }
 
@@ -3136,6 +3184,7 @@ fn evaluate_module(
     outcomes: Option<&mut AccessOutcomes>,
     fetch: Option<&FetchCache<'_>>,
     fetches: &mut Vec<FetchExplanation>,
+    fetch_nanos: &mut Vec<u64>,
 ) -> Result<FrozenModule, TaskFailure> {
     let marker = LoadingModule {
         module: name.to_owned(),
@@ -3145,6 +3194,7 @@ fn evaluate_module(
         outcomes: Cell::new(outcomes.is_some().then(AccessOutcomes::new)),
         fetch,
         fetches: Cell::new(Vec::new()),
+        fetch_nanos: Cell::new(Vec::new()),
     };
     let result = Module::with_temp_heap(|module| {
         set_task_value(&module, task);
@@ -3166,6 +3216,7 @@ fn evaluate_module(
     accesses.merge(marker.accesses.into_inner());
     changes.merge(marker.changes.into_inner());
     fetches.append(&mut marker.fetches.into_inner());
+    fetch_nanos.append(&mut marker.fetch_nanos.into_inner());
     if let (Some(outcomes), Some(noted)) = (outcomes, marker.outcomes.into_inner()) {
         outcomes.merge(noted);
     }
@@ -3249,6 +3300,8 @@ pub struct ProgramLoad {
     /// The fetches of the load: each remote module, and each `fetch()` of the
     /// modules' top-level code, in the order they were made.
     pub fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    pub fetch_nanos: Vec<u64>,
     /// The loaded program, or why it could not be loaded.
     pub program: Result<TaskProgram, TaskFailure>,
 }
@@ -3364,6 +3417,7 @@ impl TaskProgram {
             loading: Vec::new(),
             sources: Vec::new(),
             fetches: Vec::new(),
+            fetch_nanos: Vec::new(),
         };
         let file_name = task.relative_file.display().to_string();
         // Blank lines before the source make Starlark's line numbers those of the
@@ -3384,6 +3438,7 @@ impl TaskProgram {
             outcomes,
             sources,
             fetches,
+            fetch_nanos,
             ..
         } = loader;
         let program = parsed.map(|(ast, imports)| {
@@ -3402,6 +3457,7 @@ impl TaskProgram {
             changes,
             outcomes,
             fetches,
+            fetch_nanos,
             program,
         }
     }
@@ -3480,10 +3536,12 @@ impl TaskProgram {
             changes: Cell::new(FileChanges::new()),
             outcomes: Cell::new(noting.then(AccessOutcomes::new)),
             unexpected: Cell::new(None),
+            failed_step: Cell::new(None),
             started: Cell::new(0),
             watched: Cell::new(Vec::new()),
             fetch,
             fetches: Cell::new(Vec::new()),
+            fetch_nanos: Cell::new(Vec::new()),
         };
         let result = Module::with_temp_heap(|module| {
             set_task_value(&module, &task);
@@ -3517,6 +3575,8 @@ impl TaskProgram {
             changes: state.changes.into_inner(),
             outcomes: state.outcomes.into_inner(),
             fetches: state.fetches.into_inner(),
+            fetch_nanos: state.fetch_nanos.into_inner(),
+            failed_step: state.failed_step.get(),
             result,
             unchecked,
         }
@@ -3539,12 +3599,18 @@ pub struct TaskRun {
     /// The fetches of the program's `fetch()` calls while it ran, in the order it
     /// made them, whether or not it failed.
     pub fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    pub fetch_nanos: Vec<u64>,
     /// Whether the program succeeded, or why it failed. Unchecked steps never fail
     /// the run here; `kizz build --fail-unchecked` turns them into a failure.
     pub result: Result<(), TaskFailure>,
     /// Every step the program left unchecked, in the order they ran, with its
     /// command, how it ended, and its output; results from the cache included.
     pub unchecked: Vec<UncheckedExit>,
+    /// The position of the step whose `run()` failed the program, by an exit
+    /// status that `expect` did not accept or by a failure of the executor, when
+    /// one did.
+    pub failed_step: Option<u32>,
 }
 
 /// Unit tests for the runtime's own logic.
@@ -3687,6 +3753,7 @@ mod tests {
     fn unexpected_exit_shows_command_status_and_output() {
         let exit = UnexpectedExit {
             argv: vec!["make".to_owned(), "all".to_owned()],
+            cwd: AbsolutePath::new("/work").unwrap(),
             termination: Termination::Signaled(9),
             expect: vec![0],
             output: CapturedOutput::Merged {

@@ -212,8 +212,8 @@ use crate::{
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
 };
 
-/// Follows the steps of a task run as they start or come from the cache, for the
-/// live output of `kizz run`.
+/// Follows the steps of a task run as they start, end or come from the cache, for
+/// the live output of `kizz run` and for the step events of a build.
 pub trait StepEvents {
     /// The step `decision` starts to run: its command has not started yet, so this
     /// comes before any of its output.
@@ -227,6 +227,16 @@ pub trait StepEvents {
     /// build, and returns `result`: its stored exit status and output, or its stored
     /// failure.
     fn step_cached(
+        &self,
+        _decision: &StepDecision,
+        _result: &Result<StepOutcome, StepError>,
+    ) {
+    }
+
+    /// The step `decision`, which [`StepEvents::step_started`] announced, ended
+    /// with `result`: its exit status and captured output, or its failure. The
+    /// decision holds how long its command ran.
+    fn step_finished(
         &self,
         _decision: &StepDecision,
         _result: &Result<StepOutcome, StepError>,
@@ -300,6 +310,8 @@ struct NotCachedRun {
     /// When the engine began recording the states, in nanoseconds since the Unix
     /// epoch.
     recorded_at_nanos: u64,
+    /// How long the run took, in nanoseconds, as its record holds it.
+    duration_nanos: u64,
     /// What the step returned.
     result: Result<StepOutcome, StepError>,
 }
@@ -1082,13 +1094,17 @@ struct Pending {
     /// The self-inflicted inputs that made the step run in its task's previous
     /// build, for its step position.
     carried: Vec<PathBuf>,
+    /// The duration of the record that the cache check compared the step with, in
+    /// nanoseconds, when it compared one.
+    previous_duration_nanos: Option<u64>,
 }
 
 /// Whether a step runs, as the cache check decided.
 enum Decision {
     /// The step runs, for this reason; with the recorded state the cache check
-    /// compared, when it compared one.
-    Run(RunReason, Option<Baseline>),
+    /// compared, when it compared one, and the duration of the record or result
+    /// that holds that state, in nanoseconds.
+    Run(RunReason, Option<Baseline>, Option<u64>),
     /// The record is a cache hit.
     Hit {
         /// The record.
@@ -1777,7 +1793,7 @@ impl TaskSteps<'_> {
             } else {
                 RunReason::RunNoCache
             };
-            return Ok(Decision::Run(reason, None));
+            return Ok(Decision::Run(reason, None, None));
         }
         if let Some(run) = remembered {
             let checked = check(
@@ -1796,11 +1812,12 @@ impl TaskSteps<'_> {
                         differences: checked.differences,
                     },
                     Some(Baseline::new(&run.observations, run.recorded_at_nanos)),
+                    Some(run.duration_nanos),
                 )
             });
         }
         let Some(record) = self.record(&key)? else {
-            return Ok(Decision::Run(RunReason::NeverRun, None));
+            return Ok(Decision::Run(RunReason::NeverRun, None, None));
         };
         let checked_at_nanos = now_nanos();
         let checked = check(
@@ -1822,6 +1839,7 @@ impl TaskSteps<'_> {
                     &record.observations,
                     record.recorded_at_nanos,
                 )),
+                Some(record.duration_nanos),
             ));
         }
         let machine = self.changed_machine(key, &record, marks)?;
@@ -1841,6 +1859,7 @@ impl TaskSteps<'_> {
                     &record.observations,
                     record.recorded_at_nanos,
                 )),
+                Some(record.duration_nanos),
             )
         })
     }
@@ -1991,21 +2010,25 @@ impl TaskSteps<'_> {
     }
 
     /// Note that the step `step` at `position`, whose key is `key`, was cached and
-    /// returns `result`, and tell the run's step events; its position is stored,
-    /// and its task becomes an owner of the record under `key`, when the run
-    /// finishes, unless it already ran in this build with the same key, whose
-    /// reasons it keeps and whose record its run made it an owner of.
+    /// returns `result`, and tell the run's step events; `previous` is the duration
+    /// of the record the cache check compared, when it compared one. Its position
+    /// is stored, and its task becomes an owner of the record under `key`, when
+    /// the run finishes, unless it already ran in this build with the same key,
+    /// whose reasons it keeps and whose record its run made it an owner of.
     fn note_cached(
         &self,
         position: u32,
         key: StepKey,
         step: &StepSpec,
         result: &Result<StepOutcome, StepError>,
+        previous: Option<u64>,
     ) -> Result<(), StepError> {
         let decision = StepDecision {
             position,
             command: step.command(),
             verdict: Verdict::Cached,
+            duration_nanos: None,
+            previous_duration_nanos: previous,
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2066,10 +2089,49 @@ impl TaskSteps<'_> {
             position: pending.position,
             command,
             verdict: Verdict::Ran(pending.explanation.clone()),
+            duration_nanos: None,
+            previous_duration_nanos: pending.previous_duration_nanos,
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
         Ok(())
+    }
+
+    /// Note in the decision of the step at `position` that its command ran for
+    /// `duration`.
+    fn note_duration(
+        &self,
+        position: u32,
+        duration: Duration,
+    ) {
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == position)
+            {
+                decision.duration_nanos = Some(nanos(duration));
+            }
+        });
+    }
+
+    /// Tell the run's step events that the step at `position`, which was noted as
+    /// ran, ended with `result`.
+    fn note_finished(
+        &self,
+        position: u32,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        let decision = cells::update(&self.decisions, |decisions| {
+            decisions
+                .iter()
+                .rev()
+                .find(|decision| decision.position == position)
+                .cloned()
+        });
+        if let Some(decision) = decision {
+            self.events.step_finished(&decision, result);
+        }
     }
 
     /// Return the result of the cache hit on `record`, stored under `key`, after
@@ -2133,6 +2195,7 @@ impl TaskSteps<'_> {
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();
+        self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
         self.keep_run(
             step,
@@ -2386,6 +2449,7 @@ impl TaskSteps<'_> {
             untraced: step.untraced,
             observations: record.observations,
             recorded_at_nanos: record.recorded_at_nanos,
+            duration_nanos: record.duration_nanos,
             result,
         });
         Ok(())
@@ -2572,6 +2636,7 @@ impl TaskSteps<'_> {
             };
             ran_command(step, program, outcome, None, observed)
         });
+        self.note_duration(pending.position, Duration::ZERO);
         let stored = self.store(step, pending, Finished {
             program: None,
             accesses: lookup.checked().clone(),
@@ -2618,21 +2683,22 @@ impl StepExecutor for TaskSteps<'_> {
         }
         let mut marks = Marks::default();
         let decided = self.decide(key, step, &mut marks);
-        let (reason, baseline) = match decided {
-            Ok(Decision::Run(reason, baseline)) => (reason, baseline),
+        let (reason, baseline, previous_duration_nanos) = match decided {
+            Ok(Decision::Run(reason, baseline, previous)) => (reason, baseline, previous),
             Ok(Decision::Hit {
                 record,
                 checked,
                 checked_at_nanos,
             }) => {
                 self.keep(key, || cached_command(step, &record));
+                let previous = Some(record.duration_nanos);
                 let result = self.hit(&key, *record, checked, checked_at_nanos);
-                self.note_cached(position, key, step, &result)?;
+                self.note_cached(position, key, step, &result, previous)?;
                 return result;
             },
             Ok(Decision::Replay(result)) => {
                 self.keep(key, || self.replayed_command(key, step, &result));
-                self.note_cached(position, key, step, &result)?;
+                self.note_cached(position, key, step, &result, None)?;
                 return result;
             },
             Err(error) => return Err(self.not_started(key, marks, error)),
@@ -2649,6 +2715,7 @@ impl StepExecutor for TaskSteps<'_> {
                     position,
                     explanation,
                     carried,
+                    previous_duration_nanos,
                 };
                 self.look_up_and_run(step, name, &pending, &mut marks)
             },
@@ -2658,6 +2725,7 @@ impl StepExecutor for TaskSteps<'_> {
             Attempt::NotStarted(error) => return Err(self.not_started(key, marks, error)),
             Attempt::Ran(result) => result,
         };
+        self.note_finished(position, &result);
         if self.runs_always(step) {
             self.engine.finish_always(key, &result)?;
         }

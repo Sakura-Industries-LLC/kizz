@@ -78,6 +78,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
     path::PathBuf,
+    time::Instant,
 };
 
 use kizz_store::{
@@ -134,6 +135,29 @@ pub trait BuildEvents {
     ) {
     }
 
+    /// In pass `pass`, the step `decision` of the run of `task` starts to run: its
+    /// command has not started yet. A step that comes from the cache does not
+    /// start.
+    fn step_started(
+        &self,
+        _pass: usize,
+        _task: &TaskInfo,
+        _decision: &StepDecision,
+    ) {
+    }
+
+    /// In pass `pass`, the step `decision` of the run of `task`, which started,
+    /// ended with `result`: its exit status and captured output, or its failure.
+    /// The decision holds how long its command ran.
+    fn step_finished(
+        &self,
+        _pass: usize,
+        _task: &TaskInfo,
+        _decision: &StepDecision,
+        _result: &Result<StepOutcome, StepError>,
+    ) {
+    }
+
     /// The run of a task in pass `pass` ended as `result` says.
     fn task_finished(
         &self,
@@ -171,6 +195,15 @@ pub struct TaskResult {
     /// The fetches of the run, remote modules included, in the order its program
     /// made them.
     pub fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    pub fetch_nanos: Vec<u64>,
+    /// How long kizz spent on the run, in nanoseconds: loading the program,
+    /// running it, and finishing the run.
+    pub duration_nanos: u64,
+    /// When the task failed because a step did, the position of that step in the
+    /// run, counting from zero: its exit status was not one its `expect`
+    /// accepts, or the step itself failed.
+    pub failed_step: Option<u32>,
 }
 
 impl TaskResult {
@@ -413,9 +446,56 @@ struct Builder<'b> {
     /// Follows each step as it starts or comes from the cache: nothing in a build,
     /// the live output of `kizz run`.
     step_events: &'b dyn StepEvents,
+    /// Follows the build: its passes, the steps that start and end, and the runs
+    /// of tasks; nothing under `kizz run`.
+    events: &'b dyn BuildEvents,
+    /// The number of the pass that runs, counting from 1.
+    pass: usize,
     /// The step keys under which the build ran a command so far, which only the
     /// builder's own `&mut self` methods change, so it needs no `RefCell`.
     ran: BTreeSet<StepKey>,
+}
+
+/// The step events of one task run in a build: each goes to the step events of
+/// the builder, and each step that starts or ends also to the build's events,
+/// with the pass and the task.
+struct ForwardSteps<'f> {
+    /// The step events of the builder.
+    steps: &'f dyn StepEvents,
+    /// The build's events.
+    events: &'f dyn BuildEvents,
+    /// The number of the pass, counting from 1.
+    pass: usize,
+    /// The task that runs.
+    task: &'f TaskInfo,
+}
+
+impl StepEvents for ForwardSteps<'_> {
+    fn step_started(
+        &self,
+        decision: &StepDecision,
+    ) {
+        self.steps.step_started(decision);
+        self.events.step_started(self.pass, self.task, decision);
+    }
+
+    fn step_cached(
+        &self,
+        decision: &StepDecision,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        self.steps.step_cached(decision, result);
+    }
+
+    fn step_finished(
+        &self,
+        decision: &StepDecision,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        self.steps.step_finished(decision, result);
+        self.events
+            .step_finished(self.pass, self.task, decision, result);
+    }
 }
 
 impl Builder<'_> {
@@ -474,19 +554,28 @@ impl Builder<'_> {
             task.line,
             task.heading.as_deref(),
         ));
+        let started = Instant::now();
         let load = self.load(task);
         let mut accesses = load.accesses;
         let mut changes = load.changes;
         let mut outcomes = load.outcomes;
         let mut fetches = load.fetches;
+        let mut fetch_nanos = load.fetch_nanos;
+        let mut failed_step = None;
         let (result, decisions, keys, exits, commands) = match load.program {
             Err(failure) => (Err(failure), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             Ok(program) => {
+                let forward = ForwardSteps {
+                    steps: self.step_events,
+                    events: self.events,
+                    pass: self.pass,
+                    task,
+                };
                 let steps = self
                     .engine
                     .task_for(TaskIdentity::of(&program))
                     .with_cache_never(task.cache_never)
-                    .with_events(self.step_events);
+                    .with_events(&forward);
                 let executor = CancelGuard {
                     steps: &steps,
                     engine: self.engine,
@@ -495,8 +584,12 @@ impl Builder<'_> {
                 accesses.merge(run.accesses);
                 changes.merge(run.changes);
                 fetches.extend(run.fetches);
+                fetch_nanos.extend(run.fetch_nanos);
                 if let (Some(outcomes), Some(noted)) = (outcomes.as_mut(), run.outcomes) {
                     outcomes.merge(noted);
+                }
+                if run.result.is_err() {
+                    failed_step = run.failed_step;
                 }
                 let result = match run.result {
                     Ok(()) if self.engine.fails_unchecked() && !run.unchecked.is_empty() => {
@@ -533,6 +626,9 @@ impl Builder<'_> {
                 changed: changes.paths(),
                 unchecked,
                 fetches,
+                fetch_nanos,
+                duration_nanos: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                failed_step,
             },
             TaskTrace {
                 keys,
@@ -592,9 +688,9 @@ impl Builder<'_> {
         number: usize,
         tasks: &[TaskInfo],
         traces: &mut BTreeMap<TaskId, TaskTrace>,
-        events: &dyn BuildEvents,
     ) -> Result<(Pass, bool), StoreError> {
-        events.pass_started(number);
+        self.pass = number;
+        self.events.pass_started(number);
         let mut results = Vec::new();
         for task in tasks {
             if self.engine.is_cancelled() {
@@ -602,7 +698,7 @@ impl Builder<'_> {
             }
             let (result, trace) = self.run_task(task)?;
             traces.insert(task_id(task), trace);
-            events.task_finished(number, &result);
+            self.events.task_finished(number, &result);
             results.push(result);
         }
         let pass = Pass {
@@ -637,6 +733,8 @@ pub fn build(
         caller,
         print,
         step_events: &NoStepEvents,
+        events,
+        pass: 1,
         ran: BTreeSet::new(),
     };
     let limit = pass_limit(ordered.len());
@@ -644,7 +742,7 @@ pub fn build(
     let mut traces = BTreeMap::new();
     let outcome = loop {
         let number = passes.len().saturating_add(1);
-        let (pass, interrupted) = builder.pass(number, &ordered, &mut traces, events)?;
+        let (pass, interrupted) = builder.pass(number, &ordered, &mut traces)?;
         let outcome = if interrupted {
             Some(BuildOutcome::Interrupted)
         } else if !pass.did_work() {
@@ -695,6 +793,8 @@ pub(crate) fn run_task_once(
         caller,
         print,
         step_events,
+        events: &NoEvents,
+        pass: 1,
         ran: BTreeSet::new(),
     };
     let (result, mut trace) = builder.run_task(task)?;

@@ -55,8 +55,8 @@ use std::{
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, INTERRUPTED, NoPathError, Pass,
-    PrintSink, Render, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, WhyReport,
-    WorkerPool, build, load, task_id, why,
+    PrintSink, Render, StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo,
+    TaskResult, UncheckedStep, WhyReport, WorkerPool, build, load, task_id, why,
 };
 use kizz_store::{
     BuildId, Change, Explanation, LearnedOrder, MachineChange, Reason, RunReason, StepRecord,
@@ -2179,5 +2179,253 @@ fn a_tracer_failure_runs_once_per_build() -> TestResult {
         tracer.runs(),
         lines(&["tool tracer-fail", "tool tracer-fail again"])
     );
+    Ok(())
+}
+
+/// Keeps the passes, the steps that start and end, and the task runs that end,
+/// as text.
+#[derive(Default)]
+struct StepLog {
+    /// What the build reported, in order.
+    seen: Mutex<Vec<String>>,
+}
+
+impl StepLog {
+    /// What the build reported, in order.
+    fn seen(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keep `line`.
+    fn push(
+        &self,
+        line: String,
+    ) {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
+    }
+}
+
+impl BuildEvents for StepLog {
+    fn pass_started(
+        &self,
+        pass: usize,
+    ) {
+        self.push(format!("pass {pass}"));
+    }
+
+    fn step_started(
+        &self,
+        pass: usize,
+        task: &TaskInfo,
+        decision: &StepDecision,
+    ) {
+        self.push(format!(
+            "pass {pass}: {} step {} started",
+            task.heading.as_deref().unwrap_or("?"),
+            decision.position
+        ));
+    }
+
+    fn step_finished(
+        &self,
+        pass: usize,
+        task: &TaskInfo,
+        decision: &StepDecision,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        self.push(format!(
+            "pass {pass}: {} step {} ended {} {}",
+            task.heading.as_deref().unwrap_or("?"),
+            decision.position,
+            if decision.duration_nanos.is_some() {
+                "timed"
+            } else {
+                "no time"
+            },
+            if result.is_ok() { "ok" } else { "error" },
+        ));
+    }
+
+    fn task_finished(
+        &self,
+        pass: usize,
+        result: &TaskResult,
+    ) {
+        self.push(format!("pass {pass}: {}", describe(result)));
+    }
+}
+
+/// A step that ran has the time its command took, and a cached step has none; a
+/// step that runs again under the same key has, as its previous duration, the
+/// duration that its first run recorded, and a step that never ran has none. A
+/// task run's time covers the times of its steps.
+#[test]
+fn steps_that_ran_have_times_and_reruns_have_the_recorded_duration() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Use", "run(\"tool\", \"read:out.txt\")"),
+        ("Make", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer)?.report;
+    assert_eq!(passes(&report), vec![
+        lines(&["Use ran ok", "Make ran ok"]),
+        lines(&["Use ran ok", "Make cached ok"]),
+        lines(&["Use cached ok", "Make cached ok"]),
+    ]);
+    let step = |pass: usize, heading: &str| -> TestResult<StepDecision> {
+        Ok(task_in(&report, pass, heading)?
+            .decisions
+            .first()
+            .ok_or("no step")?
+            .clone())
+    };
+
+    let first = step(1, "Use")?;
+    let first_duration = first.duration_nanos.ok_or("the first run has no time")?;
+    assert_eq!(first.previous_duration_nanos, None);
+    assert!(step(1, "Make")?.duration_nanos.is_some());
+    assert_eq!(step(1, "Make")?.previous_duration_nanos, None);
+
+    // The consumer runs again under the same key, because its input appeared.
+    let rerun = step(2, "Use")?;
+    assert!(matches!(rerun.verdict, Verdict::Ran(_)), "{rerun:?}");
+    assert!(rerun.duration_nanos.is_some());
+    assert_eq!(rerun.previous_duration_nanos, Some(first_duration));
+
+    let cached = step(2, "Make")?;
+    assert_eq!(cached.verdict, Verdict::Cached);
+    assert_eq!(cached.duration_nanos, None);
+    assert_eq!(step(3, "Use")?.duration_nanos, None);
+
+    for pass in &report.passes {
+        for result in &pass.tasks {
+            let steps: u64 = result
+                .decisions
+                .iter()
+                .filter_map(|decision| decision.duration_nanos)
+                .fold(0_u64, u64::saturating_add);
+            assert!(result.duration_nanos >= steps, "{result:?}");
+            assert_eq!(result.failed_step, None);
+            assert_eq!(result.fetch_nanos.len(), result.fetches.len());
+        }
+    }
+    Ok(())
+}
+
+/// In a two-pass build, every step that ran has one start and one end event, in
+/// that order, after the events of the task before it and before the end of its
+/// own task run; a cached step has no start event.
+#[test]
+fn steps_that_run_start_and_end_within_their_task_and_cached_steps_do_not_start() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Use", "run(\"tool\", \"read:out.txt\")"),
+        (
+            "Make",
+            "run(\"tool\", \"write:out.txt=made\")\nrun(\"tool\", \"other\")",
+        ),
+    ])?;
+    let tracer = FakeTracer::default();
+    let log = StepLog::default();
+    let report = fixture
+        .build_with(&tracer, Cancellation::new(), &log)?
+        .report;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(
+        log.seen(),
+        lines(&[
+            "pass 1",
+            "pass 1: Use step 0 started",
+            "pass 1: Use step 0 ended timed ok",
+            "pass 1: Use ran ok",
+            "pass 1: Make step 0 started",
+            "pass 1: Make step 0 ended timed ok",
+            "pass 1: Make step 1 started",
+            "pass 1: Make step 1 ended timed ok",
+            "pass 1: Make ran ok",
+            "pass 2",
+            "pass 2: Use step 0 started",
+            "pass 2: Use step 0 ended timed ok",
+            "pass 2: Use ran ok",
+            "pass 2: Make cached ok",
+            "pass 3",
+            "pass 3: Use cached ok",
+            "pass 3: Make cached ok",
+        ])
+    );
+    Ok(())
+}
+
+/// An unexpected exit and an unchecked exit carry the working directory of their
+/// `run()`, its `cwd=` included, and a task that a step failed names the position
+/// of the failing `run()`: by an exit that `expect` does not accept, or by a
+/// program that is not found, in every pass, from the cache too.
+#[test]
+fn failures_carry_the_working_directory_and_the_failing_step() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("sub/keep", "")?;
+    fixture.kizz("", &[
+        (
+            "Fail",
+            "run(\"tool\")\nrun(\"tool\", \"need:missing.txt\", cwd = \"sub\", expect = [0])",
+        ),
+        (
+            "Ignore",
+            "run(\"tool\", \"need:missing.txt\", cwd = \"sub\")\nrun(\"tool\", \
+             \"need:missing.txt\")",
+        ),
+        (
+            "Lost",
+            "run(\"tool\")\nrun(\"tool\", \"two\")\nrun(\"nope\")",
+        ),
+    ])?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer)?.report;
+    assert!(
+        matches!(report.outcome, BuildOutcome::Failed { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(report.passes.len(), 2);
+    for pass in 1..=2 {
+        let failed = task_in(&report, pass, "Fail")?;
+        assert_eq!(failed.failed_step, Some(1), "pass {pass}");
+        let Err(TaskFailure::UnexpectedExit { exit, .. }) = &failed.result else {
+            return Err(format!("pass {pass}: {:?}", failed.result).into());
+        };
+        assert_eq!(exit.cwd.as_path(), fixture.path("sub"), "pass {pass}");
+        assert_eq!(exit.termination, Termination::Exited(1));
+
+        let lost = task_in(&report, pass, "Lost")?;
+        assert_eq!(lost.failed_step, Some(2), "pass {pass}");
+        assert!(
+            matches!(lost.result, Err(TaskFailure::Program { .. })),
+            "{:?}",
+            lost.result
+        );
+
+        let ignored = task_in(&report, pass, "Ignore")?;
+        assert_eq!(ignored.failed_step, None, "pass {pass}");
+        let directories: Vec<(u32, PathBuf)> = ignored
+            .unchecked
+            .iter()
+            .map(|step| (step.exit.position, step.exit.cwd.as_path().to_path_buf()))
+            .collect();
+        assert_eq!(
+            directories,
+            vec![
+                (0, fixture.path("sub")),
+                (1, fixture.project.path().to_path_buf())
+            ],
+            "pass {pass}"
+        );
+    }
     Ok(())
 }

@@ -134,6 +134,13 @@ pub struct StepDecision {
     pub command: String,
     /// What the build decided.
     pub verdict: Verdict,
+    /// How long the command ran in this run, in nanoseconds, as the engine measures
+    /// it for the step record's duration; `None` for a step that came from the
+    /// cache or was returned again within the build.
+    pub duration_nanos: Option<u64>,
+    /// The duration, in nanoseconds, of the record that the cache check compared
+    /// the step with; `None` when it compared none. Nothing new is stored for it.
+    pub previous_duration_nanos: Option<u64>,
 }
 
 /// The loud warning for a step that re-ran in consecutive builds for the same

@@ -885,12 +885,14 @@ fn ignored_non_zero_exits_and_signals_are_unchecked() -> TestResult {
         "a = run(\"fails\", \"one\")\nb = run(\"killed\", capture = \"merged\")\nc = \
          run(\"ok\")\n",
     )?;
+    let cwd = task.dir.clone();
     let (run, _) = run_whole(task, &exits())?;
     run.result?;
     assert_eq!(run.unchecked, [
         UncheckedExit {
             position: 0,
             argv: vec!["fails".to_owned(), "one".to_owned()],
+            cwd: cwd.clone(),
             termination: Termination::Exited(3),
             output: CapturedOutput::Split {
                 stdout: b"out\n".to_vec(),
@@ -901,6 +903,7 @@ fn ignored_non_zero_exits_and_signals_are_unchecked() -> TestResult {
         UncheckedExit {
             position: 1,
             argv: vec!["killed".to_owned()],
+            cwd,
             termination: Termination::Signaled(9),
             output: CapturedOutput::Merged {
                 output: b"out\nerr\n".to_vec(),
@@ -1021,11 +1024,13 @@ fn cached_results_and_failed_programs_report_unchecked_steps() -> TestResult {
 /// the failure's first line names the command that was given `--fail-unchecked`,
 /// `kizz build` or `kizz run`, and only its first line depends on it.
 #[test]
-fn unchecked_failures_show_each_command_status_and_output() {
+fn unchecked_failures_show_each_command_status_and_output() -> TestResult {
+    let cwd = AbsolutePath::new("/work")?;
     let exits = vec![
         UncheckedExit {
             position: 0,
             argv: vec!["false".to_owned()],
+            cwd: cwd.clone(),
             termination: Termination::Exited(1),
             output: CapturedOutput::Split {
                 stdout: b"out".to_vec(),
@@ -1036,6 +1041,7 @@ fn unchecked_failures_show_each_command_status_and_output() {
         UncheckedExit {
             position: 2,
             argv: vec!["sleep".to_owned(), "9".to_owned()],
+            cwd,
             termination: Termination::Signaled(9),
             output: CapturedOutput::Merged {
                 output: b"partial\n".to_vec(),
@@ -1073,6 +1079,7 @@ fn unchecked_failures_show_each_command_status_and_output() {
              makes that fail the task\n{steps}"
         )
     );
+    Ok(())
 }
 
 /// An executor for the encoding tests, by the step's first argument: `one` exits
