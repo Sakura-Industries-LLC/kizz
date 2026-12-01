@@ -23,6 +23,7 @@
 )]
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     ffi::CString,
     fs,
@@ -38,10 +39,12 @@ use std::{
     time::SystemTime,
 };
 
+use kizz_core::records::fields_of;
 use kizz_store::{
-    Change, ChangedRead, Connection, LOCK_FILE_NAME, NotCachedReason, PathState, StepRecord, Store,
-    Times,
+    CacheLock, Change, ChangedRead, Connection, LOCK_FILE_NAME, LockDetails, NotCachedReason,
+    PathState, StepRecord, Store, Times,
 };
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod support;
@@ -3434,5 +3437,481 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
         task("Hold", "kizz.md:3", 1, NEW, "OK").as_str(),
         "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
+    Ok(())
+}
+
+/// The tasks of the tests of the records, after `Stable`, which an earlier build
+/// ran so it is fully cached: `Use` fails in pass 1 and passes in pass 2, once
+/// `Make` wrote its input, an intermediate failure; `Bad` fails in every pass; and
+/// `Ignore` leaves `false` unchecked, a warning. Their blocks open on lines 10, 17,
+/// 24 and 31.
+const RECORD_TASKS: [(&str, &str); 5] = [
+    ("Stable", "run(\"true\")"),
+    ("Use", "run(\"cat\", \"out.txt\", expect = [0])"),
+    ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+    (
+        "Bad",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+    ),
+    ("Ignore", "run(\"false\")"),
+];
+
+/// A project whose first build ran `Stable` alone, then given every task of
+/// [`RECORD_TASKS`].
+fn records_project() -> TestResult<Project> {
+    let project = Project::new()?;
+    project.kizz_md("", RECORD_TASKS.get(..1).ok_or("no first task")?)?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.kizz_md("", &RECORD_TASKS)?;
+    Ok(project)
+}
+
+/// `records` with only the project's paths in the `missing` field of each
+/// `failure` record and its `missing_count` replaced by `null`: the paths that a
+/// command's loader or shell looks for outside the project depend on the machine,
+/// as [`project_paths_only`] says of the text.
+fn project_records(records: Vec<Value>) -> Vec<Value> {
+    records
+        .into_iter()
+        .map(|mut record| {
+            if let Some(object) = record.as_object_mut()
+                && object.get("type") == Some(&json!("failure"))
+            {
+                if let Some(Value::Array(paths)) = object.get_mut("missing") {
+                    paths.retain(|path| path.as_str().is_some_and(|path| !path.starts_with('/')));
+                }
+                object.insert("missing_count".to_owned(), Value::Null);
+            }
+            record
+        })
+        .collect()
+}
+
+/// The records of `text`, untimed ([`support::untimed_records`]) and with only
+/// the project's missing paths ([`project_records`]).
+fn records_of(text: &str) -> TestResult<Vec<Value>> {
+    Ok(project_records(support::untimed_records(text)?))
+}
+
+/// A `task` record of the task `name` at `line` of `kizz.md`, untimed.
+fn task_record(
+    name: &str,
+    line: u64,
+    pass: u64,
+    status: &str,
+    ok: bool,
+) -> Value {
+    json!({
+        "type": "task", "task": name, "file": "kizz.md", "line": line, "pass": pass,
+        "status": status, "ok": ok, "seconds": null, "last_seconds": null,
+    })
+}
+
+/// The `step` record of the first step, the command `command`, of the task `name`
+/// at `line` of `kizz.md`, untimed.
+fn step_record(
+    name: &str,
+    line: u64,
+    pass: u64,
+    command: &str,
+    status: &str,
+    ok: bool,
+) -> Value {
+    json!({
+        "type": "step", "task": name, "file": "kizz.md", "line": line, "pass": pass,
+        "step": 1, "kind": "command", "command": command, "status": status, "ok": ok,
+        "seconds": null, "last_seconds": null,
+    })
+}
+
+/// The records of a build of the project of [`records_project`], untimed and with
+/// only the project's missing paths.
+fn expected_records() -> Vec<Value> {
+    let bad = "sh -c echo bad; exit 3";
+    let make = "sh -c echo made > out.txt";
+    let error = starlark_error(
+        &format!("run(): command `{bad}`: exit code 3, which `expect` does not accept"),
+        26,
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+    );
+    vec![
+        json!({"type": "build", "format": "kizz-build", "version": 1, "targets": "ci"}),
+        task_record("Use", 10, 1, NEW, false),
+        step_record("Use", 10, 1, "cat out.txt", NEW, false),
+        task_record("Make", 17, 1, NEW, true),
+        step_record("Make", 17, 1, make, NEW, true),
+        task_record("Bad", 24, 1, NEW, false),
+        step_record("Bad", 24, 1, bad, NEW, false),
+        task_record("Ignore", 31, 1, NEW, true),
+        step_record("Ignore", 31, 1, "false", NEW, true),
+        task_record("Use", 10, 2, "changed: out.txt", true),
+        step_record("Use", 10, 2, "cat out.txt", "changed: out.txt", true),
+        task_record("Stable", 3, 3, "unchanged", true),
+        step_record("Stable", 3, 3, "true", "cached", true),
+        json!({
+            "type": "failure", "task": "Bad", "file": "kizz.md", "line": 24, "pass": 1,
+            "step": 1, "command": bad, "cwd": ".", "exit": 3, "signal": null, "expect": [0],
+            "message": error.join("\n"), "missing": [], "missing_count": null, "print": [],
+            "output": ["bad"], "output_lines": 1,
+        }),
+        json!({
+            "type": "warning", "kind": "unchecked", "count": 1, "first_file": "kizz.md",
+            "first_line": 31,
+            "messages": [unchecked_false("kizz.md:31 (Ignore)", false, false)],
+        }),
+        json!({
+            "type": "summary", "verdict": "build failed", "tasks": 5, "failed": 1, "ran": 4,
+            "cached": 1, "intermediate_failures": 1, "seconds": null, "status": 1,
+        }),
+    ]
+}
+
+/// The text of a build of the project of [`records_project`], untimed and with
+/// only the project's missing paths.
+fn expected_text() -> String {
+    let mut expected = lines(&[
+        &task("Use", "kizz.md:10", 1, NEW, "FAIL"),
+        &step(1, "cat out.txt", NEW, "FAIL"),
+        &task("Make", "kizz.md:17", 1, NEW, "OK"),
+        &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+        &task("Bad", "kizz.md:24", 1, NEW, "FAIL"),
+        &step(1, "sh -c echo bad; exit 3", NEW, "FAIL"),
+        &task("Ignore", "kizz.md:31", 1, NEW, "OK"),
+        &step(1, "false", NEW, "OK"),
+        &task("Use", "kizz.md:10", 2, "changed: out.txt", "OK"),
+        &step(1, "cat out.txt", "changed: out.txt", "OK"),
+        "ok: 1 task unchanged",
+        "━━ FAIL Bad  kizz.md:24  step 1 ━━",
+        "command: sh -c echo bad; exit 3",
+        "cwd: .",
+        "exit: 3 (expect accepts 0)",
+        "stdout:",
+        "  bad",
+        "stderr: none",
+    ]);
+    expected.extend(starlark_error(
+        "run(): command `sh -c echo bad; exit 3`: exit code 3, which `expect` does not accept",
+        26,
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+    ));
+    expected.push(unchecked_kind(1, "kizz.md:31"));
+    expected.push(
+        "build failed: 5 tasks, 1 failed, 4 ran, 1 cached; intermediate failures: 1".to_owned(),
+    );
+    owned_text(&expected)
+}
+
+/// The names of the members of the JSON object `line`, in the order the line
+/// writes them: the strings at depth 1 that a `:` follows.
+fn member_names(line: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut depth = 0_usize;
+    let mut string: Option<String> = None;
+    let mut escaped = false;
+    let mut last: Option<String> = None;
+    for character in line.chars() {
+        if let Some(text) = &mut string {
+            if escaped {
+                escaped = false;
+                text.push(character);
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                last = string.take();
+            } else {
+                text.push(character);
+            }
+            continue;
+        }
+        match character {
+            '"' => string = Some(String::new()),
+            '{' | '[' => depth = depth.saturating_add(1),
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ':' if depth == 1 => names.extend(last.take()),
+            _ => last = None,
+        }
+    }
+    names
+}
+
+/// Every line of `text` is one record that holds exactly the fields that
+/// `kizz_core::records::RECORD_FIELDS` lists for its type, in their order.
+fn assert_record_fields(text: &str) -> TestResult {
+    assert_ne!(text, "");
+    for line in text.lines() {
+        let record: Value = serde_json::from_str(line)?;
+        let kind = record
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("no type: {line}"))?;
+        let expected = fields_of(kind).ok_or_else(|| format!("unknown type {kind}: {line}"))?;
+        assert_eq!(member_names(line), expected, "{line}");
+    }
+    Ok(())
+}
+
+/// `kizz build --json` of a build of two passes with a task that fails at the end,
+/// an intermediate failure, a fully cached task and a warning: every line of
+/// standard output is one JSON object, and the records are exactly the expected
+/// ones, the `build` record first and the `summary` record last, whose verdict and
+/// counts are those of the final line of the same build with `--output` and
+/// without `--json`, whose standard output is the text and whose file holds the
+/// same records; with both options, standard output and the file hold the same
+/// records. Every record holds the fields of its type, in order.
+#[test]
+fn json_and_output_write_the_records_of_the_build() -> TestResult {
+    let json = records_project()?;
+    let run = json.run("", &["build", "--json", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(records_of(&run.stdout)?, expected_records());
+    assert_record_fields(&run.stdout)?;
+
+    let file = records_project()?;
+    let text = file.run("", &["build", "--output=report.jsonl", "ci"])?;
+    assert_eq!(text.status, Some(1), "{text:?}");
+    assert_eq!(untimed(&text), expected_text());
+    let written = fs::read_to_string(file.root.join("report.jsonl"))?;
+    assert_eq!(records_of(&written)?, expected_records());
+    assert_record_fields(&written)?;
+    assert_eq!(
+        support::final_line(&text.stdout),
+        "build failed: 5 tasks, 1 failed, 4 ran, 1 cached; intermediate failures: 1"
+    );
+
+    let both = records_project()?;
+    let run = both.run("", &["build", "--json", "--output=report.jsonl", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let written = fs::read_to_string(both.root.join("report.jsonl"))?;
+    assert_eq!(records_of(&run.stdout)?, records_of(&written)?);
+    assert_eq!(records_of(&written)?, expected_records());
+    Ok(())
+}
+
+/// The records of a build that succeeds, and of one whose tasks are all cached,
+/// hold the fields of their types, in order, end with a `summary` record that
+/// matches the final line, and have a `task` record for every selected task.
+#[test]
+fn the_records_of_a_successful_build_hold_their_fields() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[
+        ("Use", "run(\"cat\", \"out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+    ])?;
+    for (ran, cached) in [(2, 0), (0, 2)] {
+        let run = project.run("", &["build", "--json", "ci"])?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert_record_fields(&run.stdout)?;
+        let records = records_of(&run.stdout)?;
+        assert_eq!(
+            records.last(),
+            Some(&json!({
+                "type": "summary", "verdict": "build succeeded", "tasks": 2, "failed": 0,
+                "ran": ran, "cached": cached, "intermediate_failures": 0, "seconds": null,
+                "status": 0,
+            }))
+        );
+        let tasks: BTreeSet<&str> = records
+            .iter()
+            .filter(|record| record["type"] == "task")
+            .filter_map(|record| record["task"].as_str())
+            .collect();
+        assert_eq!(tasks, BTreeSet::from(["Make", "Use"]));
+    }
+    Ok(())
+}
+
+/// A failure record holds the same last 40 lines of output as the block, and the
+/// full count of lines.
+#[test]
+fn a_failure_record_holds_the_last_40_lines() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Show",
+        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0])",
+    )])?;
+    let run = project.run("", &["build", "--json", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let records = records_of(&run.stdout)?;
+    let failure = records
+        .iter()
+        .find(|record| record["type"] == "failure")
+        .ok_or("no failure record")?;
+    let last: Vec<String> = (173..=212).map(|number: u32| number.to_string()).collect();
+    assert_eq!(failure["output"], json!(last));
+    assert_eq!(failure["output_lines"], json!(212));
+    Ok(())
+}
+
+/// An `--output` that names a directory or a file in a missing directory is a
+/// usage error, with status 2, that runs nothing and never waits for the cache
+/// lock, also while another process holds it.
+#[test]
+fn output_usage_errors_exit_with_2_also_while_the_cache_is_locked() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Mark", "run(\"sh\", \"-c\", \": > ran\")")])?;
+    let cases = [
+        (
+            &["build", "--output=missing/report.jsonl", "ci"][..],
+            "error: the directory of --output does not exist: ",
+        ),
+        (
+            &["build", "--output=.", "ci"][..],
+            "error: --output names a directory: .",
+        ),
+        (
+            &["build", "--json", "--output=.", "ci"][..],
+            "error: --output names a directory: .",
+        ),
+    ];
+    for locked in [false, true] {
+        let lock = if locked {
+            Some(CacheLock::acquire(
+                project.cache.path(),
+                &LockDetails::current(),
+                |_| {},
+            )?)
+        } else {
+            None
+        };
+        for (args, message) in cases {
+            let run = project.run("", args)?;
+            assert_eq!(run.status, Some(2), "{args:?}, locked {locked}: {run:?}");
+            assert!(
+                run.stderr.contains(message),
+                "{args:?}, locked {locked}: {run:?}"
+            );
+            assert!(
+                !run.stderr.contains("waiting for the kizz cache"),
+                "{args:?}, locked {locked}: {run:?}"
+            );
+            assert_eq!(run.stdout, "", "{args:?}, locked {locked}: {run:?}");
+        }
+        if let Some(lock) = lock {
+            lock.release()?;
+        }
+    }
+    assert!(!project.root.join("ran").exists());
+    assert!(!project.root.join("missing").exists());
+    Ok(())
+}
+
+/// A records file that cannot be written, because the build's own command
+/// removed the directory of `--output`, is an error: a build that otherwise
+/// succeeded exits with 2, and a failed one keeps its status 1. The gate runs as
+/// root, which a read-only directory does not stop, so the directory is removed.
+#[test]
+fn a_records_file_that_cannot_be_written_makes_a_successful_build_exit_with_2() -> TestResult {
+    for (body, status) in [
+        ("run(\"rmdir\", \"out\")", 2),
+        (
+            "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0])",
+            1,
+        ),
+    ] {
+        let project = Project::new()?;
+        project.kizz_md("", &[("Gone", body)])?;
+        fs::create_dir(project.root.join("out"))?;
+        let run = project.run("", &["build", "--output=out/report.jsonl", "ci"])?;
+        assert_eq!(run.status, Some(status), "{body}: {run:?}");
+        assert!(
+            run.stderr.contains(&format!(
+                "error: cannot write the records to {}: ",
+                project.root.join("out/report.jsonl").display()
+            )),
+            "{body}: {run:?}"
+        );
+        assert!(!project.root.join("out").exists());
+    }
+    Ok(())
+}
+
+/// An interrupted build with `--output` writes the file, whose last record is
+/// the `summary` with the verdict `build interrupted` and the status 130.
+#[test]
+fn an_interrupted_build_writes_its_records() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Wait",
+        "run(\"sh\", \"-c\", \": > started; sleep 30\")",
+    )])?;
+    let (child, lines) =
+        project.start(project.command("", &["build", "--output=report.jsonl", "ci"]))?;
+    let pid = libc::pid_t::try_from(child.id())?;
+    // SAFETY: `kill` only sends a signal, here to the `kizz` process this test started
+    // and has not yet waited for, so the process ID still names it.
+    let sent = unsafe { libc::kill(pid, libc::SIGINT) };
+    assert_eq!(sent, 0, "{}", io::Error::last_os_error());
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(130), "{rest:?}");
+    let records = records_of(&fs::read_to_string(project.root.join("report.jsonl"))?)?;
+    assert_eq!(
+        records.last(),
+        Some(&json!({
+            "type": "summary", "verdict": "build interrupted", "tasks": 1, "failed": 0,
+            "ran": 1, "cached": 0, "intermediate_failures": 0, "seconds": null, "status": 130,
+        }))
+    );
+    assert_eq!(
+        records.first().map(|record| &record["type"]),
+        Some(&json!("build"))
+    );
+    Ok(())
+}
+
+/// With `--json`, standard output holds no banner and no escape character, with
+/// `--color always` and without `--no-banner` too.
+#[test]
+fn json_writes_no_banner_and_no_escape() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Fail",
+        "run(\"sh\", \"-c\", \"exit 3\", expect = [0])",
+    )])?;
+    let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(["--color", "always", "build", "--json", "ci"])
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", project.cache.path())
+        .env("PATH", PATH)
+        .current_dir(&project.root)
+        .stdin(Stdio::null())
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+    assert!(!stdout.contains("Traced, cached builds"), "{stdout}");
+    assert_record_fields(&stdout)?;
+    Ok(())
+}
+
+/// With `--json`, a `print(..., debug=True)` line goes to standard error once for
+/// each pass, with the task, `file:line` and the pass; every line of standard
+/// output is one record, and the records equal those of the same build with
+/// `debug=True` removed.
+#[test]
+fn json_keeps_debug_lines_on_standard_error() -> TestResult {
+    let mut records = Vec::new();
+    for debug in [Some("True"), None] {
+        let project = Project::new()?;
+        let tasks = two_pass_tasks(debug);
+        let borrowed: Vec<(&str, &str)> = tasks
+            .iter()
+            .map(|(heading, body)| (*heading, body.as_str()))
+            .collect();
+        project.kizz_md("", &borrowed)?;
+        let run = project.run("", &["build", "--json", "ci"])?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        let expected = if debug.is_some() {
+            use_debug_lines()
+        } else {
+            String::new()
+        };
+        assert_eq!(run.stderr, expected, "{run:?}");
+        assert_record_fields(&run.stdout)?;
+        records.push(records_of(&run.stdout)?);
+    }
+    assert_eq!(records.first(), records.last());
     Ok(())
 }

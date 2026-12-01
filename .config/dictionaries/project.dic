@@ -257,6 +257,7 @@ interp
 iovec
 isdigit
 JSET
+jsonl
 kibibytes
 kizz
 kwargs

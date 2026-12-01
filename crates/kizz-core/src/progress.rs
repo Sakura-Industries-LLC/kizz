@@ -221,7 +221,7 @@ const fn step_ran(decision: &StepDecision) -> bool {
 }
 
 /// The fetches of `result` that changed files, each with how long it took.
-fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u64)> {
+pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u64)> {
     result
         .fetches
         .iter()
@@ -780,7 +780,7 @@ fn output_lines(
 /// show where the error is, then the lines before it, the Starlark stack, each
 /// indented by two spaces, trailing spaces and empty lines at the ends left out. A
 /// message without such a line reads in its own order.
-fn message_lines(message: &str) -> Vec<String> {
+pub(crate) fn message_lines(message: &str) -> Vec<String> {
     let lines: Vec<&str> = message.trim_end().lines().collect();
     let at = lines
         .iter()

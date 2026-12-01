@@ -48,6 +48,23 @@ const DEFAULT_WIDTH: usize = 80;
 /// it first.
 static STATUS_SHOWN: AtomicBool = AtomicBool::new(false);
 
+/// Whether standard output holds only the records of `kizz build --json`, so
+/// every line of text meant for it, the banner and the live status line included,
+/// is dropped ([`records_only`]).
+static RECORDS_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Keep standard output for the records of `kizz build --json` from here on:
+/// every later line of text meant for it is dropped, and only [`print_record`]
+/// writes there. Standard error is unchanged.
+pub(crate) fn records_only() {
+    RECORDS_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// Whether standard output holds only records ([`records_only`]).
+fn text_dropped() -> bool {
+    RECORDS_ONLY.load(Ordering::Relaxed)
+}
+
 /// The SGR parameters of each style that kizz's lines use.
 mod sgr {
     /// Green: `OK`, and the verdict of a build that succeeded.
@@ -366,7 +383,7 @@ pub(crate) fn show_status(
     command: &str,
     screen: Screen,
 ) {
-    if screen.terminal {
+    if screen.terminal && !text_dropped() {
         draw_status(
             io::stdout().lock(),
             &STATUS_SHOWN,
@@ -404,10 +421,20 @@ fn write_to(
 }
 
 /// Write `text` to standard output, dropping a failure, after erasing the live
-/// status line.
+/// status line; dropped whole when standard output holds only records.
 fn out(text: fmt::Arguments<'_>) {
+    if text_dropped() {
+        return;
+    }
     clear_status();
     write_to(io::stdout().lock(), text);
+}
+
+/// Write the record `line` of `kizz build --json` or `--output` to standard
+/// output, with a newline: the only writer there once [`records_only`] is set.
+pub(crate) fn print_record(line: &str) {
+    clear_status();
+    write_to(io::stdout().lock(), format_args!("{line}\n"));
 }
 
 /// Write `text` to standard error, dropping a failure, after erasing the live
@@ -654,6 +681,9 @@ fn write_bytes_to(
 /// Write `bytes`, output that a command wrote to standard output, to standard
 /// output as they are, such as the stored output of a cache hit.
 pub(crate) fn print_output(bytes: &[u8]) {
+    if text_dropped() {
+        return;
+    }
     clear_status();
     write_bytes_to(io::stdout().lock(), bytes);
 }

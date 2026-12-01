@@ -1484,7 +1484,7 @@ impl Json {
 /// Append `value` to `text` as a JSON string, escaped as `serde_json` escapes it:
 /// `"` and `\` with a backslash, the control characters with a short escape where
 /// JSON has one and `\u00XX` otherwise, and everything else as it is.
-fn write_json_string(
+pub(crate) fn write_json_string(
     text: &mut String,
     value: &str,
 ) {

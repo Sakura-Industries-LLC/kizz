@@ -166,7 +166,8 @@ fn working_directory() -> Result<AbsolutePath, String> {
 
 /// The absolute path of `output`, relative to `cwd` when it is relative, once it is
 /// checked: it names a file, not a directory, and the directory that holds it
-/// exists. `kizz run --output` checks its file with it too.
+/// exists. `kizz run --output` and `kizz build --output` check their files with it
+/// too.
 ///
 /// # Errors
 ///

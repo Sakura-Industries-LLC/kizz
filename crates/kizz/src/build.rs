@@ -61,6 +61,18 @@
 //! `running <task>: <command>`, which the next line printed erases; piped output
 //! never has it.
 //!
+//! Machine format ([`kizz_core::records`]): `--json` writes the build's records,
+//! JSON Lines, to standard output in place of the text, with no banner, no status
+//! line and no color; `--output=FILE` writes the same records to a new file in
+//! the directory of FILE, renamed over it when the build ends, whether it
+//! succeeded, failed, did not settle or was interrupted, while standard output
+//! keeps the text; both together write them to both. The records come from the
+//! same [`BuildReport`], counts and held failures and warnings as the text. An
+//! `--output` that names a directory or a file in a directory that does not exist
+//! is a usage error, checked before the cache lock is taken. A file that cannot be
+//! written is an error, and a build that otherwise succeeded then exits with
+//! [`USAGE_ERROR`].
+//!
 //! The kinds, in order: unchecked non-zero exits; network or socket connections;
 //! self-inflicted reruns, steps that re-ran in consecutive builds for the same
 //! self-inflicted reason; commands traced incompletely, such as by a system call
@@ -136,6 +148,7 @@ use kizz_core::{
     StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult,
     UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load,
     progress::{self, BuildCounts},
+    records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label,
 };
 use kizz_store::{
@@ -152,6 +165,7 @@ use signal_hook::{
 
 use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
+    execute::{checked_output, replace},
     fetchers, ui,
 };
 
@@ -182,17 +196,53 @@ pub(crate) struct EngineOptions {
     pub offline: bool,
 }
 
+/// Where `kizz build` writes its records ("Machine format",
+/// [`kizz_core::records`]): standard output with `--json`, and a file with
+/// `--output`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Records {
+    /// Write the records to standard output in place of the text, `--json`.
+    pub json: bool,
+    /// The file that the records replace when the build ends, `--output`, if any.
+    pub output: Option<PathBuf>,
+}
+
+/// Where the records of a build go once its options are checked: standard
+/// output, a file whose path is absolute, or both, with the target expression
+/// that the `build` record names.
+#[derive(Debug, Clone)]
+struct RecordSink {
+    /// The target expression, as given.
+    targets: String,
+    /// Whether standard output holds the records.
+    json: bool,
+    /// The absolute path of the file that the records replace, if any.
+    file: Option<PathBuf>,
+}
+
 /// Build the tasks that `targets` selects under the current directory, and return
 /// the exit status.
 pub(crate) fn run(
     targets: Option<&str>,
     options: Options,
+    records: &Records,
 ) -> ExitCode {
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
             return failure(&format!("cannot read the current directory: {error}"));
         },
+    };
+    // `--output` is checked before the cache lock is taken, so a usage error never
+    // waits for another process.
+    let file = match records
+        .output
+        .as_ref()
+        .map(|output| checked_output(&cwd, output))
+    {
+        Some(Ok(file)) => Some(file),
+        Some(Err(message)) => return failure(&message),
+        None => None,
     };
     let Some(targets) = targets else {
         return missing_target(&cwd);
@@ -201,6 +251,13 @@ pub(crate) fn run(
         Ok(expression) => expression,
         Err(error) => return failure(&error.to_string()),
     };
+    let sink = (records.json || file.is_some()).then(|| {
+        RecordSink {
+            targets: targets.to_owned(),
+            json: records.json,
+            file,
+        }
+    });
     let cache = match cache_dir_from_env() {
         Ok(cache) => cache,
         Err(error) => return failure(&error.to_string()),
@@ -228,7 +285,7 @@ pub(crate) fn run(
     // releases the lock and deletes its file, and kizz exits with
     // [`USAGE_ERROR`], its status for its own errors.
     let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(&cache, &cwd, &expression, options, &cancel);
+        let mut status = with_store(&cache, &cwd, &expression, options, sink.as_ref(), &cancel);
         if let Err(error) = lock.release() {
             ui::print_error(&error.to_string());
             status = worse(status);
@@ -331,12 +388,14 @@ pub(crate) const fn worse(status: u8) -> u8 {
 }
 
 /// Open the store in `cache`, build the tasks that `expression` selects under `cwd`,
-/// and close the store; return the exit status.
+/// writing the build's records to `sink`, if any, and close the store; return the
+/// exit status.
 fn with_store(
     cache: &Path,
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
     let store = match Store::open(cache) {
@@ -346,7 +405,7 @@ fn with_store(
             return USAGE_ERROR;
         },
     };
-    let mut status = build_selected(&store, cwd, expression, options, cancel);
+    let mut status = build_selected(&store, cwd, expression, options, sink, cancel);
     if let Err(error) = store.close() {
         ui::print_error(&error.to_string());
         status = worse(status);
@@ -355,12 +414,13 @@ fn with_store(
 }
 
 /// Discover the tasks under `cwd`, select those of `expression`, and build them with
-/// `store`; return the exit status.
+/// `store`, writing the build's records to `sink`, if any; return the exit status.
 fn build_selected(
     store: &Store,
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
     let Some(pool) = worker_pool() else {
@@ -424,13 +484,55 @@ fn build_selected(
         Vec::new(),
         "kizz build",
     )
-    .holding_warnings(loose);
+    .holding_warnings(loose)
+    .with_records(sink.map(|sink| sink.targets.clone()));
     match build(&engine, &tasks, &caller, &output, &output) {
-        Ok(report) => output.finish(&report),
+        Ok(report) => {
+            let status = output.finish(&report);
+            match sink {
+                Some(sink) => write_records(sink, &output.take_records(), status),
+                None => status,
+            }
+        },
         Err(error) => {
             ui::print_error(&format!("cannot use the cache: {error}"));
             output.print_held_warnings();
             USAGE_ERROR
+        },
+    }
+}
+
+/// Write the records `lines` of a build, one JSON object each, to `sink`: to
+/// standard output with `--json`, and to a new file in the directory of
+/// `--output`, renamed over it. Return the exit status: `status`, the build's own,
+/// or, when the file cannot be written, after kizz prints the error,
+/// [`USAGE_ERROR`] for a build that succeeded and `status` otherwise.
+fn write_records(
+    sink: &RecordSink,
+    lines: &[String],
+    status: u8,
+) -> u8 {
+    if sink.json {
+        for line in lines {
+            ui::print_record(line);
+        }
+    }
+    let Some(file) = &sink.file else {
+        return status;
+    };
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    match replace(file, text.as_bytes()) {
+        Ok(()) => status,
+        Err(error) => {
+            ui::print_error(&format!(
+                "cannot write the records to {}: {error}",
+                file.display()
+            ));
+            worse(status)
         },
     }
 }
@@ -582,6 +684,21 @@ impl WarningKind {
         Self::RemoteModule,
     ];
 
+    /// The kind as the `kind` field of a `warning` record names it ("Machine
+    /// format").
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Unchecked => "unchecked",
+            Self::Connections => "connections",
+            Self::SelfInflicted => "self_inflicted",
+            Self::Incomplete => "incomplete",
+            Self::ChangedOutside => "changed_outside",
+            Self::UnknownCalls => "unknown_syscalls",
+            Self::Fetch => "fetch",
+            Self::RemoteModule => "remote_module",
+        }
+    }
+
     /// The count `count` of warnings of the kind with the kind's text, singular
     /// when `count` is 1, such as `2 unchecked non-zero exits (--fail-unchecked
     /// fails them)`.
@@ -661,6 +778,45 @@ struct HeldWarning {
     location: Option<String>,
     /// The whole warning.
     message: String,
+}
+
+/// The held warnings of a build: those that belong to no task, then those of
+/// each kind that occurred, in the order of [`WarningKind::ALL`].
+type HeldWarnings = (Vec<String>, Vec<(WarningKind, Vec<HeldWarning>)>);
+
+/// The held warnings `loose`, which belong to no task, and `kinds`, as `warning`
+/// records group them: one group of kind `general` for `loose`, when there is one,
+/// then one for each kind, with the `kizz.md` and line of its first task.
+fn warning_groups(
+    loose: &[String],
+    kinds: &[(WarningKind, Vec<HeldWarning>)],
+) -> Vec<WarningGroup> {
+    let mut groups = Vec::new();
+    if !loose.is_empty() {
+        groups.push(WarningGroup {
+            kind: "general",
+            first: None,
+            messages: loose.to_vec(),
+        });
+    }
+    for (kind, of_kind) in kinds {
+        let first = of_kind
+            .iter()
+            .find_map(|warning| warning.location.as_deref())
+            .and_then(|location| {
+                let (file, line) = location.rsplit_once(':')?;
+                Some((file.to_owned(), line.parse().ok()?))
+            });
+        groups.push(WarningGroup {
+            kind: kind.name(),
+            first,
+            messages: of_kind
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect(),
+        });
+    }
+    groups
 }
 
 /// A step of a task as the build output tells steps apart: the task, the position
@@ -778,6 +934,11 @@ pub(crate) struct Output<'a> {
     /// How standard output shows lines: whether it is a terminal, its width, and
     /// whether lines are styled.
     screen: ui::Screen,
+    /// The target expression of a build that writes records, `--json` or
+    /// `--output`; `None` when it writes none.
+    records: Option<String>,
+    /// The records of the build, one JSON object each, once it ended.
+    record_lines: Cell<Vec<String>>,
 }
 
 /// A step that ended, under `--verbose`, whose line and output are not printed
@@ -869,6 +1030,8 @@ impl<'a> Output<'a> {
             pass: Cell::new(1),
             pending: Cell::new(None),
             screen: ui::screen(),
+            records: None,
+            record_lines: Cell::new(Vec::new()),
         }
     }
 
@@ -882,6 +1045,23 @@ impl<'a> Output<'a> {
         self.hold = true;
         self.loose = Cell::new(loose);
         self
+    }
+
+    /// This output, writing the records of the build when `targets`, the target
+    /// expression of `--json` or `--output`, is given: [`Output::finish`] builds
+    /// them, and [`Output::take_records`] takes them.
+    pub(crate) fn with_records(
+        mut self,
+        targets: Option<String>,
+    ) -> Self {
+        self.records = targets;
+        self
+    }
+
+    /// The records of the build, one JSON object each, which this takes: none
+    /// before it ends or when it writes none.
+    pub(crate) fn take_records(&self) -> Vec<String> {
+        self.record_lines.take()
     }
 
     /// Every warning printed so far, for the final summary, which this takes.
@@ -1279,29 +1459,55 @@ impl Output<'_> {
         }
     }
 
-    /// Print the held warnings, when this output holds them, on standard output:
-    /// those that belong to no task, whole, then one line for each kind that
-    /// occurred, in the order of [`WarningKind::ALL`], with its count and the
-    /// `file:line` of its first task ([`warning_line`]); with `--verbose`, each
-    /// warning of the kind follows its line whole, indented by two spaces.
+    /// Print the held warnings, when this output holds them, on standard output,
+    /// as [`Output::print_warning_groups`] prints them.
     pub(crate) fn print_held_warnings(&self) {
-        if !self.hold {
-            return;
+        if let Some((loose, kinds)) = self.take_held_warnings() {
+            self.print_warning_groups(&loose, &kinds);
         }
-        for message in self.loose.take() {
+    }
+
+    /// The held warnings, which this takes, when this output holds them: those
+    /// that belong to no task, and those of each kind that occurred, in the order
+    /// of [`WarningKind::ALL`].
+    fn take_held_warnings(&self) -> Option<HeldWarnings> {
+        if !self.hold {
+            return None;
+        }
+        let loose = self.loose.take();
+        let held = self.held.take();
+        let kinds = WarningKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let of_kind: Vec<HeldWarning> = held
+                    .iter()
+                    .filter(|warning| warning.kind == kind)
+                    .cloned()
+                    .collect();
+                (kind, of_kind)
+            })
+            .filter(|(_, of_kind)| !of_kind.is_empty())
+            .collect();
+        Some((loose, kinds))
+    }
+
+    /// Print the held warnings on standard output: `loose`, those that belong to
+    /// no task, whole, then one line for each kind of `kinds`, with its count and
+    /// the `file:line` of its first task ([`warning_line`]); with `--verbose`, each
+    /// warning of the kind follows its line whole, indented by two spaces.
+    fn print_warning_groups(
+        &self,
+        loose: &[String],
+        kinds: &[(WarningKind, Vec<HeldWarning>)],
+    ) {
+        for message in loose {
             ui::print_warning_line(&format!("warning: {message}"), self.screen);
         }
-        let held = self.held.take();
-        for kind in WarningKind::ALL {
-            let of_kind: Vec<&HeldWarning> =
-                held.iter().filter(|warning| warning.kind == kind).collect();
-            if of_kind.is_empty() {
-                continue;
-            }
+        for (kind, of_kind) in kinds {
             let first = of_kind
                 .iter()
                 .find_map(|warning| warning.location.as_deref());
-            ui::print_warning_line(&warning_line(kind, of_kind.len(), first), self.screen);
+            ui::print_warning_line(&warning_line(*kind, of_kind.len(), first), self.screen);
             if self.options.verbose {
                 for warning in of_kind {
                     ui::print_warning_line(&format!("  {}", warning.message), self.screen);
@@ -1490,7 +1696,8 @@ impl Output<'_> {
     ) -> u8 {
         let counts = BuildCounts::of(report);
         self.print_unchanged(report, &counts);
-        self.print_failures(report);
+        let prints = self.prints.take();
+        self.print_failures(report, &prints);
         if let BuildOutcome::NotSettled {
             limit,
             changing,
@@ -1512,7 +1719,10 @@ impl Output<'_> {
                 self.unchecked(&step),
             );
         }
-        self.print_held_warnings();
+        let held = self.take_held_warnings();
+        if let Some((loose, kinds)) = &held {
+            self.print_warning_groups(loose, kinds);
+        }
         let noun = self.noun();
         let status = match &report.outcome {
             BuildOutcome::Succeeded => 0,
@@ -1533,11 +1743,29 @@ impl Output<'_> {
             Some(_) | None => line,
         };
         ui::print_final(&line, self.screen);
-        if self.had_unreadable() {
+        let status = if self.had_unreadable() {
             worse(status)
         } else {
             status
+        };
+        if let Some(targets) = &self.records {
+            let warnings = held
+                .as_ref()
+                .map_or_default(|(loose, kinds)| warning_groups(loose, kinds));
+            let lines = records::build_records(&self.render, report, &BuildFacts {
+                targets,
+                prints: &prints,
+                warnings: &warnings,
+                verdict: progress::verdict(&report.outcome),
+                nanos,
+                status,
+            })
+            .iter()
+            .map(Record::line)
+            .collect();
+            self.record_lines.set(lines);
         }
+        status
     }
 
     /// What this output reports on, as its verdicts and notices name it: `run`
@@ -1590,8 +1818,8 @@ impl Output<'_> {
     fn print_failures(
         &self,
         report: &BuildReport,
+        prints: &BTreeMap<TaskId, Vec<String>>,
     ) {
-        let prints = self.prints.take();
         for held in progress::held_failures(report) {
             let printed = prints
                 .get(&task_id(&held.result.task))

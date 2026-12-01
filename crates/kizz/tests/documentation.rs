@@ -15,6 +15,8 @@
 //!   of the built `kizz`, each run with an explicit environment that holds only
 //!   `KIZZ_CACHE_DIR`, set to a temporary directory;
 //! * the fields of the observation report's JSON, from `kizz_core::report::JSON_FIELDS`;
+//! * the fields of the records of `kizz build --json` and `--output`, as `type.field`,
+//!   from `kizz_core::records::RECORD_FIELDS`;
 //! * the environment variables, from `kizz::environment::VARIABLES`, which a scan of the
 //!   crates' sources checks: every variable that their production code reads through
 //!   `std::env::var` or `var_os` must be in it or among the developer variables, and
@@ -65,6 +67,7 @@ use std::{
 };
 
 use kizz_core::{
+    records::field_paths,
     report::JSON_FIELDS,
     runtime::{NameKind, ProgramName, ProgramNames, program_names},
     tasks::TASK_OPTION_KEYS,
@@ -78,6 +81,9 @@ const ENVIRONMENT: &str = "reference/environment.md";
 
 /// The reference page of the observation report.
 const EXECUTE_REPORT: &str = "reference/execute-report.md";
+
+/// The reference page of the records of `kizz build`.
+const BUILD_REPORT: &str = "reference/build-report.md";
 
 /// The reference page of `kizz.md`, with the task options.
 const KIZZ_MD: &str = "reference/kizz-md.md";
@@ -1397,6 +1403,43 @@ fn the_reference_covers_the_report_fields() -> io::Result<()> {
         3,
         fields,
     ));
+    Ok(())
+}
+
+/// Every field of every record of `kizz build --json` and `--output` has its
+/// entry, `type.field`, in the reference of the records.
+#[test]
+fn the_reference_covers_the_build_record_fields() -> io::Result<()> {
+    let fields = field_paths();
+    assert!(fields.len() > 6, "{fields:?}");
+    assert_none(&check_entries(
+        BUILD_REPORT,
+        &read_page(BUILD_REPORT)?,
+        "the record field",
+        3,
+        fields.iter().map(String::as_str),
+    ));
+    Ok(())
+}
+
+/// A reference of the records without the entry of a field fails with a message
+/// that names the field and the page.
+#[test]
+fn a_missing_build_record_field_entry_fails() -> io::Result<()> {
+    let lacking = replace_line(
+        &read_page(BUILD_REPORT)?,
+        "### `failure.output_lines`",
+        "No heading.",
+    );
+    let fields = field_paths();
+    let problems = check_entries(
+        BUILD_REPORT,
+        &lacking,
+        "the record field",
+        3,
+        fields.iter().map(String::as_str),
+    );
+    assert_names(&problems, "`failure.output_lines`", BUILD_REPORT);
     Ok(())
 }
 

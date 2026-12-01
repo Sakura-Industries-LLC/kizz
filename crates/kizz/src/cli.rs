@@ -70,37 +70,19 @@ impl Cli {
     pub fn exec(self) -> ExitCode {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
+        // `kizz build --json` keeps standard output for its records: no banner, no
+        // status line and no text.
+        let records_only = matches!(self.command, Command::Build { json: true, .. });
+        if records_only {
+            ui::records_only();
+        }
         catch_overflows(execute);
-        if !self.quiet && !self.no_banner && !execute && ui::stdout_is_terminal() {
+        if !self.quiet && !self.no_banner && !execute && !records_only && ui::stdout_is_terminal() {
             ui::print_banner();
         }
 
         match self.command {
-            Command::Build {
-                execution: Execution::Parallel,
-                ..
-            } => {
-                ui::print_error(PARALLEL_NOT_IMPLEMENTED);
-                ExitCode::from(USAGE_ERROR)
-            },
-            Command::Build {
-                targets,
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                offline,
-                ..
-            } => {
-                crate::build::run(targets.as_deref(), crate::build::Options {
-                    explain,
-                    verbose: self.verbose,
-                    engine: crate::build::EngineOptions {
-                        cache_unknown_syscalls,
-                        fail_unchecked,
-                        offline,
-                    },
-                })
-            },
+            command @ Command::Build { .. } => build(command, self.verbose),
             Command::Why { path, cached } => crate::why::run(path.as_deref(), cached, self.verbose),
             Command::List { targets } => crate::list::run(targets.as_deref()),
             Command::Cache(CacheCommand::Clean) => crate::cache::clean(),
@@ -166,6 +148,56 @@ impl Cli {
             },
             Command::Image => stub("image", "Build container images.", None),
         }
+    }
+}
+
+/// Run `kizz build` as `command`, a [`Command::Build`], says, with `--verbose` as
+/// `verbose` gives it, and return the exit status; `--parallel` is not implemented
+/// yet, and fails with [`USAGE_ERROR`], as does another command, which
+/// [`Cli::exec`] never gives it.
+fn build(
+    command: Command,
+    verbose: bool,
+) -> ExitCode {
+    match command {
+        Command::Build {
+            execution: Execution::Parallel,
+            ..
+        } => {
+            ui::print_error(PARALLEL_NOT_IMPLEMENTED);
+            ExitCode::from(USAGE_ERROR)
+        },
+        Command::Build {
+            targets,
+            explain,
+            cache_unknown_syscalls,
+            fail_unchecked,
+            offline,
+            json,
+            output,
+            ..
+        } => {
+            crate::build::run(
+                targets.as_deref(),
+                crate::build::Options {
+                    explain,
+                    verbose,
+                    engine: crate::build::EngineOptions {
+                        cache_unknown_syscalls,
+                        fail_unchecked,
+                        offline,
+                    },
+                },
+                &crate::build::Records { json, output },
+            )
+        },
+        Command::Why { .. }
+        | Command::List { .. }
+        | Command::Cache(_)
+        | Command::Execute { .. }
+        | Command::Graph
+        | Command::Run { .. }
+        | Command::Image => ExitCode::from(USAGE_ERROR),
     }
 }
 
@@ -308,6 +340,18 @@ pub enum Command {
         /// block the network access of commands.
         #[bpaf(long)]
         offline: bool,
+
+        /// Write the build's records as JSON Lines to standard output, in place of
+        /// the text: one JSON object on each line, the `build` record first and the
+        /// `summary` record last.
+        #[bpaf(long)]
+        json: bool,
+
+        /// Also write the build's records as JSON Lines to this file, in an
+        /// existing directory, replaced when the build ends; without --json,
+        /// standard output keeps the text.
+        #[bpaf(long, argument("FILE"))]
+        output: Option<PathBuf>,
 
         /// How tasks are scheduled.
         #[bpaf(external(execution), fallback(Execution::Sequential))]
@@ -640,10 +684,13 @@ mod tests {
                 cache_unknown_syscalls,
                 fail_unchecked,
                 offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
                 assert!(!explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("ci+check"));
             },
@@ -655,10 +702,13 @@ mod tests {
                 cache_unknown_syscalls,
                 fail_unchecked,
                 offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
                 assert!(explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Parallel);
                 assert_eq!(targets, None);
             },
@@ -670,10 +720,13 @@ mod tests {
                 cache_unknown_syscalls,
                 fail_unchecked,
                 offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
                 assert!(!explain && cache_unknown_syscalls && !fail_unchecked && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("TARGET"));
             },
@@ -686,6 +739,20 @@ mod tests {
                 ..
             }
         ));
+        match parse(&["build", "--json", "--output=out/report.jsonl", "ci"]).command {
+            Command::Build {
+                explain,
+                json,
+                output,
+                targets,
+                ..
+            } => {
+                assert!(json && !explain);
+                assert_eq!(output, Some(PathBuf::from("out/report.jsonl")));
+                assert_eq!(targets.as_deref(), Some("ci"));
+            },
+            other => panic!("expected build, got {other:?}"),
+        }
     }
 
     /// `kizz build --fail-unchecked TARGET` parses, with the option set and every
@@ -698,10 +765,13 @@ mod tests {
                 cache_unknown_syscalls,
                 fail_unchecked,
                 offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
                 assert!(fail_unchecked && !explain && !cache_unknown_syscalls && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("TARGET"));
             },
@@ -720,10 +790,13 @@ mod tests {
                 cache_unknown_syscalls,
                 fail_unchecked,
                 offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
                 assert!(offline && !explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("ci"));
             },

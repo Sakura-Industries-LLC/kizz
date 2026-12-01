@@ -14,6 +14,9 @@
 //! [`final_line`] asserts that the final line of a build, or of `kizz run --quiet`,
 //! which ends with the same line and the verdict of a run, is the last line of its
 //! standard output, and returns it.
+//!
+//! The records of `kizz build --json` and `--output` are compared after
+//! [`untimed_records`] replaces the values of their time fields with `null`.
 
 #![allow(
     clippy::disallowed_macros,
@@ -118,4 +121,34 @@ pub fn wait_for_file(path: &std::path::Path) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// The fields of a record of `kizz build --json` or `--output` that hold times.
+const RECORD_TIMES: [&str; 2] = ["seconds", "last_seconds"];
+
+/// The records of `text`, the standard output of `kizz build --json` or the file
+/// of `--output`: each line parsed as one JSON object, with the values of its time
+/// fields, `seconds` and `last_seconds`, replaced by `null`, since times are not
+/// deterministic. The fields themselves stay, so a test still sees every field of
+/// each record.
+///
+/// # Errors
+///
+/// When a line is not one JSON object.
+pub fn untimed_records(text: &str) -> Result<Vec<serde_json::Value>, String> {
+    text.lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line)
+                .map_err(|error| format!("not one JSON object: {line:?}: {error}"))?;
+            let object = record
+                .as_object_mut()
+                .ok_or_else(|| format!("not a JSON object: {line:?}"))?;
+            for field in RECORD_TIMES {
+                if let Some(value) = object.get_mut(field) {
+                    *value = serde_json::Value::Null;
+                }
+            }
+            Ok(record)
+        })
+        .collect()
 }

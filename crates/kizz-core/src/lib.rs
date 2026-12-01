@@ -42,6 +42,8 @@
 //!   progress line.
 //! * [`progress`]: the progress lines of a build, their times, and the counts and text of
 //!   its final line.
+//! * [`records`]: the machine format of a build, `kizz build --json` and `--output`: JSON
+//!   Lines records built from the same model as the progress lines.
 //! * [`why`](mod@why): the report of `kizz why`, read from the cache.
 //! * [`report`]: observation reports, built from the tracer's process trees and the
 //!   commands' outcomes, and written as text or JSON, hierarchical or compact.
@@ -88,6 +90,7 @@ pub mod patterns;
 pub mod pool;
 pub mod progress;
 pub mod project;
+pub mod records;
 pub mod render;
 pub mod report;
 pub mod run;

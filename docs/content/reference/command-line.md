@@ -158,7 +158,8 @@ It works only before a command.
 Runs the tasks of the given targets that kizz discovers in the current directory and below, tracing and caching every command.
 
 ```text
-kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline] [--sequential | --parallel] <targets>
+kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
+           [--json] [--output=<file>] [--sequential | --parallel] <targets>
 ```
 
 1. Without a target, `kizz build` discovers the tasks, prints an error that lists the available targets, and exits with 2.
@@ -237,6 +238,27 @@ It does not block the network access of commands: a command that connects still 
 The option is off by default, and it is not part of a step's key.
 [Working offline](@/guide/fetching.md#working-offline) shows how to use it.
 
+### `--json`
+
+Writes the build's records to standard output in place of the text: JSON Lines, one JSON object on each line,
+the `build` record first and the `summary` record last, with a `task` record for every selected task,
+a `step` record for every step, and the held failures and warnings.
+[The kizz build records](@/reference/build-report.md) lists every record and field.
+Nothing else is written to standard output: no banner, no live status line and no color, with `--color always` too.
+Standard error keeps kizz's own errors and the lines of `print(..., debug=True)`.
+Unlike `kizz run --json`, it needs no `--output`.
+
+### `--output`
+
+`--output=<file>` writes the same records as `--json` to `<file>`, in an existing directory,
+to a new hidden file in that directory renamed over `<file>` when the build ends, whether it succeeded, failed,
+did not settle or was interrupted.
+Standard output keeps the text; with `--json` too, both hold the records.
+An `--output` that names a directory, or a file in a directory that does not exist, is a usage error with status 2,
+checked before the cache lock is taken, so nothing waits and nothing runs.
+A file that cannot be written is an error: a build that otherwise succeeded then exits with 2, and any other status stays.
+[The kizz build records](@/reference/build-report.md) lists every record and field.
+
 ### `--sequential`
 
 Runs one task at a time.
@@ -258,6 +280,8 @@ Prints the help of `kizz build` and exits with 0.
 
 Standard output holds the progress lines, the failure blocks, the warnings and the final line;
 [Output of a build](#output-of-a-build), [Failures](#failures) and [Warnings](#warnings) below explain them.
+With `--json`, standard output holds the build's records in their place, and `--output` writes the same records to a file;
+[the kizz build records](@/reference/build-report.md) describes them.
 
 * For each run of a task that ran, when that run ends, the task line,
   then one step line for each fetch that changed files and each command that ran.
@@ -431,10 +455,11 @@ Kizz then closes the cache, releases and deletes the lock file, and exits with 1
 
 * 0 when the build succeeds, which a target that selects no task also gives.
 * 1 when a task fails in the pass that ends the build, or when the build does not settle.
-* 2 without a target, for an invalid target expression, for a configuration error, for `--parallel`,
+* 2 without a target, for an invalid target expression, for an invalid `--output`, for a configuration error, for `--parallel`,
   and for a cache that cannot be located, locked, opened or used, such as one that belongs to another machine or user.
   Kizz's own errors, such as a thread that it cannot start, also exit with 2.
   So does an overflow of kizz's stack, as in a task program that nests values too deeply, after kizz deletes the lock file.
+  A records file that cannot be written makes a build that otherwise succeeded exit with 2.
 * 130 when Ctrl-C interrupts the build.
 
 ### Examples
