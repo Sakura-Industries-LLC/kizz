@@ -30,7 +30,8 @@ Kizz adds these names to Starlark's standard built-in functions:
 * [`fetch()`](@/reference/starlark.md#fetch) writes one file of a remote source into the project.
 * [`task`](@/reference/starlark.md#task) describes the running task.
 * [`json`](@/reference/starlark.md#json) converts between values and JSON text, from the `starlark` crate.
-* [`print()`](@/reference/starlark.md#print) prints a line with the task's prefix, from the `starlark` crate.
+* [`print()`](@/reference/starlark.md#print) prints a line with the task's prefix, held in a build,
+  or at once on standard error with `debug = True`.
 
 [`fail()`](@/reference/starlark.md#fail) and [`load()`](@/reference/starlark.md#load) are part of the standard language,
 and their entries say what they do in a task.
@@ -227,17 +228,19 @@ How the command's output is captured.
 
 ### `stream`
 
-Whether the command's output is also shown as it comes.
+Whether the command's output is also shown as it comes, under `kizz run`.
 
 * Type and default: a bool, `False` by default.
-* What it does: with `True`, kizz echoes the output live while the command runs.
-  Its standard error goes to kizz's standard error, and its standard output or merged stream to kizz's standard output.
-  The output is captured either way.
-  In a build, a cache hit shows nothing, because nothing runs; the program still receives the recorded output.
-  `kizz run` shows every command's output as if each `run()` had `stream = True`, and replays the output of a cache hit.
-* Step key: not part of it, because it changes what kizz shows, not what the command does.
+* What it does: a build never streams: `kizz build` echoes no command's output live, whatever `stream` says,
+  and shows captured output only with `--verbose`, once the step ended, or in the block of a failing task.
+  Live output is for `kizz run` only, which shows every command's output as it comes, as if each `run()` had `stream = True`:
+  its standard error on kizz's standard error, and its standard output or merged stream on kizz's standard output.
+  `kizz run` replays the output of a cache hit.
+  The output is captured either way, and the program receives it.
+* Step key: not part of it, because it changes what kizz shows, not what the command does,
+  so a `stream` argument that you add or remove keeps the step's cache entry, as long as the program hash does not change.
 * Tracks: nothing; the step record notes the value.
-* Side effects: output on kizz's standard output and standard error.
+* Side effects: under `kizz run`, output on kizz's standard output and standard error; none in a build.
 
 ### `always`
 
@@ -955,22 +958,53 @@ It works in a task and while a module loads, tracks nothing, and has no side eff
 
 ## `print()`
 
-`print(value, ...)` prints its arguments as one line of the task's output.
+`print(value, ..., debug=False)` prints its arguments as one line of the task's output.
 
-* Parameters: any number of values, given positionally.
-  Each is converted as `str()` converts it, and they are joined with single spaces.
-* Kizz splits the text at each newline, and prints each line to its standard output with a prefix: the task's name,
-  else its heading, else its `kizz.md` and line, then `: `.
+* Parameters: any number of values, given positionally, and `debug`, by keyword only.
+  Each value is converted as `str()` converts it, and they are joined with single spaces.
+* Kizz splits the text at each newline, and gives each line a prefix: the task's name, else its heading,
+  else its `kizz.md` and line, then `: `.
+* A plain `print()` line is held with the task's run.
+  `kizz build` shows it only with [`--verbose`](@/reference/command-line.md#v-verbose), when the run ends, before the task line,
+  and in the block of a failing task; otherwise it is not shown.
+  `kizz run` prints it at once, on standard output.
 * It works in a task and while a module loads, with the prefix of the task that loads the module.
-* The program runs in every pass, so its lines are printed again in every pass, also when every command is cached.
+* The program runs in every pass, so its lines come again in every pass, also when every command is cached.
 * Tracks: nothing; printed lines are not stored.
-* Side effects: output on kizz's standard output.
+* Side effects: a held line, or output on kizz's standard output under `kizz run`.
 
 ```text
 show: run_result(rc=0, signal=None, output="out\nerr\n", cached=False)
 ```
 
 See the [Starlark specification][starlark-print] for the standard function.
+
+### `debug`
+
+Whether the line is printed at once, to find out why a script does not do what you expect.
+
+* Type and default: a bool, `False` by default, given by keyword only; a value that is not a bool is a script error,
+  and a positional `True` is one more value to print.
+* What it does: with `True`, each line goes to kizz's standard error as soon as the call is reached, and is never held:
+  in a build and under `kizz run`, in every pass, with or without `--verbose`, on a terminal or piped.
+  It is not shown again under `--verbose` or in a failure block, and it is never part of standard output.
+  Each line reads `<task>  <file>:<line>  pass N: <text>`: the task's name, else its heading, else its `kizz.md` and line;
+  where the `print()` call is, in the `kizz.md` or in the module that holds it, relative to the current directory; and the pass,
+  `pass 1` included, which is the only pass of `kizz run`.
+* Step key: not part of it, and no stored record holds it; like any edit, writing or changing the argument changes the program text,
+  and so the program hash.
+* Tracks: nothing.
+* Side effects: output on kizz's standard error.
+
+```starlark
+files = fs.glob("src/**/*.rs")
+print(len(files), "sources", debug=True)
+```
+
+```text
+lint  kizz.md:42  pass 1: 17 sources
+lint  kizz.md:42  pass 2: 17 sources
+```
 
 ## `fail()`
 

@@ -77,9 +77,10 @@ const NO_TERMINAL: &str = "error: refusing to reset the cache without a terminal
 /// How long a test waits for output from a run on the pseudo-terminal.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A command that waits until the file `go` exists, after printing `started`.
-const HOLD: &str = "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 \
-                    ]; do sleep 0.1; i=$((i + 1)); done\", stream = True)";
+/// A command that waits until the file `go` exists, after creating the file
+/// `started`.
+const HOLD: &str = "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 \
+                    ]; do sleep 0.1; i=$((i + 1)); done\")";
 
 /// What one run of `kizz` produced.
 #[derive(Debug)]
@@ -489,9 +490,10 @@ impl Project {
     }
 
     /// Start `kizz build ci` in the directory `dir`, with piped output, and wait
-    /// until its task's command prints `started`, which must be the first line of
-    /// output. Returns the process and the rest of its standard output, which the
-    /// caller keeps reading, so `kizz` can still write to it.
+    /// until its task's command creates the file `started` there
+    /// ([`support::wait_for_file`]): a build echoes no command output live. Returns
+    /// the process and its standard output, which the caller keeps reading, so
+    /// `kizz` can still write to it.
     fn start_build(
         &self,
         dir: &str,
@@ -502,12 +504,8 @@ impl Project {
             .stderr(Stdio::piped())
             .spawn()?;
         let stdout = child.stdout.take().ok_or("no standard output")?;
-        let mut lines = BufReader::new(stdout).lines();
-        let first = lines
-            .next()
-            .ok_or("kizz ended before its command started")??;
-        assert_eq!(first, "started");
-        Ok((child, lines))
+        support::wait_for_file(&self.root.join(dir).join("started"))?;
+        Ok((child, BufReader::new(stdout).lines()))
     }
 }
 
@@ -757,7 +755,13 @@ fn clean_removes_steps_on_deleted_files_and_keeps_steps_on_files_that_never_exis
     assert_eq!(rebuild.status, Some(0), "{rebuild:?}");
     let _final = support::final_line(&rebuild.stdout);
     assert!(
-        rebuild.stdout.starts_with("Read  kizz.md:3  new  OK  "),
+        rebuild
+            .stdout
+            .starts_with("Read  step 1  cat input.txt  started\n"),
+        "{rebuild:?}"
+    );
+    assert!(
+        rebuild.stdout.contains("\nRead  kizz.md:3  new  OK  "),
         "{rebuild:?}"
     );
     assert!(

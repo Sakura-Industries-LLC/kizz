@@ -47,15 +47,17 @@ const PANICKED: &str = "panicked";
 /// The exit status of a Rust process that panicked.
 const PANIC_STATUS: i32 = 101;
 
-/// The task of every project: it prints with `print`, and runs a command whose
-/// output kizz echoes live with `stream = True`, so a build writes a task
-/// program's line, the echo of a command, and its own lines.
+/// The task of every project: it prints with `print`, held in a build, and with
+/// `print(..., debug=True)`, which goes to standard error at once, and runs a
+/// command with `stream = True`, whose output a build does not echo, so a build
+/// writes a debug line to standard error and its own lines to standard output.
 const KIZZ_MD: &str = concat!(
     "# Echo\n",
     "\n",
     "```starlark ci\n",
     "env.inherit(\"PATH\")\n",
     "print(\"from the program\")\n",
+    "print(\"debugging\", debug = True)\n",
     "run(\"sh\", \"-c\", \"echo streamed; echo also >&2\", stream = True)\n",
     "```\n",
 );
@@ -258,9 +260,9 @@ fn why_with_a_closed_standard_error_exits_as_with_an_open_one() -> TestResult {
 }
 
 /// `kizz build` with standard output closed, whose task prints with `print` and
-/// echoes a command's output live with `stream = True`, succeeds with status 0;
-/// its step is cached as with an open output, so the next build, with an open
-/// output, runs nothing and says that the step came from the cache.
+/// runs a command with `stream = True`, succeeds with status 0; its step is cached
+/// as with an open output, so the next build, with an open output, runs nothing
+/// and says that the step came from the cache.
 #[test]
 fn build_with_a_closed_standard_output_succeeds_and_caches_its_step() -> TestResult {
     same_status_when_closed(&["--color", "never", "build", "ci"], &[], Closed::Stdout)?;
@@ -280,7 +282,8 @@ fn build_with_a_closed_standard_output_succeeds_and_caches_its_step() -> TestRes
 }
 
 /// `kizz build` with standard error closed, whose command also writes to standard
-/// error, succeeds with status 0, and its step is cached.
+/// error and whose program writes a debug line there, succeeds with status 0, and
+/// its step is cached.
 #[test]
 fn build_with_a_closed_standard_error_succeeds_and_caches_its_step() -> TestResult {
     same_status_when_closed(&["--color", "never", "build", "ci"], &[], Closed::Stderr)?;

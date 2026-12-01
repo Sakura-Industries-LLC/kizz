@@ -282,6 +282,13 @@ pub(crate) fn print_line(line: &str) {
     out(format_args!("{line}\n"));
 }
 
+/// Print one line of `print(..., debug=True)` to standard error at once, already in
+/// its form `<task>  <file>:<line>  pass N: <text>`: it is never held, and never
+/// part of the build's report on standard output.
+pub(crate) fn print_debug_line(line: &str) {
+    err(format_args!("{line}\n"));
+}
+
 /// Print `text` to standard output as it is, such as a report that ends with its
 /// own line break.
 pub(crate) fn print_text(text: &str) {

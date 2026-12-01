@@ -59,8 +59,9 @@
 //! [`TaskSteps::with_events`] tells its [`StepEvents`] when a step starts to run,
 //! before its command starts and so before any of its output, and when a step comes
 //! from the cache, with the result that the step returns. With
-//! [`Engine::with_echo_every_step`], every command's output is echoed live, as if
-//! every `run()` had `stream = True`; the option is in no step key or record.
+//! [`Engine::with_echo_every_step`], every command's output is echoed live, as `kizz
+//! run` asks; without it, as in a build, no command's output is echoed, whatever
+//! `stream` says. Neither the option nor `stream` is in a step key.
 //!
 //! Observation reports ("Running one task with `kizz run`"): with
 //! [`Engine::with_report`] (`kizz run --output`), every request asks the tracer for
@@ -253,20 +254,18 @@ impl StepEvents for NoStepEvents {}
 /// Which commands' output the engine echoes live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveOutput {
-    /// Only the output of a `run()` with `stream = True`, as in a build.
-    Streamed,
-    /// Every command's output, as if every `run()` had `stream = True`, as `kizz
-    /// run` asks.
+    /// No command's output, whatever `stream` says, as in a build: a build never
+    /// streams, and shows captured output only once a step ended.
+    Nothing,
+    /// Every command's output, as `kizz run` asks, which is what `stream = True`
+    /// means.
     Every,
 }
 
 impl LiveOutput {
-    /// Whether the output of `step` is echoed live.
-    const fn echoes(
-        self,
-        step: &StepSpec,
-    ) -> bool {
-        step.stream || matches!(self, Self::Every)
+    /// Whether the output of a step is echoed live.
+    const fn echoes(self) -> bool {
+        matches!(self, Self::Every)
     }
 }
 
@@ -348,7 +347,7 @@ pub struct Engine<'a> {
     tracer: &'a dyn Tracer,
     /// Holds the step records.
     store: &'a Store,
-    /// Where live output goes for steps with `stream = True`.
+    /// Where live output goes, under `kizz run`.
     echo: &'a dyn EchoSink,
     /// Stops a running command when set.
     cancel: Cancellation,
@@ -398,9 +397,8 @@ pub struct Engine<'a> {
     /// Whether every step runs, as if it were marked `always`, and is still
     /// recorded, as `kizz run --no-cache` asks.
     no_cache: bool,
-    /// Which commands' output is echoed live: every command's, as if every `run()`
-    /// had `stream = True`, as `kizz run` asks, or only that of a `run()` with
-    /// `stream = True`.
+    /// Which commands' output is echoed live: every command's, as `kizz run` asks,
+    /// or none, as in a build, whatever `stream` says.
     live_output: LiveOutput,
     /// Whether every request asks for the process tree and each task run keeps the
     /// commands of its steps for the observation report, as `kizz run --output`
@@ -519,7 +517,7 @@ impl<'a> Engine<'a> {
             machine_compared: Mutex::new(HashSet::new()),
             lock_patience: LOCK_PATIENCE,
             no_cache: false,
-            live_output: LiveOutput::Streamed,
+            live_output: LiveOutput::Nothing,
             report: ReportKeeping::Nothing,
         }
     }
@@ -655,9 +653,9 @@ impl<'a> Engine<'a> {
     }
 
     /// The engine, which echoes every command's output live when `echo` is set, as
-    /// if every `run()` had `stream = True`, as `kizz run` asks. Without it, only
-    /// the output of a `run()` with `stream = True` is echoed. The option is in no
-    /// step key or record.
+    /// `kizz run` asks. Without it, as in a build, no command's output is echoed,
+    /// even that of a `run()` with `stream = True`. The option is in no step key or
+    /// record.
     #[must_use]
     pub const fn with_echo_every_step(
         mut self,
@@ -666,7 +664,7 @@ impl<'a> Engine<'a> {
         self.live_output = if echo {
             LiveOutput::Every
         } else {
-            LiveOutput::Streamed
+            LiveOutput::Nothing
         };
         self
     }
@@ -1371,7 +1369,7 @@ fn run_request(
         cwd: step.cwd.clone(),
         stdin: step.stdin.as_ref().map(|text| text.as_bytes().to_vec()),
         capture: step.capture,
-        echo: live_output.echoes(step),
+        echo: live_output.echoes(),
         tree,
         terminal: false,
     }

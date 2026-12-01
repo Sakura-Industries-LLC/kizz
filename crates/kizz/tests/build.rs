@@ -341,26 +341,25 @@ impl Project {
     }
 
     /// Start `kizz build ci` in the project, with piped output, and wait until its
-    /// task's command prints `started`, which must be the first line of output.
-    /// Returns the process and the rest of its standard output, which the caller
-    /// keeps reading, so `kizz` can still write to it.
+    /// task's command creates the file `started` ([`support::wait_for_file`]): a
+    /// build echoes no command output live. Returns the process and its standard
+    /// output, which the caller keeps reading, so `kizz` can still write to it.
     fn start_build(&self) -> TestResult<(Child, Lines<BufReader<ChildStdout>>)> {
-        Self::start(self.command("", &["build", "ci"]))
+        self.start(self.command("", &["build", "ci"]))
     }
 
     /// Start `command`, a run of `kizz build`, as [`Self::start_build`] does.
-    fn start(mut command: Command) -> TestResult<(Child, Lines<BufReader<ChildStdout>>)> {
+    fn start(
+        &self,
+        mut command: Command,
+    ) -> TestResult<(Child, Lines<BufReader<ChildStdout>>)> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         let stdout = child.stdout.take().ok_or("no standard output")?;
-        let mut lines = BufReader::new(stdout).lines();
-        let first = lines
-            .next()
-            .ok_or("kizz ended before its command started")??;
-        assert_eq!(first, "started");
-        Ok((child, lines))
+        support::wait_for_file(&self.root.join("started"))?;
+        Ok((child, BufReader::new(stdout).lines()))
     }
 
     /// Every step record in the cache, with the database closed again.
@@ -691,8 +690,10 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
     assert_eq!(
         untimed(&parent),
         text(&[
-            &task("Top", "kizz.md:3", 1, NEW, "OK"),
+            "Top  step 1  cat sub/sub.txt  started",
             &step(1, "cat sub/sub.txt", NEW, "OK"),
+            "Top: sub",
+            &task("Top", "kizz.md:3", 1, NEW, "OK"),
             "Sub  sub/kizz.md:3  unchanged  OK",
             "build succeeded: 2 tasks, 0 failed, 1 ran, 1 cached",
         ])
@@ -708,8 +709,8 @@ fn a_second_build_waits_for_the_first_and_says_what_it_waits_for() -> TestResult
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Hold",
-        "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep \
-         0.1; i=$((i + 1)); done\", stream = True)",
+        "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep \
+         0.1; i=$((i + 1)); done\")",
     )])?;
     let (first, first_lines) = project.start_build()?;
 
@@ -767,7 +768,7 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Wait",
-        "run(\"sh\", \"-c\", \"echo started; sleep 30\", stream = True)",
+        "run(\"sh\", \"-c\", \": > started; sleep 30\", stream = True)",
     )])?;
     let (child, lines) = project.start_build()?;
     let pid = libc::pid_t::try_from(child.id())?;
@@ -786,7 +787,7 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
         .collect();
     assert_eq!(rest, [
         task("Wait", "kizz.md:3", 1, NEW, "OK").as_str(),
-        step(1, "sh -c echo started; sleep 30", NEW, "OK").as_str(),
+        step(1, "sh -c : > started; sleep 30", NEW, "OK").as_str(),
         "build interrupted: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
     assert!(
@@ -798,7 +799,7 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
     let records = project.step_records()?;
     assert_eq!(records.len(), 1, "{records:?}");
     let record = records.first().ok_or("no record")?;
-    assert_eq!(record.spec.argv, ["sh", "-c", "echo started; sleep 30"]);
+    assert_eq!(record.spec.argv, ["sh", "-c", ": > started; sleep 30"]);
     assert!(
         matches!(record.not_cached, Some(NotCachedReason::Interrupted { .. })),
         "{record:?}"
@@ -820,7 +821,7 @@ enum Interrupt {
 /// adds a line to `interrupts`, and the handler then takes a few tenths of a second
 /// and exits with code 3. Without an interrupt the command runs until the file
 /// `stop` exists.
-const HANDLES_INTERRUPTS: &str = "trap 'echo interrupt >> interrupts; sleep 0.3; exit 3' INT; echo \
+const HANDLES_INTERRUPTS: &str = "trap 'echo interrupt >> interrupts; sleep 0.3; exit 3' INT; : > \
                                   started; while [ ! -e stop ]; do sleep 0.05; done";
 
 /// Interrupt a build whose running command handles `SIGINT`, sending the signal as
@@ -831,13 +832,13 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Trap",
-        &format!("run(\"sh\", \"-c\", \"{HANDLES_INTERRUPTS}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{HANDLES_INTERRUPTS}\")"),
     )])?;
     let mut command = project.command("", &["build", "ci"]);
     if matches!(interrupt, Interrupt::Group) {
         command.process_group(0);
     }
-    let (child, lines) = Project::start(command)?;
+    let (child, lines) = project.start(command)?;
     let pid = libc::pid_t::try_from(child.id())?;
     let target = match interrupt {
         Interrupt::Process => pid,
@@ -886,8 +887,7 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     assert_eq!(
         untimed(&next),
         text(&[
-            // The command streams its output live until Step 9 ends streaming in a build.
-            "started",
+            // A build echoes nothing of the command's output live.
             &task("Trap", "kizz.md:3", 1, status, "OK"),
             &step(
                 1,
@@ -1465,10 +1465,20 @@ fn a_changed_environment_shows_its_name_without_the_value() -> TestResult {
         &step(1, "true", "env changed: TOKEN", "OK"),
         "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
-    for (token, verbose) in [("secret-two", false), ("secret-three", true)] {
+    // With `--verbose`, the step's `started` line and its line come first.
+    let with_steps = text(&[
+        "Token  step 1  true  started",
+        &step(1, "true", "env changed: TOKEN", "OK"),
+        &task("Token", "kizz.md:3", 1, "env changed: TOKEN", "OK"),
+        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+    ]);
+    for (token, verbose, expected) in [
+        ("secret-two", false, &changed),
+        ("secret-three", true, &with_steps),
+    ] {
         let run = build(token, verbose)?;
         assert_eq!(run.status, Some(0), "{run:?}");
-        assert_eq!(untimed(&run), changed, "{run:?}");
+        assert_eq!(&untimed(&run), expected, "{run:?}");
         assert!(!run.stdout.contains("secret"), "{run:?}");
     }
     Ok(())
@@ -1629,8 +1639,15 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     let second = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     let shown = untimed(&second);
+    // The step's `started` line, its line, its output, then the task line.
     assert!(
-        shown.starts_with("Odd  kizz.md:3  uncacheable: incompletely traced: "),
+        shown.starts_with(&format!("Odd  step 1  {}  started\n", cut(&command))),
+        "{second:?}"
+    );
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.starts_with("Odd  kizz.md:3  uncacheable: incompletely traced: ")),
         "{second:?}"
     );
     let tail: Vec<&str> = shown.lines().rev().take(3).collect();
@@ -1942,7 +1959,7 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
     let project = Project::new()?;
     project.write("input", "the old input\n")?;
     make_fifo(&project.root.join("fifo"))?;
-    let script = "cat input > copy; echo started; cat fifo";
+    let script = "cat input > copy; : > started; cat fifo";
     project.kizz_md("", &[(
         "Wait",
         &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
@@ -1969,7 +1986,6 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
     assert_eq!(
         shown,
         [
-            "done",
             task("Wait", "kizz.md:3", 1, NEW, "OK").as_str(),
             step(1, &command, NEW, "OK").as_str(),
             kind.as_str(),
@@ -2924,25 +2940,15 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
         ("Bad", "run(\"sh\", \"-c\", \"exit 3\", expect = [0])"),
         (
             "Hold",
-            "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
-             sleep 0.1; i=$((i + 1)); done\", stream = True)",
+            "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
+             sleep 0.1; i=$((i + 1)); done\")",
         ),
     ])?;
-    let mut child = project
-        .command("", &["build", "ci"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().ok_or("no standard output")?;
-    let mut output = BufReader::new(stdout).lines();
+    let (child, mut output) = project.start_build()?;
+    // The lines of `Bad`, which ended before `Hold` started.
     let mut before = Vec::new();
-    loop {
-        let line = output
-            .next()
-            .ok_or("kizz ended before its command started")??;
-        if line == "started" {
-            break;
-        }
+    for _ in 0..2 {
+        let line = output.next().ok_or("kizz ended early")??;
         before.push(support::untimed_line(&line).to_owned());
     }
     assert_eq!(before, [
@@ -2981,25 +2987,15 @@ fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
         ),
         (
             "Hold",
-            "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
-             sleep 0.1; i=$((i + 1)); done\", stream = True)",
+            "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
+             sleep 0.1; i=$((i + 1)); done\")",
         ),
     ])?;
-    let mut child = project
-        .command("", &["build", "ci"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().ok_or("no standard output")?;
-    let mut output = BufReader::new(stdout).lines();
+    let (child, mut output) = project.start_build()?;
+    // The lines of `Connect`, which ended before `Hold` started.
     let mut before = Vec::new();
-    loop {
-        let line = output
-            .next()
-            .ok_or("kizz ended before its command started")??;
-        if line == "started" {
-            break;
-        }
+    for _ in 0..2 {
+        let line = output.next().ok_or("kizz ended early")??;
         before.push(support::untimed_line(&line).to_owned());
     }
     assert_eq!(before, [
@@ -3080,5 +3076,272 @@ fn checked_exits_warn_about_nothing() -> TestResult {
     let written = fs::read_to_string(project.root.join("written.json"))?;
     assert!(written.contains("\"rc\": 1"), "{written}");
     assert!(written.contains("\"signal\": null"), "{written}");
+    Ok(())
+}
+
+/// The body of the task `Show` of the tests of streaming: a `print()` line and a
+/// command with `stream = True` that writes to both streams.
+const SHOW_STREAMED: &str = "print(\"hello\")\nrun(\"sh\", \"-c\", \"echo out; echo err >&2\", stream \
+                             = True)";
+
+/// The command of [`SHOW_STREAMED`], as its lines show it.
+const SHOWN_COMMAND: &str = "sh -c echo out; echo err >&2";
+
+/// A build never streams: a task whose command has `stream = True` and whose
+/// program prints prints its task line, its step line and the final line only, with
+/// nothing on standard error, and neither the command's output nor the `print()`
+/// line appears anywhere.
+#[test]
+fn a_build_echoes_no_command_output_and_no_print_line() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Show", SHOW_STREAMED)])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        untimed(&run),
+        text(&[
+            &task("Show", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, SHOWN_COMMAND, NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(run.stderr, "", "{run:?}");
+    for word in ["out\n", "err\n", "hello"] {
+        assert!(!run.stdout.contains(word), "{word}: {run:?}");
+    }
+    Ok(())
+}
+
+/// With `--verbose` and a fresh cache, a build prints, in order: the `started` line
+/// of the step, its step line, its captured output with each line prefixed with the
+/// task's name, the `print()` line with the same prefix, the task line and the
+/// final line. The next `--verbose` build prints the `print()` line, then the
+/// task's `unchanged` line, and neither output nor a `started` line; a build
+/// without `--verbose` holds the `print()` line.
+#[test]
+fn verbose_shows_started_steps_their_output_and_the_print_lines() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Show", SHOW_STREAMED)])?;
+    let first = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(
+        untimed(&first),
+        text(&[
+            &format!("Show  step 1  {SHOWN_COMMAND}  started"),
+            &step(1, SHOWN_COMMAND, NEW, "OK"),
+            "Show: out",
+            "Show: err",
+            "Show: hello",
+            &task("Show", "kizz.md:3", 1, NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(first.stderr, "", "{first:?}");
+
+    let second = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert_eq!(
+        untimed(&second),
+        text(&[
+            "Show: hello",
+            "Show  kizz.md:3  unchanged  OK",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
+    );
+    assert_eq!(second.stderr, "", "{second:?}");
+
+    // Without `--verbose`, the `print()` line of a fully cached task is held.
+    let third = project.run("", &["build", "ci"])?;
+    assert_eq!(third.status, Some(0), "{third:?}");
+    assert_eq!(
+        untimed(&third),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
+    );
+    assert_eq!(third.stderr, "", "{third:?}");
+    Ok(())
+}
+
+/// The tasks of the tests of `print(..., debug=True)` in a build of several
+/// passes: `Use` prints `held`, plainly, and `here` with `debug` as `debug` gives
+/// it, or plainly when it is `None`, on line 6, and reads what `Make` writes.
+fn two_pass_tasks(debug: Option<&str>) -> [(&'static str, String); 2] {
+    let here = debug.map_or_else(
+        || "print(\"here\")".to_owned(),
+        |debug| format!("print(\"here\", debug = {debug})"),
+    );
+    [
+        (
+            "Use",
+            format!("print(\"held\")\n{here}\nrun(\"cat\", \"out.txt\")"),
+        ),
+        (
+            "Make",
+            "run(\"sh\", \"-c\", \"echo made > out.txt\")".to_owned(),
+        ),
+    ]
+}
+
+/// Build the tasks of [`two_pass_tasks`] with `debug` in a new project, with the
+/// options `options` before `build ci`.
+fn build_two_passes(
+    debug: Option<&str>,
+    options: &[&str],
+) -> TestResult<Run> {
+    let project = Project::new()?;
+    let tasks = two_pass_tasks(debug);
+    let borrowed: Vec<(&str, &str)> = tasks
+        .iter()
+        .map(|(heading, body)| (*heading, body.as_str()))
+        .collect();
+    project.kizz_md("", &borrowed)?;
+    let mut args = options.to_vec();
+    args.extend(["build", "ci"]);
+    let run = project.run("", &args)?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    Ok(run)
+}
+
+/// The debug lines of `Use` of [`two_pass_tasks`], once for each pass of its
+/// build, which runs its program in passes 1, 2 and 3.
+fn use_debug_lines() -> String {
+    text(&[
+        "Use  kizz.md:6  pass 1: here",
+        "Use  kizz.md:6  pass 2: here",
+        "Use  kizz.md:6  pass 3: here",
+    ])
+}
+
+/// A `print(..., debug=True)` line goes to standard error at once in every pass,
+/// with the task, the line of the call and the pass, and is never held: piped and
+/// without `--verbose`, standard error is the debug line once for each pass, and
+/// standard output is that of the same build with `debug=True` removed, without
+/// `held` or `here`. With `--verbose`, the debug lines are the same, and the held
+/// `print()` lines on standard output do not repeat them.
+#[test]
+fn a_debug_print_goes_to_standard_error_in_every_pass() -> TestResult {
+    let debugged = build_two_passes(Some("True"), &[])?;
+    assert_eq!(debugged.stderr, use_debug_lines(), "{debugged:?}");
+    let plain = build_two_passes(None, &[])?;
+    assert_eq!(plain.stderr, "", "{plain:?}");
+    assert_eq!(untimed(&debugged), untimed(&plain));
+    for word in ["held", "here"] {
+        assert!(!debugged.stdout.contains(word), "{word}: {debugged:?}");
+    }
+
+    let verbose = build_two_passes(Some("True"), &["--verbose"])?;
+    assert_eq!(verbose.stderr, use_debug_lines(), "{verbose:?}");
+    assert!(
+        verbose.stdout.lines().any(|line| line == "Use: held"),
+        "{verbose:?}"
+    );
+    assert!(!verbose.stdout.contains("here"), "{verbose:?}");
+    Ok(())
+}
+
+/// A `print(..., debug=True)` in a loaded module names the module's file and the
+/// line of the call.
+#[test]
+fn a_debug_print_in_a_module_names_the_module() -> TestResult {
+    let project = Project::new()?;
+    project.write(
+        "lib.star",
+        "def hello():\n    print(\"in lib\", debug = True)\n",
+    )?;
+    project.kizz_md("", &[("Lib", "load(\"lib.star\", \"hello\")\nhello()")])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "Lib  lib.star:2  pass 1: in lib\n", "{run:?}");
+    Ok(())
+}
+
+/// A failing task's block holds its plain `print()` lines and not its debug line,
+/// which is on standard error, once for each pass that runs its program.
+#[test]
+fn a_block_holds_plain_print_lines_and_not_debug_lines() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Show",
+        "print(\"plain\")\nprint(\"dbg\", debug = True)\nrun(\"sh\", \"-c\", \"exit 2\", expect \
+         = [0])",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    assert!(
+        run.stdout.lines().any(|line| line == "print: Show: plain"),
+        "{run:?}"
+    );
+    assert!(!run.stdout.contains("dbg"), "{run:?}");
+    let debug: Vec<&str> = run.stderr.lines().collect();
+    assert!(!debug.is_empty(), "{run:?}");
+    for (pass, line) in debug.iter().enumerate() {
+        assert_eq!(
+            *line,
+            format!("Show  kizz.md:6  pass {}: dbg", pass.saturating_add(1)),
+            "{run:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A debug line arrives on standard error as soon as the `print()` call is
+/// reached: it is there while the command that follows still runs.
+#[test]
+fn a_debug_line_arrives_before_the_command_ends() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Hold",
+        "print(\"early\", debug = True)\nrun(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] \
+         && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\")",
+    )])?;
+    let mut child = project
+        .command("", &["build", "ci"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().ok_or("no standard error")?;
+    support::wait_for_file(&project.root.join("started"))?;
+    let mut lines = BufReader::new(stderr).lines();
+    let first = lines.next().ok_or("no debug line")??;
+    // The command still runs: it ends only once `go` exists.
+    assert!(!project.root.join("go").exists());
+    assert_eq!(first, "Hold  kizz.md:5  pass 1: early");
+    project.write("go", "")?;
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    Ok(())
+}
+
+/// With `--verbose`, a step's `started` line arrives while its command runs, and
+/// the command's output only after it ended, after its step line.
+#[test]
+fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
+    let project = Project::new()?;
+    let script = "echo out; : > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep 0.1; \
+                  i=$((i + 1)); done";
+    project.kizz_md("", &[(
+        "Hold",
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+    )])?;
+    let (child, mut output) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
+    let command = cut(&format!("sh -c {script}"));
+    let first = output.next().ok_or("no started line")??;
+    assert_eq!(first, format!("Hold  step 1  {command}  started"));
+    project.write("go", "")?;
+    let rest: Vec<String> = output.collect::<Result<_, _>>()?;
+    let finished = child.wait_with_output()?;
+    assert_eq!(finished.status.code(), Some(0), "{rest:?}");
+    let shown: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
+    assert_eq!(shown, [
+        step(1, &command, NEW, "OK").as_str(),
+        "Hold: out",
+        task("Hold", "kizz.md:3", 1, NEW, "OK").as_str(),
+        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+    ]);
     Ok(())
 }

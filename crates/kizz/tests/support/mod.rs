@@ -95,3 +95,23 @@ pub fn final_line(output: &str) -> String {
     assert_eq!(finals, 1, "more than one final line:\n{output}");
     untimed_line(last).to_owned()
 }
+
+/// Wait until the file `path` exists, for at most a minute: a test's command
+/// creates such a file, `started`, to say that it runs, because a build echoes no
+/// command output live and the test cannot wait for a line.
+///
+/// # Errors
+///
+/// When the file does not exist after a minute.
+pub fn wait_for_file(path: &std::path::Path) -> Result<(), String> {
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(60))
+        .ok_or("no deadline")?;
+    while !path.exists() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!("{} never appeared", path.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}

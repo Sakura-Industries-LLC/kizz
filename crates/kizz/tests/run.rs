@@ -1182,3 +1182,26 @@ fn an_untraced_command_can_use_ptrace_and_reports_incomplete_observation() -> Te
     );
     Ok(())
 }
+
+/// `kizz run` prints a `print(..., debug=True)` line on standard error, with the
+/// task, the line of the call and `pass 1`, and still prints a plain `print()` line
+/// at once, on standard output.
+#[test]
+fn run_prints_a_debug_line_on_standard_error_with_pass_1() -> TestResult {
+    let project = Project::new()?;
+    project.task(
+        "kizz.md",
+        "Debug",
+        "name=dbg",
+        "print(\"plain\")\nprint(\"here\", debug = True)",
+    )?;
+    let run = project.run("", &["run", "dbg"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "dbg  kizz.md:6  pass 1: here\n", "{run:?}");
+    assert!(
+        run.stdout.lines().any(|line| line == "dbg: plain"),
+        "{run:?}"
+    );
+    assert!(!run.stdout.contains("here"), "{run:?}");
+    Ok(())
+}

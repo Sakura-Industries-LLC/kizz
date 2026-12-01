@@ -66,7 +66,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, fs,
     io::{self, ErrorKind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -218,12 +218,29 @@ impl TaskInfo {
 
 /// Where the lines that task programs `print` go.
 pub trait PrintSink {
-    /// Show one line of `print` output, already prefixed with the task's
-    /// [`TaskInfo::display_name`]: its name, else its heading, else its location.
+    /// Take one line of plain `print` output, already prefixed with the task's
+    /// [`TaskInfo::display_name`]: its name, else its heading, else its location. A
+    /// build holds it with the task's run; `kizz run` shows it at once.
     fn print_line(
         &self,
         line: &str,
     );
+
+    /// Show one line `text` of `print(..., debug=True)` at once: it is never held.
+    /// `task` is the task's [`TaskInfo::display_name`], and `file` and `line` are
+    /// where the `print()` call is: the absolute path of the task's `kizz.md` for a
+    /// call in its block, else the module's path or canonical URL, and the line,
+    /// counting from 1. The sink adds the pass. Without its own way, it takes the
+    /// line as [`PrintSink::print_line`] does, as `<task>  <file>:<line>: <text>`.
+    fn debug_line(
+        &self,
+        task: &str,
+        file: &Path,
+        line: usize,
+        text: &str,
+    ) {
+        self.print_line(&format!("{task}  {}:{line}: {text}", file.display()));
+    }
 }
 
 /// The BLAKE3 hash of a task program: the block and every module the task loads.
@@ -702,6 +719,8 @@ struct TaskState<'a> {
     task: &'a TaskInfo,
     /// Runs the task's steps.
     executor: &'a dyn StepExecutor,
+    /// Where the program's `print()` lines go.
+    printer: &'a TaskPrinter<'a>,
     /// The caller environment, which `env.caller` and `env.inherit` read.
     caller: &'a BTreeMap<String, String>,
     /// The task environment, which starts empty.
@@ -752,6 +771,8 @@ struct LoadingModule<'a> {
     module: String,
     /// The directory of the task that loads it, against which `fs` paths resolve.
     dir: AbsolutePath,
+    /// Where the `print()` lines of the module's top-level code go.
+    printer: &'a TaskPrinter<'a>,
     /// Every file access the module's top-level code makes.
     accesses: Cell<Accesses>,
     /// Every file the module's top-level code changes.
@@ -1722,8 +1743,48 @@ impl FileLoader for ModuleMap {
 struct TaskPrinter<'a> {
     /// The prefix: the task's name, else its heading, else `path/kizz.md:LINE`.
     name: String,
+    /// The name under which the task's block is parsed, which a call location in
+    /// the block names.
+    block: String,
+    /// The absolute path of the task's `kizz.md`, which a debug line names for a
+    /// call in the block.
+    file: PathBuf,
     /// Where the lines go.
     sink: &'a dyn PrintSink,
+}
+
+impl<'a> TaskPrinter<'a> {
+    /// The printer of the task `task`, whose lines go to `sink`.
+    fn new(
+        task: &TaskInfo,
+        sink: &'a dyn PrintSink,
+    ) -> Self {
+        Self {
+            name: task.display_name(),
+            block: task.relative_file.display().to_string(),
+            file: task.file.as_path().to_path_buf(),
+            sink,
+        }
+    }
+
+    /// Show `text`, which `print(..., debug=True)` printed in the file `file`, as
+    /// the call location names it, at line `line`: one debug line for each of its
+    /// lines, at once.
+    fn debug(
+        &self,
+        file: &str,
+        line: usize,
+        text: &str,
+    ) {
+        let path = if file == self.block {
+            self.file.clone()
+        } else {
+            PathBuf::from(file)
+        };
+        for part in text.split('\n') {
+            self.sink.debug_line(&self.name, &path, line, part);
+        }
+    }
 }
 
 impl PrintHandler for TaskPrinter<'_> {
@@ -1738,9 +1799,56 @@ impl PrintHandler for TaskPrinter<'_> {
     }
 }
 
+/// The printer of the task program or module that `eval` evaluates, or `None`
+/// outside both.
+fn printer_of<'e>(eval: &'e Evaluator<'_, '_, '_>) -> Option<&'e TaskPrinter<'e>> {
+    let extra = eval.extra?;
+    if let Some(state) = extra.downcast_ref::<TaskState>() {
+        return Some(state.printer);
+    }
+    extra
+        .downcast_ref::<LoadingModule>()
+        .map(|loading| loading.printer)
+}
+
 /// The globals of task programs and modules.
 #[starlark_module]
 fn kizz_globals(builder: &mut GlobalsBuilder) {
+    /// Print the values, each as `str()` shows it, separated by spaces.
+    ///
+    /// A plain `print()` line is held with the task's run: `kizz build` shows it
+    /// under `--verbose` and in the block of a failing task, and `kizz run` shows it
+    /// at once. With `debug = True`, a keyword-only bool, the line goes to standard
+    /// error at once, never held, in every pass, as `<task>  <file>:<line>  pass N:
+    /// <text>`, where `file:line` is the call; it is for finding out why a script
+    /// does not do what is expected. `debug` is in no step key or record.
+    fn print<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(require = named, default = false)] debug: bool,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneType> {
+        let texts: Vec<String> = args.items.iter().map(|value| value.to_str()).collect();
+        let text = texts.join(" ");
+        let location = eval.call_stack_top_location();
+        if let Some(printer) = printer_of(eval) {
+            if debug {
+                let (file, line) = location.map_or_else(
+                    || (String::new(), 0),
+                    |span| {
+                        (
+                            span.filename().to_owned(),
+                            span.resolve_span().begin.line.saturating_add(1),
+                        )
+                    },
+                );
+                printer.debug(&file, line, &text);
+            } else {
+                printer.println(&text)?;
+            }
+        }
+        Ok(NoneType)
+    }
+
     /// Run a command and return its result.
     ///
     /// The positional arguments are the program, then its arguments. Each is a
@@ -2515,7 +2623,7 @@ fn json_value<'v>(
 
 /// The globals of task programs and modules.
 fn globals() -> Globals {
-    GlobalsBuilder::extended_by(&[LibraryExtension::Json, LibraryExtension::Print])
+    GlobalsBuilder::extended_by(&[LibraryExtension::Json])
         .with(kizz_globals)
         .with_namespace("env", env_functions)
         .with_namespace("fs", fs_functions)
@@ -3204,6 +3312,7 @@ fn evaluate_module(
     let marker = LoadingModule {
         module: name.to_owned(),
         dir: task.dir.clone(),
+        printer,
         accesses: Cell::new(Accesses::new()),
         changes: Cell::new(FileChanges::new()),
         outcomes: Cell::new(outcomes.is_some().then(AccessOutcomes::new)),
@@ -3416,10 +3525,7 @@ impl TaskProgram {
         remote: Option<RemoteLoads<'_>>,
     ) -> ProgramLoad {
         let globals = globals();
-        let printer = TaskPrinter {
-            name: task.display_name(),
-            sink: print,
-        };
+        let printer = TaskPrinter::new(&task, print);
         let mut loader = ModuleLoader {
             task: &task,
             globals: &globals,
@@ -3538,13 +3644,11 @@ impl TaskProgram {
             ..
         } = self;
         let globals = globals();
-        let printer = TaskPrinter {
-            name: task.display_name(),
-            sink: print,
-        };
+        let printer = TaskPrinter::new(&task, print);
         let state = TaskState {
             task: &task,
             executor,
+            printer: &printer,
             caller,
             env: Cell::new(BTreeMap::new()),
             accesses: Cell::new(Accesses::new()),

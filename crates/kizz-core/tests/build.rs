@@ -2429,3 +2429,47 @@ fn failures_carry_the_working_directory_and_the_failing_step() -> TestResult {
     }
     Ok(())
 }
+
+/// The stored step records of the fixture's cache, in key order.
+fn step_records(fixture: &Fixture) -> TestResult<Vec<StepRecord>> {
+    let store = fixture.store()?;
+    let records = store.read()?.scan::<StepRecord>(&[])?;
+    store.close()?;
+    Ok(records.into_iter().map(|(_, record)| record).collect())
+}
+
+/// `print(..., debug=True)` enters no step key and no stored record: a build of a
+/// task whose program prints with `debug = True` stores the same step record as
+/// one with `debug = False`, but for the program hash, which follows the source
+/// text, as any edit does; the step key derives from the program hash, the
+/// record's specification and the occurrence.
+#[test]
+fn print_debug_enters_no_step_record() -> TestResult {
+    let mut stored = Vec::new();
+    for debug in ["True", "False"] {
+        let fixture = Fixture::new()?;
+        fixture.kizz("", &[(
+            "Show",
+            &format!("print(\"x\", debug = {debug})\nrun(\"tool\", \"one\")"),
+        )])?;
+        let tracer = FakeTracer::default();
+        let report = fixture.build(&tracer)?.report;
+        assert!(
+            matches!(report.outcome, BuildOutcome::Succeeded),
+            "{:?}",
+            report.outcome
+        );
+        let records = step_records(&fixture)?;
+        let [record] = records.as_slice() else {
+            return Err(format!("{records:?}").into());
+        };
+        let mut spec = record.spec.clone();
+        spec.program_hash = kizz_store::ContentHash([0; 32]);
+        // The working directory and the caller's `PATH` differ by fixture.
+        spec.cwd = PathBuf::new();
+        spec.env.clear();
+        stored.push(spec);
+    }
+    assert_eq!(stored.first(), stored.get(1), "{stored:?}");
+    Ok(())
+}

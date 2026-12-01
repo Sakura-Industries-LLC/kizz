@@ -48,6 +48,7 @@ run("echo", "hello,", who, expect = [0])
 
 Kizz writes the lines of its commands to standard output, and its errors, warnings and questions to standard error;
 the failures and warnings of a build are reported on standard output, once, when it ends.
+A line that a task program prints with [`print(..., debug=True)`](@/reference/starlark.md#debug) goes to standard error at once.
 An error starts with `error:` and a warning with `warning:`.
 Outside a build, most warnings are repeated in a summary at the end; socket activity warnings appear only once per step.
 A write that fails, such as one to a closed pipe, is dropped, and kizz goes on with the exit status that its work gives.
@@ -121,6 +122,10 @@ Prints more detail; it is off by default.
 
 * `kizz build` also prints the line of each fully cached task, with status `unchanged`, in place of counting them,
   and the line of each cached step of a task that ran, with status `cached`.
+  For each step that runs, it prints `task  step N  command  started` when the step starts; when the step ends, its step line,
+  then its captured output in one piece, each line prefixed with `task: `.
+  When the run of a task ends, the lines its program printed with `print()`, with the same prefix, then the task line.
+  Without `--verbose`, a build shows no command output and no `print()` line, except in the block of a failing task.
 * `kizz build`, `kizz run` and `kizz why` show the values of environment variables and `stdin` text in their reasons.
   Without `--verbose`, a reason names each variable that changed but not its value, because values can be secrets.
 * `kizz why` also shows the recorded machine state of every part, not only of the parts that each step names,
@@ -258,7 +263,12 @@ Standard output holds the progress lines, the failure blocks, the warnings and t
   its task's line shows the failure, with `FAIL`.
 * A program that is not found or not executable, a command that cannot start, such as one whose `cwd` does not exist,
   and a tracer failure get their step line, with `FAIL`.
-* What each task program prints with `print`, after its task's name, else its heading, else its `kizz.md` and line.
+* No command output while the build runs: a build never streams, whatever `stream` says,
+  and with `--verbose` it shows a step's captured output only once the step ended.
+* No `print()` line: those of a task are held with its run,
+  and shown with [`--verbose`](@/reference/command-line.md#v-verbose) and in the block of a failing task.
+  A [`print(..., debug=True)`](@/reference/starlark.md#debug) line goes to standard error at once instead,
+  as `<task>  <file>:<line>  pass N: <text>`, in every pass.
 * Nothing about a failure while the build runs, beyond `FAIL` on its task and step lines.
 * Nothing about a warning while the build runs.
 * After the `ok:` line, on standard output, one block for each task failing when the build ends,

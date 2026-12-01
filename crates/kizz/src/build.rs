@@ -43,6 +43,18 @@
 //! With `--verbose`, every warning of the kind follows its line whole, indented by
 //! two spaces. No warning is repeated after the build.
 //!
+//! A build never streams ("No streaming in a build"): no command's output is echoed
+//! live, whatever `stream` says. The lines that `print()` prints are held with the
+//! task's run, for its failure block. With `--verbose`, a step that starts prints
+//! `task  step N  command  started`; its step line and its captured output, each
+//! line prefixed with `task: `, follow when it ends, once kizz knows whether it
+//! failed: when the next step starts or the run ends. Then the run's `print()`
+//! lines, and its task line, then its other lines. A fully cached task's
+//! `unchanged` line, under `--verbose`, follows the `print()` lines of its latest
+//! run. A `print(..., debug=True)` line
+//! goes to standard error at once, in every pass, as `<task>  <file>:<line>  pass N:
+//! <text>`, and is never held ([`PrintSink::debug_line`]).
+//!
 //! The kinds, in order: unchecked non-zero exits; network or socket connections;
 //! self-inflicted reruns, steps that re-ran in consecutive builds for the same
 //! self-inflicted reason; commands traced incompletely, such as by a system call
@@ -114,9 +126,9 @@ use std::{
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, LoadError, LoadNotice,
-    PrintSink, ProgramWrite, Project, Render, StepConnections, StepDecision, TargetExpr,
-    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build,
-    load,
+    PrintSink, ProgramWrite, Project, Render, StepConnections, StepDecision, StepError,
+    StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls,
+    Warning, WorkerPool, build, load,
     progress::{self, BuildCounts},
     task_id, task_label,
 };
@@ -125,7 +137,7 @@ use kizz_store::{
     cache_dir_from_env, connections_text, system_call_numbers,
 };
 use kizz_threads::{LockError, StartError};
-use kizz_trace::{AbsolutePath, Cancellation, StdioEcho};
+use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
 use kizz_trace_linux::LinuxTracer;
 use signal_hook::{
     consts::{FORBIDDEN, SIGINT},
@@ -750,6 +762,60 @@ pub(crate) struct Output<'a> {
     prints: Cell<BTreeMap<TaskId, Vec<String>>>,
     /// When the build started, for the time of its final line.
     started: Instant,
+    /// The number of the pass that runs, counting from 1, for debug lines: `kizz
+    /// run` has only pass 1.
+    pass: Cell<usize>,
+    /// Under `--verbose`, the step that ended last, whose line and output wait
+    /// until the next step starts, when it passed, or until its run ends, which
+    /// says whether it failed.
+    pending: Cell<Option<PendingStep>>,
+}
+
+/// A step that ended, under `--verbose`, whose line and output are not printed
+/// yet.
+struct PendingStep {
+    /// The step's decision, with how long its command ran.
+    decision: StepDecision,
+    /// Its captured output, one line each, prefixed with its task's name.
+    output: Vec<String>,
+}
+
+/// The lines of the captured output `output` of a step of the task `task`, each
+/// prefixed with `task: `: standard output, then standard error, for split
+/// capture; invalid UTF-8 replaced, and nothing after a final newline.
+fn output_lines(
+    task: &str,
+    output: &CapturedOutput,
+) -> Vec<String> {
+    let streams: Vec<&[u8]> = match output {
+        CapturedOutput::Split { stdout, stderr } => vec![stdout, stderr],
+        CapturedOutput::Merged { output } => vec![output],
+    };
+    let mut lines = Vec::new();
+    for bytes in streams {
+        if bytes.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        lines.extend(text.split('\n').map(|line| format!("{task}: {line}")));
+    }
+    lines
+}
+
+/// The line that `--verbose` prints when the step `decision` of the task `task`
+/// starts: `task  step N  command  started`.
+fn started_line(
+    task: &str,
+    decision: &StepDecision,
+) -> String {
+    [
+        task.to_owned(),
+        format!("step {}", decision.position.saturating_add(1)),
+        progress::command_text(&decision.command),
+        "started".to_owned(),
+    ]
+    .join(progress::SEPARATOR)
 }
 
 impl<'a> Output<'a> {
@@ -791,6 +857,8 @@ impl<'a> Output<'a> {
             printed: Cell::new(Vec::new()),
             prints: Cell::new(BTreeMap::new()),
             started: Instant::now(),
+            pass: Cell::new(1),
+            pending: Cell::new(None),
         }
     }
 
@@ -813,12 +881,32 @@ impl<'a> Output<'a> {
 }
 
 impl PrintSink for Output<'_> {
+    /// A build holds the line with the task's run, for `--verbose` and the block
+    /// of a failing task; `kizz run` prints it at once and keeps it too.
     fn print_line(
         &self,
         line: &str,
     ) {
-        ui::print_line(line);
+        if !self.hold {
+            ui::print_line(line);
+        }
         update(&self.printed, |printed| printed.push(line.to_owned()));
+    }
+
+    fn debug_line(
+        &self,
+        task: &str,
+        file: &Path,
+        line: usize,
+        text: &str,
+    ) {
+        ui::print_debug_line(&format!(
+            "{task}{}{}:{line}{}pass {}: {text}",
+            progress::SEPARATOR,
+            self.render.path(file),
+            progress::SEPARATOR,
+            self.pass.get()
+        ));
     }
 }
 
@@ -827,6 +915,7 @@ impl BuildEvents for Output<'_> {
         &self,
         pass: usize,
     ) {
+        self.pass.set(pass);
         if pass > 1 && self.options.explain {
             ui::print_summary(&pass_line(
                 pass,
@@ -836,6 +925,38 @@ impl BuildEvents for Output<'_> {
         }
         self.pass_ran.set(false);
         self.pass_changed.set(false);
+    }
+
+    fn step_started(
+        &self,
+        _pass: usize,
+        task: &TaskInfo,
+        decision: &StepDecision,
+    ) {
+        if self.streams_steps() {
+            // The step before passed: its program went on.
+            self.flush_pending(None);
+            ui::print_line(&started_line(&task.display_name(), decision));
+        }
+    }
+
+    fn step_finished(
+        &self,
+        _pass: usize,
+        task: &TaskInfo,
+        decision: &StepDecision,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        if self.streams_steps() {
+            let output = result.as_ref().map_or_else(
+                |_| Vec::new(),
+                |outcome| output_lines(&task.display_name(), &outcome.output),
+            );
+            self.pending.set(Some(PendingStep {
+                decision: decision.clone(),
+                output,
+            }));
+        }
     }
 
     fn task_finished(
@@ -848,8 +969,25 @@ impl BuildEvents for Output<'_> {
         self.pass_changed
             .set(self.pass_changed.get() || result.changed_files());
         let has_line = self.run_has_line(result);
+        let printed = self.printed.take();
         if self.options.explain {
-            self.print_explained(&task, pass, result, has_line);
+            self.print_explained(&task, pass, result, has_line, &printed);
+        } else if self.streams_steps() {
+            self.flush_pending(result.failed_step);
+            if has_line {
+                // The steps that ran have their lines already; the lines the
+                // program printed come before the task line.
+                for line in &printed {
+                    ui::print_line(line);
+                }
+                for line in progress::task_lines(&self.render, pass, result, true)
+                    .into_iter()
+                    .zip(task_line_kinds(result))
+                    .filter_map(|(line, ran)| (!ran).then_some(line))
+                {
+                    ui::print_line(&line);
+                }
+            }
         } else if has_line {
             for line in progress::task_lines(&self.render, pass, result, self.options.verbose) {
                 ui::print_line(&line);
@@ -858,7 +996,6 @@ impl BuildEvents for Output<'_> {
         // A failure is held: the task's lines say `FAIL`, and its block is printed
         // once, when the build ends. The lines its program printed in this run are
         // kept for that block, in place of those of its earlier runs.
-        let printed = self.printed.take();
         update(&self.prints, |prints| {
             prints.insert(task_id(&result.task), printed);
         });
@@ -872,7 +1009,51 @@ impl BuildEvents for Output<'_> {
     }
 }
 
+/// For each line of [`progress::task_lines`] of the run `result` with `verbose`,
+/// in order, whether it is the line of a step that ran: the task line, then a line
+/// for each fetch that changed files, then one for each step.
+fn task_line_kinds(result: &TaskResult) -> Vec<bool> {
+    let fetches = result
+        .fetches
+        .iter()
+        .filter(|fetch| fetch.changed_files() > 0)
+        .count();
+    let mut kinds = vec![false; fetches.saturating_add(1)];
+    kinds.extend(
+        result
+            .decisions
+            .iter()
+            .map(|decision| matches!(decision.verdict, Verdict::Ran(_))),
+    );
+    kinds
+}
+
 impl Output<'_> {
+    /// Whether each step of a build has its `started` line, its step line when it
+    /// ends and its captured output, as `--verbose` asks of a build: not under
+    /// `--explain`, whose step lines carry their reasons, and not under `kizz run`.
+    const fn streams_steps(&self) -> bool {
+        self.hold && self.options.verbose && !self.options.explain
+    }
+
+    /// Print the step that ended last, if any, under `--verbose`: its step line,
+    /// `FAIL` when it is `failed_step`, then its captured output.
+    fn flush_pending(
+        &self,
+        failed_step: Option<u32>,
+    ) {
+        if let Some(step) = self.pending.take() {
+            ui::print_line(&progress::step_line(
+                &self.render,
+                &step.decision,
+                failed_step,
+            ));
+            for line in &step.output {
+                ui::print_line(line);
+            }
+        }
+    }
+
     /// Print the fetches of `result`, a run of the task `task`: without
     /// `--explain`, one line for each fetch that changed files, with how many; with
     /// `--explain`, each fetch the first time the build reaches it, and each that
@@ -901,7 +1082,8 @@ impl Output<'_> {
 
     /// Print the run `result` of a task in pass `pass` under `--explain`: its
     /// task line, when `has_line` says the run has one, or else its `unchanged`
-    /// line when it has a step that the build reached for the first time; then
+    /// line when it has a step that the build reached for the first time, each
+    /// after the lines `printed` that its program printed, under `--verbose`;
     /// the line of each step that ran and of each step that came from the cache
     /// the first time the build reaches it, each with its full reasons under it;
     /// then its fetches, as [`Output::print_fetches`] prints them.
@@ -911,6 +1093,7 @@ impl Output<'_> {
         pass: usize,
         result: &TaskResult,
         has_line: bool,
+        printed: &[String],
     ) {
         let steps: Vec<&StepDecision> = result
             .decisions
@@ -920,10 +1103,20 @@ impl Output<'_> {
                 first || !matches!(decision.verdict, Verdict::Cached)
             })
             .collect();
-        if has_line {
-            ui::print_line(&progress::task_line(&self.render, pass, result));
-        } else if !steps.is_empty() {
-            ui::print_line(&progress::unchanged_task_line(&self.render, result));
+        let line = if has_line {
+            Some(progress::task_line(&self.render, pass, result))
+        } else if steps.is_empty() {
+            None
+        } else {
+            Some(progress::unchanged_task_line(&self.render, result))
+        };
+        if let Some(line) = line {
+            if self.hold && self.options.verbose {
+                for printed in printed {
+                    ui::print_line(printed);
+                }
+            }
+            ui::print_line(&line);
         }
         for decision in steps {
             ui::print_line(&progress::step_line(
@@ -1393,6 +1586,11 @@ impl Output<'_> {
         }
         for id in report.order.iter().filter(|id| !ran.contains(*id)) {
             if let Some(result) = latest.get(id) {
+                // The lines its program printed in its latest run come first.
+                let printed = update(&self.prints, |prints| prints.get(id).cloned());
+                for line in printed.unwrap_or_default() {
+                    ui::print_line(&line);
+                }
                 ui::print_line(&progress::unchanged_task_line(&self.render, result));
             }
         }

@@ -121,7 +121,10 @@ Besides the language's own functions, a task program uses these globals:
 * `fs` reads and writes files and JSON.
 * `task` describes the running task.
 * `json.encode` and `json.decode`, from the `starlark` crate, convert between values and JSON text.
-* `print()` prints a line with the task's prefix, and `fail()` fails the task.
+* `print()` prints a line with the task's prefix, held in a build: `--verbose` and a failing task's block show it.
+  `print(..., debug = True)` prints at once, on standard error, with the task, the line of the call and the pass,
+  to find out why a script does not do what you expect.
+  `fail()` fails the task.
 
 The block's source plus every module it loads is the *task program*.
 `load("path/to/lib.star", "name")` imports names from a Starlark module file.
@@ -158,7 +161,7 @@ These members of `task` describe the running task:
 * Its standard input is the `stdin` text, or `/dev/null`.
 * Its output is always captured: `capture = "split"` keeps standard output and standard error apart,
   and `capture = "merged"` keeps them in one stream in their exact order.
-  `stream = True` also shows the output live.
+  A build never shows a command's output live; `stream = True` shows it live under `kizz run`, which streams every command anyway.
 * The result has `rc`, the exit code or `None` when a signal killed the command, and `signal`.
   It has `stdout` and `stderr` with `split`, `output` with `merged`, and `cached`, whether it came from the cache.
   Output is decoded as UTF-8, with invalid bytes replaced; the cache keeps the raw bytes.
