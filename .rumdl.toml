@@ -1,6 +1,6 @@
 [global]
 disable = ["MD060", "MD041"]
-exclude = ["vendor/"]
+exclude = ["vendor/", "target/", ".rumdl_cache/", "docs/public/", "docs/static/rustdoc/"]
 
 [MD003]
 style = "atx"

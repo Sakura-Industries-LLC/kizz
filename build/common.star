@@ -41,7 +41,10 @@ def version_parts(version):
 
 
 def cargo_ignores():
-    """Ignore Cargo's mutable bookkeeping and compiler intermediates."""
+    """Ignore Cargo's mutable bookkeeping and compiler intermediates.
+
+    Final binaries in a profile directory, such as `target/release/kizz`, match no pattern and stay tracked.
+    """
     target_dir = env.get("CARGO_TARGET_DIR", "target")
     patterns = [
         target_dir + suffix
@@ -49,11 +52,16 @@ def cargo_ignores():
             "/.rustc_info.json",
             "/.rustdoc_fingerprint.json",
             "/**/{.cargo-lock,.cargo-artifact-lock,.cargo-build-lock}",
-            "/**/{.fingerprint,incremental}",
-            "/**/{.fingerprint,incremental}/**",
+            "/**/{.fingerprint,incremental,deps}",
+            "/**/{.fingerprint,incremental,deps}/**",
             "/**/build/*/*/{fingerprint,run}",
             "/**/build/*/*/{fingerprint,run}/**",
+            "/**/build/*/out",
+            "/**/build/*/out/**",
+            "/**/build/*/*/out",
+            "/**/build/*/*/out/**",
             "/**/{debug,release}/*.d",
+            "/**/*.{rlib,rmeta,d}",
         ]
     ]
     cargo_home = env.get("CARGO_HOME")

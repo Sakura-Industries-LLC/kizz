@@ -149,15 +149,18 @@ run("sort", "--ignore-case", "--unique", mode, dictionary, expect=[0])
 Nightly rustfmt is needed for the repository's formatting options.
 
 ```starlark fix ci name=rustfmt
-load("build/common.star", "task_env")
+load("build/common.star", "cargo_ignores", "task_env")
 task_env("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME")
 mode = [] if "fix" in task.selected else ["--", "--check"]
-run("cargo", "+nightly", "fmt", "--all", mode, stream=True, expect=[0])
+run("cargo", "+nightly", "fmt", "--all", mode, ignore=cargo_ignores(), stream=True, expect=[0])
 ```
 
 ## Starlark formatting
 
-Ruff recursively discovers `*.star` through [ruff.toml](ruff.toml), including `build/`, and excludes `target/` and `vendor/`.
+Ruff recursively discovers `*.star` through [ruff.toml](ruff.toml), including `build/`.
+It excludes `target/`, `vendor/` and the generated `.rumdl_cache/`, `docs/public/` and `docs/static/rustdoc/`;
+rumdl and cspell exclude the same generated directories in [.rumdl.toml](.rumdl.toml) and [cspell.json](cspell.json),
+so a scan of the tree never reads another task's output.
 It treats Starlark as Python-compatible syntax and formats it without Python lint rules.
 
 ```starlark fix ci name=format-starlark
@@ -195,10 +198,13 @@ run(
 
 ## Lint Rust
 
-The traced Cargo tasks share `cargo_ignores()` for compiler probe caches, build fingerprints, incremental state,
-build-script bookkeeping, lock markers and profile dependency files under `CARGO_TARGET_DIR`.
+Every task that runs Cargo or rustc passes `ignore=cargo_ignores()`.
+The patterns cover what Cargo writes and reads again within one command,
+for every profile and target triple under `CARGO_TARGET_DIR`: compiler probe caches, lock markers, `deps/`, `.fingerprint/`,
+`incremental/`, build-script bookkeeping and `out/` directories, and every `*.rlib`, `*.rmeta` and `*.d` file.
 They also ignore Cargo's global cache database under `CARGO_HOME`, which Cargo updates as it uses dependencies.
-Source files, manifests, `Cargo.lock`, and final build artifacts remain tracked.
+Source files, manifests, `Cargo.lock`, the toolchain files and final binaries such as `target/release/kizz` remain tracked,
+so a task that uses a built binary still depends on the task that builds it.
 
 ```starlark ci name=clippy
 load("build/common.star", "cargo_ignores", "task_env")
@@ -241,7 +247,7 @@ Kizz still captures output, checks the exit status, and cancels the command's pr
 The report explicitly records that dependency tracing was disabled.
 
 ```starlark test ci name=test
-load("build/common.star", "task_env")
+load("build/common.star", "cargo_ignores", "task_env")
 task_env(
     "PATH",
     "HOME",
@@ -258,7 +264,7 @@ task_env(
     "TMPDIR",
     "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS",
 )
-run("cargo", "test", "--workspace", "--all-features", untraced=True, stream=True, expect=[0])
+run("cargo", "test", "--workspace", "--all-features", ignore=cargo_ignores(), untraced=True, stream=True, expect=[0])
 ```
 
 ## Build Rust documentation
