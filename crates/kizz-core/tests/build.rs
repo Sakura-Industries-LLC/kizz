@@ -5,9 +5,9 @@
 //! Tests of builds in passes: the default and learned order, failed tasks that run
 //! again once a path they looked for appears, failures from the cache, the pass
 //! limit, `always` commands, tasks marked `cache=never`, named tasks without
-//! targets, task options that change no step key, interruption, and task programs
+//! targets, task options that change no step key, interruption, task programs
 //! whose `fs.write` changes a file, which is work in its pass and makes the task the
-//! file's last writer.
+//! file's last writer, and writes to a device, which are no output.
 //!
 //! Each test writes `kizz.md` files into a temporary project directory and opens
 //! the store in a temporary cache directory. A build loads the project, selects the
@@ -59,8 +59,8 @@ use kizz_core::{
     TaskResult, UncheckedStep, WhyReport, WorkerPool, build, load, task_id, why,
 };
 use kizz_store::{
-    BuildId, Change, Explanation, LearnedOrder, MachineChange, Reason, RunReason, StepRecord,
-    Store, TaskId, TaskLabel, TaskRecord, Verdict, Writer,
+    AccessBits, BuildId, Change, Explanation, LastWriter, LearnedOrder, MachineChange, Reason,
+    RunReason, StepRecord, Store, TaskId, TaskLabel, TaskRecord, Verdict, Writer,
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, EchoSink, FirstReads,
@@ -2471,5 +2471,53 @@ fn print_debug_enters_no_step_record() -> TestResult {
         stored.push(spec);
     }
     assert_eq!(stored.first(), stored.get(1), "{stored:?}");
+    Ok(())
+}
+
+/// A write to a device is no output (the "last writers" item under "Database" in
+/// the architecture): `Step`'s command and
+/// `Program`'s `fs.write` write `/dev/null`, a character device, and `Read`,
+/// earlier in the default order, reads it. The build settles after the pass that
+/// ran the commands, because the program's write is no file change; no task is the
+/// last writer of `/dev/null`, so `Read` learns no producer; and `Step`'s record
+/// still holds the write among its observations.
+#[test]
+fn a_write_to_a_device_is_no_output() -> TestResult {
+    let device = PathBuf::from("/dev/null");
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Read", "run(\"tool\", \"read:/dev/null\")"),
+        ("Step", "run(\"tool\", \"write:/dev/null=x\")"),
+        ("Program", "fs.write(\"/dev/null\", \"x\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer)?.report;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(passes(&report), vec![
+        lines(&["Read ran ok", "Step ran ok", "Program cached ok"]),
+        lines(&["Read cached ok", "Step cached ok", "Program cached ok"]),
+    ]);
+    assert_eq!(report.settled_in(), 1);
+    assert_eq!(changed_in(&fixture, &report, 1)?, NO_CHANGES);
+    for index in 0..3 {
+        assert_eq!(fixture.learned(&fixture.id("", index))?, None);
+    }
+    let store = fixture.store()?;
+    let writers = store.read()?.scan::<LastWriter>(&[])?;
+    store.close()?;
+    assert!(
+        writers.iter().all(|(key, _)| key.0 != device),
+        "{writers:?}"
+    );
+    let written = step_records(&fixture)?.into_iter().any(|record| {
+        record.observations.iter().any(|observation| {
+            observation.path == device && observation.access.contains(AccessBits::WRITE)
+        })
+    });
+    assert!(
+        written,
+        "no step record holds the write to {}",
+        device.display()
+    );
     Ok(())
 }

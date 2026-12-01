@@ -87,6 +87,41 @@ pub fn is_kernel_path(path: &Path) -> bool {
     KERNEL_ROOTS.iter().any(|root| path.starts_with(root))
 }
 
+/// Whether `state`, the recorded state of a path, is a character or block device,
+/// itself or as what a symbolic link points to.
+///
+/// A write to a device is no output (the "last writers" item under "Database" in the
+/// architecture): it stays an
+/// observation of the step, but it never makes a last-writer entry, a learned-order
+/// edge, or a file change. The type is the one the system reported when the step
+/// was recorded; a path that was gone by then is recorded as absent, which is no
+/// device.
+#[must_use]
+pub fn is_device_state(state: &PathState) -> bool {
+    match state {
+        PathState::Special { kind } => {
+            matches!(kind, SpecialKind::CharDevice | SpecialKind::BlockDevice)
+        },
+        PathState::Symlink { pointee, .. } => is_device_state(pointee),
+        PathState::Absent
+        | PathState::File { .. }
+        | PathState::Directory { .. }
+        | PathState::Untracked
+        | PathState::Inaccessible { .. } => false,
+    }
+}
+
+/// Whether `path` is now a character or block device, following symbolic links, as
+/// the system reports its file type; a path that cannot be read, such as a missing
+/// one, is no device. See [`is_device_state`] for what a write to a device is.
+#[must_use]
+pub fn is_device(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| {
+        let file_type = metadata.file_type();
+        file_type.is_char_device() || file_type.is_block_device()
+    })
+}
+
 /// Whether `path` is under `/proc` or `/sys`, or the symbolic links on the way to it
 /// lead there, as `/dev/fd` leads to `/proc/self/fd` and `/dev/stdin` to
 /// `/proc/self/fd/0` (see [`kernel_links`]).

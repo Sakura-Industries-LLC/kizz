@@ -782,6 +782,7 @@ kizz cache clean
 * A step record that depends on a file that existed when it was recorded and no longer exists is removed as a whole.
 * Task records, step positions and learned order of `kizz.md` files that no longer exist are removed too.
 * So are the last-writer entries of paths that no longer exist.
+  A write to a device, a character or block device such as `/dev/tty`, makes no last-writer entry, so there is none to remove.
 * A step record that it keeps loses the tasks whose `kizz.md` no longer exists as owners.
 * Dependencies on files that did not exist when they were recorded stay, because they are still valid.
 * It also cleans the fetch store: it removes the fetched content that no source record references,
@@ -829,6 +830,7 @@ kizz cache reset --all [--yes] [--remove-mirrors | --keep-mirrors]
 
 * A path reset removes the step records, step positions, task records and learned order of the tasks under the path,
   the last-writer entries of paths under it, and the destination records of the mirrors at the path and under it.
+  A write to a device, such as `/dev/tty` or `/dev/null`, makes no last-writer entry, so a reset has none of it to count or remove.
   A step record that tasks outside the path also own is kept, without the tasks under it.
   Source records and fetched content are kept, because builds share them by URL.
 * `--all` wipes the whole cache, also one of another schema version or one that kizz refuses to use because of its identity.

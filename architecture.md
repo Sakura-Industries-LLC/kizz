@@ -706,7 +706,8 @@ Paths are relative to the task directory; absolute paths and paths outside the t
 * `fs.exists(path)`, `fs.list(path = ".")` (sorted names) and `fs.glob(pattern)` (sorted matches) inspect the file system.
 * Writes happen only when the content differs, so unchanged files keep their timestamps.
   A write that changes a file counts as work in its pass, as a command that runs does, so another pass follows.
-  Kizz records the task as the file's last writer, for the learned order and for explanations.
+  Kizz records the task as the file's last writer, for the learned order and for explanations; a write to a device is no output,
+  changes no file and makes no last writer ([Database](#database)).
 
 The task program runs on every build, so its own reads always see current data.
 Kizz still records every file access the program makes, including missing files and directory listings,
@@ -1102,7 +1103,13 @@ The store holds these records:
 * step positions: the step key each task used last time at each step position,
   so kizz can explain what changed when the key itself changed
 * task records: the task program hash, a summary of the task's last run, and the fetches of that run, for explanations
-* last writers: for each path, the step or the task program that wrote it most recently
+* last writers: for each path, the step or the task program that wrote it most recently.
+  A write to a device, a character or block device such as `/dev/tty`, `/dev/null` or `/dev/pts/0`, is no output.
+  Kizz judges that by the file type the system reports for the path when it records the write, not by the path's name;
+  a path that is gone by then is no device.
+  The write stays an access in the step record, so the observation report and `kizz why` show it,
+  but it never makes a last-writer entry, a learned-order edge, or a file change that gives the build another pass,
+  and so `kizz cache reset` has nothing of it to count or remove.
 * learned order: for each task, the tasks whose outputs it consumed
 * source records, by canonical URL: what the fetch store holds for each source, as [The fetch store](#the-fetch-store) says
 * destination records, by the absolute directory of a mirror that is not vendored: its source, the files it wrote with their hashes,
@@ -1267,7 +1274,7 @@ They change cache entries only, never project files, with one exception:
   a step that read the file would replay output its command can no longer produce,
   and a step whose output file was deleted would never run again.
   Task records, step positions and learned order for `kizz.md` files that no longer exist are removed too,
-  as are last-writer entries for paths that no longer exist.
+  as are last-writer entries for paths that no longer exist; a write to a device makes none ([Database](#database)).
   Dependencies on files that did not exist when they were recorded are kept, because they are still valid.
   It asks for no confirmation, because it removes only entries for files that are gone; the worst case is a rebuild.
 * `kizz cache clean` also cleans the [fetched content](#fetched-content): it removes content files that no source record references,
@@ -1805,10 +1812,11 @@ When a remote module changed since the previous build, kizz prints the warning t
   and task blocks come in file order.
 * After each build, kizz records which tasks consumed paths that another task wrote, including directories another task wrote into.
   A task writes a path through its commands and through its program's `fs.write`, `fs.write_json` and `fetch()`.
+  A write to a device is no output and joins no tasks, as [Database](#database) says of last writers.
   The next build runs those producers before their consumers and keeps the default order where there is no such edge.
 * Every pass tries every selected task; a failed task does not stop the pass.
 * If any command ran during a pass, or a task program changed a file with `fs.write`, `fs.write_json` or `fetch()`,
-  kizz checks every selected task again in another pass.
+  kizz checks every selected task again in another pass; a write to a device changes no file.
   A task whose recorded inputs changed runs again: one whose inputs a later task wrote,
   or one that failed and whose looked-for dependencies have since appeared.
   A task whose inputs did not change is a cache hit, and a failed one fails again from the cache without running.

@@ -751,6 +751,8 @@ Reads and writes files, and inspects the file system.
   A write that changes a file is a *change*: the task becomes the file's last writer, which orders the tasks of later builds,
   and the pass did work, so the build checks every selected task in another pass.
   `kizz run` runs no further pass.
+  A write to a device, a character or block device such as `/dev/null` or `/dev/tty` by the file type the system reports,
+  is no change: it is still tracked as a `write`, but it makes no last writer and no further pass.
 * Text is UTF-8: bytes that are not valid UTF-8 are replaced with U+FFFD.
 * Every `fs` function also works while a module loads.
 
@@ -772,7 +774,8 @@ Reads and writes files, and inspects the file system.
 * Returns: `None`.
 * Tracks: a write of the file, whether or not its content changed, and a write of each parent directory that it created.
 * Side effects: creates the missing parent directories, and replaces the file's content when it differs.
-  Such a write is a change, which makes the task the file's last writer and gives the build another pass.
+  Such a write is a change, which makes the task the file's last writer and gives the build another pass,
+  unless the file is a device ([`fs`](@/reference/starlark.md#fs)).
 * Errors: a directory or file that cannot be created or written.
 
 ### `fs.read_json()`

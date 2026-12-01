@@ -90,6 +90,7 @@ use kizz_trace::{AbsolutePath, AccessKind, Accesses};
 use crate::{
     engine::{Engine, NoStepEvents, StepEvents, TaskSteps},
     explain::{StepDecision, TaskIdentity},
+    observe::is_device,
     run::RunObservations,
     runtime::{
         PrintSink, ProgramLoad, RemoteLoads, TaskFailure, TaskInfo, TaskProgram, TaskRun,
@@ -1031,7 +1032,8 @@ fn consumed(
 /// Store the learned order of every task in `traces`: the tasks whose outputs its
 /// last run consumed, which are the last writers of the paths it consumed, the
 /// last writers of the paths written into a directory it listed, and the tasks whose
-/// programs wrote either in this build; never the task itself.
+/// programs wrote either in this build; never the task itself. A write to a device
+/// is no output (see [`crate::observe::is_device_state`]), so it joins no tasks.
 ///
 /// # Errors
 ///
@@ -1043,7 +1045,7 @@ fn learn(
     let mut program_writes: BTreeMap<PathBuf, BTreeSet<TaskId>> = BTreeMap::new();
     for (task, trace) in traces {
         for (path, kinds) in &trace.accesses {
-            if kinds.contains(AccessKind::Write) {
+            if kinds.contains(AccessKind::Write) && !is_device(path.as_path()) {
                 program_writes
                     .entry(path.as_path().to_path_buf())
                     .or_default()

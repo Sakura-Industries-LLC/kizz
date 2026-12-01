@@ -59,6 +59,8 @@ use kizz_trace::{AbsolutePath, AccessKind, Accesses, Observations, Outcome};
 use serde::ser::Error as _;
 use sha2::{Digest as _, Sha256};
 
+use crate::observe::is_device;
+
 /// The size of the buffer through which [`Files::write_stored`] copies a file and
 /// hashes a destination: the most of either that is in memory at once.
 pub const COPY_BUFFER: usize = 64 * 1024;
@@ -718,9 +720,10 @@ impl<'a> Files<'a> {
 
     /// Write `content` to the file at `path`, creating parent directories, unless
     /// the file already holds exactly `content`. Returns whether the file was
-    /// written; a written file is noted as changed. A write that leaves the file as
-    /// it was succeeds; each parent directory it created has the outcome of
-    /// creating them.
+    /// written; a written file is noted as changed, unless it is a device, whose
+    /// write is no output (see [`crate::observe::is_device_state`]). A write that
+    /// leaves the file as it was succeeds; each parent directory it created has the
+    /// outcome of creating them.
     ///
     /// # Errors
     ///
@@ -740,6 +743,9 @@ impl<'a> Files<'a> {
         let written = fs::write(&path, content);
         self.record(path.clone(), AccessKind::Write, written.as_ref().err());
         written.map_err(|error| FileError::io("cannot write", path.clone(), error))?;
+        if is_device(path.as_path()) {
+            return Ok(true);
+        }
         self.changes.record(path, now_nanos());
         Ok(true)
     }

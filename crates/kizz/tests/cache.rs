@@ -37,7 +37,7 @@ use std::{
         fd::{AsRawFd as _, FromRawFd as _},
         unix::{
             ffi::OsStrExt as _,
-            fs::{OpenOptionsExt as _, symlink},
+            fs::{FileTypeExt as _, OpenOptionsExt as _, symlink},
             process::CommandExt as _,
         },
     },
@@ -50,11 +50,11 @@ use std::{
 };
 
 use kizz_store::{
-    CacheIdentity, DATABASE_DIR, DestinationRecord, FETCH_DIR, FileContent, IdentityKey,
-    IdentityPart, LOCK_FILE_NAME, LastWriter, LearnedOrder, PathKey, PositionKey, RelativePath,
-    SCHEMA_VERSION, SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord, StepKey,
-    StepPosition, StepRecord, Store, StoreError, StoredContent, TaskId, TaskRecord, Validator,
-    ValidatorKind, identity_differences_text,
+    AccessBits, CacheIdentity, DATABASE_DIR, DestinationRecord, FETCH_DIR, FileContent,
+    IdentityKey, IdentityPart, LOCK_FILE_NAME, LastWriter, LearnedOrder, PathKey, PositionKey,
+    RelativePath, SCHEMA_VERSION, SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord,
+    StepKey, StepPosition, StepRecord, Store, StoreError, StoredContent, TaskId, TaskRecord,
+    Validator, ValidatorKind, identity_differences_text,
 };
 use tempfile::TempDir;
 
@@ -2425,5 +2425,86 @@ fn a_path_reset_keeping_mirrors_leaves_files_the_next_build_adopts() -> TestResu
     assert_eq!(adopted.files, recorded.files);
     assert_eq!(fs::metadata(inside.join("a.md"))?.modified()?, modified);
     assert_eq!(fs::read_to_string(inside.join("sub/b.md"))?, "b\n");
+    Ok(())
+}
+
+/// The path of `bash` in [`PATH`], if there is one.
+fn bash() -> Option<PathBuf> {
+    PATH.split(':')
+        .map(|dir| Path::new(dir).join("bash"))
+        .find(|path| path.is_file())
+}
+
+/// Whether `path` is a character or block device, following symbolic links.
+fn is_device(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| {
+        metadata.file_type().is_char_device() || metadata.file_type().is_block_device()
+    })
+}
+
+/// A write to a device is no output (the "last writers" item under "Database" in
+/// the architecture), so a reset has nothing of it
+/// to count or remove: `kizz build` runs on a pseudo-terminal that the test opens
+/// and makes its controlling terminal, so the commands of two unrelated tasks, which
+/// run through `bash -c`, have a controlling terminal, and each opens `/dev/tty`
+/// read-write, as bash does on a terminal; the command opens it itself too, so the
+/// test does not depend on the version of bash, and fails if there is no
+/// controlling terminal. The build stores no last-writer entry for `/dev/tty` or
+/// any other device and no learned order, while the step records still hold the
+/// write. Without bash the test is skipped, and says so.
+#[test]
+fn a_write_to_the_terminal_makes_no_last_writer_and_no_order() -> TestResult {
+    if bash().is_none() {
+        writeln!(
+            io::stderr(),
+            "NOTICE: a_write_to_the_terminal_makes_no_last_writer_and_no_order: skipped, \
+             no bash in {PATH}, so no command runs through `bash -c`"
+        )?;
+        return Ok(());
+    }
+    let tty = Path::new("/dev/tty");
+    let project = Project::new()?;
+    project.kizz_md("", &[
+        (
+            "One",
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo one > one.txt\")",
+        ),
+        (
+            "Two",
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo two > two.txt\")",
+        ),
+    ])?;
+    let mut command = project.command("", &["build", "ci"]);
+    // SAFETY: the closure runs in the child between fork and exec, after its standard
+    // input became the terminal side, and calls only `setsid` and `ioctl`, which are
+    // async-signal-safe, and reads `errno`.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (status, output) = Session::start(command)?.finish()?;
+    assert_eq!(status, Some(0), "{output}");
+    let entries = project.entries()?;
+    let written = entries.steps.iter().any(|(_, record)| {
+        record.observations.iter().any(|observation| {
+            observation.path == tty && observation.access.contains(AccessBits::WRITE)
+        })
+    });
+    assert!(
+        written,
+        "no step record holds the write to /dev/tty: {entries:#?}"
+    );
+    assert!(
+        entries
+            .writers
+            .iter()
+            .all(|(key, _)| key.0 != tty && !is_device(&key.0)),
+        "{entries:#?}"
+    );
+    assert!(entries.orders.is_empty(), "{entries:#?}");
     Ok(())
 }

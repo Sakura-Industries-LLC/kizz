@@ -205,7 +205,7 @@ use crate::{
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
-    observe::{changed_after_read, observe},
+    observe::{changed_after_read, is_device, is_device_state, observe},
     patterns::PathPatterns,
     pool::WorkerPool,
     report::{CommandInput, CommandOutcome, Execution},
@@ -823,7 +823,8 @@ impl<'a> Engine<'a> {
     /// `changes`, the files it changed through `fs.write` and `fs.write_json` in this
     /// build, with the time of each change, and drop their cached hashes. A file
     /// whose last writer wrote it later, such as a step that the program ran after
-    /// its write, keeps that writer.
+    /// its write, keeps that writer, and a device gets no last writer (see
+    /// [`is_device_state`]).
     ///
     /// # Errors
     ///
@@ -843,6 +844,9 @@ impl<'a> Engine<'a> {
         self.states.forget_written(&written);
         let mut txn = self.store.write()?;
         for file in changes.files() {
+            if is_device(file.path.as_path()) {
+                continue;
+            }
             let key = PathKey(file.path.as_path().to_path_buf());
             if txn
                 .get::<LastWriter>(&key)?
@@ -1688,9 +1692,10 @@ impl TaskSteps<'_> {
     }
 
     /// Store `record`, the record of a run of the step `pending`, and, with a task
-    /// identity, a last-writer record for every path the step wrote and the step's
-    /// position with its explanation, all in one transaction; then forget any
-    /// result of the build under its key that was not cached.
+    /// identity, a last-writer record for every path the step wrote except a device
+    /// (see [`is_device_state`]), and the step's position with its explanation, all
+    /// in one transaction; then forget any result of the build under its key that
+    /// was not cached.
     ///
     /// The record keeps the owners of the record it replaces under the same key,
     /// whether the run is a run for changed inputs or one whose result is not
@@ -1712,7 +1717,9 @@ impl TaskSteps<'_> {
             txn.put(&pending.key, record)?;
             if let Some(identity) = &self.identity {
                 for observation in &record.observations {
-                    if observation.access.contains(AccessBits::WRITE) {
+                    if observation.access.contains(AccessBits::WRITE)
+                        && !is_device_state(&observation.state)
+                    {
                         txn.put(&PathKey(observation.path.clone()), &LastWriter {
                             task: identity.id.clone(),
                             by: WrittenBy::Step {
