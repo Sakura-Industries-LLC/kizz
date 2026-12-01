@@ -765,9 +765,7 @@ fn clean_removes_steps_on_deleted_files_and_keeps_steps_on_files_that_never_exis
         "{rebuild:?}"
     );
     assert!(
-        rebuild
-            .stdout
-            .contains("\n  step 1  cat input.txt  new  OK"),
+        rebuild.stdout.contains("\n  step 1  cat input.txt  OK"),
         "{rebuild:?}"
     );
     assert!(
@@ -1748,7 +1746,7 @@ fn a_reset_follows_the_owners_of_step_records_not_their_working_directories() ->
     let rebuilt = owned.build()?;
     for line in [
         "Mine  inside/kizz.md:3  new  OK  ",
-        "\n  step 1  sh -c cat in.txt && echo v1  new  OK",
+        "\n  step 1  sh -c cat in.txt && echo v1  OK",
         "\nTheirs  outside/kizz.md:3  unchanged  OK  ",
         "\nShared  inside/kizz.md:10  unchanged  OK  ",
     ] {

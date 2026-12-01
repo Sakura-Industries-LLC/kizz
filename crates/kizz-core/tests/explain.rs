@@ -80,7 +80,10 @@ const PROGRAM: [u8; 32] = [7; 32];
 /// The full reason line of a step whose previous run read `state.txt` and then
 /// rewrote it, so its result was not cached.
 const REWROTE_STATE: &str = "  the previous run could not be cached: a file changed after the \
-                             command read it: `state.txt` (the command wrote it)";
+                             command read it:";
+
+/// The entry line under [`REWROTE_STATE`]: `state.txt`, which the command wrote.
+const REWROTE_STATE_FILE: &str = "    `state.txt`: written by this command";
 
 /// A tracer failure from `error`.
 fn tracer_failure(error: &dyn Error) -> TraceError {
@@ -504,7 +507,7 @@ fn changed_arguments_show_old_and_new_word_by_word() -> TestResult {
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        "the arguments changed: word 2: `-O2` became `-O0`, word 4 added: `-g`"
+        "the arguments changed (2 words)"
     );
     Ok(())
 }
@@ -543,7 +546,7 @@ fn environment_values_are_hidden_without_verbose_and_shown_with_it() -> TestResu
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
-        "the environment changed: removed GONE, added NEW, changed TOKEN"
+        "the environment changed (3 variables)"
     );
     let shown = format!("{plain:?}{}", fixture.render(false).one_line(verdict));
     for value in ["old-value", "new-value", "secret"] {
@@ -562,8 +565,7 @@ fn environment_values_are_hidden_without_verbose_and_shown_with_it() -> TestResu
     );
     assert_eq!(
         fixture.render(true).one_line(verdict),
-        "the environment changed: removed GONE=old-value, added NEW=new-value, changed TOKEN \
-         from `secret-one` to `secret-two`"
+        "the environment changed (3 variables)"
     );
 
     // `kizz why` follows the same rule.
@@ -603,8 +605,12 @@ fn directory_stdin_capture_ignore_and_track_changes_give_their_reasons() -> Test
             "  the working directory changed from `.` to `sub`",
             "  `stdin` changed",
             "  the capture mode changed from split to merged",
-            "  the ignore patterns changed from none to `*.o`",
-            "  the `track` patterns changed from none to `/proc/cpuinfo`",
+            "  the ignore patterns changed:",
+            "    old: none",
+            "    new: `*.o`",
+            "  the `track` patterns changed:",
+            "    old: none",
+            "    new: `/proc/cpuinfo`",
         ])
     );
     assert_eq!(
@@ -674,14 +680,19 @@ fn a_changed_program_names_its_block_or_the_loaded_module() -> TestResult {
         fixture.full(&build()?, false),
         lines(&[
             "ran because:",
-            "  the task program changed: module `lib.star`"
+            "  the task program changed:",
+            "    module `lib.star`",
         ])
     );
 
     fixture.write("kizz.md", &markdown("# Edited.\n"))?;
     assert_eq!(
         fixture.full(&build()?, false),
-        lines(&["ran because:", "  the task program changed: its block"])
+        lines(&[
+            "ran because:",
+            "  the task program changed:",
+            "    its block"
+        ])
     );
     Ok(())
 }
@@ -1154,6 +1165,7 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
         lines(&[
             "ran because:",
             REWROTE_STATE,
+            REWROTE_STATE_FILE,
             "  1 input changed since:",
             "    `state.txt`: size changed from 2 to 3 bytes; last written by something \
              outside kizz",
@@ -1170,6 +1182,7 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
         lines(&[
             "ran because:",
             REWROTE_STATE,
+            REWROTE_STATE_FILE,
             "  1 input changed since:",
             "    `state.txt`: size changed from 4 to 7 bytes; last written by something \
              outside kizz",
@@ -1177,9 +1190,8 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
-        "the previous run could not be cached: a file changed after the command read it: \
-         `state.txt` (the command wrote it); `state.txt` changed (size changed from 4 to 7 \
-         bytes)"
+        "the previous run could not be cached: a file changed after the command read it; \
+         `state.txt` changed (size changed from 4 to 7 bytes)"
     );
     assert_eq!(self_inflicted(verdict)?, [None]);
     assert_eq!(third.warnings, Vec::<RepeatedWarning>::new());
@@ -1211,6 +1223,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
         lines(&[
             "ran because:",
             REWROTE_STATE,
+            REWROTE_STATE_FILE,
             "  1 input changed since:",
             "    `state.txt`: size changed from 2 to 4 bytes; last written by step 1 of \
              kizz.md:3 (Other) in this build",
@@ -1229,6 +1242,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
         lines(&[
             "ran because:",
             REWROTE_STATE,
+            REWROTE_STATE_FILE,
             "  1 input changed since:",
             "    `state.txt`: size changed from 5 to 8 bytes; last written by step 1 of \
              kizz.md:3 (Other) in this build",
@@ -1236,9 +1250,8 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
-        "the previous run could not be cached: a file changed after the command read it: \
-         `state.txt` (the command wrote it); `state.txt` changed (size changed from 5 to 8 \
-         bytes)"
+        "the previous run could not be cached: a file changed after the command read it; \
+         `state.txt` changed (size changed from 5 to 8 bytes)"
     );
     assert_eq!(self_inflicted(verdict)?, [None]);
     assert_eq!(third.warnings, Vec::<RepeatedWarning>::new());
@@ -1248,7 +1261,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
     let fourth = fixture.build(&tracer, &[(&state, &[&bump])])?;
     assert_eq!(
         fixture.full(fourth.verdict(0, 0)?, false),
-        lines(&["ran because:", REWROTE_STATE])
+        lines(&["ran because:", REWROTE_STATE, REWROTE_STATE_FILE])
     );
     // Rewritten in an earlier build, the file names that build's writer instead.
     fixture.build(&tracer, &[(&other, &[&write("dd")?])])?;
@@ -1258,6 +1271,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
         lines(&[
             "ran because:",
             REWROTE_STATE,
+            REWROTE_STATE_FILE,
             "  1 input changed since:",
             "    `state.txt`: size changed from 10 to 2 bytes; last written by step 1 of \
              kizz.md:3 (Other) in an earlier build",
@@ -1305,9 +1319,9 @@ fn consecutive_self_inflicted_reruns_get_a_loud_warning() -> TestResult {
     assert_eq!(second.warnings, Vec::<RepeatedWarning>::new());
 
     let third = fixture.build(&tracer, &tasks)?;
-    let warning = "re-ran in consecutive builds for the same self-inflicted reason: \
-                   `shared.txt` changed, and the build itself changes it every time; add an \
-                   ignore pattern if it is not a real input";
+    let warning = "re-ran in consecutive builds for the same self-inflicted reason, and the \
+                   build itself changes these inputs every time; add an ignore pattern for any \
+                   that is not a real input:";
     assert_eq!(
         fixture.full(third.verdict(1, 0)?, false),
         lines(&[
@@ -1317,7 +1331,10 @@ fn consecutive_self_inflicted_reruns_get_a_loud_warning() -> TestResult {
              kizz.md:3 (Stamp) in this build",
             "      re-ran because `shared.txt` changed; step 1 of kizz.md:3 (Stamp) writes that \
              file on every build",
-            &format!("warning: {warning}"),
+            "warning: re-ran in consecutive builds for the same self-inflicted reason, and the \
+             build itself changes these inputs every time; add an ignore pattern for any that \
+             is not a real input:",
+            "  `shared.txt`",
         ])
     );
     assert_eq!(third.warnings.len(), 1);
@@ -1327,7 +1344,7 @@ fn consecutive_self_inflicted_reruns_get_a_loud_warning() -> TestResult {
         .map(|warning| fixture.render(false).repeated(warning))
         .collect();
     assert_eq!(rendered, [format!(
-        "step 1 of kizz.md:9 (Check) (`tool read:shared.txt`) {warning}"
+        "step 1 of kizz.md:9 (Check) (`tool read:shared.txt`) {warning}\n  `shared.txt`"
     )]);
 
     let store = fixture.store()?;
@@ -1401,7 +1418,9 @@ kizz.md:3 (Build) [ci]
     exit: 0
     ran because:
       never run: there is no record for this step
-    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
     connections: none
     ignored accesses: 1
     stdout: 0 lines, stderr: 0 lines
@@ -1496,6 +1515,33 @@ fn explanations_render_every_reason_in_order() {
     ]);
 }
 
+/// The whole self-inflicted warning, as `kizz why` and `--verbose` print it, puts
+/// the reason on its own line, ending with `:`, and each input on its own
+/// indented line, never joined.
+#[test]
+fn the_self_inflicted_warning_lists_each_input_on_its_own_line() {
+    let render = Render {
+        base: PathBuf::from("/w"),
+        home: None,
+        verbose: false,
+    };
+    let warning = RepeatedWarning {
+        task: None,
+        position: 0,
+        command: "tool".to_owned(),
+        paths: vec![PathBuf::from("/w/a.txt"), PathBuf::from("/w/b.txt")],
+    };
+    let text = render.repeated(&warning);
+    assert_eq!(text.lines().collect::<Vec<_>>(), [
+        "step 1 (`tool`) re-ran in consecutive builds for the same self-inflicted reason, and \
+         the build itself changes these inputs every time; add an ignore pattern for any that \
+         is not a real input:",
+        "  `a.txt`",
+        "  `b.txt`",
+    ]);
+    assert!(!text.contains(", `"), "{text}");
+}
+
 /// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`, ran
 /// `tool unknown:1000000 unknown:400` once, with the lines `reasons` and the line of
 /// the two system calls that the tracer does not know.
@@ -1509,7 +1555,9 @@ kizz.md:3 (Build) [ci]
 {reasons}
     untracked /proc and /sys accesses: none
     connections: none
-    system calls that the tracer does not know: 400, 1000000
+    system calls that the tracer does not know:
+      system call 400
+      system call 1000000
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "
@@ -1530,25 +1578,28 @@ fn unknown_system_calls_are_explained() -> TestResult {
     fixture.build(&tracer, &[(&task, &[&step])])?;
 
     let built = fixture.build(&tracer, &[(&task, &[&step])])?;
-    let reason = "the previous run could not be cached: the command made system calls 400 and \
-                  1000000, which the tracer does not know";
-    assert_eq!(
-        fixture.full(built.verdict(0, 0)?, false),
-        lines(&["ran because:", &format!("  {reason}")])
-    );
+    let reason = "the previous run could not be cached: the command made 2 system calls that \
+                  the tracer does not know";
+    let full = [
+        "ran because:".to_owned(),
+        format!("  {reason}:"),
+        "    system call 400".to_owned(),
+        "    system call 1000000".to_owned(),
+    ];
+    assert_eq!(fixture.full(built.verdict(0, 0)?, false), full);
     assert_eq!(fixture.render(false).one_line(built.verdict(0, 0)?), reason);
     assert_eq!(
         fixture.why(false)?,
-        why_for_unknown_system_calls(&format!("    ran because:\n      {reason}"))
+        why_for_unknown_system_calls(&format!(
+            "    ran because:\n      {reason}:\n        system call 400\n        system call \
+             1000000"
+        ))
     );
     assert_eq!(tracer.runs(), 2);
 
     // With the option, the run is cached, and its record still lists the numbers.
     let built = fixture.build_passes(&tracer, &[(&task, &[&step])], 1, true)?;
-    assert_eq!(
-        fixture.full(built.verdict(0, 0)?, false),
-        lines(&["ran because:", &format!("  {reason}")])
-    );
+    assert_eq!(fixture.full(built.verdict(0, 0)?, false), full);
     let built = fixture.build(&tracer, &[(&task, &[&step])])?;
     assert_eq!(built.verdict(0, 0)?, &Verdict::Cached);
     assert_eq!(
@@ -1571,7 +1622,11 @@ kizz.md:3 (Build) [ci]
     exit: 0
 {reasons}
     untracked /proc and /sys accesses: none
-    connections: 127.0.0.1:80, [::1]:443, Unix socket `run/s.sock`, abstract Unix socket @kizz
+    connections:
+      127.0.0.1:80
+      [::1]:443
+      Unix socket `run/s.sock`
+      abstract Unix socket @kizz
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "

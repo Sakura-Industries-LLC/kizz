@@ -264,11 +264,11 @@ The first build fails "Package", runs "Generate", and then runs "Package" again,
 
 ```text
 Package  kizz.md:5  new  FAIL  0.0s
-  step 1  cat gen/notes.txt  new  FAIL
+  step 1  cat gen/notes.txt  FAIL
 Generate  kizz.md:13  new  OK  0.0s
-  step 1  sh -c mkdir -p gen; echo hi > gen/notes.txt  new  OK
-Package  kizz.md:5  pass 2  changed: gen/notes.txt  OK  0.0s
-  step 1  cat gen/notes.txt  changed: gen/notes.txt  OK
+  step 1  sh -c mkdir -p gen; echo hi > gen/notes.txt  OK
+Package  kizz.md:5  pass 2  changed (1 file)  OK  0.0s
+  step 1  cat gen/notes.txt  OK
 build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1  0.1s
 ```
 
@@ -301,7 +301,8 @@ If "Generate" did not exist, the build would end with this block for "Package":
 command: cat gen/notes.txt
 cwd: .
 exit: 1 (expect accepts 0)
-looked for and did not find: `gen/notes.txt`
+looked for and did not find:
+  `gen/notes.txt`
 stdout: none
 stderr:
   cat: gen/notes.txt: No such file or directory
@@ -340,8 +341,8 @@ A build has no fail-fast and no `--keep-going`: it tries every task, even after 
   Kizz checks both before the cache check, so every pass fails such a call the same way, and it counts as no command that ran.
 * A tracer failure counts as a command that ran and leaves no record, and no later pass of the same build runs it again.
 * When a pass runs nothing and failures remain, the build stops with exit status 1.
-  Each failed task's block lists the paths it looked for and did not find, up to 5, since any of them may be the cause,
-  and counts them above 5.
+  Each failed task's block lists the paths it looked for and did not find, one to a line, up to 5,
+  since any of them may be the cause, and counts them above 5.
 * Commands that finished before a failure keep their cache entries.
 
 `kizz build` exits with 0 on success, 1 when a task fails, 2 for usage and configuration errors, and 130 when interrupted.

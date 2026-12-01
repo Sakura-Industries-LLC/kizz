@@ -284,7 +284,7 @@ fn a_module_over_http_is_loaded_checked_and_noticed_when_it_changes() -> TestRes
     let first = project.build()?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first.stdout.contains("\n  step 1  echo one  new  OK"),
+        first.stdout.contains("\n  step 1  echo one  OK"),
         "{first:?}"
     );
     // The check and the download of the content, neither conditional.
@@ -308,7 +308,7 @@ fn a_module_over_http_is_loaded_checked_and_noticed_when_it_changes() -> TestRes
     // The notice of the changed module is held, and its kind has one line.
     assert_eq!(
         support::untimed(&third.stdout),
-        "Use  kizz.md:3  program changed  OK\n  step 1  echo two  program changed  OK\nwarning: 1 \
+        "Use  kizz.md:3  program changed  OK\n  step 1  echo two  OK\nwarning: 1 \
          remote module that changed; first: kizz.md:3; details: kizz why kizz.md:3\nbuild \
          succeeded: 1 task, 0 failed, 1 ran, 0 cached\n",
         "{third:?}"
@@ -343,7 +343,7 @@ fn a_module_in_a_local_repository_loads_its_sibling() -> TestResult {
     let run = project.build()?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert!(
-        run.stdout.contains("\n  step 1  echo from-git  new  OK"),
+        run.stdout.contains("\n  step 1  echo from-git  OK"),
         "{run:?}"
     );
     Ok(())

@@ -651,7 +651,7 @@ run("bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET /command HTTP/
     let (status, output) = fixture.kizz(&["why"])?;
     assert_eq!(status, Some(0), "{output}");
     assert!(
-        output.contains(&format!("connections: 127.0.0.1:{port}")),
+        output.contains(&format!("connections:\n      127.0.0.1:{port}\n")),
         "{output}"
     );
     Ok(())

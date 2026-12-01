@@ -126,7 +126,7 @@ and the final line of a build with the verdict of a run.
 
 ```text
 greet  kizz.md:13  new  OK  0.0s
-  step 1  echo hello, world  new  OK
+  step 1  echo hello, world  OK
 run succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.1s
 ```
 

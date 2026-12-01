@@ -882,36 +882,40 @@ pub struct ChangedRead {
 }
 
 impl ChangedRead {
-    /// Who changed the file, as explanations say it.
+    /// Who changed the file, as explanations note it after its path.
     #[must_use]
     pub const fn changed_by(&self) -> &'static str {
         if self.written {
-            "the command wrote it"
+            "written by this command"
         } else {
-            "something else changed it while the command ran"
+            "changed by something else while the command ran"
         }
     }
 }
 
-/// The reason for files that changed during a run after the command first read
-/// them, with each path shown by `path`: how many files changed, then each file
-/// with who changed it, such as `a file changed after the command read it: in.txt
-/// (the command wrote it)`.
+/// The reason for `count` files that changed during a run after the command first
+/// read them, without the files: `a file changed after the command read it`, or
+/// `N files changed after the command read them`. Explanations list the files
+/// under it, one to a line, each with [`ChangedRead::changed_by`].
 #[must_use]
-pub fn changed_reads_text(
-    files: &[ChangedRead],
-    path: impl Fn(&Path) -> String,
-) -> String {
-    let shown: Vec<String> = files
-        .iter()
-        .map(|file| format!("{} ({})", path(&file.path), file.changed_by()))
-        .collect();
-    let head = if files.len() == 1 {
+pub fn changed_reads_head(count: usize) -> String {
+    if count == 1 {
         "a file changed after the command read it".to_owned()
     } else {
-        format!("{} files changed after the command read them", files.len())
-    };
-    format!("{head}: {}", shown.join(", "))
+        format!("{count} files changed after the command read them")
+    }
+}
+
+/// The reason for system calls that the tracer does not know, without their
+/// numbers: `the command made a system call that the tracer does not know`, or
+/// `the command made N system calls that the tracer does not know`.
+#[must_use]
+pub fn unknown_calls_head(count: usize) -> String {
+    if count == 1 {
+        "the command made a system call that the tracer does not know".to_owned()
+    } else {
+        format!("the command made {count} system calls that the tracer does not know")
+    }
 }
 
 /// The numbers of system calls that the tracer does not know, as text: `system
@@ -1105,16 +1109,18 @@ impl fmt::Display for NotCachedReason {
             Self::Incomplete { detail } => write!(f, "incompletely traced: {detail}"),
             Self::StartFailed { message } => write!(f, "could not start: {message}"),
             Self::ChangedAfterRead { files } => {
-                f.write_str(&changed_reads_text(files, |path| {
-                    path.display().to_string()
-                }))
+                write!(f, "{}:", changed_reads_head(files.len()))?;
+                for file in files {
+                    write!(f, "\n  {}: {}", file.path.display(), file.changed_by())?;
+                }
+                Ok(())
             },
             Self::UnknownSystemCalls { numbers } => {
-                write!(
-                    f,
-                    "the command made {}, which the tracer does not know",
-                    system_call_numbers(numbers)
-                )
+                write!(f, "{}:", unknown_calls_head(numbers.len()))?;
+                for number in numbers {
+                    write!(f, "\n  system call {number}")?;
+                }
+                Ok(())
             },
         }
     }
@@ -1807,15 +1813,18 @@ mod tests {
             "interrupted, and exited with code 130",
             "incompletely traced: lost a process",
             "could not start: out of memory",
-            "2 files changed after the command read them: /p/a\u{e9} (the command wrote it), \
-             /p/b (something else changed it while the command ran)",
-            "a file changed after the command read it: /p/in (something else changed it while \
-             the command ran)",
-            "the command made system calls 400 and 1000000, which the tracer does not know",
-            "the command made system call 400, which the tracer does not know",
-            "the command made system calls 1, 2 and 3, which the tracer does not know",
+            "2 files changed after the command read them:\n  /p/a\u{e9}: written by this \
+             command\n  /p/b: changed by something else while the command ran",
+            "a file changed after the command read it:\n  /p/in: changed by something else \
+             while the command ran",
+            "the command made 2 system calls that the tracer does not know:\n  system call \
+             400\n  system call 1000000",
+            "the command made a system call that the tracer does not know:\n  system call 400",
+            "the command made 3 system calls that the tracer does not know:\n  system call 1\n  \
+             system call 2\n  system call 3",
         ]);
         assert_eq!(system_call_numbers(&[]), "no system call");
+        assert_eq!(system_call_numbers(&[1, 2]), "system calls 1 and 2");
     }
 
     #[test]

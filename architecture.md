@@ -269,10 +269,10 @@ A build shows no live output of its commands.
 This is the output of a build, piped, with a task that ran, a failing task, fully cached tasks and an unchecked exit:
 
 ```text
-test  kizz.md:258  changed: crates/kizz/src/ui.rs (+3)  OK  41.2s / 1m12s
-  step 1  cargo test --workspace --all-features  changed: crates/kizz/src/ui.rs (+3)  OK  41.2s / 1m12s
+test  kizz.md:258  changed (4 files)  OK  41.2s / 1m12s
+  step 1  cargo test --workspace --all-features  OK  41.2s / 1m12s
 lint  kizz.md:180  pass 2  new  FAIL  3.4s
-  step 1  cargo clippy --workspace -- -D warnings  new  FAIL  3.4s
+  step 1  cargo clippy --workspace -- -D warnings  FAIL  3.4s
 ok: 14 tasks unchanged  0.3s
 ━━ FAIL lint  kizz.md:180  pass 2  step 1 ━━
 command: cargo clippy --workspace -- -D warnings
@@ -292,6 +292,10 @@ build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s
 
 * A task that ran has one line, `task  file:line  [pass N]  status  OK|FAIL  this-time[ / last-time]`,
   followed by one line for each of its steps that ran, indented by two spaces: `step N  command  status  OK|FAIL  time`.
+* A status is printed once.
+  When a task has exactly one step line and that step's status equals the task's status,
+  the step line is printed without its status: `step N  command  OK|FAIL  time`.
+  With two or more step lines, a fetch line, or a step status that differs from the task's, every step line keeps its status.
 * Fields are separated by exactly two spaces when standard output is not a terminal, with no padding,
   so piped output is stable and short.
   On a terminal the time field is right-aligned to the terminal's width,
@@ -301,7 +305,9 @@ build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s
 * The pass field, `pass N`, follows `file:line` only for a run in pass 2 or later.
   No line narrates the passes; `--explain` does.
 * A step's command is its argument vector joined with spaces, on one line: control characters are escaped,
-  and a command longer than 72 characters is cut to 72 with `…`.
+  and a command longer than 72 characters is cut in its middle to 72: its first 36 characters, `…`, and its last 35,
+  so that the program and the last arguments stay visible.
+  Lengths are counted in characters, not bytes, and a cut never splits a character.
 * A fetch is a step line only when it changed files or failed:
   `fetch  <kind> <canonical URL>  <what changed or the error>  OK|FAIL  time`.
   The fetch is named by its kind and canonical URL, the URL in backticks as in every line that names a fetch,
@@ -316,31 +322,62 @@ build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s
   after the last progress line and before the failures, and is left out when N is 0.
 * With `--verbose`, each fully cached task has its single line, with status `unchanged`, in place of being counted only,
   and each cached step of a task that ran has a step line with status `cached`.
+* With `--verbose`, the detail of each status ([Statuses](#statuses)) is printed once,
+  under the progress line that carries the status: under a step line, indented by four spaces, or under the task line,
+  indented by two, when its one step line is printed without its status.
+
+The user's example: a task `build-release` whose one step could not be cached last time,
+because 14 files changed after the command read them, all written by the command.
+By default:
+
+```text
+build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s
+  step 1  cargo build --release  OK  41.2s
+```
+
+With `--verbose`, the step's `started` line, its step line and its output come first, then the task line,
+and the detail follows the task line:
+
+```text
+build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s
+  ran because:
+    the previous run could not be cached: 14 files changed after the command read them:
+      `target/release/libkizz_core.rlib`: written by this command
+      `target/release/deps/libkizz_core-1a2b.rlib`: written by this command
+```
+
+Twelve more lines follow, one for each of the other files, since a list of 20 or fewer is printed whole.
 
 #### Statuses
 
-The status of a line comes from one fixed vocabulary:
+The status of a line comes from one fixed vocabulary.
+A status is the short status kind alone, or the kind with one count in parentheses:
 
 | Status | When |
 | --- | --- |
 | `new` | The step has no record: it never ran. |
-| `changed: <first path> (+N)` | Inputs changed: the first changed path, and `(+N)` when N more changed. |
+| `changed (N files)` | Inputs changed: N changed paths. |
 | `program changed` | The task program changed. |
 | `args changed` | The arguments changed. |
-| `env changed: NAME` | The environment changed: the first changed name, and `(+N)` for more; never a value. |
-| `options changed: <names>` | Run options changed, named among `cwd`, `stdin`, `capture`, `ignore`, `track`, `timestamps`, `machine` and `untraced`. |
-| `machine changed: NAME` | The machine state that the step names changed: the first name, and `(+N)` for more. |
+| `env changed (N variables)` | The environment changed: N variables were added, removed or changed. |
+| `options changed (N options)` | N run options changed, among `cwd`, `stdin`, `capture`, `ignore`, `track`, `timestamps`, `machine` and `untraced`. |
+| `machine changed (N names)` | The machine state that the step names changed: N values. |
 | `always` | The command is marked `always`, its task `cache=never`, or `kizz run --quiet --no-cache` was given. |
 | `untraced` | The command runs untraced. |
-| `uncacheable: <why>` | The previous run could not be cached, with the short reason. |
+| `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that changed after the command read them, or of the system calls that the tracer does not know. |
 | `failed before` | The task fails again from the cache without running a command. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
-* A step with several reasons shows the first, in the order of this table, and `(+N)` counts only the paths or names of that reason.
+* The count is present whenever the reason has a list, with the singular for one, such as `changed (1 file)`, and absent otherwise.
+  A status never holds a path, a name, a value, a reason phrase or a parenthetical for a path.
+* A step with several reasons shows the first, in the order of this table, and its count counts only the list of that reason;
+  `options changed` counts every changed run option.
 * A task's status is the status of its first step that ran.
   A task that ran no command shows `failed before`, `program changed` when its program changed a file or fails outside a command,
-  or the fetch's text when only a fetch changed files.
-* `--explain` and `kizz why` keep the full reasons of [Explaining decisions](#explaining-decisions).
+  or `changed (N files)`, with the files of its first fetch that changed files, when only a fetch changed files.
+  The fetch's own line keeps its text, `changed N files (W written, R removed)`.
+* The detail of a status is its reason and its list, as [Explaining decisions](#explaining-decisions) formats it.
+  It is printed only under `--verbose`, by `--explain` and by `kizz why`, never on a progress line.
 
 #### Times
 
@@ -376,7 +413,9 @@ Each failure is one block:
 command: sh -c exit 3
 cwd: .
 exit: 3 (expect accepts 0)
-looked for and did not find: `target/x`, `Cargo.toml.orig`
+looked for and did not find:
+  `target/x`
+  `Cargo.toml.orig`
 print: lint: starting
 output:
   … last 40 of 212 lines; full output: kizz why kizz.md:180
@@ -393,8 +432,10 @@ error: <the Starlark message and stack>
 * The output of split capture is shown as `stdout:` and `stderr:` sections, each with its own 40-line rule.
   Output of 40 lines or fewer is shown whole, without the `…` line.
   When no stored record holds the full output, the `…` line ends with `the full output was not stored` in place of the pointer.
-* The missing-path line is left out when the task looked for no path that is missing,
-  and reads `looked for and did not find: N paths` above 5.
+* The missing-path list is left out when the task looked for no path that is missing.
+  Up to 5 paths, it is the line `looked for and did not find:` and then each path in backticks on its own line,
+  indented by two spaces, as a [detail](#explaining-decisions) lists its entries;
+  above 5 it is the one line `looked for and did not find: N paths`.
 * The `print:` lines are the task's `print()` lines, and are left out when it printed none.
 * A build that does not settle prints, where failures are, a held block with the inputs that keep changing and who writes them.
 
@@ -418,7 +459,9 @@ warning: <N> <kind text>[; first: <file:line>]; details: kizz why <file:line>
 The pointer names the `kizz.md` and line of the first task of that kind, and the kind text is singular when N is 1.
 A warning that belongs to no task, which `kizz why` cannot show, is printed whole, one line each, before the kind lines:
 discovery warnings, and a target expression that selects no task.
-`--verbose` prints every warning whole under its kind line.
+`--verbose` prints every warning whole under its kind line, each of its lines indented by two spaces; a warning with a list,
+such as the files changed by something else during a run or the connections of a step, is a [detail](#explaining-decisions),
+its entries on lines of their own.
 No warning is repeated: each kind has its one line.
 
 #### Final line
@@ -1053,6 +1096,11 @@ An IP destination can appear even when a call fails or only selects a route, inc
 `network = True` acknowledges expected network and Unix socket activity and suppresses this warning.
 The option affects only diagnostics and does not change the step key.
 The result is still cached, and `kizz why` lists the step's connections.
+Wherever the warning is printed whole, under `--verbose` and in a build's summary when warnings are not held,
+it is a [detail](#explaining-decisions): the command, the count of its targets and the rest of the reason, ended with `:`,
+then each address or socket on its own line, indented by two spaces.
+The warning for files changed by something else during a run has the same form: the reason with the count of files, ended with `:`,
+then each file in backticks on its own line.
 Kizz warns when the command runs, not on a later cache hit.
 Kizz also assumes that a command has no effect outside the files it writes.
 A cache hit does not repeat an upload, a database update or a notification,
@@ -1758,23 +1806,71 @@ These are the reasons:
 * the command is marked `always`
 * its task is marked `cache=never`
 * `kizz run --no-cache` was given
-* the previous run could not be cached, and why
+* the previous run could not be cached, and why: with each file that changed after the command read it and who changed it
+  (written by this command, or changed by something else while the command ran), or each system call that the tracer does not know
 
 When a step re-runs because of a file that it, or another step, writes on every build, the explanation says so directly,
 for example: "re-ran because `~/.cache/go-build/ab/...` changed; this command writes that file and also reads it".
 A step that re-runs in consecutive builds for the same self-inflicted reason gets a loud warning,
 and the user can decide whether to add an ignore pattern.
+Wherever that warning is printed whole, by `kizz why`, under `--verbose` and in a build's summary when warnings are not held,
+it is a [detail](#explaining-decisions): the step, its command and the reason, ended with `:`,
+then each input in backticks on its own line, indented by two spaces:
 
-`kizz build` prints a status from the [fixed vocabulary](#statuses) for each task and step that ran,
-and `--explain` prints the full reasons and the narration of each pass.
+```text
+warning: step 1 of kizz.md:10 (Check) (`cat a.txt b.txt`) re-ran in consecutive builds for the same self-inflicted reason, and the build itself changes these inputs every time; add an ignore pattern for any that is not a real input:
+  `a.txt`
+  `b.txt`
+```
+
+Under `--explain` the same reason follows the step's reasons as `warning: re-ran in consecutive builds …:`, with the same list.
+The one line of the kind `self-inflicted reruns` in a build's held warnings is unchanged: it holds a count, never an input.
+
+`kizz build` prints a short status from the [fixed vocabulary](#statuses) for each task and step that ran, never the detail.
+The detail of a reason, its reason and its list, is printed under `--verbose`, by `--explain` and by `kizz why`, in one form:
+
+```text
+ran because:
+  the previous run could not be cached: 2 files changed after the command read them:
+    `target/release/libkizz_core.rlib`: written by this command
+    `Cargo.lock`: changed by something else while the command ran
+  1 input changed since:
+    `src/lib.rs`: content changed; last written by something outside kizz
+```
+
+* The reason is on its own line, ended with `:` when a list follows.
+  The reasons are indented by two spaces under `ran because:`.
+* Each entry of a list is on its own line, indented by two spaces more than its reason: the path in backticks, or the name, then,
+  when it has a note, `:` and the note, such as `written by this command` or what changed and who last wrote it.
+  A further line about an entry, such as the direct explanation of a self-inflicted input, is indented by two spaces more.
+* A list is never joined with commas or run together on one line.
+  This holds for every list-valued explanation: changed inputs, files changed after the command read them,
+  system calls that the tracer does not know, the parts of a changed task program, the words of changed arguments,
+  environment variables, changed machine values, the patterns of `ignore`, `track` and `machine`
+  (each old and each new one on its own line, as `old: X` and `new: X`, or `none`),
+  the inputs of the warning for consecutive self-inflicted reruns,
+  the files of the warning for files changed by something else during a run,
+  the connections of the warning for network or socket connections,
+  the paths of a failure block that the task looked for and did not find, and, in `kizz why`,
+  untracked `/proc` and `/sys` accesses and connections.
+* Under `--verbose` a list longer than 20 entries shows its first 20 and then one line, `… and N more`;
+  a list of 20 or fewer is shown whole.
+  `--explain` and `kizz why` give every entry, with no cap.
+* Environment values keep their rule: names in the detail, values only with `--verbose`.
+* `kizz run` prints, for each command it runs, a one-line reason: each reason with the count of its list in parentheses,
+  such as `the arguments changed (2 words)`, never the list itself; changed inputs name the first self-inflicted one directly,
+  or else the first one, and count the rest.
+
+`--explain` prints the full reasons under each step line and the narration of each pass.
 `kizz why` prints the reasons stored by the most recent build.
 For each step, it also shows how the command ended, its exit code or signal, and,
 when the task is selected by `<kizz.md>:<line>` or with `--verbose`, its whole stored output;
 otherwise it shows the number of output lines.
 It reads only what the store already holds.
-`kizz why` also lists each step's untracked `/proc` and `/sys` accesses, so the user can decide whether any should be tracked.
-It also lists each step's connections to the network and to Unix sockets.
-It also lists the system calls that a step made and that the tracer does not know, when there are any.
+`kizz why` also lists each step's untracked `/proc` and `/sys` accesses, one to a line with their access kinds,
+so the user can decide whether any should be tracked.
+It also lists each step's connections to the network and to Unix sockets, one to a line.
+It also lists the system calls that a step made and that the tracer does not know, when there are any, one to a line.
 
 Kizz also records the fetches of each task's last run, remote modules included, with the task.
 When a task runs in several passes of a build, its record combines them:

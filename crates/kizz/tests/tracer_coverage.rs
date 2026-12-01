@@ -1912,10 +1912,10 @@ fn the_tracer_records_every_access_of_the_coverage_program() -> TestResult {
         &run,
         &[
             "`./coverage`",
-            "made socket calls targeting",
-            "127.0.0.1:47011",
-            "127.0.0.1:47012",
-            "Unix socket `out/core/stream.sock`",
+            "made socket calls to ",
+            "\n    127.0.0.1:47011",
+            "\n    127.0.0.1:47012",
+            "\n    Unix socket `out/core/stream.sock`",
             "kizz cannot see what came back, and its result is still cached",
             "set `network = True` if this is expected",
         ],
@@ -2455,23 +2455,31 @@ fn number_problems(
 /// that hold every one of `parts`: there must be exactly one line of standard
 /// output that starts with `warning: ` and holds `kind`, the line of their kind,
 /// and exactly one whole warning under it, indented by two spaces, that holds every
-/// part.
+/// part. A whole warning is its first line with the lines of its list, each
+/// indented by four spaces, joined by line breaks.
 fn warning_problems(
     run: &Run,
     parts: &[&str],
     kind: &str,
 ) -> Vec<String> {
-    let holds = |line: &str| parts.iter().all(|part| line.contains(part));
+    let holds = |warning: &str| parts.iter().all(|part| warning.contains(part));
     let kinds = run
         .stdout
         .lines()
         .filter(|line| line.starts_with("warning: ") && line.contains(kind))
         .count();
-    let whole = run
-        .stdout
-        .lines()
-        .filter(|line| line.starts_with("  ") && holds(line))
-        .count();
+    let mut warnings: Vec<String> = Vec::new();
+    for line in run.stdout.lines() {
+        if line.starts_with("    ") {
+            if let Some(last) = warnings.last_mut() {
+                last.push('\n');
+                last.push_str(line);
+            }
+        } else if line.starts_with("  ") {
+            warnings.push(line.to_owned());
+        }
+    }
+    let whole = warnings.iter().filter(|warning| holds(warning)).count();
     if (kinds, whole) == (1, 1) {
         Vec::new()
     } else {
@@ -2743,9 +2751,15 @@ fn with_the_option_the_steps_of_unknown_numbers_are_cached() -> TestResult {
         if unseen.contains(&number) {
             continue;
         }
-        let line = format!("system calls that the tracer does not know: {number}");
-        if !why.stdout.lines().any(|shown| shown.trim() == line) {
-            problems.push(format!("kizz why does not show `{line}`"));
+        // The heading, then each number on a line of its own.
+        let heading = "system calls that the tracer does not know:";
+        let line = format!("system call {number}");
+        let shown: Vec<&str> = why.stdout.lines().map(str::trim).collect();
+        let listed = shown
+            .windows(2)
+            .any(|pair| pair.first() == Some(&heading) && pair.get(1) == Some(&line.as_str()));
+        if !listed {
+            problems.push(format!("kizz why does not show `{heading}` and `{line}`"));
         }
     }
     problems.extend(built.problems.iter().cloned());

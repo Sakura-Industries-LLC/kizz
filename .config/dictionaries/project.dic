@@ -265,6 +265,7 @@ lchown
 ldflags
 lgetxattr
 libc
+libkizz
 libtest
 linkat
 listxattr
@@ -372,6 +373,7 @@ revents
 rfind
 rgignore
 Riker
+rlib
 rlim
 rlimit
 rpartition

@@ -1041,8 +1041,8 @@ fn a_changed_module_gives_one_notice_and_explains_each_rerun() -> TestResult {
         })
         .collect();
     let rerun = format!(
-        "ran because:\n  the task program changed: module `https://h/lib.star`, from revision {} \
-         to {}",
+        "ran because:\n  the task program changed:\n    module `https://h/lib.star`: from \
+         revision {} to {}",
         old.as_str(),
         new.as_str()
     );

@@ -143,17 +143,17 @@ use std::{
 };
 
 use kizz_core::{
-    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, FailedTask, LoadError,
-    LoadNotice, Pass, PrintSink, ProgramWrite, Project, Render, RunReport, StepConnections,
-    StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult,
-    UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load,
-    progress::{self, BuildCounts},
+    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
+    LoadError, LoadNotice, Pass, PrintSink, ProgramWrite, Project, Render, RunReport,
+    StepConnections, StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo,
+    TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build, detail_lines, load,
+    progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label,
 };
 use kizz_store::{
     CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
-    cache_dir_from_env, connections_text, system_call_numbers,
+    cache_dir_from_env, system_call_numbers,
 };
 use kizz_threads::{LockError, StartError};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
@@ -753,6 +753,15 @@ impl WarningKind {
     }
 }
 
+/// `number` with `one` for one and `many` otherwise: `1 file`, `3 files`.
+fn plural(
+    number: usize,
+    one: &str,
+    many: &str,
+) -> String {
+    format!("{number} {}", if number == 1 { one } else { many })
+}
+
 /// The line of the kind `kind` of warning, which occurred `count` times, first in
 /// the task at `first`, a `file:line`: `warning: <N> <kind text>; first:
 /// <file:line>; details: kizz why <file:line>`, or `warning: <N> <kind text>` when
@@ -1173,24 +1182,30 @@ impl BuildEvents for Output<'_> {
         if self.options.explain {
             self.print_explained(&task, pass, result, has_line, &printed);
         } else if self.streams_steps() {
-            self.flush_pending(result.failed_step);
+            self.flush_pending(Some(result));
             if has_line {
                 // The steps that ran have their lines already; the lines the
                 // program printed come before the task line.
                 for line in &printed {
                     ui::print_line(line);
                 }
-                for line in progress::task_lines(&self.render, pass, result, true)
-                    .into_iter()
-                    .zip(task_line_kinds(result))
-                    .filter_map(|(line, ran)| (!ran).then_some(line))
-                {
-                    ui::print_progress(&line, self.screen);
+                for line in progress::task_block(&self.render, pass, result, true) {
+                    match line.kind {
+                        LineKind::Task | LineKind::Fetch | LineKind::Step { ran: false } => {
+                            ui::print_progress(&line.text, self.screen);
+                        },
+                        LineKind::Detail { of_step: false } => ui::print_line(&line.text),
+                        LineKind::Step { ran: true } | LineKind::Detail { of_step: true } => {},
+                    }
                 }
             }
         } else if has_line {
-            for line in progress::task_lines(&self.render, pass, result, self.options.verbose) {
-                ui::print_progress(&line, self.screen);
+            for line in progress::task_block(&self.render, pass, result, self.options.verbose) {
+                if matches!(line.kind, LineKind::Detail { .. }) {
+                    ui::print_line(&line.text);
+                } else {
+                    ui::print_progress(&line.text, self.screen);
+                }
             }
         }
         // A failure is held: the task's lines say `FAIL`, and its block is printed
@@ -1209,25 +1224,6 @@ impl BuildEvents for Output<'_> {
     }
 }
 
-/// For each line of [`progress::task_lines`] of the run `result` with `verbose`,
-/// in order, whether it is the line of a step that ran: the task line, then a line
-/// for each fetch that changed files, then one for each step.
-fn task_line_kinds(result: &TaskResult) -> Vec<bool> {
-    let fetches = result
-        .fetches
-        .iter()
-        .filter(|fetch| fetch.changed_files() > 0)
-        .count();
-    let mut kinds = vec![false; fetches.saturating_add(1)];
-    kinds.extend(
-        result
-            .decisions
-            .iter()
-            .map(|decision| matches!(decision.verdict, Verdict::Ran(_))),
-    );
-    kinds
-}
-
 impl Output<'_> {
     /// Whether each step of a build has its `started` line, its step line when it
     /// ends and its captured output, as `--verbose` asks of a build: not under
@@ -1237,16 +1233,28 @@ impl Output<'_> {
     }
 
     /// Print the step that ended last, if any, under `--verbose`: its step line,
-    /// `FAIL` when it is `failed_step`, then its captured output.
+    /// `FAIL` when it is the failing step of `result`, the run of its task when the
+    /// task ended, then the detail of its status, then its captured output. The
+    /// task's one step line whose status is the task's ([`progress::bare_step`])
+    /// has no status, and its detail follows the task line instead.
     fn flush_pending(
         &self,
-        failed_step: Option<u32>,
+        result: Option<&TaskResult>,
     ) {
         if let Some(step) = self.pending.take() {
+            let failed_step = result.and_then(|result| result.failed_step);
+            let bare = result.is_some_and(|result| {
+                progress::bare_step(&self.render, result, true) == Some(step.decision.position)
+            });
             ui::print_progress(
-                &progress::step_line(&self.render, &step.decision, failed_step),
+                &progress::step_line_with(&self.render, &step.decision, failed_step, !bare),
                 self.screen,
             );
+            if !bare {
+                for line in progress::verbose_detail(&self.render, &step.decision, "    ") {
+                    ui::print_line(&line);
+                }
+            }
             for line in &step.output {
                 ui::print_line(line);
             }
@@ -1317,9 +1325,19 @@ impl Output<'_> {
             }
             ui::print_progress(&line, self.screen);
         }
+        // A task's one step line whose status is the task's has no status: the
+        // task line carries it ("Progress lines").
+        let bare = has_line
+            && steps.len() == 1
+            && result
+                .fetches
+                .iter()
+                .all(|fetch| fetch.changed_files() == 0);
+        let task_status = progress::task_status(&self.render, result);
         for decision in steps {
+            let carries = !bare || self.render.status(&decision.verdict) != task_status;
             ui::print_progress(
-                &progress::step_line(&self.render, decision, result.failed_step),
+                &progress::step_line_with(&self.render, decision, result.failed_step, carries),
                 self.screen,
             );
             for line in self.render.full(&decision.verdict) {
@@ -1512,7 +1530,9 @@ impl Output<'_> {
             ui::print_warning_line(&warning_line(*kind, of_kind.len(), first), self.screen);
             if self.options.verbose {
                 for warning in of_kind {
-                    ui::print_warning_line(&format!("  {}", warning.message), self.screen);
+                    for line in warning.message.lines() {
+                        ui::print_warning_line(&format!("  {line}"), self.screen);
+                    }
                 }
             }
         }
@@ -1556,23 +1576,28 @@ impl Output<'_> {
     }
 
     /// The warning for the step `key`, in which something other than the command
-    /// changed the files `paths` while it ran, after the command read them.
+    /// changed the files `paths` while it ran, after the command read them: the
+    /// reason, ending with `:`, then each path on its own indented line
+    /// ([`detail_lines`]), the lines joined by line breaks.
     fn changed_outside(
         &self,
         key: &StepKey,
         paths: &[&Path],
     ) -> String {
-        let shown: Vec<String> = paths
-            .iter()
-            .map(|path| format!("`{}`", self.render.path(path)))
-            .collect();
         let it = if paths.len() == 1 { "it" } else { "them" };
-        format!(
-            "something else changed {} while {} ran, after the command read {it}, so its \
-             result was not cached and it runs again on the next build",
-            shown.join(", "),
-            self.command(key)
-        )
+        let detail = Detail {
+            reason: format!(
+                "something else changed {} while {} ran, after the command read {it}, so its \
+                 result was not cached and it runs again on the next build",
+                plural(paths.len(), "file", "files"),
+                self.command(key)
+            ),
+            entries: paths
+                .iter()
+                .map(|path| Entry::plain(format!("`{}`", self.render.path(path))))
+                .collect(),
+        };
+        detail_lines(&detail, None).join("\n")
     }
 
     /// The warning for the run `calls`, which made system calls that the tracer does
@@ -1605,8 +1630,9 @@ impl Output<'_> {
     }
 
     /// The warning for the run `made`, which connected to the network or to Unix
-    /// sockets: the command and each address or socket, that kizz cannot see what
-    /// came back, whether its result is still cached, and how to acknowledge it.
+    /// sockets: the command, that kizz cannot see what came back, whether its result
+    /// is still cached, and how to acknowledge it, ending with `:`; then each
+    /// address or socket on its own indented line ([`detail_lines`]).
     fn connected(
         &self,
         made: &StepConnections,
@@ -1616,14 +1642,22 @@ impl Output<'_> {
         } else {
             "and its result was not cached for another reason"
         };
-        format!(
-            "{} made socket calls targeting {}; kizz cannot see what came back, {outcome}; \
-             set `network = True` if this is expected",
-            self.command(&made.key),
-            connections_text(&made.connections, |path| {
-                format!("`{}`", self.render.path(path))
-            })
-        )
+        let detail = Detail {
+            reason: format!(
+                "{} made socket calls to {}; kizz cannot see what came back, {outcome}; set \
+                 `network = True` if this is expected",
+                self.command(&made.key),
+                plural(made.connections.len(), "target", "targets"),
+            ),
+            entries: made
+                .connections
+                .iter()
+                .map(|connection| {
+                    Entry::plain(connection.text(|path| format!("`{}`", self.render.path(path))))
+                })
+                .collect(),
+        };
+        detail_lines(&detail, None).join("\n")
     }
 
     /// The warning for the step `step`, whose non-zero exit or signal its task

@@ -3,9 +3,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! How explanations read: the one-line reason that `kizz run` prints for each
-//! command it runs, the status of a progress line ("Statuses"), the full reasons
-//! of `--explain` and `kizz why`, and the loud warning for a step that re-runs in
-//! consecutive builds for the same self-inflicted reason.
+//! command it runs, the short status of a progress line ("Statuses"), the detail
+//! of a status, which `--verbose`, `--explain` and `kizz why` print, and the loud
+//! warning for a step that re-runs in consecutive builds for the same
+//! self-inflicted reason.
+//!
+//! A status is a short kind with at most a count, such as `uncacheable (14
+//! files)`; it never names a path. The detail of a reason is a [`Detail`], and
+//! [`detail_lines`] is the one formatter of every detail: the reason on its own
+//! line, then one indented line for each entry of its list, never a list joined
+//! on one line.
 //!
 //! Output is plain text; the command line adds styling. Paths under the base
 //! directory are shown relative to it, paths under the home directory start with
@@ -17,13 +24,113 @@ use std::path::{Path, PathBuf};
 use kizz_store::{
     AccessBits, Capture, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
     FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason, Reason, SelfInflicted,
-    TaskLabel, Verdict, Writer, changed_reads_text, machine_changes_text,
+    TaskLabel, Verdict, Writer, changed_reads_head, unknown_calls_head,
 };
 
 use crate::{explain::RepeatedWarning, warning::location};
 
 /// The one-line reason of a step that was cached.
 pub const CACHED: &str = "cached: no recorded input changed";
+
+/// The most entries of one list that `--verbose` prints under a progress line;
+/// `--explain` and `kizz why` print every entry.
+pub const VERBOSE_ENTRIES: usize = 20;
+
+/// The indentation of an entry of a detail, under its reason line.
+pub const ENTRY_INDENT: &str = "  ";
+
+/// One entry of the list of a [`Detail`]: a path or a name, the note that says
+/// what about it, and any further lines about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The path, in backticks, or the name.
+    pub item: String,
+    /// What about the item, such as `written by this command`, or `None`.
+    pub note: Option<String>,
+    /// Further lines about the item, indented one level more.
+    pub more: Vec<String>,
+}
+
+impl Entry {
+    /// An entry without a note.
+    #[must_use]
+    pub fn plain(item: impl Into<String>) -> Self {
+        Self {
+            item: item.into(),
+            note: None,
+            more: Vec::new(),
+        }
+    }
+
+    /// An entry with the note `note`.
+    #[must_use]
+    pub fn noted(
+        item: impl Into<String>,
+        note: impl Into<String>,
+    ) -> Self {
+        Self {
+            item: item.into(),
+            note: Some(note.into()),
+            more: Vec::new(),
+        }
+    }
+}
+
+/// The detail of a reason: the reason, without its list, and the entries of the
+/// list, which may be empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detail {
+    /// The reason, such as `14 files changed after the command read them`.
+    pub reason: String,
+    /// The entries of its list, in order.
+    pub entries: Vec<Entry>,
+}
+
+impl Detail {
+    /// A detail without a list.
+    #[must_use]
+    pub fn line(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// The lines of `detail`, the one form of every detail: the reason on its own
+/// line, followed by `:` when a list follows; then each entry on its own line,
+/// indented by [`ENTRY_INDENT`], as `item: note`, or `item` alone without a note,
+/// each further line of it indented once more. With `cap`, a list longer than
+/// `cap` shows its first `cap` entries and then the line `… and N more`; without
+/// it, every entry.
+#[must_use]
+pub fn detail_lines(
+    detail: &Detail,
+    cap: Option<usize>,
+) -> Vec<String> {
+    if detail.entries.is_empty() {
+        return vec![detail.reason.clone()];
+    }
+    let mut lines = vec![format!("{}:", detail.reason)];
+    let shown = cap.map_or(detail.entries.len(), |cap| cap.min(detail.entries.len()));
+    for entry in detail.entries.iter().take(shown) {
+        lines.push(match &entry.note {
+            Some(note) => format!("{ENTRY_INDENT}{}: {note}", entry.item),
+            None => format!("{ENTRY_INDENT}{}", entry.item),
+        });
+        lines.extend(
+            entry
+                .more
+                .iter()
+                .map(|line| format!("{ENTRY_INDENT}{ENTRY_INDENT}{line}")),
+        );
+    }
+    let hidden = detail.entries.len().saturating_sub(shown);
+    if hidden > 0 {
+        lines.push(format!("{ENTRY_INDENT}… and {hidden} more"));
+    }
+    lines
+}
 
 /// How explanations are rendered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,16 +148,24 @@ fn quoted(text: &str) -> String {
     format!("`{text}`")
 }
 
-/// A list of patterns, each in backticks, or `none`.
-fn patterns(list: &[String]) -> String {
-    if list.is_empty() {
-        "none".to_owned()
-    } else {
-        list.iter()
-            .map(|pattern| quoted(pattern))
-            .collect::<Vec<_>>()
-            .join(", ")
+/// The entries of a list of patterns or names that changed from `old` to `new`:
+/// `old: X` for each old one and `new: X` for each new one, each in backticks, and
+/// `old: none` or `new: none` for an empty side.
+fn pattern_entries(
+    old: &[String],
+    new: &[String],
+) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for (side, list) in [("old", old), ("new", new)] {
+        if list.is_empty() {
+            entries.push(Entry::plain(format!("{side}: none")));
+        }
+        entries.extend(
+            list.iter()
+                .map(|pattern| Entry::plain(format!("{side}: {}", quoted(pattern)))),
+        );
     }
+    entries
 }
 
 /// A capture mode as output names it.
@@ -107,8 +222,8 @@ const fn status_rank(reason: &Reason) -> u8 {
     }
 }
 
-/// The name of the run option that `reason` says changed, as the status
-/// `options changed: <names>` names it, or `None` for a reason that is not a
+/// The name of the run option that `reason` says changed, which the status
+/// `options changed (N options)` counts, or `None` for a reason that is not a
 /// change of a run option.
 const fn option_name(reason: &Reason) -> Option<&'static str> {
     match reason {
@@ -134,16 +249,18 @@ const fn option_name(reason: &Reason) -> Option<&'static str> {
     }
 }
 
-/// `label: FIRST`, then ` (+N)` when N more names follow it, or `label` alone when
-/// there is no name.
-fn first_and_more(
-    label: &str,
-    names: &[String],
+/// A status kind with the count of its list: `kind (N units)`, the unit singular
+/// for one, or `kind` alone when the list is empty.
+#[must_use]
+pub fn counted(
+    kind: &str,
+    number: usize,
+    unit: &str,
 ) -> String {
-    match names.split_first() {
-        None => label.to_owned(),
-        Some((first, [])) => format!("{label}: {first}"),
-        Some((first, rest)) => format!("{label}: {first} (+{})", rest.len()),
+    if number == 0 {
+        kind.to_owned()
+    } else {
+        format!("{kind} ({})", count(number, unit))
     }
 }
 
@@ -166,6 +283,12 @@ pub fn access_kinds(bits: AccessBits) -> String {
 }
 
 impl Render {
+    /// The reason of the warning for a step that re-ran in consecutive builds for
+    /// the same self-inflicted reason, without its list of inputs.
+    const REPEATED: &'static str = "re-ran in consecutive builds for the same self-inflicted \
+                                    reason, and the build itself changes these inputs every \
+                                    time; add an ignore pattern for any that is not a real input";
+
     /// A path as output shows it.
     #[must_use]
     pub fn path(
@@ -197,17 +320,43 @@ impl Render {
         quoted(&self.path(path))
     }
 
-    /// Why a run could not be cached, with the files that changed after the command
-    /// read them shown as other paths are, each with who changed it.
+    /// The detail of why a run could not be cached: the reason, and for a reason
+    /// with a list its entries: each file that changed after the command read it,
+    /// shown as other paths are, with who changed it, or each system call that the
+    /// tracer does not know.
     #[must_use]
     pub fn not_cached(
         &self,
         why: &NotCachedReason,
-    ) -> String {
-        if let NotCachedReason::ChangedAfterRead { files } = why {
-            changed_reads_text(files, |path| self.quoted_path(path))
-        } else {
-            why.to_string()
+    ) -> Detail {
+        let (reason, entries) = match why {
+            NotCachedReason::ChangedAfterRead { files } => {
+                (
+                    changed_reads_head(files.len()),
+                    files
+                        .iter()
+                        .map(|file| Entry::noted(self.quoted_path(&file.path), file.changed_by()))
+                        .collect(),
+                )
+            },
+            NotCachedReason::UnknownSystemCalls { numbers } => {
+                (
+                    unknown_calls_head(numbers.len()),
+                    numbers
+                        .iter()
+                        .map(|number| Entry::plain(format!("system call {number}")))
+                        .collect(),
+                )
+            },
+            NotCachedReason::Signaled { .. }
+            | NotCachedReason::Interrupted { .. }
+            | NotCachedReason::InterruptedExited { .. }
+            | NotCachedReason::Incomplete { .. }
+            | NotCachedReason::StartFailed { .. } => (why.to_string(), Vec::new()),
+        };
+        Detail {
+            reason: format!("the previous run could not be cached: {reason}"),
+            entries,
         }
     }
 
@@ -294,18 +443,24 @@ impl Render {
         )
     }
 
-    /// One changed input on one line: the path, what changed, and who last wrote
-    /// it.
+    /// One changed input as an entry: the path, then what changed and who last
+    /// wrote it, and under it the direct explanation of a self-inflicted one.
     fn input(
         &self,
         input: &ChangedInput,
-    ) -> String {
-        format!(
-            "{}: {}; last written by {}",
+    ) -> Entry {
+        let mut entry = Entry::noted(
             self.quoted_path(&input.path),
-            input.change,
-            self.writer(&input.writer)
-        )
+            format!(
+                "{}; last written by {}",
+                input.change,
+                self.writer(&input.writer)
+            ),
+        );
+        if let Some(how) = &input.self_inflicted {
+            entry.more.push(self.direct(input, how));
+        }
+        entry
     }
 
     /// Changed inputs in short: the first self-inflicted one directly, or else the
@@ -340,53 +495,46 @@ impl Render {
         }
     }
 
-    /// Changed inputs in full: one line each, and the direct explanation of each
-    /// self-inflicted one.
-    fn inputs_full(
+    /// The detail of changed inputs: `reason`, then one entry for each input.
+    fn inputs_detail(
         &self,
+        reason: String,
         inputs: &[ChangedInput],
-    ) -> Vec<String> {
-        let mut lines = Vec::new();
-        for input in inputs {
-            lines.push(format!("  {}", self.input(input)));
-            if let Some(how) = &input.self_inflicted {
-                lines.push(format!("    {}", self.direct(input, how)));
-            }
+    ) -> Detail {
+        Detail {
+            reason,
+            entries: inputs.iter().map(|input| self.input(input)).collect(),
         }
-        lines
     }
 
-    /// A changed program, naming its parts when they are known.
-    fn program(
+    /// The parts of a changed program: its block, and each loaded module that
+    /// changed, was added or was removed.
+    fn program_parts(
         &self,
         block: bool,
         modules: &[ModuleChange],
-    ) -> String {
+    ) -> Vec<Entry> {
         let mut parts = Vec::new();
         if block {
-            parts.push("its block".to_owned());
+            parts.push(Entry::plain("its block"));
         }
         for module in modules {
-            let name = self.module(&module.module);
+            let name = format!("module {}", self.module(&module.module));
             parts.push(match module.kind {
                 ModuleChangeKind::Changed => {
                     match (&module.old_revision, &module.new_revision) {
                         (Some(old), Some(new)) if old != new => {
-                            format!("module {name}, from revision {old} to {new}")
+                            Entry::noted(name, format!("from revision {old} to {new}"))
                         },
-                        (_, Some(new)) => format!("module {name}, now at revision {new}"),
-                        (_, None) => format!("module {name}"),
+                        (_, Some(new)) => Entry::noted(name, format!("now at revision {new}")),
+                        (_, None) => Entry::plain(name),
                     }
                 },
-                ModuleChangeKind::Added => format!("module {name}, which it now loads"),
-                ModuleChangeKind::Removed => format!("module {name}, which it no longer loads"),
+                ModuleChangeKind::Added => Entry::noted(name, "which it now loads"),
+                ModuleChangeKind::Removed => Entry::noted(name, "which it no longer loads"),
             });
         }
-        if parts.is_empty() {
-            "the task program changed".to_owned()
-        } else {
-            format!("the task program changed: {}", parts.join(", "))
-        }
+        parts
     }
 
     /// A loaded module as explanations name it: a local module by its path, a
@@ -463,7 +611,99 @@ impl Render {
         }
     }
 
-    /// One reason on one line.
+    /// The details of one reason: its reason line and its list, if it has one;
+    /// two for a previous run that could not be cached and whose inputs changed
+    /// since.
+    #[must_use]
+    pub fn reason_details(
+        &self,
+        reason: &Reason,
+    ) -> Vec<Detail> {
+        let detail = match reason {
+            Reason::ProgramChanged { block, modules } => {
+                Detail {
+                    reason: "the task program changed".to_owned(),
+                    entries: self.program_parts(*block, modules),
+                }
+            },
+            Reason::ArgumentsChanged { old, new } => {
+                let mut entries = vec![
+                    Entry::plain(format!("old: {}", old.join(" "))),
+                    Entry::plain(format!("new: {}", new.join(" "))),
+                ];
+                entries.extend(Self::words(old, new).into_iter().map(Entry::plain));
+                Detail {
+                    reason: "the arguments changed".to_owned(),
+                    entries,
+                }
+            },
+            Reason::EnvironmentChanged { changes } => {
+                Detail {
+                    reason: "the environment changed".to_owned(),
+                    entries: changes
+                        .iter()
+                        .map(|change| Entry::plain(self.env_change(change)))
+                        .collect(),
+                }
+            },
+            Reason::IgnoreChanged { old, new } => {
+                Detail {
+                    reason: "the ignore patterns changed".to_owned(),
+                    entries: pattern_entries(old, new),
+                }
+            },
+            Reason::TrackChanged { old, new } => {
+                Detail {
+                    reason: "the `track` patterns changed".to_owned(),
+                    entries: pattern_entries(old, new),
+                }
+            },
+            Reason::MachineNamesChanged { old, new } => {
+                Detail {
+                    reason: "the `machine` names changed".to_owned(),
+                    entries: pattern_entries(old, new),
+                }
+            },
+            Reason::InputsChanged { inputs } => {
+                self.inputs_detail(format!("{} changed", count(inputs.len(), "input")), inputs)
+            },
+            Reason::MachineChanged { changes } => {
+                Detail {
+                    reason: "the machine state changed".to_owned(),
+                    entries: changes
+                        .iter()
+                        .map(|change| Entry::plain(change.to_string()))
+                        .collect(),
+                }
+            },
+            Reason::NotCached { why, inputs } => {
+                let mut details = vec![self.not_cached(why)];
+                if !inputs.is_empty() {
+                    details.push(self.inputs_detail(
+                        format!("{} changed since", count(inputs.len(), "input")),
+                        inputs,
+                    ));
+                }
+                return details;
+            },
+            Reason::NeverRun
+            | Reason::WorkingDirectoryChanged { .. }
+            | Reason::StdinChanged { .. }
+            | Reason::CaptureChanged { .. }
+            | Reason::TimestampsChanged { .. }
+            | Reason::Always
+            | Reason::TaskCacheNever
+            | Reason::Untraced
+            | Reason::TracingChanged { .. }
+            | Reason::RunNoCache => Detail::line(self.reason_line(reason)),
+        };
+        vec![detail]
+    }
+
+    /// One reason on one line, as `kizz run` prints it for each command: the
+    /// reason with the count of its list, never the list itself; changed inputs
+    /// name the first self-inflicted one directly, or else the first one, and
+    /// count the rest.
     #[must_use]
     pub fn reason_line(
         &self,
@@ -471,17 +711,18 @@ impl Render {
     ) -> String {
         match reason {
             Reason::NeverRun => "never run: there is no record for this step".to_owned(),
-            Reason::ProgramChanged { block, modules } => self.program(*block, modules),
+            Reason::ProgramChanged { block, modules } => {
+                counted(
+                    "the task program changed",
+                    self.program_parts(*block, modules).len(),
+                    "part",
+                )
+            },
             Reason::ArgumentsChanged { old, new } => {
-                let words = Self::words(old, new);
-                format!("the arguments changed: {}", words.join(", "))
+                counted("the arguments changed", Self::words(old, new).len(), "word")
             },
             Reason::EnvironmentChanged { changes } => {
-                let changes: Vec<String> = changes
-                    .iter()
-                    .map(|change| self.env_change(change))
-                    .collect();
-                format!("the environment changed: {}", changes.join(", "))
+                counted("the environment changed", changes.len(), "variable")
             },
             Reason::WorkingDirectoryChanged { old, new } => {
                 format!(
@@ -498,20 +739,8 @@ impl Render {
                     capture(*new)
                 )
             },
-            Reason::IgnoreChanged { old, new } => {
-                format!(
-                    "the ignore patterns changed from {} to {}",
-                    patterns(old),
-                    patterns(new)
-                )
-            },
-            Reason::TrackChanged { old, new } => {
-                format!(
-                    "the `track` patterns changed from {} to {}",
-                    patterns(old),
-                    patterns(new)
-                )
-            },
+            Reason::IgnoreChanged { .. } => "the ignore patterns changed".to_owned(),
+            Reason::TrackChanged { .. } => "the `track` patterns changed".to_owned(),
             Reason::TimestampsChanged { old, new } => {
                 format!(
                     "the `timestamps` option changed from {} to {}",
@@ -519,19 +748,10 @@ impl Render {
                     starlark_bool(*new)
                 )
             },
-            Reason::MachineNamesChanged { old, new } => {
-                format!(
-                    "the `machine` names changed from {} to {}",
-                    patterns(old),
-                    patterns(new)
-                )
-            },
+            Reason::MachineNamesChanged { .. } => "the `machine` names changed".to_owned(),
             Reason::InputsChanged { inputs } => self.inputs_short(inputs),
             Reason::MachineChanged { changes } => {
-                format!(
-                    "the machine state changed: {}",
-                    machine_changes_text(changes)
-                )
+                counted("the machine state changed", changes.len(), "value")
             },
             Reason::Always => "marked `always`".to_owned(),
             Reason::TaskCacheNever => "its task is marked `cache=never`".to_owned(),
@@ -545,102 +765,54 @@ impl Render {
             },
             Reason::RunNoCache => "`kizz run --no-cache` was given".to_owned(),
             Reason::NotCached { why, inputs } => {
-                let why = self.not_cached(why);
+                let why = self.not_cached(why).reason;
                 if inputs.is_empty() {
-                    format!("the previous run could not be cached: {why}")
+                    why
                 } else {
-                    format!(
-                        "the previous run could not be cached: {why}; {}",
-                        self.inputs_short(inputs)
-                    )
+                    format!("{why}; {}", self.inputs_short(inputs))
                 }
             },
         }
     }
 
-    /// One reason in full, on one or more lines.
+    /// One reason in full, every entry of its lists included, as [`detail_lines`]
+    /// formats it.
     #[must_use]
     pub fn reason_full(
         &self,
         reason: &Reason,
     ) -> Vec<String> {
-        match reason {
-            Reason::ArgumentsChanged { old, new } => {
-                let mut lines = vec![
-                    "the arguments changed:".to_owned(),
-                    format!("  old: {}", old.join(" ")),
-                    format!("  new: {}", new.join(" ")),
-                ];
-                lines.extend(
-                    Self::words(old, new)
-                        .into_iter()
-                        .map(|word| format!("  {word}")),
-                );
-                lines
-            },
-            Reason::EnvironmentChanged { changes } => {
-                let mut lines = vec!["the environment changed:".to_owned()];
-                lines.extend(
-                    changes
-                        .iter()
-                        .map(|change| format!("  {}", self.env_change(change))),
-                );
-                lines
-            },
-            Reason::InputsChanged { inputs } => {
-                let mut lines = vec![format!("{} changed:", count(inputs.len(), "input"))];
-                lines.extend(self.inputs_full(inputs));
-                lines
-            },
-            Reason::MachineChanged { changes } => {
-                let mut lines = vec!["the machine state changed:".to_owned()];
-                lines.extend(changes.iter().map(|change| format!("  {change}")));
-                lines
-            },
-            Reason::NotCached { why, inputs } => {
-                let mut lines = vec![format!(
-                    "the previous run could not be cached: {}",
-                    self.not_cached(why)
-                )];
-                if !inputs.is_empty() {
-                    lines.push(format!("{} changed since:", count(inputs.len(), "input")));
-                    lines.extend(self.inputs_full(inputs));
-                }
-                lines
-            },
-            Reason::NeverRun
-            | Reason::ProgramChanged { .. }
-            | Reason::WorkingDirectoryChanged { .. }
-            | Reason::StdinChanged { .. }
-            | Reason::CaptureChanged { .. }
-            | Reason::IgnoreChanged { .. }
-            | Reason::TrackChanged { .. }
-            | Reason::TimestampsChanged { .. }
-            | Reason::MachineNamesChanged { .. }
-            | Reason::Always
-            | Reason::TaskCacheNever
-            | Reason::Untraced
-            | Reason::TracingChanged { .. }
-            | Reason::RunNoCache => vec![self.reason_line(reason)],
+        self.reason_details(reason)
+            .iter()
+            .flat_map(|detail| detail_lines(detail, None))
+            .collect()
+    }
+
+    /// The detail of the warning in an explanation whose self-inflicted inputs
+    /// also made the step run in its task's previous build: the warning, then each
+    /// such input.
+    fn repeated_detail(
+        &self,
+        paths: &[PathBuf],
+    ) -> Detail {
+        Detail {
+            reason: format!("warning: {}", Self::REPEATED),
+            entries: self.repeated_entries(paths),
         }
     }
 
-    /// The warning line of an explanation whose self-inflicted inputs also made the
-    /// step run in its task's previous build.
-    fn repeated_line(
+    /// The inputs of a self-inflicted warning, one entry each.
+    fn repeated_entries(
         &self,
         paths: &[PathBuf],
-    ) -> String {
-        let shown: Vec<String> = paths.iter().map(|path| self.quoted_path(path)).collect();
-        format!(
-            "warning: re-ran in consecutive builds for the same self-inflicted reason: {} \
-             changed, and the build itself changes it every time; add an ignore pattern if \
-             it is not a real input",
-            shown.join(", ")
-        )
+    ) -> Vec<Entry> {
+        paths
+            .iter()
+            .map(|path| Entry::plain(self.quoted_path(path)))
+            .collect()
     }
 
-    /// The one-line reason of a verdict, as `kizz build` prints it for each command.
+    /// The one-line reason of a verdict, as `kizz run` prints it for each command.
     #[must_use]
     pub fn one_line(
         &self,
@@ -669,20 +841,18 @@ impl Render {
     ) -> String {
         match verdict {
             Verdict::Cached => "cached".to_owned(),
-            Verdict::Ran(explanation) => self.explanation_status(explanation),
+            Verdict::Ran(explanation) => Self::explanation_status(explanation),
         }
     }
 
-    /// The status of a step that ran for the reasons of `explanation`: the status
-    /// of its reason that comes first in the order of the status table, where
-    /// `(+N)` counts only the paths or names of that reason, and every changed run
-    /// option is a name of `options changed`. Environment values are never shown.
-    /// An explanation without a reason reads `new`.
+    /// The status of a step that ran for the reasons of `explanation`: the short
+    /// kind of its reason that comes first in the order of the status table, with
+    /// the count of that reason's list when it has one, such as `changed (3
+    /// files)` or `uncacheable (14 files)`, and never a path, a name or a value.
+    /// Every changed run option counts toward `options changed`. An explanation
+    /// without a reason reads `new`.
     #[must_use]
-    pub fn explanation_status(
-        &self,
-        explanation: &Explanation,
-    ) -> String {
+    pub fn explanation_status(explanation: &Explanation) -> String {
         let Some(first) = explanation
             .reasons
             .iter()
@@ -692,16 +862,11 @@ impl Render {
         };
         match first {
             Reason::NeverRun => "new".to_owned(),
-            Reason::InputsChanged { inputs } => {
-                let paths: Vec<String> =
-                    inputs.iter().map(|input| self.path(&input.path)).collect();
-                first_and_more("changed", &paths)
-            },
+            Reason::InputsChanged { inputs } => counted("changed", inputs.len(), "file"),
             Reason::ProgramChanged { .. } => "program changed".to_owned(),
             Reason::ArgumentsChanged { .. } => "args changed".to_owned(),
             Reason::EnvironmentChanged { changes } => {
-                let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
-                first_and_more("env changed", &names)
+                counted("env changed", changes.len(), "variable")
             },
             Reason::WorkingDirectoryChanged { .. }
             | Reason::StdinChanged { .. }
@@ -711,60 +876,78 @@ impl Render {
             | Reason::TimestampsChanged { .. }
             | Reason::MachineNamesChanged { .. }
             | Reason::TracingChanged { .. } => {
-                let names: Vec<String> = explanation
-                    .reasons
-                    .iter()
-                    .filter_map(option_name)
-                    .map(str::to_owned)
-                    .collect();
-                first_and_more("options changed", &names)
+                let options = explanation.reasons.iter().filter_map(option_name).count();
+                counted("options changed", options, "option")
             },
-            Reason::MachineChanged { changes } => {
-                let names: Vec<String> =
-                    changes.iter().map(|change| change.value.clone()).collect();
-                first_and_more("machine changed", &names)
-            },
+            Reason::MachineChanged { changes } => counted("machine changed", changes.len(), "name"),
             Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => "always".to_owned(),
             Reason::Untraced => "untraced".to_owned(),
-            Reason::NotCached { why, .. } => format!("uncacheable: {}", self.not_cached(why)),
+            Reason::NotCached { why, .. } => {
+                match why {
+                    NotCachedReason::ChangedAfterRead { files } => {
+                        counted("uncacheable", files.len(), "file")
+                    },
+                    NotCachedReason::UnknownSystemCalls { numbers } => {
+                        counted("uncacheable", numbers.len(), "system call")
+                    },
+                    NotCachedReason::Signaled { .. }
+                    | NotCachedReason::Interrupted { .. }
+                    | NotCachedReason::InterruptedExited { .. }
+                    | NotCachedReason::Incomplete { .. }
+                    | NotCachedReason::StartFailed { .. } => "uncacheable".to_owned(),
+                }
+            },
         }
     }
 
-    /// The full reasons of a verdict, as `--explain` and `kizz why` print them:
-    /// `ran because:` and every reason in full, or the cached line, then the
-    /// warning for consecutive builds when it applies.
+    /// The full reasons of a verdict, as `--explain` and `kizz why` print them,
+    /// every entry of every list included ([`Render::detail`] without a cap).
     #[must_use]
     pub fn full(
         &self,
         verdict: &Verdict,
     ) -> Vec<String> {
-        match verdict {
-            Verdict::Cached => vec![CACHED.to_owned()],
-            Verdict::Ran(explanation) => self.explanation(explanation),
-        }
+        self.detail(verdict, None)
     }
 
-    /// The full reasons of an explanation.
-    fn explanation(
+    /// The detail of a verdict: `ran because:` and the detail of every reason,
+    /// each indented by two spaces, then the warning for consecutive builds when it
+    /// applies; or the cached line. With `cap`, as `--verbose` prints it under a
+    /// progress line ([`VERBOSE_ENTRIES`]), each list shows at most `cap` entries
+    /// ([`detail_lines`]).
+    #[must_use]
+    pub fn detail(
         &self,
-        explanation: &Explanation,
+        verdict: &Verdict,
+        cap: Option<usize>,
     ) -> Vec<String> {
+        let Verdict::Ran(explanation) = verdict else {
+            return vec![CACHED.to_owned()];
+        };
         let mut lines = vec!["ran because:".to_owned()];
         for reason in &explanation.reasons {
-            lines.extend(
-                self.reason_full(reason)
-                    .into_iter()
-                    .map(|line| format!("  {line}")),
-            );
+            for detail in self.reason_details(reason) {
+                lines.extend(
+                    detail_lines(&detail, cap)
+                        .into_iter()
+                        .map(|line| format!("  {line}")),
+                );
+            }
         }
         if !explanation.repeated.is_empty() {
-            lines.push(self.repeated_line(&explanation.repeated));
+            lines.extend(detail_lines(
+                &self.repeated_detail(&explanation.repeated),
+                cap,
+            ));
         }
         lines
     }
 
     /// The loud warning for a step that re-ran in consecutive builds for the same
-    /// self-inflicted reason, as the build summary and `kizz why` show it.
+    /// self-inflicted reason, as the build and `kizz why` print it whole: the step,
+    /// its command and the reason, ending with `:`, then each input on its own line
+    /// indented by [`ENTRY_INDENT`] ([`detail_lines`]), the lines joined by line
+    /// breaks.
     #[must_use]
     pub fn repeated(
         &self,
@@ -774,18 +957,11 @@ impl Render {
             Some(task) => self.step_of(task, warning.position),
             None => format!("step {}", warning.position.saturating_add(1)),
         };
-        let shown: Vec<String> = warning
-            .paths
-            .iter()
-            .map(|path| self.quoted_path(path))
-            .collect();
-        format!(
-            "{step} ({}) re-ran in consecutive builds for the same self-inflicted reason: {} \
-             changed, and the build itself changes it every time; add an ignore pattern if \
-             it is not a real input",
-            quoted(&warning.command),
-            shown.join(", ")
-        )
+        let detail = Detail {
+            reason: format!("{step} ({}) {}", quoted(&warning.command), Self::REPEATED),
+            entries: self.repeated_entries(&warning.paths),
+        };
+        detail_lines(&detail, None).join("\n")
     }
 
     /// A fetch as its lines name it: its kind, then its canonical URL in

@@ -156,22 +156,19 @@ fn columns(text: &str) -> usize {
 /// The style of a status of a progress line, by its kind ("Statuses"): cyan for
 /// `new` and the `… changed` kinds, magenta for `always` and `untraced`, yellow
 /// for `uncacheable` and `failed before`, dim for `unchanged` and `cached`; none
-/// for another text, such as a fetch's.
+/// for another text, such as a fetch's. A count in parentheses after the kind,
+/// such as in `uncacheable (14 files)`, keeps the kind's style.
 fn status_style(status: &str) -> Option<&'static str> {
-    /// The starts of the `… changed` statuses that name what changed.
-    const CHANGED: [&str; 4] = [
-        "changed: ",
-        "env changed: ",
-        "options changed: ",
-        "machine changed: ",
-    ];
-    match status {
-        "new" | "program changed" | "args changed" => Some(sgr::CYAN),
+    let kind = status
+        .strip_suffix(')')
+        .and_then(|rest| rest.split_once(" ("))
+        .map_or(status, |(kind, _)| kind);
+    match kind {
+        "new" | "changed" | "program changed" | "args changed" | "env changed"
+        | "options changed" | "machine changed" => Some(sgr::CYAN),
         "always" | "untraced" => Some(sgr::MAGENTA),
-        "failed before" => Some(sgr::YELLOW),
+        "uncacheable" | "failed before" => Some(sgr::YELLOW),
         "unchanged" | "cached" => Some(sgr::DIM),
-        _ if CHANGED.iter().any(|prefix| status.starts_with(prefix)) => Some(sgr::CYAN),
-        _ if status.starts_with("uncacheable: ") => Some(sgr::YELLOW),
         _ => None,
     }
 }
@@ -220,7 +217,11 @@ pub(crate) fn progress_text(
         }
         return line.to_owned();
     };
-    let status = ok.checked_sub(1).filter(|index| *index > 0);
+    // A task line holds its status before `OK`, after its name and `file:line`; a
+    // step or fetch line, after its first two fields, and a step line printed
+    // without its status has none.
+    let first_status = if indent.is_empty() { 1 } else { 2 };
+    let status = ok.checked_sub(1).filter(|index| *index >= first_status);
     let file = if indent.is_empty() {
         let before = ok.checked_sub(2);
         let passed = before
@@ -626,10 +627,12 @@ pub(crate) fn print_warning_summary(warnings: &[String]) {
             .bold()
     ));
     for warning in warnings {
-        err(format_args!(
-            "  {}\n",
-            style(warning).for_stderr().yellow().bold()
-        ));
+        for line in warning.lines() {
+            err(format_args!(
+                "  {}\n",
+                style(line).for_stderr().yellow().bold()
+            ));
+        }
     }
 }
 
@@ -892,8 +895,7 @@ mod tests {
     };
 
     /// A task line with `OK` (P1's example), as a build pipes it.
-    const TASK_OK: &str =
-        "test  kizz.md:258  changed: crates/kizz/src/ui.rs (+3)  OK  41.2s / 1m12s";
+    const TASK_OK: &str = "test  kizz.md:258  changed (4 files)  OK  41.2s / 1m12s";
 
     /// A task line with `FAIL`, in pass 2, as a build pipes it.
     const TASK_FAIL: &str = "lint  kizz.md:180  pass 2  new  FAIL  3.4s";
@@ -939,7 +941,8 @@ mod tests {
         for line in [
             TASK_OK,
             TASK_FAIL,
-            "  step 1  cargo test --workspace  changed: a.rs  OK  41.2s",
+            "  step 1  cargo test --workspace  changed (1 file)  OK  41.2s",
+            "  step 1  cargo test --workspace  OK  41.2s",
             "  step 2  sh -c exit 3  new  FAIL",
             "ok: 14 tasks unchanged  0.3s",
             "build failed: 2 tasks, 1 failed, 2 ran, 0 cached  3.7s",
@@ -966,8 +969,8 @@ mod tests {
         assert_eq!(
             progress_text(TASK_OK, STYLED),
             format!(
-                "test  {DIM}kizz.md:258{RESET}  {CYAN}changed: crates/kizz/src/ui.rs \
-                 (+3){RESET}  {GREEN}OK{RESET}  {DIM}41.2s / 1m12s{RESET}"
+                "test  {DIM}kizz.md:258{RESET}  {CYAN}changed (4 files){RESET}  \
+                 {GREEN}OK{RESET}  {DIM}41.2s / 1m12s{RESET}"
             )
         );
         assert_eq!(
@@ -1022,15 +1025,17 @@ mod tests {
     fn each_status_has_the_color_of_its_kind() {
         for (status, code) in [
             ("new", "36"),
-            ("changed: src/a.rs (+2)", "36"),
+            ("changed (3 files)", "36"),
+            ("changed (1 file)", "36"),
             ("program changed", "36"),
             ("args changed", "36"),
-            ("env changed: HOME", "36"),
-            ("options changed: cwd, stdin", "36"),
-            ("machine changed: cpu (+1)", "36"),
+            ("env changed (2 variables)", "36"),
+            ("options changed (2 options)", "36"),
+            ("machine changed (1 name)", "36"),
             ("always", "35"),
             ("untraced", "35"),
-            ("uncacheable: it was traced incompletely", "33"),
+            ("uncacheable", "33"),
+            ("uncacheable (14 files)", "33"),
             ("failed before", "33"),
             ("unchanged", "2"),
             ("cached", "2"),
@@ -1041,6 +1046,12 @@ mod tests {
                 "{status}"
             );
         }
+        // A step line printed without its status styles its command as it is, even
+        // a command that reads like a status.
+        assert_eq!(
+            progress_text("  step 1  cached  OK", STYLED),
+            format!("  step 1  cached  {GREEN}OK{RESET}")
+        );
     }
 
     /// On a terminal 80 columns wide, the time field ends in column 80, with the

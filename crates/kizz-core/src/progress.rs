@@ -10,12 +10,14 @@
 //! exactly two spaces, with no padding. The status of a line comes from
 //! [`Render::status`]; times read `0.4s`, `41.2s`, `1m12s` or `1h02m` ([`time`]).
 //!
-//! * [`task_line`] and [`task_lines`]: `task  file:line  [pass N]  status  OK|FAIL
-//!   this-time[ / last-time]`, then one line for each fetch that changed files and each
-//!   step that ran, indented by two spaces.
+//! * [`task_line`], [`task_block`] and [`task_lines`]: `task  file:line  [pass N] status
+//!   OK|FAIL  this-time[ / last-time]`, then one line for each fetch that changed files
+//!   and each step that ran, indented by two spaces; a task's one step line whose status
+//!   is the task's has no status ([`bare_step`]). With `--verbose`, the detail of each
+//!   status follows the line that carries it ([`verbose_detail`]).
 //! * [`step_line`]: `step N  command  status  OK|FAIL  time`, the command on one line,
-//!   escaped and cut ([`command_text`]); [`fetch_step_line`]: `fetch  <kind> <canonical
-//!   URL>  <what changed or the error>  OK|FAIL  time`.
+//!   escaped and cut in its middle ([`command_text`]); [`fetch_step_line`]: `fetch <kind>
+//!   <canonical URL>  <what changed or the error>  OK|FAIL  time`.
 //! * [`ok_line`]: `ok: N tasks unchanged  T`, left out when N is 0.
 //! * [`progress_runs`]: the runs of a [`BuildReport`] that have a line, and
 //!   [`BuildCounts`]: the counts of the final line, which [`final_line`] writes.
@@ -34,7 +36,7 @@ use kizz_trace::{CapturedOutput, Termination};
 use crate::{
     build::{BuildOutcome, BuildReport, TaskResult, task_id},
     explain::StepDecision,
-    render::Render,
+    render::{Detail, Entry, Render, VERBOSE_ENTRIES, counted, detail_lines},
     runtime::{TaskFailure, TaskInfo, UncheckedExit, unchecked_headline},
     why::{signal_name, text_lines},
 };
@@ -43,12 +45,13 @@ use crate::{
 /// terminal.
 pub const SEPARATOR: &str = "  ";
 
-/// The most characters a step's command shows: a longer command is cut to this
-/// many, its last one `…`.
+/// The most characters a step's command shows: a longer command is cut in its
+/// middle to this many, with `…` in place of what was cut.
 pub const COMMAND_WIDTH: usize = 72;
 
-/// The characters of a longer command kept before the `…`.
-const COMMAND_KEPT: usize = 71;
+/// The characters of a longer command kept before the `…`; the rest of
+/// [`COMMAND_WIDTH`], less the `…`, are kept from its end.
+const COMMAND_HEAD: usize = 36;
 
 /// A step time under this many nanoseconds, 0.1 s, is left out of its line.
 pub const STEP_TIME_FLOOR_NANOS: u64 = 100_000_000;
@@ -120,15 +123,20 @@ pub fn step_time_field(
 
 /// A command as a step line shows it, on one line: every control character
 /// escaped, such as a newline as `\n` and a tab as `\t`, and a command longer than
-/// [`COMMAND_WIDTH`] characters cut to that many, the last one `…`.
+/// [`COMMAND_WIDTH`] characters cut in its middle to that many: its first
+/// characters, `…`, and its last ones, so that the program and the last arguments
+/// stay visible. Characters are counted, not bytes, and no character is split.
 #[must_use]
 pub fn command_text(command: &str) -> String {
     let escaped = escaped(command);
-    if escaped.chars().count() <= COMMAND_WIDTH {
+    let length = escaped.chars().count();
+    if length <= COMMAND_WIDTH {
         return escaped;
     }
-    let mut cut: String = escaped.chars().take(COMMAND_KEPT).collect();
+    let tail = COMMAND_WIDTH.saturating_sub(COMMAND_HEAD).saturating_sub(1);
+    let mut cut: String = escaped.chars().take(COMMAND_HEAD).collect();
     cut.push('…');
+    cut.extend(escaped.chars().skip(length.saturating_sub(tail)));
     cut
 }
 
@@ -177,17 +185,52 @@ pub fn step_line(
     decision: &StepDecision,
     failed_step: Option<u32>,
 ) -> String {
+    step_line_with(render, decision, failed_step, true)
+}
+
+/// The line of the step `decision`, as [`step_line`] gives it, with its status
+/// only when `status` says so: the line of a task's one step line whose status
+/// is the task's ([`bare_step`]) reads `  step N  command  OK|FAIL  time`.
+#[must_use]
+pub fn step_line_with(
+    render: &Render,
+    decision: &StepDecision,
+    failed_step: Option<u32>,
+    status: bool,
+) -> String {
     let mut fields = vec![
         format!("step {}", decision.position.saturating_add(1)),
         command_text(&decision.command),
-        render.status(&decision.verdict),
-        ok_text(failed_step == Some(decision.position)).to_owned(),
     ];
+    if status {
+        fields.push(render.status(&decision.verdict));
+    }
+    fields.push(ok_text(failed_step == Some(decision.position)).to_owned());
     fields.extend(step_time_field(
         decision.duration_nanos,
         decision.previous_duration_nanos,
     ));
     format!("{SEPARATOR}{}", fields.join(SEPARATOR))
+}
+
+/// The detail of the step `decision` under a progress line, as `--verbose` prints
+/// it: the full reasons of a step that ran, each list cut at
+/// [`VERBOSE_ENTRIES`] entries ([`Render::detail`]), each line indented by
+/// `indent`; none for a step from the cache.
+#[must_use]
+pub fn verbose_detail(
+    render: &Render,
+    decision: &StepDecision,
+    indent: &str,
+) -> Vec<String> {
+    if !step_ran(decision) {
+        return Vec::new();
+    }
+    render
+        .detail(&decision.verdict, Some(VERBOSE_ENTRIES))
+        .into_iter()
+        .map(|line| format!("{indent}{line}"))
+        .collect()
 }
 
 /// The line of the fetch `fetch`, which took `nanos`, as a step of its task:
@@ -233,11 +276,11 @@ pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u6
 
 /// The status of a run of a task ("Statuses"): the status of its first step that
 /// ran; for a run that ran no command, `program changed` when its program changed
-/// a file other than through a fetch, else the text of its first fetch that
-/// changed files, else `failed before` when it failed again from the cache (the
-/// step it failed at was cached), else `program changed` when it failed outside a
-/// command, a `run()` that failed before starting its command included, and
-/// `unchanged` when nothing ran and nothing failed.
+/// a file other than through a fetch, else `changed (N files)` with the files that
+/// its first fetch that changed files changed, else `failed before` when it failed
+/// again from the cache (the step it failed at was cached), else `program changed`
+/// when it failed outside a command, a `run()` that failed before starting its
+/// command included, and `unchanged` when nothing ran and nothing failed.
 #[must_use]
 pub fn task_status(
     render: &Render,
@@ -249,8 +292,13 @@ pub fn task_status(
     if result.program_changed {
         return "program changed".to_owned();
     }
-    if let Some(text) = result.fetches.iter().find_map(Render::fetch_line) {
-        return text;
+    if let Some(fetch) = result
+        .fetches
+        .iter()
+        .find(|fetch| fetch.changed_files() > 0)
+    {
+        let files = usize::try_from(fetch.changed_files()).unwrap_or(usize::MAX);
+        return counted("changed", files, "file");
     }
     if result.result.is_ok() {
         return "unchanged".to_owned();
@@ -312,10 +360,128 @@ pub fn task_line(
     fields.join(SEPARATOR)
 }
 
-/// The lines of the run `result` of a task in pass `pass`, which ran: its task
-/// line, a line for each fetch that changed files, then a line for each step that
-/// ran, in order. With `verbose`, each step from the cache has its line too, with
-/// status `cached`.
+/// The kind of a line of [`task_block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    /// The task line.
+    Task,
+    /// The line of a fetch that changed files.
+    Fetch,
+    /// The line of a step, which ran its command or came from the cache.
+    Step {
+        /// Whether the step ran its command.
+        ran: bool,
+    },
+    /// A line of the detail of a status, under `--verbose`: under the task line
+    /// when `of_step` is false, and otherwise under the line of the step that ran.
+    Detail {
+        /// Whether the detail is under a step line.
+        of_step: bool,
+    },
+}
+
+/// One line of [`task_block`], with its kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressLine {
+    /// What the line is.
+    pub kind: LineKind,
+    /// The text of the line.
+    pub text: String,
+}
+
+/// The position of the step of the run `result` whose line is printed without
+/// its status: when the task has exactly one step line, with `verbose` or
+/// without, and no fetch line, and that step's status equals the task's status,
+/// the status is printed once, on the task line. `None` in every other case.
+#[must_use]
+pub fn bare_step(
+    render: &Render,
+    result: &TaskResult,
+    verbose: bool,
+) -> Option<u32> {
+    if !changed_fetches(result).is_empty() {
+        return None;
+    }
+    let shown: Vec<&StepDecision> = result
+        .decisions
+        .iter()
+        .filter(|decision| verbose || step_ran(decision))
+        .collect();
+    let [only] = shown.as_slice() else {
+        return None;
+    };
+    (render.status(&only.verdict) == task_status(render, result)).then_some(only.position)
+}
+
+/// The lines of the run `result` of a task in pass `pass`, which ran, each with
+/// its kind: its task line, a line for each fetch that changed files, then a line
+/// for each step that ran, in order, the one step line of [`bare_step`] without
+/// its status. With `verbose`, each step from the cache has its line too, with
+/// status `cached`, and the detail of each step that ran follows the line that
+/// carries its status ([`verbose_detail`]): the step line, indented by four
+/// spaces, or for the step of [`bare_step`] the task line, indented by two.
+#[must_use]
+pub fn task_block(
+    render: &Render,
+    pass: usize,
+    result: &TaskResult,
+    verbose: bool,
+) -> Vec<ProgressLine> {
+    let bare = bare_step(render, result, verbose);
+    let mut lines = vec![ProgressLine {
+        kind: LineKind::Task,
+        text: task_line(render, pass, result),
+    }];
+    let details = |decision: &StepDecision, indent: &str, of_step: bool| {
+        verbose_detail(render, decision, indent)
+            .into_iter()
+            .map(move |text| {
+                ProgressLine {
+                    kind: LineKind::Detail { of_step },
+                    text,
+                }
+            })
+    };
+    if verbose
+        && let Some(decision) = result
+            .decisions
+            .iter()
+            .find(|decision| Some(decision.position) == bare)
+    {
+        lines.extend(details(decision, SEPARATOR, false));
+    }
+    lines.extend(
+        changed_fetches(result)
+            .into_iter()
+            .filter_map(|(fetch, nanos)| fetch_step_line(fetch, None, nanos))
+            .map(|text| {
+                ProgressLine {
+                    kind: LineKind::Fetch,
+                    text,
+                }
+            }),
+    );
+    for decision in result
+        .decisions
+        .iter()
+        .filter(|decision| verbose || step_ran(decision))
+    {
+        let carries = bare != Some(decision.position);
+        lines.push(ProgressLine {
+            kind: LineKind::Step {
+                ran: step_ran(decision),
+            },
+            text: step_line_with(render, decision, result.failed_step, carries),
+        });
+        if verbose && carries {
+            lines.extend(details(decision, "    ", true));
+        }
+    }
+    lines
+}
+
+/// The lines of the run `result` of a task in pass `pass`, which ran, as
+/// [`task_block`] gives them, without their kinds.
 #[must_use]
 pub fn task_lines(
     render: &Render,
@@ -323,20 +489,10 @@ pub fn task_lines(
     result: &TaskResult,
     verbose: bool,
 ) -> Vec<String> {
-    let mut lines = vec![task_line(render, pass, result)];
-    lines.extend(
-        changed_fetches(result)
-            .into_iter()
-            .filter_map(|(fetch, nanos)| fetch_step_line(fetch, None, nanos)),
-    );
-    lines.extend(
-        result
-            .decisions
-            .iter()
-            .filter(|decision| verbose || step_ran(decision))
-            .map(|decision| step_line(render, decision, result.failed_step)),
-    );
-    lines
+    task_block(render, pass, result, verbose)
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
 }
 
 /// The single line that `--verbose` prints for a fully cached task, from its run
@@ -671,7 +827,7 @@ pub fn failure_block(
             )]
         },
     };
-    lines.extend(missing_line(render, result));
+    lines.extend(missing_lines(render, result));
     lines.extend(prints.iter().map(|line| format!("print: {line}")));
     lines.extend(output);
     lines.extend(error);
@@ -713,28 +869,32 @@ fn accepted(expect: &[i32]) -> String {
     codes.join(" or ")
 }
 
-/// The line of the paths that the run `result` looked for and did not find:
-/// each in backticks up to [`BLOCK_MISSING_PATHS`], else how many; `None` when
-/// there is none.
-fn missing_line(
+/// The lines of the paths that the run `result` looked for and did not find: up
+/// to [`BLOCK_MISSING_PATHS`], the line `looked for and did not find:` and then
+/// each path in backticks on its own line ([`detail_lines`]); above it, one line
+/// that says how many; none when there is none.
+fn missing_lines(
     render: &Render,
     result: &TaskResult,
-) -> Option<String> {
+) -> Vec<String> {
     if result.missing.is_empty() {
-        return None;
+        return Vec::new();
     }
     if result.missing.len() > BLOCK_MISSING_PATHS {
-        return Some(format!(
+        return vec![format!(
             "looked for and did not find: {} paths",
             result.missing.len()
-        ));
+        )];
     }
-    let paths: Vec<String> = result
-        .missing
-        .iter()
-        .map(|path| format!("`{}`", render.path(path)))
-        .collect();
-    Some(format!("looked for and did not find: {}", paths.join(", ")))
+    let detail = Detail {
+        reason: "looked for and did not find".to_owned(),
+        entries: result
+            .missing
+            .iter()
+            .map(|path| Entry::plain(format!("`{}`", render.path(path))))
+            .collect(),
+    };
+    detail_lines(&detail, None)
 }
 
 /// The output sections of `output`: one for each stream, under its heading, with

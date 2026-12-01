@@ -166,14 +166,27 @@ fn step(
     format!("  step {number}  {command}  {status}  {ok}")
 }
 
-/// `command` as a step line shows it: as it is up to 72 characters, and cut to its
-/// first 71 and `…` when it is longer.
+/// The line `kizz build` prints for step `number` of a task whose one step line
+/// has the task's status, without its time field: `  step N  command  OK|FAIL`,
+/// with no status, which the task line carries.
+fn bare_step(
+    number: usize,
+    command: &str,
+    ok: &str,
+) -> String {
+    format!("  step {number}  {command}  {ok}")
+}
+
+/// `command` as a step line shows it: as it is up to 72 characters, and cut in its
+/// middle when it is longer, to its first 36, `…` and its last 35.
 fn cut(command: &str) -> String {
-    if command.chars().count() <= 72 {
+    let length = command.chars().count();
+    if length <= 72 {
         return command.to_owned();
     }
-    let mut cut: String = command.chars().take(71).collect();
+    let mut cut: String = command.chars().take(36).collect();
     cut.push('…');
+    cut.extend(command.chars().skip(length.saturating_sub(35)));
     cut
 }
 
@@ -196,35 +209,55 @@ fn untimed(run: &Run) -> String {
     project_paths_only(&support::untimed(&run.stdout))
 }
 
-/// The start of the missing-path line of a failure block.
-const LOOKED_FOR: &str = "looked for and did not find: ";
+/// The line that starts the missing-path list of a failure block; each path
+/// follows on its own line, indented by two spaces.
+const LOOKED_FOR: &str = "looked for and did not find:";
 
-/// `output` with the absolute paths left out of each missing-path line that lists
-/// paths, and a line left with none left out: the paths a command's loader or
-/// shell looks for outside the project, such as `/etc/ld.so.preload`, depend on the
-/// machine, while the paths in the project, which the line shows relative to it,
+/// `output` with the absolute paths left out of each missing-path list, and a
+/// list left with none left out whole: the paths a command's loader or shell
+/// looks for outside the project, such as `/etc/ld.so.preload`, depend on the
+/// machine, while the paths in the project, which the list shows relative to it,
 /// do not.
 fn project_paths_only(output: &str) -> String {
     let mut kept = String::new();
+    let mut list: Option<Vec<&str>> = None;
     for line in output.lines() {
-        if let Some(paths) = line.strip_prefix(LOOKED_FOR)
-            && paths.starts_with('`')
-        {
-            let relative: Vec<&str> = paths
-                .split(", ")
-                .filter(|path| !path.starts_with("`/"))
-                .collect();
-            if !relative.is_empty() {
-                kept.push_str(LOOKED_FOR);
-                kept.push_str(&relative.join(", "));
-                kept.push('\n');
+        if let Some(paths) = list.as_mut() {
+            if let Some(path) = line.strip_prefix("  `") {
+                if !path.starts_with('/') {
+                    paths.push(line);
+                }
+                continue;
             }
+            flush_paths(&mut kept, list.take());
+        }
+        if line == LOOKED_FOR {
+            list = Some(Vec::new());
             continue;
         }
         kept.push_str(line);
         kept.push('\n');
     }
+    flush_paths(&mut kept, list);
     kept
+}
+
+/// Append the missing-path list `paths` to `kept` under its line, unless it is
+/// absent or empty.
+fn flush_paths(
+    kept: &mut String,
+    paths: Option<Vec<&str>>,
+) {
+    if let Some(paths) = paths
+        && !paths.is_empty()
+    {
+        kept.push_str(LOOKED_FOR);
+        kept.push('\n');
+        for path in paths {
+            kept.push_str(path);
+            kept.push('\n');
+        }
+    }
 }
 
 /// The line `kizz build --explain` prints when pass `pass` begins.
@@ -401,11 +434,11 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
         untimed(&first),
         text(&[
             &task("Use", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "cat out.txt", NEW, "OK"),
+            &bare_step(1, "cat out.txt", "OK"),
             &task("Make", "kizz.md:10", 1, NEW, "OK"),
-            &step(1, "sh -c echo made > out.txt", NEW, "OK"),
-            &task("Use", "kizz.md:3", 2, "changed: out.txt", "OK"),
-            &step(1, "cat out.txt", "changed: out.txt", "OK"),
+            &bare_step(1, "sh -c echo made > out.txt", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &bare_step(1, "cat out.txt", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
     );
@@ -454,16 +487,16 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
         untimed(&first),
         text(&[
             &task("Use", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "cat out.txt", NEW, "OK"),
+            &bare_step(1, "cat out.txt", "OK"),
             "    ran because:",
             &format!("      {NEVER_RUN}"),
             &task("Make", "kizz.md:10", 1, NEW, "OK"),
-            &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+            &bare_step(1, "sh -c echo made > out.txt", "OK"),
             "    ran because:",
             &format!("      {NEVER_RUN}"),
             &pass(2),
-            &task("Use", "kizz.md:3", 2, "changed: out.txt", "OK"),
-            &step(1, "cat out.txt", "changed: out.txt", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &bare_step(1, "cat out.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
             "        `out.txt`: appeared; last written by step 1 of kizz.md:10 (Make) in this \
@@ -543,7 +576,7 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
     assert!(
         untimed(&first).starts_with(&text(&[
             &task("Fresh", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "cat in.txt", NEW, "OK"),
+            &bare_step(1, "cat in.txt", "OK"),
             "    ran because:",
             &format!("      {NEVER_RUN}"),
         ])),
@@ -553,7 +586,7 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
 
     let always = text(&[
         &task("Fresh", "kizz.md:3", 1, "always", "OK"),
-        &step(1, "cat in.txt", "always", "OK"),
+        &bare_step(1, "cat in.txt", "OK"),
     ]);
     for build in 2..=3 {
         let again = project.run("", &["build", "--explain", "ci"])?;
@@ -620,7 +653,7 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
         untimed(&first),
         text(&[
             &task("Use", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "cat in.txt", NEW, "OK"),
+            &bare_step(1, "cat in.txt", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -640,8 +673,8 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
             &task("Update", "kizz.md:10", 1, "program changed", "OK"),
             "pass 2: a task program changed a file in pass 1, so every selected task is checked \
              again",
-            &task("Use", "kizz.md:3", 2, "changed: in.txt", "OK"),
-            &step(1, "cat in.txt", "changed: in.txt", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &bare_step(1, "cat in.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
             "        `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
@@ -683,7 +716,7 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
         untimed(&sub),
         text(&[
             &task("Sub", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "sh -c echo sub > sub.txt", NEW, "OK"),
+            &bare_step(1, "sh -c echo sub > sub.txt", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -694,9 +727,11 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
         untimed(&parent),
         text(&[
             "Top  step 1  cat sub/sub.txt  started",
-            &step(1, "cat sub/sub.txt", NEW, "OK"),
+            &bare_step(1, "cat sub/sub.txt", "OK"),
             "Top: sub",
             &task("Top", "kizz.md:3", 1, NEW, "OK"),
+            "  ran because:",
+            &format!("    {NEVER_RUN}"),
             "Sub  sub/kizz.md:3  unchanged  OK",
             "build succeeded: 2 tasks, 0 failed, 1 ran, 1 cached",
         ])
@@ -790,7 +825,7 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
         .collect();
     assert_eq!(rest, [
         task("Wait", "kizz.md:3", 1, NEW, "OK").as_str(),
-        step(1, "sh -c : > started; sleep 30", NEW, "OK").as_str(),
+        bare_step(1, "sh -c : > started; sleep 30", "OK").as_str(),
         "build interrupted: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
     assert!(
@@ -863,7 +898,7 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
         .collect();
     assert_eq!(rest, [
         task("Trap", "kizz.md:3", 1, NEW, "OK").as_str(),
-        step(1, &cut(&format!("sh -c {HANDLES_INTERRUPTS}")), NEW, "OK").as_str(),
+        bare_step(1, &cut(&format!("sh -c {HANDLES_INTERRUPTS}")), "OK").as_str(),
         "build interrupted: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
     assert_eq!(
@@ -886,18 +921,13 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     project.write("stop", "")?;
     let next = project.run("", &["build", "ci"])?;
     assert_eq!(next.status, Some(0), "{next:?}");
-    let status = "uncacheable: interrupted, and exited with code 3";
+    let status = "uncacheable";
     assert_eq!(
         untimed(&next),
         text(&[
             // A build echoes nothing of the command's output live.
             &task("Trap", "kizz.md:3", 1, status, "OK"),
-            &step(
-                1,
-                &cut(&format!("sh -c {HANDLES_INTERRUPTS}")),
-                status,
-                "OK"
-            ),
+            &bare_step(1, &cut(&format!("sh -c {HANDLES_INTERRUPTS}")), "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ]),
         "{next:?}"
@@ -940,11 +970,11 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
         untimed(&run),
         text(&[
             &task("Check", "kizz.md:3", 1, NEW, "FAIL"),
-            &step(1, "cat gen.txt", NEW, "FAIL"),
+            &bare_step(1, "cat gen.txt", "FAIL"),
             &task("Gen", "kizz.md:10", 1, NEW, "OK"),
-            &step(1, "sh -c echo gen > gen.txt", NEW, "OK"),
-            &task("Check", "kizz.md:3", 2, "changed: gen.txt", "OK"),
-            &step(1, "cat gen.txt", "changed: gen.txt", "OK"),
+            &bare_step(1, "sh -c echo gen > gen.txt", "OK"),
+            &task("Check", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &bare_step(1, "cat gen.txt", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
     );
@@ -978,11 +1008,11 @@ fn a_task_whose_program_a_later_task_builds_runs_again_once_it_exists() -> TestR
         untimed(&run),
         text(&[
             &task("Use", "kizz.md:3", 1, NEW, "FAIL"),
-            &step(1, "gen", NEW, "FAIL"),
+            &bare_step(1, "gen", "FAIL"),
             &task("Compile", "kizz.md:11", 1, NEW, "OK"),
-            &step(1, "cp gen.sh bin/gen", NEW, "OK"),
-            &task("Use", "kizz.md:3", 2, "changed: bin/gen", "OK"),
-            &step(1, "gen", "changed: bin/gen", "OK"),
+            &bare_step(1, "cp gen.sh bin/gen", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &bare_step(1, "gen", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
     );
@@ -1007,7 +1037,8 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
         "command: cat never.txt",
         "cwd: .",
         "exit: 1 (expect accepts 0)",
-        "looked for and did not find: `never.txt`",
+        "looked for and did not find:",
+        "  `never.txt`",
         "stdout: none",
         "stderr:",
         "  cat: never.txt: No such file or directory",
@@ -1022,9 +1053,9 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
     assert_eq!(first.status, Some(1), "{first:?}");
     let mut expected = vec![
         task("Check", "kizz.md:3", 1, NEW, "FAIL"),
-        step(1, "cat never.txt", NEW, "FAIL"),
+        bare_step(1, "cat never.txt", "FAIL"),
         task("Fine", "kizz.md:10", 1, NEW, "OK"),
-        step(1, "true", NEW, "OK"),
+        bare_step(1, "true", "OK"),
     ];
     expected.extend(block.iter().cloned());
     expected.push("build failed: 2 tasks, 1 failed, 2 ran, 0 cached".to_owned());
@@ -1064,7 +1095,7 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
         untimed(&first),
         text(&[
             &task("Tool", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "./tool.sh", NEW, "OK"),
+            &bare_step(1, "./tool.sh", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1084,8 +1115,8 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(1), "{third:?}");
     let mut expected = lines(&[
-        &task("Tool", "kizz.md:3", 1, "changed: tool.sh", "FAIL"),
-        &step(1, "./tool.sh", "changed: tool.sh", "FAIL"),
+        &task("Tool", "kizz.md:3", 1, "changed (1 file)", "FAIL"),
+        &bare_step(1, "./tool.sh", "FAIL"),
         "━━ FAIL Tool  kizz.md:3  step 1 ━━",
         "command: ./tool.sh",
     ]);
@@ -1165,7 +1196,7 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
     let mut expected = lines(&[
         &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
         &task("Make", "kizz.md:9", 1, NEW, "OK"),
-        &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+        &bare_step(1, "sh -c echo made > out.txt", "OK"),
         "━━ FAIL bare  kizz.md:3 ━━",
     ]);
     expected.extend(starlark_error(
@@ -1260,7 +1291,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             untimed(&first),
             text(&[
                 &task("Copy", "kizz.md:3", 1, NEW, "OK"),
-                &step(1, copy, NEW, "OK"),
+                &bare_step(1, copy, "OK"),
                 "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
             ])
         );
@@ -1287,8 +1318,8 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             assert_eq!(
                 untimed(&third),
                 text(&[
-                    &task("Copy", "kizz.md:3", 1, "changed: in.txt", "OK"),
-                    &step(1, copy, "changed: in.txt", "OK"),
+                    &task("Copy", "kizz.md:3", 1, "changed (1 file)", "OK"),
+                    &bare_step(1, copy, "OK"),
                     "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
                 ])
             );
@@ -1436,7 +1467,7 @@ fn piped_build_output_has_no_banner_color_or_status_line() -> TestResult {
         untimed(&run),
         text(&[
             &task("Sleep", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "sleep 0.3", NEW, "OK"),
+            &bare_step(1, "sleep 0.3", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1515,7 +1546,7 @@ fn a_changed_argument_shows_args_changed() -> TestResult {
         untimed(&first),
         text(&[
             &task("Say", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "echo one", NEW, "OK"),
+            &bare_step(1, "echo one", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1526,15 +1557,16 @@ fn a_changed_argument_shows_args_changed() -> TestResult {
         untimed(&second),
         text(&[
             &task("Say", "kizz.md:3", 1, "args changed", "OK"),
-            &step(1, "echo two", "args changed", "OK"),
+            &bare_step(1, "echo two", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     Ok(())
 }
 
-/// A command whose environment changed shows `env changed: NAME`, with the name
-/// of the variable and never its value, with and without `--verbose`.
+/// A command whose environment changed shows `env changed (1 variable)`, never the
+/// name or the value of the variable on its progress lines; `--verbose` prints the
+/// detail under the task line, the name with its old and new values.
 #[test]
 fn a_changed_environment_shows_its_name_without_the_value() -> TestResult {
     let project = Project::new()?;
@@ -1554,27 +1586,34 @@ fn a_changed_environment_shows_its_name_without_the_value() -> TestResult {
     };
     let first = build("secret-one", false)?;
     assert_eq!(first.status, Some(0), "{first:?}");
+    let status = "env changed (1 variable)";
     let changed = text(&[
-        &task("Token", "kizz.md:3", 1, "env changed: TOKEN", "OK"),
-        &step(1, "true", "env changed: TOKEN", "OK"),
+        &task("Token", "kizz.md:3", 1, status, "OK"),
+        &bare_step(1, "true", "OK"),
         "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
-    // With `--verbose`, the step's `started` line and its line come first.
-    let with_steps = text(&[
-        "Token  step 1  true  started",
-        &step(1, "true", "env changed: TOKEN", "OK"),
-        &task("Token", "kizz.md:3", 1, "env changed: TOKEN", "OK"),
-        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
-    ]);
-    for (token, verbose, expected) in [
-        ("secret-two", false, &changed),
-        ("secret-three", true, &with_steps),
-    ] {
-        let run = build(token, verbose)?;
-        assert_eq!(run.status, Some(0), "{run:?}");
-        assert_eq!(&untimed(&run), expected, "{run:?}");
-        assert!(!run.stdout.contains("secret"), "{run:?}");
-    }
+    let run = build("secret-two", false)?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(untimed(&run), changed, "{run:?}");
+    assert!(!run.stdout.contains("secret"), "{run:?}");
+    assert!(!run.stdout.contains("TOKEN"), "{run:?}");
+    // With `--verbose`, the step's `started` line and its line come first, and the
+    // detail follows the task line, which carries the status.
+    let run = build("secret-three", true)?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        untimed(&run),
+        text(&[
+            "Token  step 1  true  started",
+            &bare_step(1, "true", "OK"),
+            &task("Token", "kizz.md:3", 1, status, "OK"),
+            "  ran because:",
+            "    the environment changed:",
+            "      changed TOKEN from `secret-two` to `secret-three`",
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ]),
+        "{run:?}"
+    );
     Ok(())
 }
 
@@ -1673,7 +1712,7 @@ fn a_command_that_read_an_extended_attribute_runs_again_when_it_changes() -> Tes
     assert!(
         untimed(&first).starts_with(&text(&[
             &task("Attr", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, &cut(&command), NEW, "OK"),
+            &bare_step(1, &cut(&command), "OK"),
         ])),
         "{first:?}"
     );
@@ -1683,11 +1722,11 @@ fn a_command_that_read_an_extended_attribute_runs_again_when_it_changes() -> Tes
     set_attribute(&input, "user.kizz", b"two")?;
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(0), "{third:?}");
-    let changed = "changed: input.txt";
+    let changed = "changed (1 file)";
     assert!(
         untimed(&third).starts_with(&text(&[
             &task("Attr", "kizz.md:3", 1, changed, "OK"),
-            &step(1, &cut(&command), changed, "OK"),
+            &bare_step(1, &cut(&command), "OK"),
         ])),
         "{third:?}"
     );
@@ -1722,7 +1761,7 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
         untimed(&first),
         text(&[
             &task("Odd", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, &cut(&command), NEW, "OK"),
+            &bare_step(1, &cut(&command), "OK"),
             &kind,
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ]),
@@ -1741,8 +1780,19 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     assert!(
         shown
             .lines()
-            .any(|line| line.starts_with("Odd  kizz.md:3  uncacheable: incompletely traced: ")),
+            .any(|line| line == "Odd  kizz.md:3  uncacheable  OK"),
         "{second:?}"
+    );
+    // The detail of the status follows the task line, under `--verbose` only.
+    assert!(
+        shown.lines().any(|line| {
+            line.starts_with("    the previous run could not be cached: incompletely traced: ")
+        }),
+        "{second:?}"
+    );
+    assert!(
+        !untimed(&first).contains("incompletely traced"),
+        "{first:?}"
     );
     let tail: Vec<&str> = shown.lines().rev().take(3).collect();
     let [last, message, line] = tail.as_slice() else {
@@ -1790,17 +1840,17 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
         untimed(&run),
         text(&[
             &task("Ping", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, ping, NEW, "OK"),
+            &bare_step(1, ping, "OK"),
             &task("Pong", "kizz.md:10", 1, NEW, "OK"),
-            &step(1, reply, NEW, "OK"),
-            &task("Ping", "kizz.md:3", 2, "changed: b.txt", "OK"),
-            &step(1, ping, "changed: b.txt", "OK"),
-            &task("Pong", "kizz.md:10", 2, "changed: a.txt", "OK"),
-            &step(1, reply, "changed: a.txt", "OK"),
-            &task("Ping", "kizz.md:3", 3, "changed: b.txt", "OK"),
-            &step(1, ping, "changed: b.txt", "OK"),
-            &task("Pong", "kizz.md:10", 3, "changed: a.txt", "OK"),
-            &step(1, reply, "changed: a.txt", "OK"),
+            &bare_step(1, reply, "OK"),
+            &task("Ping", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &bare_step(1, ping, "OK"),
+            &task("Pong", "kizz.md:10", 2, "changed (1 file)", "OK"),
+            &bare_step(1, reply, "OK"),
+            &task("Ping", "kizz.md:3", 3, "changed (1 file)", "OK"),
+            &bare_step(1, ping, "OK"),
+            &task("Pong", "kizz.md:10", 3, "changed (1 file)", "OK"),
+            &bare_step(1, reply, "OK"),
             "the build did not settle: its last allowed pass, pass 3, still ran a command",
             "  these inputs kept changing:",
             "  `a.txt`, read by step 1 of kizz.md:10 (Pong), last written by step 1 of kizz.md:3 \
@@ -1834,7 +1884,7 @@ fn a_command_that_reads_dev_fd_paths_is_cached_on_the_next_build() -> TestResult
         untimed(&first),
         text(&[
             &task("Descriptors", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, command, NEW, "OK"),
+            &bare_step(1, command, "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1887,7 +1937,7 @@ fn reruns_then_hits(
         untimed(&rerun),
         text(&[
             &task("Links", "kizz.md:3", 1, status, "OK"),
-            &step(1, &cut(command), status, "OK"),
+            &bare_step(1, &cut(command), "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1946,7 +1996,7 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
         untimed(&first),
         text(&[
             &task("Links", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, &cut(&command), NEW, "OK"),
+            &bare_step(1, &cut(&command), "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1960,20 +2010,16 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
         ])
     );
 
-    let file_changed = format!("changed: {read_file}");
+    let file_changed = "changed (1 file)";
     relink("input.txt", &file_link)?;
-    reruns_then_hits(&project, &command, &file_changed)?;
+    reruns_then_hits(&project, &command, file_changed)?;
     relink("/proc/version", &file_link)?;
-    reruns_then_hits(&project, &command, &file_changed)?;
+    reruns_then_hits(&project, &command, file_changed)?;
     fs::remove_file(&file_link)?;
     fs::write(file_link, "replaced\n")?;
-    reruns_then_hits(&project, &command, &file_changed)?;
+    reruns_then_hits(&project, &command, file_changed)?;
     relink("inputs", &dir_link)?;
-    reruns_then_hits(
-        &project,
-        &command,
-        &format!("changed: {}", dir_link.display()),
-    )?;
+    reruns_then_hits(&project, &command, file_changed)?;
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -1997,7 +2043,7 @@ fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> Test
     assert!(
         untimed(&first).starts_with(&text(&[
             &task("Rewrite", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, command, NEW, "OK"),
+            &bare_step(1, command, "OK"),
         ])),
         "{first:?}"
     );
@@ -2021,16 +2067,111 @@ fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> Test
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    let status = "uncacheable: a file changed after the command read it: `input` (the command \
-                  wrote it)";
+    let status = "uncacheable (1 file)";
     assert!(
         untimed(&second).starts_with(&text(&[
             &task("Rewrite", "kizz.md:3", 1, status, "OK"),
-            &step(1, command, status, "OK"),
+            &bare_step(1, command, "OK"),
         ])),
         "{second:?}"
     );
     assert_eq!(second.stderr, "", "{second:?}");
+    // The progress lines name no file; `kizz why` names `input` and who changed it.
+    assert!(!untimed(&second).contains("`input`"), "{second:?}");
+    let why = project.run("", &["why"])?;
+    assert!(
+        why.stdout.contains(
+            "      the previous run could not be cached: a file changed after the command read \
+             it:\n        `input`: written by this command\n"
+        ),
+        "{why:?}"
+    );
+    Ok(())
+}
+
+/// The user's case of step 2a: a build whose step rewrites files that it read.
+/// By default its progress lines show the short status `uncacheable (2 files)`,
+/// once, on the task line, and no path; `--verbose` prints the detail under the
+/// task line, one file to a line with who changed it; and `--explain` and
+/// `kizz why` give every file with who changed it, one to a line.
+#[test]
+fn a_step_that_rewrites_files_it_read_has_a_short_status_and_a_formatted_detail() -> TestResult {
+    let project = Project::new()?;
+    project.write("a.txt", "old a\n")?;
+    project.write("b.txt", "old b\n")?;
+    project.kizz_md("", &[(
+        "Rewrite",
+        "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new >> a.txt; echo new >> \
+         b.txt\")",
+    )])?;
+    let command = "sh -c cat a.txt b.txt > output; echo new >> a.txt; echo new >> b.txt";
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    let detail = "the previous run could not be cached: 2 files changed after the command read \
+                  them:";
+    let files = [
+        "`a.txt`: written by this command",
+        "`b.txt`: written by this command",
+    ];
+    let block = |indent: &str| {
+        let mut lines = vec![
+            format!("{indent}ran because:"),
+            format!("{indent}  {detail}"),
+        ];
+        lines.extend(files.iter().map(|file| format!("{indent}    {file}")));
+        lines.join("\n")
+    };
+
+    let plain = project.run("", &["build", "ci"])?;
+    assert_eq!(plain.status, Some(0), "{plain:?}");
+    let shown = untimed(&plain);
+    assert!(
+        shown.starts_with(&text(&[
+            &task("Rewrite", "kizz.md:3", 1, "uncacheable (2 files)", "OK"),
+            &bare_step(1, command, "OK"),
+        ])),
+        "{plain:?}"
+    );
+    assert_eq!(shown.matches("uncacheable").count(), 1, "{plain:?}");
+    for hidden in ["`a.txt`", "`b.txt`", "written by", "ran because"] {
+        assert!(!shown.contains(hidden), "{hidden} in {plain:?}");
+    }
+
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    let shown = untimed(&verbose);
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 1, "uncacheable (2 files)", "OK"),
+            block("  ")
+        )),
+        "{verbose:?}"
+    );
+    assert!(
+        shown.contains(&format!("\n{}\n", bare_step(1, command, "OK"))),
+        "{verbose:?}"
+    );
+    assert_eq!(shown.matches(detail).count(), 1, "{verbose:?}");
+
+    let explained = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(explained.status, Some(0), "{explained:?}");
+    assert!(
+        untimed(&explained).contains(&format!(
+            "{}\n{}\n",
+            bare_step(1, command, "OK"),
+            block("    ")
+        )),
+        "{explained:?}"
+    );
+
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(why.stdout.contains(&block("    ")), "{why:?}");
+    for line in why.stdout.lines() {
+        assert!(line.matches('`').count() <= 2, "two paths on {line:?}");
+    }
     Ok(())
 }
 
@@ -2081,7 +2222,7 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
         shown,
         [
             task("Wait", "kizz.md:3", 1, NEW, "OK").as_str(),
-            step(1, &command, NEW, "OK").as_str(),
+            bare_step(1, &command, "OK").as_str(),
             kind.as_str(),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ],
@@ -2131,7 +2272,7 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
         untimed(&first),
         text(&[
             &task("Connect", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, &command, NEW, "OK"),
+            &bare_step(1, &command, "OK"),
             &kind,
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
@@ -2169,7 +2310,7 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     assert_eq!(why.status, Some(0), "{why:?}");
     assert!(
         why.stdout
-            .contains(&format!("\n    connections: 127.0.0.1:{port}\n")),
+            .contains(&format!("\n    connections:\n      127.0.0.1:{port}\n")),
         "{why:?}"
     );
 
@@ -2182,15 +2323,17 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     let verbose = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(verbose.status, Some(0), "{verbose:?}");
     let message = format!(
-        "  `{changed_command}` in . made socket calls targeting 127.0.0.1:{port}; kizz cannot see what \
-         came back, and its result is still cached; set `network = True` if this is expected"
+        "  `{changed_command}` in . made socket calls to 1 target; kizz cannot see what came \
+         back, and its result is still cached; set `network = True` if this is expected:"
     );
+    let entry = format!("    127.0.0.1:{port}");
     let shown = untimed(&verbose);
-    let tail: Vec<&str> = shown.lines().rev().take(3).collect();
+    let tail: Vec<&str> = shown.lines().rev().take(4).collect();
     assert_eq!(
         tail,
         [
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+            entry.as_str(),
             message.as_str(),
             kind.as_str(),
         ],
@@ -2198,6 +2341,105 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     );
     assert_eq!(verbose.stderr, "", "{verbose:?}");
     drop(listener);
+    Ok(())
+}
+
+/// With `--verbose`, the whole warning for a command that connects to two
+/// addresses ends its reason with `:` and puts each address on its own line,
+/// indented under it; no line joins the two.
+#[test]
+fn the_connection_warning_lists_each_target_on_its_own_line() -> TestResult {
+    let project = Project::new()?;
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let (one, two) = (first.local_addr()?.port(), second.local_addr()?.port());
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{one}; exec 4<>/dev/tcp/127.0.0.1/{two}");
+    project.kizz_md("", &[(
+        "Connect",
+        &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0])"),
+    )])?;
+    let command = format!("bash -c {script}");
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
+    let shown = untimed(&verbose);
+    let lines: Vec<&str> = shown.lines().collect();
+    let head = format!(
+        "  `{command}` in . made socket calls to 2 targets; kizz cannot see what came back, \
+         and its result is still cached; set `network = True` if this is expected:"
+    );
+    let at = lines
+        .iter()
+        .position(|line| *line == head)
+        .ok_or_else(|| format!("no warning {head:?} in {shown:?}"))?;
+    let mut entries: Vec<&str> = lines.iter().skip(at + 1).take(2).copied().collect();
+    entries.sort_unstable();
+    let mut expected = [
+        format!("    127.0.0.1:{one}"),
+        format!("    127.0.0.1:{two}"),
+    ];
+    expected.sort_unstable();
+    assert_eq!(entries, expected, "{shown:?}");
+    assert!(
+        !shown.contains(&format!("127.0.0.1:{one} and"))
+            && !shown.contains(&format!("127.0.0.1:{two} and"))
+            && !shown.contains(&format!("127.0.0.1:{one}, "))
+            && !shown.contains(&format!("127.0.0.1:{two}, ")),
+        "{shown:?}"
+    );
+    drop((first, second));
+    Ok(())
+}
+
+/// With `--verbose`, the whole warning for a command during whose run something
+/// else changed two files that it had read ends its reason with `:` and puts each
+/// path on its own line, indented under it; no line joins the two.
+#[test]
+fn the_changed_outside_warning_lists_each_file_on_its_own_line() -> TestResult {
+    let project = Project::new()?;
+    project.write("one", "the old one\n")?;
+    project.write("two", "the old two\n")?;
+    make_fifo(&project.root.join("fifo"))?;
+    let script = "cat one two > copy; : > started; cat fifo";
+    project.kizz_md("", &[(
+        "Wait",
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+    )])?;
+    let (child, lines) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
+    project.write("one", "edited while the command ran\n")?;
+    project.write("two", "edited while the command ran\n")?;
+    {
+        let mut fifo = fs::OpenOptions::new()
+            .write(true)
+            .open(project.root.join("fifo"))?;
+        io::Write::write_all(&mut fifo, b"done\n")?;
+    }
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{rest:?} {stderr}");
+    let shown: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
+    let command = format!("sh -c {script}");
+    let head = format!(
+        "  something else changed 2 files while `{command}` in . ran, after the command read \
+         them, so its result was not cached and it runs again on the next build:"
+    );
+    let at = shown
+        .iter()
+        .position(|line| *line == head)
+        .ok_or_else(|| format!("no warning {head:?} in {rest:?}"))?;
+    assert_eq!(
+        shown.get(at + 1..at + 3),
+        Some(&["    `one`", "    `two`"][..]),
+        "{rest:?}"
+    );
+    assert!(
+        shown.iter().all(|line| !line.contains("`one`, `two`")),
+        "{rest:?}"
+    );
     Ok(())
 }
 
@@ -2451,9 +2693,9 @@ fn unchecked_exits_of_two_tasks_share_one_line() -> TestResult {
         untimed(&run),
         text(&[
             &task("Ignore", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "false", NEW, "OK"),
+            &bare_step(1, "false", "OK"),
             &task("Also", "kizz.md:10", 1, NEW, "OK"),
-            &step(1, "false also", NEW, "OK"),
+            &bare_step(1, "false also", "OK"),
             &unchecked_kind(2, "kizz.md:3"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
@@ -2515,9 +2757,9 @@ fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
         untimed(&third),
         text(&[
             &task("Stamp", "kizz.md:3", 1, "always", "OK"),
-            &step(1, "sh -c echo x >> shared.txt", "always", "OK"),
-            &task("Check", "kizz.md:10", 1, "changed: shared.txt", "OK"),
-            &step(1, "cat shared.txt", "changed: shared.txt", "OK"),
+            &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed (1 file)", "OK"),
+            &bare_step(1, "cat shared.txt", "OK"),
             &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ]),
@@ -2525,13 +2767,18 @@ fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
     );
     let why = project.run("", &["why", "kizz.md:10"])?;
     assert_eq!(why.status, Some(0), "{why:?}");
+    // The warning ends its reason with `:` and puts each input on its own
+    // indented line, both where it is printed and in the summary.
     assert!(
         why.stderr.contains(
             "warning: step 1 of kizz.md:10 (Check) (`cat shared.txt`) re-ran in consecutive \
-             builds for the same self-inflicted reason"
+             builds for the same self-inflicted reason, and the build itself changes these \
+             inputs every time; add an ignore pattern for any that is not a real input:\n  \
+             `shared.txt`\n"
         ),
         "{why:?}"
     );
+    assert!(why.stderr.contains("\n    `shared.txt`\n"), "{why:?}");
     Ok(())
 }
 
@@ -2554,11 +2801,11 @@ fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
         untimed(&third),
         text(&[
             &task("Stamp", "kizz.md:3", 1, "always", "OK"),
-            &step(1, "sh -c echo x >> shared.txt", "always", "OK"),
-            &task("Check", "kizz.md:10", 1, "changed: shared.txt", "OK"),
-            &step(1, "cat shared.txt", "changed: shared.txt", "OK"),
+            &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed (1 file)", "OK"),
+            &bare_step(1, "cat shared.txt", "OK"),
             &task("Connect", "kizz.md:17", 1, "always", "OK"),
-            &step(1, &command, "always", "OK"),
+            &bare_step(1, &command, "OK"),
             "ok: 1 task unchanged",
             &unchecked_kind(1, "kizz.md:24"),
             &warning_kind("1 network or socket connection", "kizz.md:17"),
@@ -2588,7 +2835,7 @@ fn the_unchecked_warning_comes_after_the_last_pass() -> TestResult {
     assert_eq!(run.status, Some(1), "{run:?}");
     let mut expected = lines(&[
         &task("Ignore", "kizz.md:3", 1, NEW, "OK"),
-        &step(1, "false", NEW, "OK"),
+        &bare_step(1, "false", "OK"),
         &task("Stop", "kizz.md:10", 1, "program changed", "FAIL"),
         "━━ FAIL Stop  kizz.md:10 ━━",
     ]);
@@ -2647,7 +2894,7 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
         untimed(&first),
         text(&[
             &task("Ignore", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, "false", NEW, "OK"),
+            &bare_step(1, "false", "OK"),
             &kind,
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
@@ -2710,7 +2957,7 @@ fn fail_unchecked_prints_the_captured_output() -> TestResult {
         untimed(&run),
         text(&[
             &task("Noisy", "kizz.md:3", 1, NEW, "FAIL"),
-            &step(1, command, NEW, "OK"),
+            &bare_step(1, command, "OK"),
             &task("Noisy", "kizz.md:3", 2, "program changed", "FAIL"),
             "━━ FAIL Noisy  kizz.md:3  pass 2 ━━",
             &format!("command: {command}"),
@@ -2763,11 +3010,11 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
     assert_eq!(run.status, Some(1), "{run:?}");
     let mut expected = lines(&[
         &task("One", "kizz.md:3", 1, NEW, "FAIL"),
-        &step(1, "sh -c echo one; exit 3", NEW, "FAIL"),
+        &bare_step(1, "sh -c echo one; exit 3", "FAIL"),
         &task("Fine", "kizz.md:10", 1, NEW, "OK"),
-        &step(1, "true", NEW, "OK"),
+        &bare_step(1, "true", "OK"),
         &task("Two", "kizz.md:17", 1, NEW, "FAIL"),
-        &step(1, "sh -c echo two >&2; exit 4", NEW, "FAIL"),
+        &bare_step(1, "sh -c echo two >&2; exit 4", "FAIL"),
         "━━ FAIL One  kizz.md:3  step 1 ━━",
         "command: sh -c echo one; exit 3",
         "cwd: .",
@@ -2853,7 +3100,7 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     let (_, forty) = failing_build("run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])")?;
     let mut expected = lines(&[
         &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
-        &step(1, "sh -c seq 40; exit 3", NEW, "FAIL"),
+        &bare_step(1, "sh -c seq 40; exit 3", "FAIL"),
         "━━ FAIL Show  kizz.md:3  step 1 ━━",
         "command: sh -c seq 40; exit 3",
         "cwd: .",
@@ -2889,9 +3136,9 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     assert_eq!(run.status, Some(1), "{run:?}");
     let mut expected = lines(&[
         &task("Sub", "kizz.md:3", 1, NEW, "FAIL"),
-        &step(1, "sh -c exit 5", NEW, "FAIL"),
+        &bare_step(1, "sh -c exit 5", "FAIL"),
         &task("Kill", "kizz.md:10", 1, NEW, "FAIL"),
-        &step(1, "sh -c kill -9 $$", NEW, "FAIL"),
+        &bare_step(1, "sh -c kill -9 $$", "FAIL"),
         "━━ FAIL Sub  kizz.md:3  step 1 ━━",
         "command: sh -c exit 5",
         "cwd: sub",
@@ -2976,13 +3223,13 @@ fn a_block_lists_up_to_five_missing_paths() -> TestResult {
     for (paths, shown) in [
         (
             &["a.txt", "b.txt"][..],
-            Some("looked for and did not find: `a.txt`, `b.txt`"),
+            &["looked for and did not find:", "  `a.txt`", "  `b.txt`"][..],
         ),
         (
             &["1", "2", "3", "4", "5", "6"][..],
-            Some("looked for and did not find: 6 paths"),
+            &["looked for and did not find: 6 paths"][..],
         ),
-        (&[][..], None),
+        (&[][..], &[][..]),
     ] {
         let (_, run) = failing_build(&looks_for(paths))?;
         let line = paths.len().saturating_add(5);
@@ -2990,7 +3237,7 @@ fn a_block_lists_up_to_five_missing_paths() -> TestResult {
             &task("Show", "kizz.md:3", 1, "program changed", "FAIL"),
             "━━ FAIL Show  kizz.md:3 ━━",
         ]);
-        expected.extend(shown.map(str::to_owned));
+        expected.extend(shown.iter().map(|line| (*line).to_owned()));
         expected.extend(starlark_error("fail: missing", line, "fail(\"missing\")"));
         expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
         assert_eq!(
@@ -3047,7 +3294,7 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
     }
     assert_eq!(before, [
         task("Bad", "kizz.md:3", 1, NEW, "FAIL"),
-        step(1, "sh -c exit 3", NEW, "FAIL"),
+        bare_step(1, "sh -c exit 3", "FAIL"),
     ]);
     project.write("go", "")?;
     let rest: Vec<String> = output.collect::<Result<_, _>>()?;
@@ -3094,7 +3341,7 @@ fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
     }
     assert_eq!(before, [
         task("Connect", "kizz.md:3", 1, NEW, "OK"),
-        step(1, &format!("bash -c {script}"), NEW, "OK"),
+        bare_step(1, &format!("bash -c {script}"), "OK"),
     ]);
     project.write("go", "")?;
     let rest: Vec<String> = output.collect::<Result<_, _>>()?;
@@ -3195,7 +3442,7 @@ fn a_build_echoes_no_command_output_and_no_print_line() -> TestResult {
         untimed(&run),
         text(&[
             &task("Show", "kizz.md:3", 1, NEW, "OK"),
-            &step(1, SHOWN_COMMAND, NEW, "OK"),
+            &bare_step(1, SHOWN_COMMAND, "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -3222,11 +3469,13 @@ fn verbose_shows_started_steps_their_output_and_the_print_lines() -> TestResult 
         untimed(&first),
         text(&[
             &format!("Show  step 1  {SHOWN_COMMAND}  started"),
-            &step(1, SHOWN_COMMAND, NEW, "OK"),
+            &bare_step(1, SHOWN_COMMAND, "OK"),
             "Show: out",
             "Show: err",
             "Show: hello",
             &task("Show", "kizz.md:3", 1, NEW, "OK"),
+            "  ran because:",
+            &format!("    {NEVER_RUN}"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -3331,7 +3580,12 @@ fn a_debug_print_goes_to_standard_error_in_every_pass() -> TestResult {
         verbose.stdout.lines().any(|line| line == "Use: held"),
         "{verbose:?}"
     );
-    assert!(!verbose.stdout.contains("here"), "{verbose:?}");
+    // The detail under `--verbose` says "there is no record", so look for the
+    // debug text as a line's end.
+    assert!(
+        !verbose.stdout.lines().any(|line| line.ends_with("here")),
+        "{verbose:?}"
+    );
     Ok(())
 }
 
@@ -3432,9 +3686,11 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
         .map(|line| support::untimed_line(line))
         .collect();
     assert_eq!(shown, [
-        step(1, &command, NEW, "OK").as_str(),
+        bare_step(1, &command, "OK").as_str(),
         "Hold: out",
         task("Hold", "kizz.md:3", 1, NEW, "OK").as_str(),
+        "  ran because:",
+        "    never run: there is no record for this step",
         "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
     Ok(())
@@ -3545,8 +3801,8 @@ fn expected_records() -> Vec<Value> {
         step_record("Bad", 24, 1, bad, NEW, false),
         task_record("Ignore", 31, 1, NEW, true),
         step_record("Ignore", 31, 1, "false", NEW, true),
-        task_record("Use", 10, 2, "changed: out.txt", true),
-        step_record("Use", 10, 2, "cat out.txt", "changed: out.txt", true),
+        task_record("Use", 10, 2, "changed (1 file)", true),
+        step_record("Use", 10, 2, "cat out.txt", "changed (1 file)", true),
         task_record("Stable", 3, 3, "unchanged", true),
         step_record("Stable", 3, 3, "true", "cached", true),
         json!({
@@ -3572,15 +3828,15 @@ fn expected_records() -> Vec<Value> {
 fn expected_text() -> String {
     let mut expected = lines(&[
         &task("Use", "kizz.md:10", 1, NEW, "FAIL"),
-        &step(1, "cat out.txt", NEW, "FAIL"),
+        &bare_step(1, "cat out.txt", "FAIL"),
         &task("Make", "kizz.md:17", 1, NEW, "OK"),
-        &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+        &bare_step(1, "sh -c echo made > out.txt", "OK"),
         &task("Bad", "kizz.md:24", 1, NEW, "FAIL"),
-        &step(1, "sh -c echo bad; exit 3", NEW, "FAIL"),
+        &bare_step(1, "sh -c echo bad; exit 3", "FAIL"),
         &task("Ignore", "kizz.md:31", 1, NEW, "OK"),
-        &step(1, "false", NEW, "OK"),
-        &task("Use", "kizz.md:10", 2, "changed: out.txt", "OK"),
-        &step(1, "cat out.txt", "changed: out.txt", "OK"),
+        &bare_step(1, "false", "OK"),
+        &task("Use", "kizz.md:10", 2, "changed (1 file)", "OK"),
+        &bare_step(1, "cat out.txt", "OK"),
         "ok: 1 task unchanged",
         "━━ FAIL Bad  kizz.md:24  step 1 ━━",
         "command: sh -c echo bad; exit 3",

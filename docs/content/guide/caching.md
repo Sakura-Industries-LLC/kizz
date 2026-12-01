@@ -101,8 +101,10 @@ Each of these runs a command, and its explanation says which one did:
 * the previous run could not be cached, and why.
 
 `kizz build` shows the first of these on each line of a task or a step that ran, as one short status, such as `new`,
-`changed: notes.txt` or `always`; [the command-line reference](@/reference/command-line.md#output-of-a-build) lists every status.
-`kizz build --explain` and `kizz why` give the full explanation.
+`changed (1 file)` or `always`: the kind of reason and at most a count, never a path or a name;
+[the command-line reference](@/reference/command-line.md#output-of-a-build) lists every status.
+`kizz build --verbose` prints the detail of each status under its line, `kizz build --explain` and `kizz why` the full explanation,
+each path or name on its own line.
 
 ## Results that are not cached
 
@@ -141,7 +143,7 @@ Its dependencies are still recorded, and if it rewrites files with the same cont
 
 ```text
 Upload  kizz.md:5  always  OK  0.4s
-  step 1  sh -c echo uploading  always  OK  0.4s
+  step 1  sh -c echo uploading  OK  0.4s
 ```
 
 ### timestamps
@@ -326,8 +328,10 @@ The [command-line reference](@/reference/command-line.md#kizz-cache-reset) gives
 
 Kizz says why it ran each command, so nobody has to guess why something keeps rebuilding.
 
-* `kizz build` prints a one-line reason for each command it runs, and `--explain` prints the full reasons, for cached commands too.
-* `--verbose` also lists the cached commands, and shows the values of changed environment variables.
+* `kizz build` prints a short status for each task and command that ran, and `--explain` prints the full reasons,
+  for cached commands too, one path or name to a line.
+* `--verbose` also lists the cached commands, prints the detail of each status under its line, at most 20 entries of a list,
+  and shows the values of changed environment variables.
 * `kizz why [path]` prints the reasons that the most recent build stored, for the tasks under the path.
   It also lists each step's untracked `/proc` and `/sys` accesses, its connections, its ignored accesses,
   and the system calls it made that the tracer does not know.

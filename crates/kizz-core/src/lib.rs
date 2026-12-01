@@ -143,7 +143,7 @@ pub use observe::{
 pub use patterns::{PathPatterns, PatternError, REGEX_PREFIX};
 pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
 pub use project::{ConfigError, LoadError, Project, load};
-pub use render::{CACHED, Render, access_kinds};
+pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};
 pub use report::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, JsonField, Report, ReportFormat,
     ReportMode, TaskProgramInput,

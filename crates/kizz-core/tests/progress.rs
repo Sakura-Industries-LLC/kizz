@@ -263,101 +263,136 @@ fn a_step_that_never_ran_is_new() {
     assert_eq!(status(vec![Reason::NeverRun]), "new");
 }
 
+/// `count` changed inputs, the first `/w/target/release/libkizz_core.rlib`.
+fn inputs(count: usize) -> Vec<ChangedInput> {
+    (0..count)
+        .map(|index| {
+            if index == 0 {
+                input("/w/target/release/libkizz_core.rlib")
+            } else {
+                input(&format!("/w/src/file{index}.rs"))
+            }
+        })
+        .collect()
+}
+
+/// Assert that the status `status` names none of `names`.
+fn assert_names_none(
+    status: &str,
+    names: &[&str],
+) {
+    for name in names {
+        assert!(!status.contains(name), "{status} names {name}");
+    }
+    assert!(!status.contains('/'), "{status} holds a path");
+    assert!(!status.contains(':'), "{status} holds a reason phrase");
+}
+
 #[test]
-fn changed_inputs_show_the_first_path_and_how_many_more() {
+fn changed_inputs_show_the_kind_and_how_many_and_never_a_path() {
     assert_eq!(
         status(vec![Reason::InputsChanged {
             inputs: vec![input("/w/src/a.rs")],
         }]),
-        "changed: src/a.rs"
+        "changed (1 file)"
     );
+    let shown = status(vec![Reason::InputsChanged {
+        inputs: vec![
+            input("/w/crates/kizz/src/ui.rs"),
+            input("/w/b"),
+            input("/w/c"),
+            input("/w/d"),
+        ],
+    }]);
+    assert_eq!(shown, "changed (4 files)");
+    assert_names_none(&shown, &["ui.rs", "crates"]);
     assert_eq!(
-        status(vec![Reason::InputsChanged {
-            inputs: vec![
-                input("/w/crates/kizz/src/ui.rs"),
-                input("/w/b"),
-                input("/w/c"),
-                input("/w/d"),
-            ],
-        }]),
-        "changed: crates/kizz/src/ui.rs (+3)"
+        status(vec![Reason::InputsChanged { inputs: Vec::new() }]),
+        "changed"
     );
 }
 
 #[test]
 fn a_changed_program_is_program_changed() {
-    assert_eq!(
-        status(vec![Reason::ProgramChanged {
-            block: true,
-            modules: Vec::new(),
-        }]),
-        "program changed"
-    );
+    let shown = status(vec![Reason::ProgramChanged {
+        block: true,
+        modules: vec![kizz_store::ModuleChange {
+            module: kizz_store::ModuleName::Local {
+                path: PathBuf::from("/w/lib.star"),
+            },
+            kind: kizz_store::ModuleChangeKind::Added,
+            old_revision: None,
+            new_revision: None,
+        }],
+    }]);
+    assert_eq!(shown, "program changed");
+    assert_names_none(&shown, &["lib.star", "block"]);
 }
 
 #[test]
 fn changed_arguments_are_args_changed() {
     assert_eq!(
         status(vec![Reason::ArgumentsChanged {
-            old: vec!["cc".to_owned()],
-            new: vec!["cc".to_owned(), "-g".to_owned()],
+            old: vec!["cc".to_owned(), "-O2".to_owned()],
+            new: vec!["cc".to_owned(), "-O0".to_owned(), "-g".to_owned()],
         }]),
         "args changed"
     );
 }
 
 #[test]
-fn a_changed_environment_shows_the_first_name_and_never_a_value() {
+fn a_changed_environment_shows_how_many_and_never_a_name_or_a_value() {
     assert_eq!(
         status(vec![Reason::EnvironmentChanged {
             changes: vec![env("TOKEN", "secret-1", "secret-2")],
         }]),
-        "env changed: TOKEN"
+        "env changed (1 variable)"
     );
     let changes = vec![env("A", "1", "2"), env("B", "1", "2"), env("C", "1", "2")];
-    assert_eq!(
-        status(vec![Reason::EnvironmentChanged { changes }]),
-        "env changed: A (+2)"
-    );
+    let shown = status(vec![Reason::EnvironmentChanged { changes }]);
+    assert_eq!(shown, "env changed (3 variables)");
+    assert_names_none(&shown, &["A ", "B", "C"]);
     let verbose = Render {
         verbose: true,
         ..render()
     };
-    assert_eq!(
-        verbose.status(&ran(vec![Reason::EnvironmentChanged {
-            changes: vec![env("TOKEN", "secret-1", "secret-2")],
-        }])),
-        "env changed: TOKEN"
-    );
+    let shown = verbose.status(&ran(vec![Reason::EnvironmentChanged {
+        changes: vec![env("TOKEN", "secret-1", "secret-2")],
+    }]));
+    assert_eq!(shown, "env changed (1 variable)");
+    assert_names_none(&shown, &["TOKEN", "secret"]);
 }
 
 #[test]
-fn every_changed_run_option_is_options_changed_with_its_name() {
+fn every_changed_run_option_is_options_changed_with_how_many() {
     for (reason, name) in options() {
-        assert_eq!(status(vec![reason]), format!("options changed: {name}"));
+        let shown = status(vec![reason]);
+        assert_eq!(shown, "options changed (1 option)");
+        assert_names_none(&shown, &[name]);
     }
     let several: Vec<Reason> = options()
         .into_iter()
         .take(3)
         .map(|(reason, _)| reason)
         .collect();
-    assert_eq!(status(several), "options changed: cwd (+2)");
+    let shown = status(several);
+    assert_eq!(shown, "options changed (3 options)");
+    assert_names_none(&shown, &["cwd", "stdin", "capture"]);
 }
 
 #[test]
-fn a_changed_machine_state_shows_the_first_name() {
+fn a_changed_machine_state_shows_how_many_names() {
     assert_eq!(
         status(vec![Reason::MachineChanged {
             changes: vec![machine("kernel release")],
         }]),
-        "machine changed: kernel release"
+        "machine changed (1 name)"
     );
-    assert_eq!(
-        status(vec![Reason::MachineChanged {
-            changes: vec![machine("kernel release"), machine("CPU model")],
-        }]),
-        "machine changed: kernel release (+1)"
-    );
+    let shown = status(vec![Reason::MachineChanged {
+        changes: vec![machine("kernel release"), machine("CPU model")],
+    }]);
+    assert_eq!(shown, "machine changed (2 names)");
+    assert_names_none(&shown, &["kernel", "CPU"]);
 }
 
 #[test]
@@ -373,21 +408,52 @@ fn an_untraced_step_is_untraced() {
 }
 
 #[test]
-fn a_previous_run_that_was_not_cached_is_uncacheable_with_why() {
-    assert_eq!(
+fn a_previous_run_that_was_not_cached_is_uncacheable_with_at_most_a_count() {
+    let not_cached = |why: NotCachedReason| {
         status(vec![Reason::NotCached {
-            why: NotCachedReason::Signaled { signal: 9 },
-            inputs: vec![input("/w/a")],
-        }]),
-        "uncacheable: killed by signal 9"
-    );
+            why,
+            inputs: vec![input("/w/a"), input("/w/b")],
+        }])
+    };
+    for why in [
+        NotCachedReason::Signaled { signal: 9 },
+        NotCachedReason::Interrupted { signal: 2 },
+        NotCachedReason::InterruptedExited { code: 3 },
+        NotCachedReason::Incomplete {
+            detail: "lost a process".to_owned(),
+        },
+        NotCachedReason::StartFailed {
+            message: "out of memory".to_owned(),
+        },
+    ] {
+        assert_eq!(not_cached(why), "uncacheable");
+    }
+    let files = |paths: &[&str]| {
+        NotCachedReason::ChangedAfterRead {
+            files: paths
+                .iter()
+                .map(|path| {
+                    kizz_store::ChangedRead {
+                        path: PathBuf::from(path),
+                        written: true,
+                    }
+                })
+                .collect(),
+        }
+    };
+    assert_eq!(not_cached(files(&["/w/in.txt"])), "uncacheable (1 file)");
+    let shown = not_cached(files(&["/w/a.txt", "/w/b.txt", "/w/c.txt"]));
+    assert_eq!(shown, "uncacheable (3 files)");
+    assert_names_none(&shown, &["a.txt", "wrote", "written"]);
     assert_eq!(
-        status(vec![Reason::NotCached {
-            why: NotCachedReason::UnknownSystemCalls { numbers: vec![400] },
-            inputs: Vec::new(),
-        }]),
-        "uncacheable: the command made system call 400, which the tracer does not know"
+        not_cached(NotCachedReason::UnknownSystemCalls { numbers: vec![400] }),
+        "uncacheable (1 system call)"
     );
+    let shown = not_cached(NotCachedReason::UnknownSystemCalls {
+        numbers: vec![400, 1_000_000],
+    });
+    assert_eq!(shown, "uncacheable (2 system calls)");
+    assert_names_none(&shown, &["400"]);
 }
 
 #[test]
@@ -417,7 +483,7 @@ fn a_step_with_several_reasons_shows_the_first_in_the_order_of_the_table() {
                 inputs: vec![input("/w/a"), input("/w/b")],
             },
         ]),
-        "changed: a (+1)"
+        "changed (2 files)"
     );
     assert_eq!(
         status(vec![
@@ -442,7 +508,7 @@ fn a_step_with_several_reasons_shows_the_first_in_the_order_of_the_table() {
                 new: true,
             },
         ]),
-        "options changed: timestamps"
+        "options changed (1 option)"
     );
 }
 
@@ -534,7 +600,7 @@ fn a_task_whose_fetch_alone_changed_files_shows_the_fetch() {
         ..run(info(Some("vendor"), None, 12, 0), Vec::new(), ms(1900))
     };
     assert_eq!(progress::task_lines(&render(), 1, &result, false), [
-        "vendor  kizz.md:12  changed 3 files (2 written, 1 removed)  OK  1.5s",
+        "vendor  kizz.md:12  changed (3 files)  OK  1.5s",
         "  fetch  file `https://h/a.txt`  changed 3 files (2 written, 1 removed)  OK  1.5s",
     ]);
     let written = TaskResult {
@@ -546,7 +612,7 @@ fn a_task_whose_fetch_alone_changed_files_shows_the_fetch() {
     };
     assert_eq!(
         progress::task_line(&render(), 1, &written),
-        "vendor  kizz.md:12  changed 3 files (2 written, 1 removed)  OK  1.5s"
+        "vendor  kizz.md:12  changed (3 files)  OK  1.5s"
     );
     let both = TaskResult {
         program_changed: true,
@@ -643,20 +709,71 @@ fn a_task_line_names_the_task_and_shows_the_pass_from_pass_two() {
 }
 
 #[test]
-fn a_command_is_one_escaped_line_cut_at_72_characters() {
+fn a_command_is_one_escaped_line_cut_in_its_middle_at_72_characters() {
     assert_eq!(progress::command_text("printf a\nb\tc"), "printf a\\nb\\tc");
-    let long = "x".repeat(100);
+    let long = format!("{}{}{}", "a".repeat(40), "x".repeat(30), "z".repeat(40));
     let cut = progress::command_text(&long);
-    assert_eq!(cut, format!("{}…", "x".repeat(71)));
+    assert_eq!(cut, format!("{}…{}", "a".repeat(36), "z".repeat(35)));
     assert_eq!(cut.chars().count(), 72);
     let exact = "y".repeat(72);
     assert_eq!(progress::command_text(&exact), exact);
+    let longer = "y".repeat(73);
+    assert_eq!(
+        progress::command_text(&longer),
+        format!("{}…{}", "y".repeat(36), "y".repeat(35))
+    );
     let line = progress::step_line(
         &render(),
         &step(0, "sh -c 'a\nb'", ran(vec![Reason::NeverRun]), None, None),
         None,
     );
     assert_eq!(line, "  step 1  sh -c 'a\\nb'  new  OK");
+}
+
+#[test]
+fn a_long_command_keeps_its_program_and_its_last_arguments() {
+    let command = "cargo build --release --workspace --all-features --locked --target \
+                   x86_64-unknown-linux-gnu --message-format short --bin kizz";
+    let cut = progress::command_text(command);
+    assert_eq!(cut.chars().count(), 72);
+    assert!(
+        cut.starts_with("cargo build --release --workspace --"),
+        "{cut}"
+    );
+    assert!(cut.ends_with("--message-format short --bin kizz"), "{cut}");
+    assert_eq!(cut.matches('…').count(), 1, "{cut}");
+    let line = progress::step_line(
+        &render(),
+        &step(0, command, ran(vec![Reason::NeverRun]), None, None),
+        None,
+    );
+    assert_eq!(line, format!("  step 1  {cut}  new  OK"));
+}
+
+#[test]
+fn a_cut_never_splits_a_character_of_several_bytes() {
+    // Two-byte characters at both ends and three-byte ones in the middle, so a cut
+    // by bytes would split one.
+    let command = format!("{} {} {}", "é".repeat(5), "€".repeat(80), "ü".repeat(7));
+    assert!(command.len() > command.chars().count());
+    let cut = progress::command_text(&command);
+    assert_eq!(cut.chars().count(), 72);
+    let head: String = command.chars().take(36).collect();
+    let tail: String = command
+        .chars()
+        .skip(command.chars().count().saturating_sub(35))
+        .collect();
+    assert_eq!(cut, format!("{head}…{tail}"));
+    assert_eq!(
+        cut,
+        format!(
+            "{} {}…{} {}",
+            "é".repeat(5),
+            "€".repeat(30),
+            "€".repeat(27),
+            "ü".repeat(7)
+        )
+    );
 }
 
 #[test]
@@ -824,17 +941,19 @@ fn the_example_of_the_spec_reads_whole() {
     let counts = progress::BuildCounts::of(&report);
     lines.extend(progress::ok_line(counts.cached, counts.cached_nanos));
     lines.push(progress::final_line(&report.outcome, &counts, ms(44_900)));
-    assert_eq!(lines.join("\n"), [
-        "test  kizz.md:258  changed: crates/kizz/src/ui.rs (+3)  OK  41.2s / 1m12s",
-        "  step 1  cargo test --workspace --all-features  changed: crates/kizz/src/ui.rs (+3)  OK  \
-         41.2s / 1m12s",
-        "lint  kizz.md:180  pass 2  new  FAIL  3.4s",
-        "  step 1  cargo clippy --workspace  new  OK  3.3s",
-        "  step 2  sh -c exit 3  new  FAIL",
-        "ok: 14 tasks unchanged  0.3s",
-        "build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s",
-    ]
-    .join("\n"));
+    assert_eq!(
+        lines.join("\n"),
+        [
+            "test  kizz.md:258  changed (4 files)  OK  41.2s / 1m12s",
+            "  step 1  cargo test --workspace --all-features  OK  41.2s / 1m12s",
+            "lint  kizz.md:180  pass 2  new  FAIL  3.4s",
+            "  step 1  cargo clippy --workspace  new  OK  3.3s",
+            "  step 2  sh -c exit 3  new  FAIL",
+            "ok: 14 tasks unchanged  0.3s",
+            "build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s",
+        ]
+        .join("\n")
+    );
 }
 
 /// A report of the passes `passes`, with every task of the first pass selected,
@@ -1145,7 +1264,9 @@ fn a_rejected_exit_has_the_block_of_the_spec() {
         "command: sh -c exit 3",
         "cwd: .",
         "exit: 3 (expect accepts 0)",
-        "looked for and did not find: `target/x`, `Cargo.toml.orig`",
+        "looked for and did not find:",
+        "  `target/x`",
+        "  `Cargo.toml.orig`",
         "print: lint: starting",
         "output:",
         "  … last 40 of 45 lines; full output: kizz why kizz.md:180",
@@ -1263,7 +1384,12 @@ fn a_failure_without_a_command_has_only_its_error() {
         block(&five, 1, &[], true),
         owned(&[
             "━━ FAIL lint  kizz.md:180 ━━",
-            "looked for and did not find: `a`, `b`, `c`, `d`, `e`",
+            "looked for and did not find:",
+            "  `a`",
+            "  `b`",
+            "  `c`",
+            "  `d`",
+            "  `e`",
             "error: no",
         ])
     );
@@ -1348,4 +1474,500 @@ fn held_failures_are_the_tasks_failing_at_the_end_in_failure_order() {
     assert_eq!(held, [(1, 2), (0, 1)]);
     let passed = one_step(0, true, None);
     assert_eq!(block(&passed, 1, &[], true), Vec::<String>::new());
+}
+
+/// The reason of a previous run in which `count` files changed after the command
+/// read them, all written by the command, the first
+/// `/w/target/release/libkizz_core.rlib`.
+fn changed_reads(count: usize) -> NotCachedReason {
+    NotCachedReason::ChangedAfterRead {
+        files: (0..count)
+            .map(|index| {
+                kizz_store::ChangedRead {
+                    path: if index == 0 {
+                        PathBuf::from("/w/target/release/libkizz_core.rlib")
+                    } else {
+                        PathBuf::from(format!("/w/target/release/deps/f{index:02}.rlib"))
+                    },
+                    written: true,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// The entry line of each file of [`changed_reads`] of `count`, indented by
+/// `indent`.
+fn changed_read_lines(
+    count: usize,
+    indent: &str,
+) -> Vec<String> {
+    (0..count)
+        .map(|index| {
+            let path = if index == 0 {
+                "target/release/libkizz_core.rlib".to_owned()
+            } else {
+                format!("target/release/deps/f{index:02}.rlib")
+            };
+            format!("{indent}`{path}`: written by this command")
+        })
+        .collect()
+}
+
+/// The run of the user's example: `build-release`, whose one step,
+/// `cargo build --release`, ran because its previous run could not be cached, as
+/// `count` files changed after the command read them.
+fn build_release(count: usize) -> TaskResult {
+    run(
+        info(Some("build-release"), None, 12, 0),
+        vec![step(
+            0,
+            "cargo build --release",
+            ran(vec![Reason::NotCached {
+                why: changed_reads(count),
+                inputs: Vec::new(),
+            }]),
+            Some(ms(41_200)),
+            None,
+        )],
+        ms(41_300),
+    )
+}
+
+#[test]
+fn the_users_example_prints_its_short_status_once_and_no_path() {
+    let result = build_release(14);
+    let lines = progress::task_lines(&render(), 1, &result, false);
+    assert_eq!(lines, [
+        "build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s",
+        "  step 1  cargo build --release  OK  41.2s",
+    ]);
+    let text = lines.join("\n");
+    assert_eq!(text.matches("uncacheable").count(), 1, "{text}");
+    assert!(!text.contains("target/"), "{text}");
+    assert!(!text.contains("rlib"), "{text}");
+    assert!(!text.contains("written"), "{text}");
+}
+
+#[test]
+fn under_verbose_the_users_example_prints_its_detail_once_one_path_to_a_line() {
+    let result = build_release(14);
+    let mut expected = vec![
+        "build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s".to_owned(),
+        "  ran because:".to_owned(),
+        "    the previous run could not be cached: 14 files changed after the command read \
+         them:"
+            .to_owned(),
+    ];
+    expected.extend(changed_read_lines(14, "      "));
+    expected.push("  step 1  cargo build --release  OK  41.2s".to_owned());
+    let lines = progress::task_lines(&render(), 1, &result, true);
+    assert_eq!(lines, expected);
+    let text = lines.join("\n");
+    assert_eq!(text.matches("uncacheable").count(), 1, "{text}");
+    assert_eq!(text.matches("could not be cached").count(), 1, "{text}");
+    for line in &lines {
+        assert!(line.matches("rlib").count() <= 1, "two paths on {line}");
+        assert!(!line.contains(", "), "a joined list on {line}");
+    }
+}
+
+#[test]
+fn under_verbose_a_list_of_25_shows_20_and_how_many_more() {
+    let result = build_release(25);
+    let lines = progress::task_lines(&render(), 1, &result, true);
+    let mut expected = vec![
+        "build-release  kizz.md:12  uncacheable (25 files)  OK  41.2s".to_owned(),
+        "  ran because:".to_owned(),
+        "    the previous run could not be cached: 25 files changed after the command read \
+         them:"
+            .to_owned(),
+    ];
+    expected.extend(changed_read_lines(20, "      "));
+    expected.push("      … and 5 more".to_owned());
+    expected.push("  step 1  cargo build --release  OK  41.2s".to_owned());
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn explain_and_why_show_every_entry_of_a_list_of_25() {
+    let result = build_release(25);
+    let verdict = &result.decisions.first().unwrap().verdict;
+    let mut expected = vec![
+        "ran because:".to_owned(),
+        "  the previous run could not be cached: 25 files changed after the command read them:"
+            .to_owned(),
+    ];
+    expected.extend(changed_read_lines(25, "    "));
+    assert_eq!(render().full(verdict), expected);
+    assert_eq!(render().detail(verdict, None), expected);
+}
+
+#[test]
+fn a_list_of_exactly_20_has_no_line_of_how_many_more() {
+    let result = build_release(20);
+    let lines = progress::task_lines(&render(), 1, &result, true);
+    let mut expected = vec![
+        "build-release  kizz.md:12  uncacheable (20 files)  OK  41.2s".to_owned(),
+        "  ran because:".to_owned(),
+        "    the previous run could not be cached: 20 files changed after the command read \
+         them:"
+            .to_owned(),
+    ];
+    expected.extend(changed_read_lines(20, "      "));
+    expected.push("  step 1  cargo build --release  OK  41.2s".to_owned());
+    assert_eq!(lines, expected);
+    assert!(!lines.iter().any(|line| line.contains("more")));
+}
+
+#[test]
+fn a_task_with_two_step_lines_keeps_every_status_and_details_each_under_its_step() {
+    let result = run(
+        info(Some("build"), None, 3, 0),
+        vec![
+            step(
+                0,
+                "cc a.c",
+                ran(vec![Reason::InputsChanged { inputs: inputs(2) }]),
+                Some(ms(1000)),
+                None,
+            ),
+            step(
+                1,
+                "cc b.c",
+                ran(vec![Reason::NeverRun]),
+                Some(ms(1000)),
+                None,
+            ),
+        ],
+        ms(2100),
+    );
+    assert_eq!(progress::task_lines(&render(), 1, &result, false), [
+        "build  kizz.md:3  changed (2 files)  OK  2.0s",
+        "  step 1  cc a.c  changed (2 files)  OK  1.0s",
+        "  step 2  cc b.c  new  OK  1.0s",
+    ]);
+    assert_eq!(progress::bare_step(&render(), &result, false), None);
+    assert_eq!(progress::task_lines(&render(), 1, &result, true), [
+        "build  kizz.md:3  changed (2 files)  OK  2.0s",
+        "  step 1  cc a.c  changed (2 files)  OK  1.0s",
+        "    ran because:",
+        "      2 inputs changed:",
+        "        `target/release/libkizz_core.rlib`: content changed; last written by something \
+         outside kizz",
+        "        `src/file1.rs`: content changed; last written by something outside kizz",
+        "  step 2  cc b.c  new  OK  1.0s",
+        "    ran because:",
+        "      never run: there is no record for this step",
+    ]);
+}
+
+#[test]
+fn a_task_whose_one_step_line_has_another_status_keeps_it() {
+    let failed = TaskResult {
+        result: Err(exit_failure(&["sh", "-c", "exit 3"], 3)),
+        failed_step: Some(0),
+        ..run(
+            info(Some("lint"), None, 180, 0),
+            vec![step(0, "sh -c exit 3", Verdict::Cached, None, None)],
+            ms(2),
+        )
+    };
+    assert_eq!(progress::bare_step(&render(), &failed, true), None);
+    assert_eq!(progress::task_lines(&render(), 1, &failed, true), [
+        "lint  kizz.md:180  failed before  FAIL  0.0s",
+        "  step 1  sh -c exit 3  cached  FAIL",
+    ]);
+    let fetched = TaskResult {
+        fetches: vec![fetch("https://h/a.txt", 2, 0)],
+        fetch_nanos: vec![ms(1500)],
+        ..run(
+            info(Some("vendor"), None, 12, 0),
+            vec![step(
+                0,
+                "cc",
+                ran(vec![Reason::NeverRun]),
+                Some(ms(1000)),
+                None,
+            )],
+            ms(2600),
+        )
+    };
+    assert_eq!(progress::bare_step(&render(), &fetched, false), None);
+    assert_eq!(progress::task_lines(&render(), 1, &fetched, false), [
+        "vendor  kizz.md:12  new  OK  2.5s",
+        "  fetch  file `https://h/a.txt`  changed 2 files (2 written, 0 removed)  OK  1.5s",
+        "  step 1  cc  new  OK  1.0s",
+    ]);
+}
+
+#[test]
+fn a_task_whose_one_step_line_has_its_status_prints_the_step_without_it() {
+    let result = run(
+        info(Some("build"), None, 3, 0),
+        vec![
+            step(0, "a", Verdict::Cached, None, None),
+            step(1, "b", ran(vec![Reason::NeverRun]), Some(ms(1000)), None),
+        ],
+        ms(1100),
+    );
+    assert_eq!(progress::bare_step(&render(), &result, false), Some(1));
+    assert_eq!(progress::task_lines(&render(), 1, &result, false), [
+        "build  kizz.md:3  new  OK  1.0s",
+        "  step 2  b  OK  1.0s",
+    ]);
+    // With `--verbose` the cached step has its line too, so each keeps its status.
+    assert_eq!(progress::bare_step(&render(), &result, true), None);
+    assert_eq!(progress::task_lines(&render(), 1, &result, true), [
+        "build  kizz.md:3  new  OK  1.0s",
+        "  step 1  a  cached  OK",
+        "  step 2  b  new  OK  1.0s",
+        "    ran because:",
+        "      never run: there is no record for this step",
+    ]);
+}
+
+/// The full reasons of a step that ran for `reasons`, as `--explain` and
+/// `kizz why` print them, with a renderer that is verbose when `verbose`.
+fn full(
+    reasons: Vec<Reason>,
+    verbose: bool,
+) -> Vec<String> {
+    Render {
+        verbose,
+        ..render()
+    }
+    .full(&ran(reasons))
+}
+
+/// Assert that no line of `lines` joins a list with commas.
+fn assert_no_joined_list(lines: &[String]) {
+    for line in lines {
+        assert!(
+            !line.contains(", "),
+            "a joined list on {line:?} of {lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn changed_inputs_are_detailed_one_to_a_line() {
+    let lines = full(vec![Reason::InputsChanged { inputs: inputs(3) }], false);
+    assert_eq!(lines, [
+        "ran because:",
+        "  3 inputs changed:",
+        "    `target/release/libkizz_core.rlib`: content changed; last written by something \
+         outside kizz",
+        "    `src/file1.rs`: content changed; last written by something outside kizz",
+        "    `src/file2.rs`: content changed; last written by something outside kizz",
+    ]);
+    assert_no_joined_list(&lines);
+}
+
+#[test]
+fn changed_environment_variables_are_detailed_one_to_a_line() {
+    let changes = vec![env("A", "1", "2"), env("B", "x", "y")];
+    let lines = full(
+        vec![Reason::EnvironmentChanged {
+            changes: changes.clone(),
+        }],
+        false,
+    );
+    assert_eq!(lines, [
+        "ran because:",
+        "  the environment changed:",
+        "    changed A",
+        "    changed B",
+    ]);
+    assert_no_joined_list(&lines);
+    let verbose = full(vec![Reason::EnvironmentChanged { changes }], true);
+    assert_eq!(verbose, [
+        "ran because:",
+        "  the environment changed:",
+        "    changed A from `1` to `2`",
+        "    changed B from `x` to `y`",
+    ]);
+}
+
+#[test]
+fn machine_names_and_machine_values_are_detailed_one_to_a_line() {
+    let lines = full(
+        vec![
+            Reason::MachineNamesChanged {
+                old: Vec::new(),
+                new: vec!["kernel".to_owned(), "limits".to_owned()],
+            },
+            Reason::MachineChanged {
+                changes: vec![machine("kernel release"), machine("CPU model")],
+            },
+        ],
+        false,
+    );
+    assert_eq!(lines, [
+        "ran because:",
+        "  the `machine` names changed:",
+        "    old: none",
+        "    new: `kernel`",
+        "    new: `limits`",
+        "  the machine state changed:",
+        "    kernel release from 1 to 2",
+        "    CPU model from 1 to 2",
+    ]);
+    assert_no_joined_list(&lines);
+}
+
+#[test]
+fn changed_options_are_detailed_one_pattern_to_a_line() {
+    let lines = full(
+        vec![
+            Reason::IgnoreChanged {
+                old: vec!["*.o".to_owned()],
+                new: vec!["*.o".to_owned(), "*.a".to_owned()],
+            },
+            Reason::TrackChanged {
+                old: vec!["/proc/a".to_owned(), "/proc/b".to_owned()],
+                new: Vec::new(),
+            },
+        ],
+        false,
+    );
+    assert_eq!(lines, [
+        "ran because:",
+        "  the ignore patterns changed:",
+        "    old: `*.o`",
+        "    new: `*.o`",
+        "    new: `*.a`",
+        "  the `track` patterns changed:",
+        "    old: `/proc/a`",
+        "    old: `/proc/b`",
+        "    new: none",
+    ]);
+    assert_no_joined_list(&lines);
+}
+
+#[test]
+fn a_changed_program_and_changed_arguments_are_detailed_one_to_a_line() {
+    let lines = full(
+        vec![
+            Reason::ProgramChanged {
+                block: true,
+                modules: vec![kizz_store::ModuleChange {
+                    module: kizz_store::ModuleName::Local {
+                        path: PathBuf::from("/w/lib.star"),
+                    },
+                    kind: kizz_store::ModuleChangeKind::Added,
+                    old_revision: None,
+                    new_revision: None,
+                }],
+            },
+            Reason::ArgumentsChanged {
+                old: vec!["cc".to_owned(), "-O2".to_owned()],
+                new: vec!["cc".to_owned(), "-O0".to_owned(), "-g".to_owned()],
+            },
+        ],
+        false,
+    );
+    assert_eq!(lines, [
+        "ran because:",
+        "  the task program changed:",
+        "    its block",
+        "    module `lib.star`: which it now loads",
+        "  the arguments changed:",
+        "    old: cc -O2",
+        "    new: cc -O0 -g",
+        "    word 2: `-O2` became `-O0`",
+        "    word 3 added: `-g`",
+    ]);
+    assert_no_joined_list(&lines);
+}
+
+#[test]
+fn every_uncacheable_reason_with_a_list_is_detailed_one_to_a_line() {
+    let files = NotCachedReason::ChangedAfterRead {
+        files: vec![
+            kizz_store::ChangedRead {
+                path: PathBuf::from("/w/a.txt"),
+                written: true,
+            },
+            kizz_store::ChangedRead {
+                path: PathBuf::from("/w/c.txt"),
+                written: false,
+            },
+        ],
+    };
+    let lines = full(
+        vec![Reason::NotCached {
+            why: files,
+            inputs: vec![input("/w/a.txt")],
+        }],
+        false,
+    );
+    assert_eq!(lines, [
+        "ran because:",
+        "  the previous run could not be cached: 2 files changed after the command read them:",
+        "    `a.txt`: written by this command",
+        "    `c.txt`: changed by something else while the command ran",
+        "  1 input changed since:",
+        "    `a.txt`: content changed; last written by something outside kizz",
+    ]);
+    assert_no_joined_list(&lines);
+    let calls = full(
+        vec![Reason::NotCached {
+            why: NotCachedReason::UnknownSystemCalls {
+                numbers: vec![400, 1_000_000],
+            },
+            inputs: Vec::new(),
+        }],
+        false,
+    );
+    assert_eq!(calls, [
+        "ran because:",
+        "  the previous run could not be cached: the command made 2 system calls that the \
+         tracer does not know:",
+        "    system call 400",
+        "    system call 1000000",
+    ]);
+    assert_no_joined_list(&calls);
+    let single = full(
+        vec![Reason::NotCached {
+            why: NotCachedReason::Signaled { signal: 9 },
+            inputs: Vec::new(),
+        }],
+        false,
+    );
+    assert_eq!(single, [
+        "ran because:",
+        "  the previous run could not be cached: killed by signal 9",
+    ]);
+}
+
+#[test]
+fn a_detail_is_a_reason_line_then_one_indented_line_for_each_entry() {
+    let detail = kizz_core::Detail {
+        reason: "3 things".to_owned(),
+        entries: vec![
+            kizz_core::Entry::noted("`a`", "its note"),
+            kizz_core::Entry::plain("b"),
+            kizz_core::Entry {
+                more: vec!["more about c".to_owned()],
+                ..kizz_core::Entry::plain("c")
+            },
+        ],
+    };
+    assert_eq!(kizz_core::detail_lines(&detail, None), [
+        "3 things:",
+        "  `a`: its note",
+        "  b",
+        "  c",
+        "    more about c",
+    ]);
+    assert_eq!(kizz_core::detail_lines(&detail, Some(1)), [
+        "3 things:",
+        "  `a`: its note",
+        "  … and 2 more",
+    ]);
+    assert_eq!(
+        kizz_core::detail_lines(&kizz_core::Detail::line("one reason"), Some(0)),
+        ["one reason"]
+    );
 }

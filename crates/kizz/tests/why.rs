@@ -65,7 +65,9 @@ kizz.md:3 (Build) [ci]
     exit: 0
     ran because:
       never run: there is no record for this step
-    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
     connections: none
     ignored accesses: 1
     stdout: 0 lines, stderr: 0 lines
@@ -532,7 +534,9 @@ kizz.md:3 (Build) [ci]
     ran because:
       the environment changed:
         {change}
-    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
     connections: none
 {machine}    ignored accesses: 1
 {output}"
@@ -656,7 +660,9 @@ kizz.md:3 (Runs) [ci]
     exit: 0
     ran because:
       never run: there is no record for this step
-    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
     connections: none
     ignored accesses: 1
     stdout: 0 lines, stderr: 0 lines

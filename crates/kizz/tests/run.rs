@@ -329,15 +329,19 @@ fn run_shows_each_command_and_its_output_then_replays_it_from_the_cache() -> Tes
     assert_eq!(
         other.stdout,
         text(&[
-            &run_line(
-                "echo args: c",
-                1,
-                "the arguments changed: word 3: `a` became `c`, word 4 removed: `b`"
-            ),
+            &run_line("echo args: c", 1, "the arguments changed (2 words)"),
             "args: c",
             &cached_line(error, 2),
             "run succeeded: kizz.md:3 (Greet); 1 command ran, 1 cached",
         ])
+    );
+    // The one-line reason counts the words; `--explain` names each, one to a line.
+    let explained = project.run("", &["run", "--explain", "greet", "--", "d"])?;
+    assert_eq!(explained.status, Some(0), "{explained:?}");
+    assert!(
+        explained.stdout.contains("  the arguments changed:\n")
+            && explained.stdout.contains("  word 3: `c` became `d`\n"),
+        "{explained:?}"
     );
     Ok(())
 }
@@ -1239,7 +1243,7 @@ fn run_quiet_prints_the_build_format() -> TestResult {
         untimed(&first),
         text(&[
             "hello  kizz.md:3  new  OK",
-            "  step 1  echo hello-from-echo  new  OK",
+            "  step 1  echo hello-from-echo  OK",
             "run succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1262,7 +1266,7 @@ fn run_quiet_prints_the_build_format() -> TestResult {
         untimed(&forced),
         text(&[
             "hello  kizz.md:3  always  OK",
-            "  step 1  echo hello-from-echo  always  OK",
+            "  step 1  echo hello-from-echo  OK",
             "run succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
@@ -1303,17 +1307,20 @@ fn run_quiet_holds_the_failure_block() -> TestResult {
     )?;
     let failed = project.run("", &["run", "--quiet", "fail"])?;
     assert_eq!(failed.status, Some(1), "{failed:?}");
-    // The paths that looking up `false` did not find depend on the machine.
+    // The paths that looking up `false` did not find depend on the machine: the
+    // missing-path line, its count or each path on its own indented line.
     let whole = untimed(&failed);
     let shown: Vec<&str> = whole
         .lines()
-        .filter(|line| !line.starts_with("looked for and did not find: "))
+        .filter(|line| {
+            !line.starts_with("looked for and did not find:") && !line.starts_with("  `")
+        })
         .collect();
     assert_eq!(
         text(&shown),
         text(&[
             "fail  kizz.md:3  new  FAIL",
-            "  step 1  false  new  FAIL",
+            "  step 1  false  FAIL",
             "━━ FAIL fail  kizz.md:3  step 1 ━━",
             "command: false",
             "cwd: .",
@@ -1348,7 +1355,7 @@ fn run_quiet_holds_an_unchecked_exit_as_one_warning_line() -> TestResult {
         untimed(&run),
         text(&[
             "ignore  kizz.md:3  new  OK",
-            "  step 1  false  new  OK",
+            "  step 1  false  OK",
             "warning: 1 unchecked non-zero exit (--fail-unchecked fails it); first: kizz.md:3; \
              details: kizz why kizz.md:3",
             "run succeeded: 1 task, 0 failed, 1 ran, 0 cached",

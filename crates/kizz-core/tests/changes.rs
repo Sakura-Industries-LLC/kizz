@@ -306,17 +306,22 @@ impl Fixture {
         record.ok_or_else(|| "the step has no record".into())
     }
 
-    /// The one-line reason of `decision`, with paths relative to the project.
+    /// The full reasons of `decision`, as `--explain` and `kizz why` print them, one
+    /// line each, with paths relative to the project; and its one-line reason,
+    /// which names no file of the list.
     fn reason(
         &self,
         decision: &StepDecision,
-    ) -> String {
-        Render {
+    ) -> (String, String) {
+        let render = Render {
             base: self.project.path().to_path_buf(),
             home: None,
             verbose: false,
-        }
-        .one_line(&decision.verdict)
+        };
+        (
+            render.full(&decision.verdict).join("\n"),
+            render.one_line(&decision.verdict),
+        )
     }
 }
 
@@ -337,7 +342,8 @@ fn changed(files: &[(&Path, bool)]) -> NotCachedReason {
 
 /// Check that `step`, whose run left the reason `why`, was not cached in the build
 /// `built`, and that the next build runs it again with that reason; return the
-/// one-line reason of that run.
+/// full reasons of that run, after checking that its one-line reason gives the
+/// reason without the list of files.
 fn runs_again(
     fixture: &Fixture,
     tracer: &FakeTracer,
@@ -357,7 +363,17 @@ fn runs_again(
         return Err("the next run must say that the previous one was not cached".into());
     };
     assert_eq!(&reason, why);
-    Ok(fixture.reason(&next.decision))
+    let (full, one_line) = fixture.reason(&next.decision);
+    assert!(
+        one_line.starts_with("the previous run could not be cached: "),
+        "{one_line}"
+    );
+    assert!(
+        !one_line.contains("written by this command")
+            && !one_line.contains("changed by something else"),
+        "{one_line}"
+    );
+    Ok(full)
 }
 
 /// The review's case: a command that reads a file and then rewrites it leaves a
@@ -382,8 +398,8 @@ fn a_command_that_rewrites_a_file_it_read_is_not_cached() -> TestResult {
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
         reason.starts_with(
-            "the previous run could not be cached: a file changed after the command read it: \
-             `in.txt` (the command wrote it)"
+            "ran because:\n  the previous run could not be cached: a file changed after the \
+             command read it:\n    `in.txt`: written by this command"
         ),
         "{reason}"
     );
@@ -404,8 +420,8 @@ fn a_file_changed_by_something_else_during_the_run_is_not_cached() -> TestResult
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
         reason.starts_with(
-            "the previous run could not be cached: a file changed after the command read it: \
-             `in.txt` (something else changed it while the command ran)"
+            "ran because:\n  the previous run could not be cached: a file changed after the \
+             command read it:\n    `in.txt`: changed by something else while the command ran"
         ),
         "{reason}"
     );
@@ -479,7 +495,7 @@ fn a_link_retargeted_after_its_first_read_is_not_cached() -> TestResult {
     let why = changed(&[(&link, true)]);
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
-        reason.contains("`current` (the command wrote it)"),
+        reason.contains("\n    `current`: written by this command"),
         "{reason}"
     );
     Ok(())
@@ -496,7 +512,7 @@ fn a_file_removed_after_its_first_read_is_not_cached() -> TestResult {
     let why = changed(&[(&input, true)]);
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
-        reason.contains("`in.txt` (the command wrote it)"),
+        reason.contains("\n    `in.txt`: written by this command"),
         "{reason}"
     );
     Ok(())
@@ -527,9 +543,9 @@ fn several_changed_files_are_listed_sorted_with_who_changed_each() -> TestResult
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
         reason.starts_with(
-            "the previous run could not be cached: 2 files changed after the command read \
-             them: `a.txt` (the command wrote it), `c.txt` (something else changed it while \
-             the command ran)"
+            "ran because:\n  the previous run could not be cached: 2 files changed after the \
+             command read them:\n    `a.txt`: written by this command\n    `c.txt`: changed by \
+             something else while the command ran"
         ),
         "{reason}"
     );

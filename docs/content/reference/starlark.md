@@ -1157,9 +1157,10 @@ and the explanation of `kizz build --explain` and `kizz why` names the module:
 
 ```text
 Lint  kizz.md:3  program changed  OK  2.1s
-  step 1  go vet ./...  program changed  OK  2.1s
+  step 1  go vet ./...  OK  2.1s
     ran because:
-      the task program changed: module `https://example.com/kizz/lint.star`, from revision "v1" to "v2"
+      the task program changed:
+        module `https://example.com/kizz/lint.star`: from revision "v1" to "v2"
 ```
 
 Relative loads inside a remote module resolve against the module's own location:

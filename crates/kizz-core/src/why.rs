@@ -31,7 +31,10 @@ use kizz_store::{
     Verdict, path_prefix,
 };
 
-use crate::{explain::RepeatedWarning, render::Render};
+use crate::{
+    explain::RepeatedWarning,
+    render::{Detail, Entry, Render, detail_lines},
+};
 
 /// One step of a task in the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,18 +358,30 @@ impl Render {
                         .into_iter()
                         .map(|line| format!("    {line}")),
                 );
-                lines.push(format!("    {}", self.untracked(&step.untracked)));
-                lines.push(format!("    {}", self.connections(&step.connections)));
+                lines.extend(
+                    self.untracked(&step.untracked)
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                );
+                lines.extend(
+                    self.connections(&step.connections)
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                );
                 if !step.unknown_system_calls.is_empty() {
-                    let numbers: Vec<String> = step
-                        .unknown_system_calls
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect();
-                    lines.push(format!(
-                        "    system calls that the tracer does not know: {}",
-                        numbers.join(", ")
-                    ));
+                    let detail = Detail {
+                        reason: "system calls that the tracer does not know".to_owned(),
+                        entries: step
+                            .unknown_system_calls
+                            .iter()
+                            .map(|number| Entry::plain(format!("system call {number}")))
+                            .collect(),
+                    };
+                    lines.extend(
+                        detail_lines(&detail, None)
+                            .into_iter()
+                            .map(|line| format!("    {line}")),
+                    );
                 }
                 if step.argv.is_some() {
                     lines.extend(
@@ -418,41 +433,50 @@ impl Render {
             .collect()
     }
 
-    /// The connections of a step on one line, each Unix socket path relative to the
-    /// base and in backticks, or `none`.
+    /// The connections of a step: `connections: none`, or the reason line and
+    /// each connection on its own line, each Unix socket path relative to the
+    /// base and in backticks.
     fn connections(
         &self,
         connections: &[Connection],
-    ) -> String {
+    ) -> Vec<String> {
         if connections.is_empty() {
-            return "connections: none".to_owned();
+            return vec!["connections: none".to_owned()];
         }
-        let shown: Vec<String> = connections
-            .iter()
-            .map(|connection| connection.text(|path| format!("`{}`", self.path(path))))
-            .collect();
-        format!("connections: {}", shown.join(", "))
+        let detail = Detail {
+            reason: "connections".to_owned(),
+            entries: connections
+                .iter()
+                .map(|connection| {
+                    Entry::plain(connection.text(|path| format!("`{}`", self.path(path))))
+                })
+                .collect(),
+        };
+        detail_lines(&detail, None)
     }
 
-    /// The untracked `/proc` and `/sys` accesses of a step on one line.
+    /// The untracked `/proc` and `/sys` accesses of a step: `none`, or the reason
+    /// line and each path on its own line with its access kinds.
     fn untracked(
         &self,
         untracked: &[(PathBuf, AccessBits)],
-    ) -> String {
+    ) -> Vec<String> {
         if untracked.is_empty() {
-            return "untracked /proc and /sys accesses: none".to_owned();
+            return vec!["untracked /proc and /sys accesses: none".to_owned()];
         }
-        let shown: Vec<String> = untracked
-            .iter()
-            .map(|(path, access)| {
-                format!(
-                    "`{}` ({})",
-                    self.path(path),
-                    crate::render::access_kinds(*access)
-                )
-            })
-            .collect();
-        format!("untracked /proc and /sys accesses: {}", shown.join(", "))
+        let detail = Detail {
+            reason: "untracked /proc and /sys accesses".to_owned(),
+            entries: untracked
+                .iter()
+                .map(|(path, access)| {
+                    Entry::noted(
+                        format!("`{}`", self.path(path)),
+                        crate::render::access_kinds(*access),
+                    )
+                })
+                .collect(),
+        };
+        detail_lines(&detail, None)
     }
 }
 

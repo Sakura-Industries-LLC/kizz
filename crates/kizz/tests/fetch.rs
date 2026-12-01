@@ -319,7 +319,7 @@ fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
     let third = project.build()?;
     assert_eq!(third.status, Some(0), "{third:?}");
     assert!(
-        untimed(&third).contains("\n  step 1  cat build/input.txt  changed: build/input.txt  OK\n"),
+        untimed(&third).contains("\n  step 1  cat build/input.txt  changed (1 file)  OK\n"),
         "{third:?}"
     );
     assert_eq!(project.read("build/input.txt")?, "two\n");
@@ -407,9 +407,10 @@ fn the_build_output_says_when_a_fetch_changed_files() -> TestResult {
     project.kizz_md(&format!("fetch(\"{url}\", \"build/\")"))?;
     let changed = format!("fetched file `{url}` in ");
     let count = "changed 1 file (1 written, 0 removed)";
-    // Only the fetch changed files, so the task line shows the fetch's text.
+    // Only the fetch changed files, so the task line shows `changed (N files)`, and
+    // the fetch line keeps its own text.
     let fetched = format!(
-        "Use  kizz.md:3  {count}  OK\n  fetch  file `{url}`  {count}  OK\nbuild \
+        "Use  kizz.md:3  changed (1 file)  OK\n  fetch  file `{url}`  {count}  OK\nbuild \
          succeeded: 1 task, 0 failed, 1 ran, 0 cached\n"
     );
 
@@ -486,7 +487,7 @@ fn the_build_output_has_no_tagged_lines() -> TestResult {
     for expected in [
         "ok: 1 task unchanged\n",
         format!("  fetch  file `{url}`  changed 1 file (1 written, 0 removed)  OK\n").as_str(),
-        "Use  kizz.md:10  pass 2  changed: made.txt  OK\n",
+        "Use  kizz.md:10  pass 2  changed (1 file)  OK\n",
         "build succeeded: 3 tasks, 0 failed, 2 ran, 1 cached\n",
     ] {
         assert!(output.contains(expected), "{expected:?} in {run:?}");

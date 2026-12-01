@@ -92,11 +92,12 @@ kizz --no-banner build ci
 
 ```text
 Count the words  kizz.md:5  new  OK  0.1s
-  step 1  wc -w notes.txt  new  OK  0.1s
+  step 1  wc -w notes.txt  OK  0.1s
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
 Kizz printed one line for the task that ran, with its status, `new`, and its time, and one line under it for each command that ran.
+The task's one command has the task's status, so its line leaves the status out rather than repeat it.
 Because a command ran, kizz checked the task again in a second pass, in which nothing ran, so the build was finished;
 the second pass prints nothing.
 The last line says how the build ended: 1 task, none failed, 1 ran, none fully cached, and how long the build took.
@@ -115,10 +116,12 @@ The task program itself ran again, as it does in every build, but `run()` gave i
 Now change `notes.txt` to `one two three four` and build again:
 
 ```text
-Count the words  kizz.md:5  changed: notes.txt  OK  0.1s
-  step 1  wc -w notes.txt  changed: notes.txt  OK  0.1s
+Count the words  kizz.md:5  changed (1 file)  OK  0.1s
+  step 1  wc -w notes.txt  OK  0.1s
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
+
+The status says how many inputs changed and never which: `kizz why`, `--explain` and `--verbose` name them.
 
 ## Asking why
 
@@ -218,7 +221,7 @@ kizz --no-banner run greet -- kizz
 ```
 
 ```text
-run `echo hello, kizz` (step 1): the arguments changed: word 3: `world` became `kizz`
+run `echo hello, kizz` (step 1): the arguments changed (1 word)
 hello, kizz
 run succeeded: kizz.md:13 (Greet); 1 command ran, 0 cached
 ```
@@ -231,7 +234,7 @@ kizz --no-banner run --quiet greet -- again
 
 ```text
 greet  kizz.md:13  args changed  OK  0.0s
-  step 1  echo hello, again  args changed  OK
+  step 1  echo hello, again  OK
 run succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.1s
 ```
 
