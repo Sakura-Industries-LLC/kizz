@@ -8,8 +8,9 @@
 //! its options; `kizz build` runs in the `build` module, `kizz run` in the `run`
 //! module, `kizz list` in the `list` module, `kizz why` in the `why` module, `kizz
 //! cache` in the `cache` module, and `kizz execute` in the `execute` module, and the
-//! other commands are scaffolds until later phases implement them. `kizz execute`
-//! never prints the banner.
+//! other commands are scaffolds until later phases implement them. The banner is
+//! printed only when standard output is a terminal, and `kizz execute` never
+//! prints it.
 //!
 //! Before the banner and the command, [`Cli::exec`] installs kizz's handler of
 //! stack overflows through `kizz_threads::overflow`, or prints a warning when it
@@ -70,7 +71,7 @@ impl Cli {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
         catch_overflows(execute);
-        if !self.quiet && !self.no_banner && !execute {
+        if !self.quiet && !self.no_banner && !execute && ui::stdout_is_terminal() {
             ui::print_banner();
         }
 
@@ -488,10 +489,13 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// Apply the policy to the terminal styling of standard output and standard
-    /// error.
+    /// error. Under `auto`, both streams follow what the terminal library decides
+    /// for standard output, from whether it is a terminal and from `NO_COLOR`,
+    /// `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, so standard error is styled only
+    /// when standard output is.
     fn apply(self) {
         let enabled = match self {
-            Self::Auto => return,
+            Self::Auto => console::colors_enabled(),
             Self::Always => true,
             Self::Never => false,
         };

@@ -455,15 +455,15 @@ fn lists_only_the_current_directory_and_below() {
     assert_eq!(run.stderr, "", "{run:?}");
 }
 
-/// Warnings are bold and colored with `--color always`, and the banner shows without
-/// `--no-banner`.
+/// Warnings are bold and colored with `--color always`, and piped output has no
+/// banner, even without `--no-banner`.
 #[test]
 fn warnings_are_loud() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "kizz.md", "# Notes\n\n```starlark\n```\n").unwrap();
     let run = kizz(dir.path(), &["--color", "always", "list"]).unwrap();
     assert_eq!(run.status, Some(0), "{run:?}");
-    assert!(run.stdout.contains("Sakura Industries LLC"), "{run:?}");
+    assert!(!run.stdout.contains("Sakura Industries LLC"), "{run:?}");
     let styled_warnings = run
         .stderr
         .lines()

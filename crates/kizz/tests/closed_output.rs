@@ -232,7 +232,8 @@ fn same_status_when_closed(
 
 /// `kizz list` with standard output closed, as in `kizz list | head -1` after
 /// `head` exited, lists nothing that anyone reads and exits with status 0, as it
-/// does with an open output, with and without its banner.
+/// does with an open output, with and without `--no-banner`: output that is not a
+/// terminal never has the banner.
 #[test]
 fn list_with_a_closed_standard_output_exits_as_with_an_open_one() -> TestResult {
     same_status_when_closed(&["--color", "never", "list"], &[], Closed::Stdout)?;

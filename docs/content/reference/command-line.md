@@ -82,25 +82,33 @@ Without a command, `kizz` prints `Error: expected` and `` `COMMAND ...` ``, and 
 Whether kizz styles its own output with color and bold text: `--color=auto`, `--color=always` or `--color=never`.
 `--color auto`, with a space, works too, and any other value is a command-line error.
 
-* `auto`, the default, leaves the choice to the terminal library that kizz uses, `console`,
-  for each of standard output and standard error.
-  It styles a stream that is a terminal, unless `NO_COLOR` is set, `TERM` is unset or `dumb`, or `CLICOLOR` is `0`.
-  `CLICOLOR_FORCE` set to anything but `0` styles both streams, terminals or not, whatever the other variables say.
+* `auto`, the default, styles both standard output and standard error only when standard output is a terminal
+  and `NO_COLOR` is unset; standard error follows standard output, whether or not it is a terminal itself.
+  The other variables keep their effect, decided for standard output: `TERM` unset or `dumb`, or `CLICOLOR` set to `0`,
+  turns color off, and `CLICOLOR_FORCE` set to anything but `0` styles both streams, terminal or not, whatever the others say.
   [Environment variables](@/reference/environment.md) describes each variable.
-* `always` styles both streams, whatever the variables say and wherever the output goes.
+* `always` styles both streams, whatever the variables say and wherever the output goes, `NO_COLOR` included.
 * `never` styles neither stream.
 
 The option changes only how kizz prints its own lines: the output of commands and the lines of task programs are not styled.
+Styled, a build shows `OK` in green and `FAIL` in red, each status in the color of its kind, `file:line` and times dim,
+warning lines in yellow, and the header of each failure block bold, with `FAIL` in bold red.
+
+The option does not decide the banner or the live status line of `kizz build`, which need a terminal and not color:
+`--color always` on a pipe prints neither, and `--color never` on a terminal prints both.
 
 ### `--quiet`
 
-Leaves out the banner, as `--no-banner` does.
+Leaves out the banner on a terminal, as `--no-banner` does; output that is not a terminal never has it.
 It is off by default.
 
 ### `--no-banner`
 
-Leaves out the banner, which every command except `kizz execute` prints to standard output before anything else.
-It is off by default, so the banner is printed.
+Leaves out the banner, which every command except `kizz execute` prints to standard output before anything else,
+only when standard output is a terminal.
+It is off by default, so the banner is printed on a terminal.
+Output that is not a terminal, such as a pipe or a file, never has the banner, with or without this option,
+and `--color always` does not bring it back.
 Help, the version and command-line errors print no banner, and `kizz execute` never prints it.
 The banner is the name kizz in large letters, a line that says what kizz is, and a line with the version and commit:
 
@@ -265,6 +273,10 @@ Standard output holds the progress lines, the failure blocks, the warnings and t
   and a tracer failure get their step line, with `FAIL`.
 * No command output while the build runs: a build never streams, whatever `stream` says,
   and with `--verbose` it shows a step's captured output only once the step ended.
+* On a terminal only, one live status line, `running <task>: <command>`, cut to the terminal's width,
+  drawn when a step starts and erased before any other line is printed, on either stream.
+  It shows with `--color never` and `NO_COLOR` too, since it needs a terminal and not color.
+  Output that is not a terminal, such as a pipe or a file, holds no carriage return and, without color, no escape sequence.
 * No `print()` line: those of a task are held with its run,
   and shown with [`--verbose`](@/reference/command-line.md#v-verbose) and in the block of a failing task.
   A [`print(..., debug=True)`](@/reference/starlark.md#debug) line goes to standard error at once instead,
@@ -290,7 +302,10 @@ A task line reads `task  file:line  [pass N]  status  OK|FAIL  this-time[ / last
 `step N  command  status  OK|FAIL  time`.
 A fetch that changed files reads `fetch  <kind> <URL>  changed N files (W written, R removed)  OK|FAIL  time`.
 
-* Fields are separated by exactly two spaces, with no padding.
+* When standard output is not a terminal, fields are separated by exactly two spaces, with no padding.
+  On a terminal, the time field of a task line, a step line,
+  the `ok:` line and the final line is right-aligned to the terminal's width;
+  a line too long for the width keeps two spaces before its time.
 * `task` is the task's `name=`, else its heading, else its `file:line`;
   `file:line` is the path of its `kizz.md` relative to the current directory and the line of its opening fence.
 * `pass N` follows `file:line` only for a run in pass 2 or later.
@@ -324,6 +339,9 @@ The status of a line comes from one fixed vocabulary:
   such as with `fail()` or a `run()` that failed before its command started; `failed before` when it failed again from the cache;
   and the fetch's text when only a fetch changed files.
 * `--explain` and [`kizz why`](#kizz-why) give the full reasons.
+* With color ([`--color`](@/reference/command-line.md#color)), a status has the color of its kind:
+  `new` and the `… changed` kinds cyan, `always` and `untraced` magenta, `uncacheable` and `failed before` yellow,
+  `unchanged` and `cached` dim.
 
 #### Failures
 

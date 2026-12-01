@@ -55,6 +55,12 @@
 //! goes to standard error at once, in every pass, as `<task>  <file>:<line>  pass N:
 //! <text>`, and is never held ([`PrintSink::debug_line`]).
 //!
+//! Terminal handling ([`ui::Screen`]): lines are styled when the color policy says
+//! so, and on a terminal their time field is right-aligned to its width. When
+//! standard output is a terminal, each step that starts draws the live status line
+//! `running <task>: <command>`, which the next line printed erases; piped output
+//! never has it.
+//!
 //! The kinds, in order: unchecked non-zero exits; network or socket connections;
 //! self-inflicted reruns, steps that re-ran in consecutive builds for the same
 //! self-inflicted reason; commands traced incompletely, such as by a system call
@@ -769,6 +775,9 @@ pub(crate) struct Output<'a> {
     /// until the next step starts, when it passed, or until its run ends, which
     /// says whether it failed.
     pending: Cell<Option<PendingStep>>,
+    /// How standard output shows lines: whether it is a terminal, its width, and
+    /// whether lines are styled.
+    screen: ui::Screen,
 }
 
 /// A step that ended, under `--verbose`, whose line and output are not printed
@@ -859,6 +868,7 @@ impl<'a> Output<'a> {
             started: Instant::now(),
             pass: Cell::new(1),
             pending: Cell::new(None),
+            screen: ui::screen(),
         }
     }
 
@@ -938,6 +948,14 @@ impl BuildEvents for Output<'_> {
             self.flush_pending(None);
             ui::print_line(&started_line(&task.display_name(), decision));
         }
+        if self.hold {
+            // Only on a terminal; the next line printed erases it.
+            ui::show_status(
+                &task.display_name(),
+                &progress::command_text(&decision.command),
+                self.screen,
+            );
+        }
     }
 
     fn step_finished(
@@ -985,12 +1003,12 @@ impl BuildEvents for Output<'_> {
                     .zip(task_line_kinds(result))
                     .filter_map(|(line, ran)| (!ran).then_some(line))
                 {
-                    ui::print_line(&line);
+                    ui::print_progress(&line, self.screen);
                 }
             }
         } else if has_line {
             for line in progress::task_lines(&self.render, pass, result, self.options.verbose) {
-                ui::print_line(&line);
+                ui::print_progress(&line, self.screen);
             }
         }
         // A failure is held: the task's lines say `FAIL`, and its block is printed
@@ -1043,11 +1061,10 @@ impl Output<'_> {
         failed_step: Option<u32>,
     ) {
         if let Some(step) = self.pending.take() {
-            ui::print_line(&progress::step_line(
-                &self.render,
-                &step.decision,
-                failed_step,
-            ));
+            ui::print_progress(
+                &progress::step_line(&self.render, &step.decision, failed_step),
+                self.screen,
+            );
             for line in &step.output {
                 ui::print_line(line);
             }
@@ -1116,14 +1133,13 @@ impl Output<'_> {
                     ui::print_line(printed);
                 }
             }
-            ui::print_line(&line);
+            ui::print_progress(&line, self.screen);
         }
         for decision in steps {
-            ui::print_line(&progress::step_line(
-                &self.render,
-                decision,
-                result.failed_step,
-            ));
+            ui::print_progress(
+                &progress::step_line(&self.render, decision, result.failed_step),
+                self.screen,
+            );
             for line in self.render.full(&decision.verdict) {
                 ui::print_detail(&format!("  {line}"));
             }
@@ -1273,7 +1289,7 @@ impl Output<'_> {
             return;
         }
         for message in self.loose.take() {
-            ui::print_warning_line(&format!("warning: {message}"));
+            ui::print_warning_line(&format!("warning: {message}"), self.screen);
         }
         let held = self.held.take();
         for kind in WarningKind::ALL {
@@ -1285,10 +1301,10 @@ impl Output<'_> {
             let first = of_kind
                 .iter()
                 .find_map(|warning| warning.location.as_deref());
-            ui::print_warning_line(&warning_line(kind, of_kind.len(), first));
+            ui::print_warning_line(&warning_line(kind, of_kind.len(), first), self.screen);
             if self.options.verbose {
                 for warning in of_kind {
-                    ui::print_warning_line(&format!("  {}", warning.message));
+                    ui::print_warning_line(&format!("  {}", warning.message), self.screen);
                 }
             }
         }
@@ -1509,7 +1525,10 @@ impl Output<'_> {
             },
         };
         let nanos = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        ui::print_summary(&progress::final_line(&report.outcome, &counts, nanos));
+        ui::print_final(
+            &progress::final_line(&report.outcome, &counts, nanos),
+            self.screen,
+        );
         if self.had_unreadable() {
             worse(status)
         } else {
@@ -1534,7 +1553,7 @@ impl Output<'_> {
                 stored.contains(&position)
             });
             for line in block {
-                ui::print_line(&line);
+                ui::print_failure_line(&line, self.screen);
             }
         }
     }
@@ -1572,7 +1591,7 @@ impl Output<'_> {
     ) {
         if !self.options.verbose || self.options.explain {
             if let Some(line) = progress::ok_line(counts.cached, counts.cached_nanos) {
-                ui::print_line(&line);
+                ui::print_progress(&line, self.screen);
             }
             return;
         }
@@ -1591,7 +1610,10 @@ impl Output<'_> {
                 for line in printed.unwrap_or_default() {
                     ui::print_line(&line);
                 }
-                ui::print_line(&progress::unchanged_task_line(&self.render, result));
+                ui::print_progress(
+                    &progress::unchanged_task_line(&self.render, result),
+                    self.screen,
+                );
             }
         }
     }

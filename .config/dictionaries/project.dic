@@ -462,6 +462,7 @@ Tgid
 tgkill
 thiserror
 timeformat
+TIOCSWINSZ
 totalram
 TRACECLONE
 tracee
@@ -509,6 +510,7 @@ Wextra
 WIFEXITED
 WIFSIGNALED
 WIFSTOPPED
+winsize
 WNOHANG
 WNOTHREAD
 WNOWAIT
@@ -521,5 +523,7 @@ WUNTRACED
 xattr
 xattrat
 xmlns
+xpixel
 xxhash
+ypixel
 zola

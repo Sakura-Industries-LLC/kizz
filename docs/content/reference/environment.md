@@ -16,7 +16,8 @@ This page covers the variables that kizz itself reads, not those that a task giv
   `SSL_CERT_FILE` and `SSL_CERT_DIR` set how kizz reaches remote modules and fetched files over `https` and `http`.
 * `GITHUB_TOKEN`, `GH_TOKEN` and `KIZZ_GITHUB_API` are for `github://` sources, and the `AWS_` variables for `s3://` sources,
   whether a remote `load()` or a `fetch()` names them.
-* `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`.
+* `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
+  together with whether standard output is a terminal.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
 
@@ -110,7 +111,8 @@ PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
 ## `NO_COLOR`
 
 Turns color off: when `NO_COLOR` is set, to any value, an empty one included, kizz styles neither of its output streams.
-It applies only under `--color=auto`, the default, and `CLICOLOR_FORCE` overrides it.
+It applies only under `--color=auto`, the default: `--color=always` still styles, and `CLICOLOR_FORCE` overrides it.
+It leaves the banner and the live status line of `kizz build` on a terminal as they are: they need a terminal, not color.
 It is unset by default.
 
 ```sh
@@ -122,6 +124,7 @@ NO_COLOR=1 kizz build ci
 `CLICOLOR=0` turns color off, as `NO_COLOR` does.
 Any other value, and an unset `CLICOLOR`, leave the choice to the other rules.
 It applies only under `--color=auto`, and `CLICOLOR_FORCE` overrides it.
+It leaves the banner and the live status line as they are.
 
 ## `CLICOLOR_FORCE`
 
@@ -129,6 +132,7 @@ Turns color on: when `CLICOLOR_FORCE` is set to anything but `0`, an empty value
 also when they go to a file or a pipe.
 It wins over `NO_COLOR`, `CLICOLOR` and `TERM`.
 It applies only under `--color=auto`: `--color=never` turns color off whatever it says.
+It styles only: the banner and the live status line still need standard output to be a terminal.
 It is unset by default, which is the same as `0`.
 
 ```sh
@@ -138,15 +142,17 @@ CLICOLOR_FORCE=1 kizz build ci | less -R
 ## `TERM`
 
 The type of the terminal.
-Under `--color=auto`, kizz styles a stream that is a terminal only when `TERM` is set and is not `dumb`,
+Under `--color=auto`, kizz styles its output, when standard output is a terminal, only when `TERM` is set and is not `dumb`,
 unless `CLICOLOR_FORCE` turns color on.
 It changes nothing else in kizz's own output: a task's commands see it only when the task copies it into the task environment.
 
-Under `--color=auto`, kizz decides for standard output and standard error apart, from these four variables:
-a stream is styled when `CLICOLOR_FORCE` is set and not `0`, or when the stream is a terminal, `NO_COLOR` is unset,
+Under `--color=auto`, kizz decides once, for standard output, from these four variables, and styles both streams the same:
+both are styled when `CLICOLOR_FORCE` is set and not `0`, or when standard output is a terminal, `NO_COLOR` is unset,
 `TERM` is set and not `dumb`, and `CLICOLOR` is not `0`.
+Standard error is styled only when standard output is, whether or not standard error is a terminal itself.
 A value that is not valid UTF-8 counts as unset for each of the four.
-These rules belong to the terminal library that kizz uses, `console`.
+The test of each variable belongs to the terminal library that kizz uses, `console`.
+`TERM` does not decide the banner or the live status line, which show whenever standard output is a terminal.
 
 ## `HTTPS_PROXY`
 

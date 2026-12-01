@@ -1389,6 +1389,97 @@ fn a_discovery_warning_is_held_and_printed_whole_once() -> TestResult {
     Ok(())
 }
 
+/// `OK` in green, as a styled progress line shows it.
+const STYLED_OK: &str = "\u{1b}[32mOK\u{1b}[0m";
+
+/// A line of the banner that no other output contains.
+const BANNER_MARKER: &str = "Copyright (c) 2026, Sakura Industries LLC";
+
+/// Run `kizz` with exactly the global options and arguments `args`, with piped
+/// output, in a project whose one task sleeps, with the project's cache, `PATH`
+/// and the variables `env`.
+fn piped_sleep(
+    project: &Project,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> TestResult<Run> {
+    let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(args)
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", project.cache.path())
+        .env("PATH", PATH)
+        .envs(env.iter().copied())
+        .current_dir(&project.root)
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(Run {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// Piped with `--color auto` and without `--no-banner`, a build whose command
+/// sleeps prints no banner, starts with its progress line, and holds no carriage
+/// return and no escape character: no color and no live status line.
+#[test]
+fn piped_build_output_has_no_banner_color_or_status_line() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Sleep", "run(\"sleep\", \"0.3\")")])?;
+    let run = piped_sleep(&project, &["--color", "auto", "build", "ci"], &[])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(!run.stdout.contains(BANNER_MARKER), "{run:?}");
+    assert_eq!(
+        untimed(&run),
+        text(&[
+            &task("Sleep", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "sleep 0.3", NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    for stream in [&run.stdout, &run.stderr] {
+        assert!(!stream.contains('\r'), "{run:?}");
+        assert!(!stream.contains('\u{1b}'), "{run:?}");
+    }
+    let again = piped_sleep(&project, &["build", "ci"], &[])?;
+    assert!(
+        again.stdout.starts_with("ok: 1 task unchanged  "),
+        "{again:?}"
+    );
+    Ok(())
+}
+
+/// Piped with `--color always`, a build styles `OK` and prints neither the banner
+/// nor the live status line; `NO_COLOR` does not turn `--color always` off, and
+/// keeps `--color auto` plain.
+#[test]
+fn color_always_styles_a_piped_build_without_banner_or_status_line() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Sleep", "run(\"sleep\", \"0.3\")")])?;
+    let run = piped_sleep(&project, &["--color", "always", "build", "ci"], &[])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(run.stdout.contains(STYLED_OK), "{run:?}");
+    assert!(!run.stdout.contains(BANNER_MARKER), "{run:?}");
+    assert!(!run.stdout.contains('\r'), "{run:?}");
+    assert!(!run.stdout.contains("running "), "{run:?}");
+
+    project.kizz_md("", &[("Sleep", "run(\"sleep\", \"0.2\")")])?;
+    let plain = piped_sleep(&project, &["--color", "auto", "build", "ci"], &[(
+        "NO_COLOR", "1",
+    )])?;
+    assert_eq!(plain.status, Some(0), "{plain:?}");
+    assert!(plain.stdout.contains("  OK  "), "{plain:?}");
+    assert!(!plain.stdout.contains(ESCAPE), "{plain:?}");
+
+    project.kizz_md("", &[("Sleep", "run(\"sleep\", \"0.1\")")])?;
+    let forced = piped_sleep(&project, &["--color", "always", "build", "ci"], &[(
+        "NO_COLOR", "1",
+    )])?;
+    assert_eq!(forced.status, Some(0), "{forced:?}");
+    assert!(forced.stdout.contains(STYLED_OK), "{forced:?}");
+    Ok(())
+}
+
 /// A target expression that selects no task builds nothing, and its warning, which
 /// lists the available targets, is printed whole before the final line.
 #[test]
