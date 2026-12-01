@@ -32,7 +32,7 @@ use minicbor::{Decode, Encode};
 
 use crate::{
     machine::MachineChange,
-    records::TaskId,
+    records::{ModuleName, TaskId},
     step::{Capture, Change, NotCachedReason, path_bytes, path_list},
 };
 
@@ -162,12 +162,19 @@ pub enum ModuleChangeKind {
 /// One loaded module that changed.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ModuleChange {
-    /// The absolute path of the module.
-    #[cbor(n(0), with = "path_bytes")]
-    pub path: PathBuf,
+    /// The module: its absolute path, or its canonical URL.
+    #[n(0)]
+    pub module: ModuleName,
     /// How it changed.
     #[n(1)]
     pub kind: ModuleChangeKind,
+    /// For a remote module, the revision that the previous program loaded, when it
+    /// had one.
+    #[n(2)]
+    pub old_revision: Option<String>,
+    /// For a remote module, the revision that this program loads, when it has one.
+    #[n(3)]
+    pub new_revision: Option<String>,
 }
 
 /// One environment variable that was added, removed, or changed.
@@ -435,6 +442,24 @@ mod tests {
         }
     }
 
+    /// A removed local module and a changed remote one, with its revisions.
+    fn module_changes() -> Vec<ModuleChange> {
+        vec![
+            ModuleChange {
+                module: ModuleName::local("/w/lib.star"),
+                kind: ModuleChangeKind::Removed,
+                old_revision: None,
+                new_revision: None,
+            },
+            ModuleChange {
+                module: ModuleName::remote("https://h/lib.star"),
+                kind: ModuleChangeKind::Changed,
+                old_revision: Some("\"v1\"".to_owned()),
+                new_revision: Some("\"v2\"".to_owned()),
+            },
+        ]
+    }
+
     /// One reason of each kind.
     fn reasons() -> Vec<Reason> {
         let input = |writer, self_inflicted| {
@@ -449,10 +474,7 @@ mod tests {
             Reason::NeverRun,
             Reason::ProgramChanged {
                 block: true,
-                modules: vec![ModuleChange {
-                    path: PathBuf::from("/w/lib.star"),
-                    kind: ModuleChangeKind::Removed,
-                }],
+                modules: module_changes(),
             },
             Reason::ArgumentsChanged {
                 old: vec!["a".to_owned()],

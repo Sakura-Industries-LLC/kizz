@@ -1,6 +1,6 @@
 [package]
 name = "kizz-store"
-version = "0.0.2"
+version = "0.0.4"
 description = "The kizz cache location, lock file, and record store."
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,12 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = "1.8.2"
+kizz-fetch = { path = "../kizz-fetch", version = "0.0.1" }
 kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
 libc = "0.2.191"
 minicbor = { version = "2.3.1", features = ["alloc", "derive"] }
+sha2 = { version = "0.11.1", default-features = false }
 surrealkv = "1.4.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt"] }

@@ -12,39 +12,97 @@
 //! runs the build of `kizz_core` with the Linux tracer, which only this binary wires
 //! in. At the end it closes the database, then releases and deletes the lock file.
 //!
-//! Output: one line for each command that runs, with its one-line reason; with
-//! `--verbose` or `--explain`, one line for each command that came from the cache,
-//! the first time the build reaches it; with `--explain`, the full reasons under each
-//! of those lines. Each pass after the first starts with a line that says what the
-//! pass before did: a command ran, a task program changed a file, or both. A failing
-//! task prints its error, the Starlark stack, and the failing command's captured
-//! output. Warnings are loud and repeated in the final summary, which counts the
-//! commands that ran and those that came from the cache, and gives the number of
-//! passes the build settled in. Among them: a command traced incompletely, which
-//! names the reason, such as a system call that kizz cannot trace; a command during
-//! whose run something else changed a file after the command read it; a command
-//! that made system calls that the tracer does not know, once per step and build,
-//! which says whether its result was cached, and without `--cache-unknown-syscalls`
-//! that the command runs again on the next build; and a command that connected to
-//! the network or to Unix sockets, once per step and build, which names each
-//! address or socket, says that kizz cannot see what came back and that the result
-//! is still cached, and that `always = True` runs a command on every build. A
-//! command that rewrote its own input gets no warning, because its reason says so,
-//! and a cache hit warns about none of these.
+//! Output ("Output of a build", [`kizz_core::progress`]): when a run of a task that
+//! ran ends, its task line, `task  file:line  [pass N]  status  OK|FAIL  time`,
+//! then one line for each fetch that changed files and each step that ran; a task
+//! that never ran is fully cached, and one line after the last progress line counts
+//! those, `ok: N tasks unchanged  T`; with `--verbose`, each fully cached task has
+//! its `unchanged` line in its place, and each cached step of a task that ran has
+//! its line. With `--explain`, each pass after the first starts with a line that
+//! says what the pass before did, each step that ran and each cached step the first
+//! time the build reaches it has its line with its full reasons under it, and every
+//! fetch, remote modules included, gets its full decision the first time the build
+//! reaches it, unchanged ones included. A failure is held: while the build runs,
+//! only `FAIL` on the task and step lines shows it. When the build ends, after the
+//! `ok:` line, each task failing then has one block on standard output, in the
+//! order the tasks failed in the last pass ([`progress::failure_block`]): its
+//! command, working directory, how it ended, the paths it looked for and did not
+//! find, its `print()` lines, the last 40 lines of its output with a pointer to
+//! `kizz why file:line`, and the Starlark error; a task that failed and passed
+//! later has none, and counts as an intermediate failure. A build that does not
+//! settle says why in the same place, on standard output. The final line,
+//! `VERDICT: T tasks, F failed, R ran, C cached[; intermediate failures: N]  time`,
+//! is the last line of standard output. Warnings are held too: none is printed while
+//! the build runs. When the build ends, after the failure blocks and before the final
+//! line, on standard output, each warning that belongs to no task is printed whole,
+//! `warning: <message>`: the discovery warnings and a target expression that selects
+//! no task. Then one line for each kind of warning that occurred, in the fixed order
+//! of [`WarningKind`], with its count, the `file:line` of the first task of that kind
+//! and a pointer to `kizz why` ([`warning_line`]):
+//! `warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>`.
+//! With `--verbose`, every warning of the kind follows its line whole, indented by
+//! two spaces. No warning is repeated after the build.
+//!
+//! The kinds, in order: unchecked non-zero exits; network or socket connections;
+//! self-inflicted reruns, steps that re-ran in consecutive builds for the same
+//! self-inflicted reason; commands traced incompletely, such as by a system call
+//! that kizz cannot trace; files changed by something else during a run, after the
+//! command read them; system calls the tracer does not know, once per step and
+//! build, whose whole warning says whether the result was cached and, without
+//! `--cache-unknown-syscalls`, that the command runs again on the next build; fetch
+//! warnings: a stored copy that the `"warn"` failure policy used because upstream
+//! gave no answer, and the other notices of fetches and remote `load()`s (a
+//! destination used unverified offline, a mirror file overwritten, a vendored file
+//! that does not match, a fragment option that took its built-in default); and
+//! remote modules whose content changed since the previous build. A connection
+//! warning, once per step and build, names each address or socket, says that kizz
+//! cannot see what came back and that the result is still cached, and that
+//! `network = True` acknowledges it. A command that rewrote its own input gets no
+//! warning, because its reason says so, and a cache hit warns about none of these.
+//!
+//! A build never streams ("No streaming in a build"): no command's output is echoed
+//! live, whatever `stream` says. The lines that `print()` prints are held with the
+//! task's run, for its failure block. With `--verbose`, a step that starts prints
+//! `task  step N  command  started`; its step line and its captured output, each
+//! line prefixed with `task: `, follow when it ends, once kizz knows whether it
+//! failed: when the next step starts or the run ends. Then the run's `print()`
+//! lines, and its task line, then its other lines. A fully cached task's
+//! `unchanged` line, under `--verbose`, follows the `print()` lines of its latest
+//! run. A `print(..., debug=True)` line
+//! goes to standard error at once, in every pass, as `<task>  <file>:<line>  pass N:
+//! <text>`, and is never held ([`PrintSink::debug_line`]).
+//!
+//! Terminal handling ([`ui::Screen`]): lines are styled when the color policy says
+//! so, and on a terminal their time field is right-aligned to its width. When
+//! standard output is a terminal, each step that starts draws the live status line
+//! `running <task>: <command>`, which the next line printed erases; piped output
+//! never has it.
+//!
+//! Machine format ([`kizz_core::records`]): `--json` writes the build's records,
+//! JSON Lines, to standard output in place of the text, with no banner, no status
+//! line and no color; `--output=FILE` writes the same records to a new file in
+//! the directory of FILE, renamed over it when the build ends, whether it
+//! succeeded, failed, did not settle or was interrupted, while standard output
+//! keeps the text; both together write them to both. The records come from the
+//! same [`BuildReport`], counts and held failures and warnings as the text. An
+//! `--output` that names a directory or a file in a directory that does not exist
+//! is a usage error, checked before the cache lock is taken. A file that cannot be
+//! written is an error, and a build that otherwise succeeded then exits with
+//! [`USAGE_ERROR`].
 //!
 //! Once the build settles, a step whose non-zero exit or signal its task program
 //! left unchecked, with no `expect` and without reading `rc` or `signal` or
-//! encoding the result, gets a loud warning, which names the task, the command and
-//! how it ended ("Exit codes and failure"). Only the results that stand warn, each
+//! encoding the result, gets a warning, which names the task, the command and how
+//! it ended ("Exit codes and failure"). Only the results that stand warn, each
 //! task's latest run in the build ([`BuildReport::unchecked`]), so a result that a
-//! later pass replaced never warns; the warnings come after the last pass, before
-//! the lines that say how the build ended, each step once, and the summary repeats
-//! them. A warning says that the result came from the cache only when the build ran
-//! no command under the step's key, so a result replayed from the cache of an
-//! earlier build warns again with that note. A build that does not settle, or that
-//! is interrupted, warns about no unchecked exit. With `--fail-unchecked`, such a
-//! task fails when its program ends, and its failure prints each unchecked command,
-//! its exit status and its captured output, as for an unexpected exit.
+//! later pass replaced never warns. A warning says that the result came from the
+//! cache only when the build ran no command under the step's key, so a result
+//! replayed from the cache of an earlier build warns again with that note. A build
+//! that does not settle, or that is interrupted, warns about no unchecked exit.
+//! With `--fail-unchecked`, such a task fails when its program ends, and its
+//! failure block lists each unchecked command, its exit status and its captured
+//! output. `kizz run` without `--quiet` prints its warnings as they come, on
+//! standard error, and repeats them in a summary.
 //!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
@@ -81,20 +139,24 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kizz_core::{
-    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, LoadError, PrintSink,
-    ProgramWrite, Project, Render, StepConnections, StepDecision, TargetExpr, TaskInfo, TaskResult,
-    UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load, task_id, task_label,
+    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
+    LoadError, LoadNotice, Pass, PrintSink, ProgramWrite, Project, Render, RunReport,
+    StepConnections, StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo,
+    TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build, detail_lines, load,
+    progress::{self, BuildCounts, LineKind},
+    records::{self, BuildFacts, Record, WarningGroup},
+    task_id, task_label,
 };
 use kizz_store::{
     CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
-    cache_dir_from_env, connections_text, system_call_numbers,
+    cache_dir_from_env, system_call_numbers,
 };
 use kizz_threads::{LockError, StartError};
-use kizz_trace::{AbsolutePath, Cancellation, StdioEcho};
+use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
 use kizz_trace_linux::LinuxTracer;
 use signal_hook::{
     consts::{FORBIDDEN, SIGINT},
@@ -103,21 +165,23 @@ use signal_hook::{
 
 use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
-    ui,
+    execute::{checked_output, replace},
+    fetchers, ui,
 };
 
-/// What `kizz build` prints beyond one line for each command that runs.
+/// What `kizz build` prints beyond the lines of the tasks that ran.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
     /// Print the full reason for every command, cached ones included.
     pub explain: bool,
-    /// List the cached commands, and show environment values in reasons.
+    /// List the fully cached tasks and the cached steps of tasks that ran, and show
+    /// environment values in reasons.
     pub verbose: bool,
     /// What the engine does beyond the defaults.
     pub engine: EngineOptions,
 }
 
-/// The `kizz build` options that change what the engine does: neither is in any
+/// The `kizz build` options that change what the engine does: none is in any
 /// step key or record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EngineOptions {
@@ -127,6 +191,33 @@ pub(crate) struct EngineOptions {
     /// Fail a task whose program leaves a non-zero exit unchecked,
     /// `--fail-unchecked`.
     pub fail_unchecked: bool,
+    /// Never check upstream for kizz's own fetches, and use what the fetch store
+    /// holds, `--offline`.
+    pub offline: bool,
+}
+
+/// Where `kizz build` writes its records ("Machine format",
+/// [`kizz_core::records`]): standard output with `--json`, and a file with
+/// `--output`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Records {
+    /// Write the records to standard output in place of the text, `--json`.
+    pub json: bool,
+    /// The file that the records replace when the build ends, `--output`, if any.
+    pub output: Option<PathBuf>,
+}
+
+/// Where the records of a build go once its options are checked: standard
+/// output, a file whose path is absolute, or both, with the target expression
+/// that the `build` record names.
+#[derive(Debug, Clone)]
+struct RecordSink {
+    /// The target expression, as given.
+    targets: String,
+    /// Whether standard output holds the records.
+    json: bool,
+    /// The absolute path of the file that the records replace, if any.
+    file: Option<PathBuf>,
 }
 
 /// Build the tasks that `targets` selects under the current directory, and return
@@ -134,12 +225,24 @@ pub(crate) struct EngineOptions {
 pub(crate) fn run(
     targets: Option<&str>,
     options: Options,
+    records: &Records,
 ) -> ExitCode {
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
             return failure(&format!("cannot read the current directory: {error}"));
         },
+    };
+    // `--output` is checked before the cache lock is taken, so a usage error never
+    // waits for another process.
+    let file = match records
+        .output
+        .as_ref()
+        .map(|output| checked_output(&cwd, output))
+    {
+        Some(Ok(file)) => Some(file),
+        Some(Err(message)) => return failure(&message),
+        None => None,
     };
     let Some(targets) = targets else {
         return missing_target(&cwd);
@@ -148,6 +251,13 @@ pub(crate) fn run(
         Ok(expression) => expression,
         Err(error) => return failure(&error.to_string()),
     };
+    let sink = (records.json || file.is_some()).then(|| {
+        RecordSink {
+            targets: targets.to_owned(),
+            json: records.json,
+            file,
+        }
+    });
     let cache = match cache_dir_from_env() {
         Ok(cache) => cache,
         Err(error) => return failure(&error.to_string()),
@@ -175,7 +285,7 @@ pub(crate) fn run(
     // releases the lock and deletes its file, and kizz exits with
     // [`USAGE_ERROR`], its status for its own errors.
     let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(&cache, &cwd, &expression, options, &cancel);
+        let mut status = with_store(&cache, &cwd, &expression, options, sink.as_ref(), &cancel);
         if let Err(error) = lock.release() {
             ui::print_error(&error.to_string());
             status = worse(status);
@@ -278,12 +388,14 @@ pub(crate) const fn worse(status: u8) -> u8 {
 }
 
 /// Open the store in `cache`, build the tasks that `expression` selects under `cwd`,
-/// and close the store; return the exit status.
+/// writing the build's records to `sink`, if any, and close the store; return the
+/// exit status.
 fn with_store(
     cache: &Path,
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
     let store = match Store::open(cache) {
@@ -293,7 +405,7 @@ fn with_store(
             return USAGE_ERROR;
         },
     };
-    let mut status = build_selected(&store, cwd, expression, options, cancel);
+    let mut status = build_selected(&store, cwd, expression, options, sink, cancel);
     if let Err(error) = store.close() {
         ui::print_error(&error.to_string());
         status = worse(status);
@@ -302,12 +414,13 @@ fn with_store(
 }
 
 /// Discover the tasks under `cwd`, select those of `expression`, and build them with
-/// `store`; return the exit status.
+/// `store`, writing the build's records to `sink`, if any; return the exit status.
 fn build_selected(
     store: &Store,
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
     let Some(pool) = worker_pool() else {
@@ -316,21 +429,24 @@ fn build_selected(
     let Some(project) = load_project(cwd, &pool) else {
         return USAGE_ERROR;
     };
-    let mut warnings = print_warnings(&project.warnings);
+    // Warnings that belong to no task are held, and printed whole when the build
+    // ends, before the line of each kind.
+    let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
-        let message = format!(
+        loose.push(format!(
             "`{expression}` selects no task under `.`; {}",
             available_targets(&project)
-        );
-        ui::print_warning(&message);
-        warnings.push(message);
+        ));
     }
     let mut tasks = Vec::with_capacity(selected.len());
     for chosen in &selected {
         match TaskInfo::new(chosen.task, &chosen.selected) {
             Ok(task) => tasks.push(task),
             Err(error) => {
+                for message in &loose {
+                    ui::print_warning(message);
+                }
                 ui::print_error(&error.to_string());
                 return USAGE_ERROR;
             },
@@ -353,7 +469,9 @@ fn build_selected(
         &pool,
     )
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
-    .with_fail_unchecked(options.engine.fail_unchecked);
+    .with_fail_unchecked(options.engine.fail_unchecked)
+    .with_offline(options.engine.offline)
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),
@@ -363,18 +481,60 @@ fn build_selected(
         options,
         &engine,
         store,
-        warnings,
+        Vec::new(),
         "kizz build",
-    );
-    let status = match build(&engine, &tasks, &caller, &output, &output) {
-        Ok(report) => output.finish(&report),
+    )
+    .holding_warnings(loose)
+    .with_records(sink.map(|sink| sink.targets.clone()));
+    match build(&engine, &tasks, &caller, &output, &output) {
+        Ok(report) => {
+            let status = output.finish(&report);
+            match sink {
+                Some(sink) => write_records(sink, &output.take_records(), status),
+                None => status,
+            }
+        },
         Err(error) => {
             ui::print_error(&format!("cannot use the cache: {error}"));
+            output.print_held_warnings();
             USAGE_ERROR
         },
+    }
+}
+
+/// Write the records `lines` of a build, one JSON object each, to `sink`: to
+/// standard output with `--json`, and to a new file in the directory of
+/// `--output`, renamed over it. Return the exit status: `status`, the build's own,
+/// or, when the file cannot be written, after kizz prints the error,
+/// [`USAGE_ERROR`] for a build that succeeded and `status` otherwise.
+fn write_records(
+    sink: &RecordSink,
+    lines: &[String],
+    status: u8,
+) -> u8 {
+    if sink.json {
+        for line in lines {
+            ui::print_record(line);
+        }
+    }
+    let Some(file) = &sink.file else {
+        return status;
     };
-    ui::print_warning_summary(&output.take_warnings());
-    status
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    match replace(file, text.as_bytes()) {
+        Ok(()) => status,
+        Err(error) => {
+            ui::print_error(&format!(
+                "cannot write the records to {}: {error}",
+                file.display()
+            ));
+            worse(status)
+        },
+    }
 }
 
 /// The worker pool of a command, which runs its parallel work, or `None` after
@@ -488,6 +648,186 @@ fn pass_line(
     )
 }
 
+/// A kind of warning of a build, which has one line when the build ends; the kinds
+/// are declared, and their lines printed, in their fixed order ("Warnings").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarningKind {
+    /// A non-zero exit or signal that its task program left unchecked.
+    Unchecked,
+    /// A command that connected to the network or to Unix sockets.
+    Connections,
+    /// A step that re-ran in consecutive builds for the same self-inflicted reason.
+    SelfInflicted,
+    /// A command that was traced incompletely.
+    Incomplete,
+    /// A file that something other than the command changed while it ran.
+    ChangedOutside,
+    /// A command that made system calls that the tracer does not know.
+    UnknownCalls,
+    /// A warning of a fetch: the `"warn"` failure policy, and the other notices of
+    /// fetches and remote `load()`s.
+    Fetch,
+    /// A remote module whose content changed since the previous build.
+    RemoteModule,
+}
+
+impl WarningKind {
+    /// Every kind, in the order of their lines.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Unchecked,
+        Self::Connections,
+        Self::SelfInflicted,
+        Self::Incomplete,
+        Self::ChangedOutside,
+        Self::UnknownCalls,
+        Self::Fetch,
+        Self::RemoteModule,
+    ];
+
+    /// The kind as the `kind` field of a `warning` record names it ("Machine
+    /// format").
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Unchecked => "unchecked",
+            Self::Connections => "connections",
+            Self::SelfInflicted => "self_inflicted",
+            Self::Incomplete => "incomplete",
+            Self::ChangedOutside => "changed_outside",
+            Self::UnknownCalls => "unknown_syscalls",
+            Self::Fetch => "fetch",
+            Self::RemoteModule => "remote_module",
+        }
+    }
+
+    /// The count `count` of warnings of the kind with the kind's text, singular
+    /// when `count` is 1, such as `2 unchecked non-zero exits (--fail-unchecked
+    /// fails them)`.
+    pub(crate) fn counted(
+        self,
+        count: usize,
+    ) -> String {
+        let one = count == 1;
+        match self {
+            Self::Unchecked => {
+                format!(
+                    "{} (--fail-unchecked fails {})",
+                    ui::count(count, "unchecked non-zero exit"),
+                    if one { "it" } else { "them" }
+                )
+            },
+            Self::Connections => ui::count(count, "network or socket connection"),
+            Self::SelfInflicted => ui::count(count, "self-inflicted rerun"),
+            Self::Incomplete => {
+                ui::count_as(
+                    count,
+                    "command traced incompletely",
+                    "commands traced incompletely",
+                )
+            },
+            Self::ChangedOutside => {
+                ui::count_as(
+                    count,
+                    "file changed by something else during a run",
+                    "files changed by something else during a run",
+                )
+            },
+            Self::UnknownCalls => {
+                format!(
+                    "{} (cached only with --cache-unknown-syscalls)",
+                    ui::count_as(
+                        count,
+                        "system call the tracer does not know",
+                        "system calls the tracer does not know",
+                    )
+                )
+            },
+            Self::Fetch => ui::count(count, "fetch warning"),
+            Self::RemoteModule => {
+                ui::count_as(
+                    count,
+                    "remote module that changed",
+                    "remote modules that changed",
+                )
+            },
+        }
+    }
+}
+
+/// `number` with `one` for one and `many` otherwise: `1 file`, `3 files`.
+fn plural(
+    number: usize,
+    one: &str,
+    many: &str,
+) -> String {
+    format!("{number} {}", if number == 1 { one } else { many })
+}
+
+/// The line of the kind `kind` of warning, which occurred `count` times, first in
+/// the task at `first`, a `file:line`: `warning: <N> <kind text>; first:
+/// <file:line>; details: kizz why <file:line>`, or `warning: <N> <kind text>` when
+/// no task of the kind is known.
+pub(crate) fn warning_line(
+    kind: WarningKind,
+    count: usize,
+    first: Option<&str>,
+) -> String {
+    let counted = kind.counted(count);
+    match first {
+        Some(first) => format!("warning: {counted}; first: {first}; details: kizz why {first}"),
+        None => format!("warning: {counted}"),
+    }
+}
+
+/// A warning of a build, held until the build ends.
+#[derive(Debug, Clone)]
+struct HeldWarning {
+    /// Its kind.
+    kind: WarningKind,
+    /// The `file:line` of its task, when it belongs to one.
+    location: Option<String>,
+    /// The whole warning.
+    message: String,
+}
+
+/// The held warnings of a build: those that belong to no task, then those of
+/// each kind that occurred, in the order of [`WarningKind::ALL`].
+type HeldWarnings = (Vec<String>, Vec<(WarningKind, Vec<HeldWarning>)>);
+
+/// The held warnings `loose`, which belong to no task, and `kinds`, as `warning`
+/// records group them: one group of kind `general` for `loose`, when there is one,
+/// then one for each kind, with the `kizz.md` and line of its first task.
+fn warning_groups(
+    loose: &[String],
+    kinds: &[(WarningKind, Vec<HeldWarning>)],
+) -> Vec<WarningGroup> {
+    let mut groups = Vec::new();
+    if !loose.is_empty() {
+        groups.push(WarningGroup {
+            kind: "general",
+            first: None,
+            messages: loose.to_vec(),
+        });
+    }
+    for (kind, of_kind) in kinds {
+        let first = of_kind
+            .iter()
+            .find_map(|warning| warning.location.as_deref())
+            .and_then(|location| {
+                let (file, line) = location.rsplit_once(':')?;
+                Some((file.to_owned(), line.parse().ok()?))
+            });
+        groups.push(WarningGroup {
+            kind: kind.name(),
+            first,
+            messages: of_kind
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect(),
+        });
+    }
+    groups
+}
+
 /// A step of a task as the build output tells steps apart: the task, the position
 /// of the step in the task's run, and its command.
 type StepId = (TaskId, u32, String);
@@ -560,11 +900,101 @@ pub(crate) struct Output<'a> {
     unknown_shown: Cell<BTreeSet<StepKey>>,
     /// The steps already warned about because their command made connections.
     connections_shown: Cell<BTreeSet<StepKey>>,
-    /// Every warning printed, for the final summary.
+    /// How many of the engine's warnings of the `"warn"` failure policy are
+    /// printed.
+    fetch_shown: Cell<usize>,
+    /// How many of the engine's notices of remote `load()`s are printed.
+    notices_shown: Cell<usize>,
+    /// Every warning printed, for the final summary of `kizz run`.
     warnings: Cell<Vec<String>>,
+    /// Whether warnings are held until the build ends and printed one line per
+    /// kind, as `kizz build` prints them, rather than printed as they come.
+    hold: bool,
+    /// The held warnings that belong to no task, printed whole.
+    loose: Cell<Vec<String>>,
+    /// The held warnings of tasks, in the order they occurred.
+    held: Cell<Vec<HeldWarning>>,
+    /// The `file:line` of the task whose run ended last, to which the warnings of
+    /// the engine found after it belong: tasks run one at a time.
+    current: Cell<Option<String>>,
     /// The first error of engine state that stayed locked when the warnings were
     /// read, if any.
     unreadable: Cell<Option<LockError>>,
+    /// The fetches the build reached so far, by task and position in the run.
+    fetches_seen: Cell<BTreeSet<(TaskId, usize)>>,
+    /// The failures of each task's runs so far, so a run that fails again as before
+    /// has no new line.
+    failures: Cell<BTreeMap<TaskId, Vec<TaskFailure>>>,
+    /// The lines that task programs printed since the last task finished: those of
+    /// the run in progress.
+    printed: Cell<Vec<String>>,
+    /// The lines that each task's program printed in its latest run, for its
+    /// failure block.
+    prints: Cell<BTreeMap<TaskId, Vec<String>>>,
+    /// When the build started, for the time of its final line.
+    started: Instant,
+    /// The number of the pass that runs, counting from 1, for debug lines: `kizz
+    /// run` has only pass 1.
+    pass: Cell<usize>,
+    /// Under `--verbose`, the step that ended last, whose line and output wait
+    /// until the next step starts, when it passed, or until its run ends, which
+    /// says whether it failed.
+    pending: Cell<Option<PendingStep>>,
+    /// How standard output shows lines: whether it is a terminal, its width, and
+    /// whether lines are styled.
+    screen: ui::Screen,
+    /// The target expression of a build that writes records, `--json` or
+    /// `--output`; `None` when it writes none.
+    records: Option<String>,
+    /// The records of the build, one JSON object each, once it ended.
+    record_lines: Cell<Vec<String>>,
+}
+
+/// A step that ended, under `--verbose`, whose line and output are not printed
+/// yet.
+struct PendingStep {
+    /// The step's decision, with how long its command ran.
+    decision: StepDecision,
+    /// Its captured output, one line each, prefixed with its task's name.
+    output: Vec<String>,
+}
+
+/// The lines of the captured output `output` of a step of the task `task`, each
+/// prefixed with `task: `: standard output, then standard error, for split
+/// capture; invalid UTF-8 replaced, and nothing after a final newline.
+fn output_lines(
+    task: &str,
+    output: &CapturedOutput,
+) -> Vec<String> {
+    let streams: Vec<&[u8]> = match output {
+        CapturedOutput::Split { stdout, stderr } => vec![stdout, stderr],
+        CapturedOutput::Merged { output } => vec![output],
+    };
+    let mut lines = Vec::new();
+    for bytes in streams {
+        if bytes.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        lines.extend(text.split('\n').map(|line| format!("{task}: {line}")));
+    }
+    lines
+}
+
+/// The line that `--verbose` prints when the step `decision` of the task `task`
+/// starts: `task  step N  command  started`.
+fn started_line(
+    task: &str,
+    decision: &StepDecision,
+) -> String {
+    [
+        task.to_owned(),
+        format!("step {}", decision.position.saturating_add(1)),
+        progress::command_text(&decision.command),
+        "started".to_owned(),
+    ]
+    .join(progress::SEPARATOR)
 }
 
 impl<'a> Output<'a> {
@@ -593,23 +1023,91 @@ impl<'a> Output<'a> {
             changed_shown: Cell::new(BTreeSet::new()),
             unknown_shown: Cell::new(BTreeSet::new()),
             connections_shown: Cell::new(BTreeSet::new()),
+            fetch_shown: Cell::new(0),
+            notices_shown: Cell::new(0),
             warnings: Cell::new(warnings),
+            hold: false,
+            loose: Cell::new(Vec::new()),
+            held: Cell::new(Vec::new()),
+            current: Cell::new(None),
             unreadable: Cell::new(None),
+            fetches_seen: Cell::new(BTreeSet::new()),
+            failures: Cell::new(BTreeMap::new()),
+            printed: Cell::new(Vec::new()),
+            prints: Cell::new(BTreeMap::new()),
+            started: Instant::now(),
+            pass: Cell::new(1),
+            pending: Cell::new(None),
+            screen: ui::screen(),
+            records: None,
+            record_lines: Cell::new(Vec::new()),
         }
     }
 
-    /// Every warning printed so far, for the final summary, which this takes.
+    /// This output, with its warnings held until the build ends and printed one
+    /// line per kind ([`Output::print_held_warnings`]), starting with `loose`, the
+    /// warnings that belong to no task.
+    pub(crate) fn holding_warnings(
+        mut self,
+        loose: Vec<String>,
+    ) -> Self {
+        self.hold = true;
+        self.loose = Cell::new(loose);
+        self
+    }
+
+    /// This output, writing the records of the build when `targets`, the target
+    /// expression of `--json` or `--output`, is given: [`Output::finish`] builds
+    /// them, and [`Output::take_records`] takes them.
+    pub(crate) fn with_records(
+        mut self,
+        targets: Option<String>,
+    ) -> Self {
+        self.records = targets;
+        self
+    }
+
+    /// The records of the build, one JSON object each, which this takes: none
+    /// before it ends or when it writes none.
+    pub(crate) fn take_records(&self) -> Vec<String> {
+        self.record_lines.take()
+    }
+
+    /// The warnings kept so far, for the final summary of `kizz run` without
+    /// `--quiet`, which this takes. A network or socket connection warning is
+    /// printed once and not kept, so it is not here.
     pub(crate) fn take_warnings(&self) -> Vec<String> {
         self.warnings.take()
     }
 }
 
 impl PrintSink for Output<'_> {
+    /// A build holds the line with the task's run, for `--verbose` and the block
+    /// of a failing task; `kizz run` prints it at once and keeps it too.
     fn print_line(
         &self,
         line: &str,
     ) {
-        ui::print_line(line);
+        if !self.hold {
+            ui::print_line(line);
+        }
+        update(&self.printed, |printed| printed.push(line.to_owned()));
+    }
+
+    fn debug_line(
+        &self,
+        task: &str,
+        file: &Path,
+        line: usize,
+        text: &str,
+    ) {
+        ui::print_debug_line(&format!(
+            "{task}{}{}:{line}{}pass {}: {text}",
+            progress::SEPARATOR,
+            self.render.path(file),
+            progress::SEPARATOR,
+            self.pass.get()
+        ));
     }
 }
 
@@ -618,7 +1116,8 @@ impl BuildEvents for Output<'_> {
         &self,
         pass: usize,
     ) {
-        if pass > 1 {
+        self.pass.set(pass);
+        if pass > 1 && self.options.explain {
             ui::print_summary(&pass_line(
                 pass,
                 self.pass_ran.get(),
@@ -627,6 +1126,46 @@ impl BuildEvents for Output<'_> {
         }
         self.pass_ran.set(false);
         self.pass_changed.set(false);
+    }
+
+    fn step_started(
+        &self,
+        _pass: usize,
+        task: &TaskInfo,
+        decision: &StepDecision,
+    ) {
+        if self.streams_steps() {
+            // The step before passed: its program went on.
+            self.flush_pending(None);
+            ui::print_line(&started_line(&task.display_name(), decision));
+        }
+        if self.hold {
+            // Only on a terminal; the next line printed erases it.
+            ui::show_status(
+                &task.display_name(),
+                &progress::command_text(&decision.command),
+                self.screen,
+            );
+        }
+    }
+
+    fn step_finished(
+        &self,
+        _pass: usize,
+        task: &TaskInfo,
+        decision: &StepDecision,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        if self.streams_steps() {
+            let output = result.as_ref().map_or_else(
+                |_| Vec::new(),
+                |outcome| output_lines(&task.display_name(), &outcome.output),
+            );
+            self.pending.set(Some(PendingStep {
+                decision: decision.clone(),
+                output,
+            }));
+        }
     }
 
     fn task_finished(
@@ -638,18 +1177,46 @@ impl BuildEvents for Output<'_> {
         self.pass_ran.set(self.pass_ran.get() || result.ran());
         self.pass_changed
             .set(self.pass_changed.get() || result.changed_files());
-        for decision in &result.decisions {
-            let first = first_time(&self.seen, step_id(&result.task, decision));
-            self.print_step(&task, decision, first);
+        let has_line = self.run_has_line(result);
+        let printed = self.printed.take();
+        if self.options.explain {
+            self.print_explained(&task, pass, result, has_line, &printed);
+        } else if self.streams_steps() {
+            self.flush_pending(Some(result));
+            if has_line {
+                // The steps that ran have their lines already; the lines the
+                // program printed come before the task line.
+                for line in &printed {
+                    ui::print_line(line);
+                }
+                for line in progress::task_block(&self.render, pass, result, true) {
+                    match line.kind {
+                        LineKind::Task | LineKind::Fetch | LineKind::Step { ran: false } => {
+                            ui::print_progress(&line.text, self.screen);
+                        },
+                        LineKind::Detail { of_step: false } => ui::print_line(&line.text),
+                        LineKind::Step { ran: true } | LineKind::Detail { of_step: true } => {},
+                    }
+                }
+            }
+        } else if has_line {
+            for line in progress::task_block(&self.render, pass, result, self.options.verbose) {
+                if matches!(line.kind, LineKind::Detail { .. }) {
+                    ui::print_line(&line.text);
+                } else {
+                    ui::print_progress(&line.text, self.screen);
+                }
+            }
         }
-        // A failure is shown when it is new: in the first pass, or when the task ran
-        // a command; a task that fails again from the cache in a later pass is not
-        // shown again.
-        if let Err(failure) = &result.result
-            && (pass == 1 || result.ran())
-        {
-            ui::print_task_failure(&task, &failure.to_string());
-        }
+        // A failure is held: the task's lines say `FAIL`, and its block is printed
+        // once, when the build ends. The lines its program printed in this run are
+        // kept for that block, in place of those of its earlier runs.
+        update(&self.prints, |prints| {
+            prints.insert(task_id(&result.task), printed);
+        });
+        // The warnings that the engine added during this run belong to its task.
+        self.current
+            .set(Some(progress::file_line(&self.render, &result.task)));
         if let Err(error) = self.check_warnings() {
             // Only the first such error of the build is printed.
             self.unreadable(&error);
@@ -658,48 +1225,154 @@ impl BuildEvents for Output<'_> {
 }
 
 impl Output<'_> {
-    /// Print the step `decision` of the task `task`, which the build reached for the
-    /// first time when `first` is set.
-    fn print_step(
+    /// Whether each step of a build has its `started` line, its step line when it
+    /// ends and its captured output, as `--verbose` asks of a build: not under
+    /// `--explain`, whose step lines carry their reasons, and not under `kizz run`.
+    const fn streams_steps(&self) -> bool {
+        self.hold && self.options.verbose && !self.options.explain
+    }
+
+    /// Print the step that ended last, if any, under `--verbose`: its step line,
+    /// `FAIL` when it is the failing step of `result`, the run of its task when the
+    /// task ended, then the detail of its status, then its captured output. The
+    /// task's one step line whose status is the task's ([`progress::bare_step`])
+    /// has no status, and its detail follows the task line instead.
+    fn flush_pending(
         &self,
-        task: &str,
-        decision: &StepDecision,
-        first: bool,
+        result: Option<&TaskResult>,
     ) {
-        let named = format!(
-            "`{}` in {task} step {}",
-            decision.command,
-            decision.position.saturating_add(1)
-        );
-        let cached = matches!(decision.verdict, Verdict::Cached);
-        if cached && !(first && (self.options.verbose || self.options.explain)) {
-            return;
-        }
-        if self.options.explain {
-            if cached {
-                ui::print_cached(&named);
-            } else {
-                ui::print_ran(&named);
+        if let Some(step) = self.pending.take() {
+            let failed_step = result.and_then(|result| result.failed_step);
+            let bare = result.is_some_and(|result| {
+                progress::bare_step(&self.render, result, true) == Some(step.decision.position)
+            });
+            ui::print_progress(
+                &progress::step_line_with(&self.render, &step.decision, failed_step, !bare),
+                self.screen,
+            );
+            if !bare {
+                for line in progress::verbose_detail(&self.render, &step.decision, "    ") {
+                    ui::print_line(&line);
+                }
             }
-            for line in self.render.full(&decision.verdict) {
-                ui::print_detail(&line);
+            for line in &step.output {
+                ui::print_line(line);
             }
-        } else if cached {
-            ui::print_cached(&named);
-        } else {
-            ui::print_ran(&format!(
-                "{named}: {}",
-                self.render.one_line(&decision.verdict)
-            ));
         }
     }
 
-    /// Print, loudly, each warning the engine added since the last check: steps
-    /// that re-ran in consecutive builds for the same self-inflicted reason, runs
-    /// that were traced incompletely, runs in which something other than the
-    /// command changed a file after the command read it, runs that made system
-    /// calls that the tracer does not know, and runs that made connections, each
-    /// step once per build. Unchecked exits warn only once the build settles, in
+    /// Print the fetches of `result`, a run of the task `task`: without
+    /// `--explain`, one line for each fetch that changed files, with how many; with
+    /// `--explain`, each fetch the first time the build reaches it, and each that
+    /// changed files, with its full decision under it, unchanged ones included.
+    pub(crate) fn print_fetches(
+        &self,
+        task: &str,
+        result: &TaskResult,
+    ) {
+        for (index, fetch) in result.fetches.iter().enumerate() {
+            let named = format!("{} in {task}", Render::fetch_named(fetch));
+            let line = Render::fetch_line(fetch);
+            let first = first_time(&self.fetches_seen, (task_id(&result.task), index));
+            if self.options.explain {
+                if first || line.is_some() {
+                    ui::print_fetched(&named);
+                    for detail in Render::fetch_full(fetch) {
+                        ui::print_detail(&detail);
+                    }
+                }
+            } else if let Some(line) = line {
+                ui::print_fetched(&format!("{named}: {line}"));
+            }
+        }
+    }
+
+    /// Print the run `result` of a task in pass `pass` under `--explain`: its
+    /// task line, when `has_line` says the run has one, or else its `unchanged`
+    /// line when it has a step that the build reached for the first time, each
+    /// after the lines `printed` that its program printed, under `--verbose`;
+    /// the line of each step that ran and of each step that came from the cache
+    /// the first time the build reaches it, each with its full reasons under it;
+    /// then its fetches, as [`Output::print_fetches`] prints them.
+    fn print_explained(
+        &self,
+        task: &str,
+        pass: usize,
+        result: &TaskResult,
+        has_line: bool,
+        printed: &[String],
+    ) {
+        let steps: Vec<&StepDecision> = result
+            .decisions
+            .iter()
+            .filter(|decision| {
+                let first = first_time(&self.seen, step_id(&result.task, decision));
+                first || !matches!(decision.verdict, Verdict::Cached)
+            })
+            .collect();
+        let line = if has_line {
+            Some(progress::task_line(&self.render, pass, result))
+        } else if steps.is_empty() {
+            None
+        } else {
+            Some(progress::unchanged_task_line(&self.render, result))
+        };
+        if let Some(line) = line {
+            if self.hold && self.options.verbose {
+                for printed in printed {
+                    ui::print_line(printed);
+                }
+            }
+            ui::print_progress(&line, self.screen);
+        }
+        // A task's one step line whose status is the task's has no status: the
+        // task line carries it ("Progress lines").
+        let bare = has_line
+            && steps.len() == 1
+            && result
+                .fetches
+                .iter()
+                .all(|fetch| fetch.changed_files() == 0);
+        let task_status = progress::task_status(&self.render, result);
+        for decision in steps {
+            let carries = !bare || self.render.status(&decision.verdict) != task_status;
+            ui::print_progress(
+                &progress::step_line_with(&self.render, decision, result.failed_step, carries),
+                self.screen,
+            );
+            for line in self.render.full(&decision.verdict) {
+                ui::print_detail(&format!("  {line}"));
+            }
+        }
+        self.print_fetches(task, result);
+    }
+
+    /// Whether the run `result` of a task has a progress line, given the failures
+    /// of the task's earlier runs in the build ([`progress::run_has_line`]); the
+    /// run's own failure is kept for its later runs.
+    fn run_has_line(
+        &self,
+        result: &TaskResult,
+    ) -> bool {
+        update(&self.failures, |failures| {
+            let earlier = failures.entry(task_id(&result.task)).or_default();
+            let shown: Vec<&TaskFailure> = earlier.iter().collect();
+            let has_line = progress::run_has_line(result, &shown);
+            if let Err(failure) = &result.result {
+                earlier.push(failure.clone());
+            }
+            has_line
+        })
+    }
+
+    /// Take each warning the engine added since the last check, as
+    /// [`Output::note`] takes it: steps that re-ran in consecutive builds for the
+    /// same self-inflicted reason, runs that were traced incompletely, runs in
+    /// which something other than the command changed a file after the command
+    /// read it, runs that made system calls that the tracer does not know, runs
+    /// that made connections, each step once per build, and the notices of remote
+    /// `load()`s and the warnings of the `"warn"` failure policy, each once per
+    /// build. Unchecked exits warn only once the build settles, in
     /// [`Output::finish`].
     ///
     /// # Errors
@@ -709,14 +1382,14 @@ impl Output<'_> {
     pub(crate) fn check_warnings(&self) -> Result<(), LockError> {
         let repeated = self.engine.warnings()?;
         for warning in repeated.iter().skip(self.repeated_shown.get()) {
-            self.warn(self.render.repeated(warning));
+            self.note(WarningKind::SelfInflicted, self.render.repeated(warning));
         }
         self.repeated_shown.set(repeated.len());
         for (key, why) in self.engine.not_cached()? {
             match why {
                 NotCachedReason::Incomplete { detail } => {
                     if !self.engine.was_untraced(&key)? && first_time(&self.incomplete_shown, key) {
-                        self.warn(self.incomplete(&key, &detail));
+                        self.note(WarningKind::Incomplete, self.incomplete(&key, &detail));
                     }
                 },
                 NotCachedReason::ChangedAfterRead { files } => {
@@ -728,7 +1401,10 @@ impl Output<'_> {
                         .map(|file| file.path.as_path())
                         .collect();
                     if !outside.is_empty() && first_time(&self.changed_shown, key) {
-                        self.warn(self.changed_outside(&key, &outside));
+                        self.note(
+                            WarningKind::ChangedOutside,
+                            self.changed_outside(&key, &outside),
+                        );
                     }
                 },
                 NotCachedReason::Signaled { .. }
@@ -740,16 +1416,126 @@ impl Output<'_> {
         }
         for calls in self.engine.unknown_system_calls()? {
             if first_time(&self.unknown_shown, calls.key) {
-                self.warn(self.unknown_calls(&calls));
+                self.note(WarningKind::UnknownCalls, self.unknown_calls(&calls));
             }
         }
         for made in self.engine.connections()? {
             if first_time(&self.connections_shown, made.key) {
-                // Socket destinations can make this warning long. Print it only here.
-                ui::print_warning(&self.connected(&made));
+                self.note(WarningKind::Connections, self.connected(&made));
             }
         }
+        let notices = self.engine.load_notices()?;
+        for notice in notices.iter().skip(self.notices_shown.get()) {
+            let kind = if matches!(notice, LoadNotice::ModuleChanged { .. }) {
+                WarningKind::RemoteModule
+            } else {
+                WarningKind::Fetch
+            };
+            self.note(kind, notice.to_string());
+        }
+        self.notices_shown.set(notices.len());
+        let fetch_warnings = self.engine.fetch_warnings()?;
+        for warning in fetch_warnings.iter().skip(self.fetch_shown.get()) {
+            self.note(WarningKind::Fetch, warning.to_string());
+        }
+        self.fetch_shown.set(fetch_warnings.len());
         Ok(())
+    }
+
+    /// Take the warning `message` of the kind `kind`, which belongs to the task
+    /// whose run ended last: held for the end of the build when this output holds
+    /// warnings; otherwise printed loudly at once, and kept for the final summary
+    /// unless it names connections, whose socket destinations can make it long.
+    fn note(
+        &self,
+        kind: WarningKind,
+        message: String,
+    ) {
+        let location = self.current.take();
+        self.current.set(location.clone());
+        self.hold_or_warn(kind, location, message);
+    }
+
+    /// Take the warning `message` of the kind `kind`, of the task at `location`,
+    /// as [`Output::note`] does.
+    fn hold_or_warn(
+        &self,
+        kind: WarningKind,
+        location: Option<String>,
+        message: String,
+    ) {
+        if self.hold {
+            update(&self.held, |held| {
+                held.push(HeldWarning {
+                    kind,
+                    location,
+                    message,
+                });
+            });
+        } else if kind == WarningKind::Connections {
+            ui::print_warning(&message);
+        } else {
+            self.warn(message);
+        }
+    }
+
+    /// Print the held warnings, when this output holds them, on standard output,
+    /// as [`Output::print_warning_groups`] prints them.
+    pub(crate) fn print_held_warnings(&self) {
+        if let Some((loose, kinds)) = self.take_held_warnings() {
+            self.print_warning_groups(&loose, &kinds);
+        }
+    }
+
+    /// The held warnings, which this takes, when this output holds them: those
+    /// that belong to no task, and those of each kind that occurred, in the order
+    /// of [`WarningKind::ALL`].
+    fn take_held_warnings(&self) -> Option<HeldWarnings> {
+        if !self.hold {
+            return None;
+        }
+        let loose = self.loose.take();
+        let held = self.held.take();
+        let kinds = WarningKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let of_kind: Vec<HeldWarning> = held
+                    .iter()
+                    .filter(|warning| warning.kind == kind)
+                    .cloned()
+                    .collect();
+                (kind, of_kind)
+            })
+            .filter(|(_, of_kind)| !of_kind.is_empty())
+            .collect();
+        Some((loose, kinds))
+    }
+
+    /// Print the held warnings on standard output: `loose`, those that belong to
+    /// no task, whole, then one line for each kind of `kinds`, with its count and
+    /// the `file:line` of its first task ([`warning_line`]); with `--verbose`, each
+    /// warning of the kind follows its line whole, indented by two spaces.
+    fn print_warning_groups(
+        &self,
+        loose: &[String],
+        kinds: &[(WarningKind, Vec<HeldWarning>)],
+    ) {
+        for message in loose {
+            ui::print_warning_line(&format!("warning: {message}"), self.screen);
+        }
+        for (kind, of_kind) in kinds {
+            let first = of_kind
+                .iter()
+                .find_map(|warning| warning.location.as_deref());
+            ui::print_warning_line(&warning_line(*kind, of_kind.len(), first), self.screen);
+            if self.options.verbose {
+                for warning in of_kind {
+                    for line in warning.message.lines() {
+                        ui::print_warning_line(&format!("  {line}"), self.screen);
+                    }
+                }
+            }
+        }
     }
 
     /// The command of the step `key` as warnings name it: its arguments and its
@@ -790,23 +1576,28 @@ impl Output<'_> {
     }
 
     /// The warning for the step `key`, in which something other than the command
-    /// changed the files `paths` while it ran, after the command read them.
+    /// changed the files `paths` while it ran, after the command read them: the
+    /// reason, ending with `:`, then each path on its own indented line
+    /// ([`detail_lines`]), the lines joined by line breaks.
     fn changed_outside(
         &self,
         key: &StepKey,
         paths: &[&Path],
     ) -> String {
-        let shown: Vec<String> = paths
-            .iter()
-            .map(|path| format!("`{}`", self.render.path(path)))
-            .collect();
         let it = if paths.len() == 1 { "it" } else { "them" };
-        format!(
-            "something else changed {} while {} ran, after the command read {it}, so its \
-             result was not cached and it runs again on the next build",
-            shown.join(", "),
-            self.command(key)
-        )
+        let detail = Detail {
+            reason: format!(
+                "something else changed {} while {} ran, after the command read {it}, so its \
+                 result was not cached and it runs again on the next build",
+                plural(paths.len(), "file", "files"),
+                self.command(key)
+            ),
+            entries: paths
+                .iter()
+                .map(|path| Entry::plain(format!("`{}`", self.render.path(path))))
+                .collect(),
+        };
+        detail_lines(&detail, None).join("\n")
     }
 
     /// The warning for the run `calls`, which made system calls that the tracer does
@@ -839,8 +1630,9 @@ impl Output<'_> {
     }
 
     /// The warning for the run `made`, which connected to the network or to Unix
-    /// sockets: the command and each address or socket, that kizz cannot see what
-    /// came back, whether its result is still cached, and how to acknowledge it.
+    /// sockets: the command, that kizz cannot see what came back, whether its result
+    /// is still cached, and how to acknowledge it, ending with `:`; then each
+    /// address or socket on its own indented line ([`detail_lines`]).
     fn connected(
         &self,
         made: &StepConnections,
@@ -850,14 +1642,22 @@ impl Output<'_> {
         } else {
             "and its result was not cached for another reason"
         };
-        format!(
-            "{} made socket calls targeting {}; kizz cannot see what came back, {outcome}; \
-             set `network = True` if this is expected",
-            self.command(&made.key),
-            connections_text(&made.connections, |path| {
-                format!("`{}`", self.render.path(path))
-            })
-        )
+        let detail = Detail {
+            reason: format!(
+                "{} made socket calls to {}; kizz cannot see what came back, {outcome}; set \
+                 `network = True` if this is expected",
+                self.command(&made.key),
+                plural(made.connections.len(), "target", "targets"),
+            ),
+            entries: made
+                .connections
+                .iter()
+                .map(|connection| {
+                    Entry::plain(connection.text(|path| format!("`{}`", self.render.path(path))))
+                })
+                .collect(),
+        };
+        detail_lines(&detail, None).join("\n")
     }
 
     /// The warning for the step `step`, whose non-zero exit or signal its task
@@ -922,74 +1722,218 @@ impl Output<'_> {
         update(&self.unreadable, |unreadable| unreadable.is_some())
     }
 
-    /// Print the unchecked exits that stand, then how the build ended and its
-    /// summary; return the exit status.
+    /// Print the fully cached tasks, then the block of each task failing when the
+    /// build ends, then why a build that did not settle did not, then the held
+    /// warnings, the unchecked exits that stand among them, then the interruption
+    /// notice of an interrupted build, and the final line; return the exit status.
     fn finish(
         &self,
         report: &BuildReport,
     ) -> u8 {
-        for step in report.unchecked() {
-            self.warn(self.unchecked(&step));
+        let counts = BuildCounts::of(report);
+        self.print_unchanged(report, &counts);
+        let prints = self.prints.take();
+        self.print_failures(report, &prints);
+        if let BuildOutcome::NotSettled {
+            limit,
+            changing,
+            written,
+            worked,
+        } = &report.outcome
+        {
+            self.not_settled(*limit, changing, written, worked);
         }
-        let (verdict, failed, status) = match &report.outcome {
-            BuildOutcome::Succeeded => ("build succeeded", 0, 0),
-            BuildOutcome::Failed { failures } => {
-                for failed in failures {
-                    let missing: Vec<String> = failed
-                        .missing
-                        .iter()
-                        .map(|path| format!("`{}`", self.render.path(path)))
-                        .collect();
-                    ui::print_failed_task(&self.render.task(&task_label(&failed.task)), &missing);
-                }
-                ("build failed", failures.len(), TASK_FAILED)
-            },
-            BuildOutcome::NotSettled {
-                limit,
-                changing,
-                written,
-                worked,
-            } => {
-                self.not_settled(*limit, changing, written, worked);
-                ("build did not settle", 0, TASK_FAILED)
-            },
+        for step in report.unchecked() {
+            let location = format!(
+                "{}:{}",
+                self.render.path(&step.task.task.file),
+                step.task.line
+            );
+            self.hold_or_warn(
+                WarningKind::Unchecked,
+                Some(location),
+                self.unchecked(&step),
+            );
+        }
+        let held = self.take_held_warnings();
+        if let Some((loose, kinds)) = &held {
+            self.print_warning_groups(loose, kinds);
+        }
+        let noun = self.noun();
+        let status = match &report.outcome {
+            BuildOutcome::Succeeded => 0,
+            BuildOutcome::Failed { .. } | BuildOutcome::NotSettled { .. } => TASK_FAILED,
             BuildOutcome::Interrupted => {
-                ui::print_error(
-                    "the build was interrupted: it started nothing new, the running command \
-                     was interrupted, and its result was not cached",
-                );
-                ("build interrupted", 0, INTERRUPTED)
+                ui::print_error(&format!(
+                    "the {noun} was interrupted: it started nothing new, the running command \
+                     was interrupted, and its result was not cached"
+                ));
+                INTERRUPTED
             },
         };
-        let tasks = ui::count(report.order.len(), "task");
-        let failed = if failed == 0 {
-            String::new()
-        } else {
-            format!(", {failed} failed")
+        let nanos = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let line = progress::final_line(&report.outcome, &counts, nanos);
+        // `kizz run --quiet` ends with the same line, its verdict that of a run.
+        let line = match line.strip_prefix("build ") {
+            Some(rest) if noun == "run" => format!("run {rest}"),
+            Some(_) | None => line,
         };
-        let passes = ui::count_as(report.settled_in(), "pass", "passes");
-        let passes = match report.outcome {
-            BuildOutcome::Succeeded | BuildOutcome::Failed { .. } => format!("settled in {passes}"),
-            BuildOutcome::NotSettled { .. } | BuildOutcome::Interrupted => {
-                format!("stopped after {passes}")
-            },
-        };
-        let (ran, cached) = command_counts(report);
-        ui::print_summary(&format!(
-            "{verdict}: {tasks}{failed}, {passes}; {} ran, {cached} cached",
-            ui::count(ran, "command")
-        ));
-        if self.had_unreadable() {
+        ui::print_final(&line, self.screen);
+        let status = if self.had_unreadable() {
             worse(status)
         } else {
             status
+        };
+        if let Some(targets) = &self.records {
+            let warnings = held
+                .as_ref()
+                .map_or_default(|(loose, kinds)| warning_groups(loose, kinds));
+            let lines = records::build_records(&self.render, report, &BuildFacts {
+                targets,
+                prints: &prints,
+                warnings: &warnings,
+                verdict: progress::verdict(&report.outcome),
+                nanos,
+                status,
+            })
+            .iter()
+            .map(Record::line)
+            .collect();
+            self.record_lines.set(lines);
+        }
+        status
+    }
+
+    /// What this output reports on, as its verdicts and notices name it: `run`
+    /// for `kizz run`, and `build` otherwise.
+    fn noun(&self) -> &'static str {
+        if self.invoked == "kizz run" {
+            "run"
+        } else {
+            "build"
         }
     }
 
-    /// Print why a build that reached its pass limit `limit` did not settle: the
-    /// inputs `changing` that kept changing and who writes them, the files `written`
-    /// that task programs kept changing, or else the tasks `worked` that kept
-    /// running commands.
+    /// Print the end of the run `report` of `kizz run --quiet` as a build of its
+    /// one task in one pass prints it: its task line and step lines, as
+    /// [`BuildEvents::task_finished`] prints them, then its failure block, the held
+    /// warnings and the final line, whose verdict is `run succeeded`, `run failed`
+    /// or `run interrupted`; return the exit status.
+    pub(crate) fn finish_run(
+        &self,
+        report: &RunReport,
+    ) -> u8 {
+        let result = &report.result;
+        self.task_finished(1, result);
+        let outcome = if report.interrupted {
+            BuildOutcome::Interrupted
+        } else if let Err(failure) = &result.result {
+            BuildOutcome::Failed {
+                failures: vec![FailedTask {
+                    task: result.task.clone(),
+                    failure: failure.clone(),
+                    missing: result.missing.clone(),
+                }],
+            }
+        } else {
+            BuildOutcome::Succeeded
+        };
+        self.finish(&BuildReport {
+            order: vec![task_id(&result.task)],
+            passes: vec![Pass {
+                number: 1,
+                tasks: vec![result.clone()],
+            }],
+            outcome,
+        })
+    }
+
+    /// Print the block of each task of `report` failing when the build ends, in
+    /// failure order ([`progress::held_failures`]), with the lines its program
+    /// printed in its latest run.
+    fn print_failures(
+        &self,
+        report: &BuildReport,
+        prints: &BTreeMap<TaskId, Vec<String>>,
+    ) {
+        for held in progress::held_failures(report) {
+            let printed = prints
+                .get(&task_id(&held.result.task))
+                .map_or(&[][..], Vec::as_slice);
+            let stored = self.stored_outputs(&held.result.task);
+            let block = progress::failure_block(&self.render, held, printed, &|position| {
+                stored.contains(&position)
+            });
+            for line in block {
+                ui::print_failure_line(&line, self.screen);
+            }
+        }
+    }
+
+    /// The positions of the steps of the latest recorded run of `task` whose
+    /// stored record holds their output, so `kizz why` can show it; none when the
+    /// records cannot be read.
+    fn stored_outputs(
+        &self,
+        task: &TaskInfo,
+    ) -> BTreeSet<u32> {
+        let id = task_id(task);
+        let line = u32::try_from(task.line).unwrap_or(u32::MAX);
+        let Ok(report) = kizz_core::why_at(self.store, task.file.as_path(), line) else {
+            return BTreeSet::new();
+        };
+        report
+            .tasks
+            .into_iter()
+            .filter(|recorded| recorded.id == id)
+            .flat_map(|recorded| recorded.steps)
+            .filter(|step| step.output.is_some())
+            .map(|step| step.position)
+            .collect()
+    }
+
+    /// Print the fully cached tasks of `report`, whose counts are `counts`, after
+    /// the last progress line: with `--verbose` and without `--explain`, the
+    /// `unchanged` line of each, in the build's order; otherwise one line that counts
+    /// them, left out when there are none. `--explain` showed their steps already.
+    fn print_unchanged(
+        &self,
+        report: &BuildReport,
+        counts: &BuildCounts,
+    ) {
+        if !self.options.verbose || self.options.explain {
+            if let Some(line) = progress::ok_line(counts.cached, counts.cached_nanos) {
+                ui::print_progress(&line, self.screen);
+            }
+            return;
+        }
+        let ran: BTreeSet<TaskId> = progress::progress_runs(report)
+            .into_iter()
+            .map(|(_, result)| task_id(&result.task))
+            .collect();
+        let mut latest: BTreeMap<TaskId, &TaskResult> = BTreeMap::new();
+        for result in report.passes.iter().flat_map(|pass| &pass.tasks) {
+            latest.insert(task_id(&result.task), result);
+        }
+        for id in report.order.iter().filter(|id| !ran.contains(*id)) {
+            if let Some(result) = latest.get(id) {
+                // The lines its program printed in its latest run come first.
+                let printed = update(&self.prints, |prints| prints.get(id).cloned());
+                for line in printed.unwrap_or_default() {
+                    ui::print_line(&line);
+                }
+                ui::print_progress(
+                    &progress::unchanged_task_line(&self.render, result),
+                    self.screen,
+                );
+            }
+        }
+    }
+
+    /// Print, where failures are and on standard output, why a build that reached
+    /// its pass limit `limit` did not settle: the inputs `changing` that kept
+    /// changing and who writes them, the files `written` that task programs kept
+    /// changing, or else the tasks `worked` that kept running commands.
     fn not_settled(
         &self,
         limit: usize,
@@ -1002,12 +1946,12 @@ impl Output<'_> {
             (false, true) => "a task program still changed a file",
             (_, false) => "still ran a command",
         };
-        ui::print_error(&format!(
+        ui::print_line(&format!(
             "the build did not settle: its last allowed pass, pass {limit}, {what}"
         ));
         if changing.is_empty() && written.is_empty() {
             for task in worked {
-                ui::print_error_detail(&format!(
+                ui::print_detail(&format!(
                     "{} kept running commands",
                     self.render.task(&task_label(task))
                 ));
@@ -1015,10 +1959,10 @@ impl Output<'_> {
             return;
         }
         if !changing.is_empty() {
-            ui::print_error_detail("these inputs kept changing:");
+            ui::print_detail("these inputs kept changing:");
         }
         for input in changing {
-            ui::print_error_detail(&format!(
+            ui::print_detail(&format!(
                 "`{}`, read by step {} of {}, last written by {}",
                 self.render.path(&input.path),
                 input.position.saturating_add(1),
@@ -1027,10 +1971,10 @@ impl Output<'_> {
             ));
         }
         if !written.is_empty() {
-            ui::print_error_detail("task programs kept changing these files:");
+            ui::print_detail("task programs kept changing these files:");
         }
         for file in written {
-            ui::print_error_detail(&format!(
+            ui::print_detail(&format!(
                 "`{}`, written by the program of {}",
                 self.render.path(&file.path),
                 self.render.task(&file.writer)
@@ -1039,27 +1983,9 @@ impl Output<'_> {
     }
 }
 
-/// The number of commands that ran in the build, every run counted, and the number
-/// of steps that came from the cache every time the build reached them.
-fn command_counts(report: &BuildReport) -> (usize, usize) {
-    let mut ran = 0_usize;
-    let mut reached = BTreeSet::new();
-    let mut ran_steps = BTreeSet::new();
-    for result in report.passes.iter().flat_map(|pass| &pass.tasks) {
-        for decision in &result.decisions {
-            let step = step_id(&result.task, decision);
-            if matches!(decision.verdict, Verdict::Ran(_)) {
-                ran = ran.saturating_add(1);
-                ran_steps.insert(step.clone());
-            }
-            reached.insert(step);
-        }
-    }
-    (ran, reached.difference(&ran_steps).count())
-}
-
-/// Unit tests for counting the commands of a build, for the line at the start of a
-/// pass, for the thread that handles Ctrl-C, and for the cells of the output.
+/// Unit tests for the counts of the final line, for the line at the start of a
+/// pass under `--explain`, for the thread that handles Ctrl-C, and for the cells
+/// of the output.
 #[cfg(test)]
 #[allow(
     clippy::disallowed_macros,
@@ -1081,6 +2007,8 @@ mod tests {
     use kizz_core::{
         BuildEvents as _, BuildOutcome, BuildReport, Engine, Pass, Render, StepDecision, TaskInfo,
         TaskResult, WorkerPool,
+        progress::{self, BuildCounts},
+        task_id,
     };
     use kizz_store::{Explanation, Reason, Store, Verdict};
     use kizz_threads::{
@@ -1096,9 +2024,50 @@ mod tests {
     };
 
     use super::{
-        EngineOptions, Options, Output, SIGNAL_LIMIT, USAGE_ERROR, command_counts, first_time,
-        interrupt_signals, pass_line, update, with_interrupts,
+        EngineOptions, Options, Output, SIGNAL_LIMIT, USAGE_ERROR, WarningKind, first_time,
+        interrupt_signals, pass_line, update, warning_line, with_interrupts,
     };
+
+    /// The kinds of warning have their lines in the fixed order of the spec, and
+    /// each line counts its warnings in the singular for one and in the plural
+    /// otherwise, with the `file:line` of the first task and the pointer to `kizz
+    /// why`, or neither when no task of the kind is known.
+    #[test]
+    fn warning_lines_follow_the_kind_order_and_count_their_warnings() {
+        let one: Vec<String> = WarningKind::ALL
+            .iter()
+            .map(|kind| warning_line(*kind, 1, Some("kizz.md:3")))
+            .collect();
+        let pointer = "; first: kizz.md:3; details: kizz why kizz.md:3";
+        assert_eq!(one, [
+            format!("warning: 1 unchecked non-zero exit (--fail-unchecked fails it){pointer}"),
+            format!("warning: 1 network or socket connection{pointer}"),
+            format!("warning: 1 self-inflicted rerun{pointer}"),
+            format!("warning: 1 command traced incompletely{pointer}"),
+            format!("warning: 1 file changed by something else during a run{pointer}"),
+            format!(
+                "warning: 1 system call the tracer does not know (cached only with \
+                 --cache-unknown-syscalls){pointer}"
+            ),
+            format!("warning: 1 fetch warning{pointer}"),
+            format!("warning: 1 remote module that changed{pointer}"),
+        ]);
+        let two: Vec<String> = WarningKind::ALL
+            .iter()
+            .map(|kind| warning_line(*kind, 2, None))
+            .collect();
+        assert_eq!(two, [
+            "warning: 2 unchecked non-zero exits (--fail-unchecked fails them)",
+            "warning: 2 network or socket connections",
+            "warning: 2 self-inflicted reruns",
+            "warning: 2 commands traced incompletely",
+            "warning: 2 files changed by something else during a run",
+            "warning: 2 system calls the tracer does not know (cached only with \
+             --cache-unknown-syscalls)",
+            "warning: 2 fetch warnings",
+            "warning: 2 remote modules that changed",
+        ]);
+    }
 
     /// A signal that `signal_hook` would panic on is an error before any
     /// registration: a forbidden signal, zero, a negative number, and a number at
@@ -1182,13 +2151,20 @@ mod tests {
                         } else {
                             Verdict::Cached
                         },
+                        duration_nanos: None,
+                        previous_duration_nanos: None,
                     }
                 })
                 .collect(),
             result: Ok(()),
             missing: Vec::new(),
             changed: Vec::new(),
+            program_changed: false,
             unchecked: Vec::new(),
+            fetches: Vec::new(),
+            fetch_nanos: Vec::new(),
+            duration_nanos: 0,
+            failed_step: None,
         }
     }
 
@@ -1211,12 +2187,12 @@ mod tests {
         );
     }
 
-    /// Every run counts as a command that ran, and a step counts as cached only
-    /// when it came from the cache every time the build reached it.
+    /// The final line counts tasks, not commands: a task that ran commands in two
+    /// passes and none in a third counts once, as ran, and not as cached.
     #[test]
-    fn counts_every_run_and_the_steps_that_never_ran() {
+    fn the_final_line_counts_tasks_that_ran() {
         let report = BuildReport {
-            order: Vec::new(),
+            order: vec![task_id(&result(&[]).task)],
             passes: vec![
                 Pass {
                     number: 1,
@@ -1233,7 +2209,15 @@ mod tests {
             ],
             outcome: BuildOutcome::Succeeded,
         };
-        assert_eq!(command_counts(&report), (3, 1));
+        let counts = BuildCounts::of(&report);
+        assert_eq!(
+            (counts.tasks, counts.failed, counts.ran, counts.cached),
+            (1, 0, 1, 0)
+        );
+        assert_eq!(
+            progress::final_line(&report.outcome, &counts, 0),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.0s"
+        );
     }
 
     /// How long the test waits for a build that panicked to end.
@@ -1315,6 +2299,7 @@ mod tests {
                 engine: EngineOptions {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
+                    offline: false,
                 },
             },
             engine,

@@ -48,7 +48,8 @@ and then only the defaults apply.
 
 A non-zero exit fails nothing by itself, so say what is acceptable:
 
-* `expect = [0]` fails the task on any other exit, and kizz prints the command with its output.
+* `expect = [0]` fails the task on any other exit, and kizz prints the command with its output in the task's failure block,
+  once the build ends.
 * Without `expect`, read `rc` and decide, for a command whose failure means something else, such as `grep`:
 
 ```starlark
@@ -59,6 +60,21 @@ if found.rc == 0:
 
 Once a build settles, kizz warns about each non-zero exit or signal that a program left unchecked in the results that stand.
 In CI, `kizz build --fail-unchecked ci` turns those warnings into task failures, so none goes unnoticed.
+
+## Read build output from an agent
+
+A build prints little when it succeeds, so an AI agent or a script that reads it spends little of its context on success.
+
+* Read the last line of standard output first: it is always the final line,
+  such as `build failed: 40 tasks, 1 failed, 3 ran, 37 cached  2m05s`, and the exit status agrees with it.
+* Each failing task has one block before that line, with its command, working directory, exit,
+  the `expect` that rejected it and the last 40 lines of its output.
+* `kizz why <kizz.md>:<line>`, the pointer that a block and a warning line give,
+  shows the task's whole stored output and how each of its commands ended, without building again.
+* `kizz build --json` writes JSON Lines records in place of the text, with a `summary` record last,
+  and `--output=<file>` writes the same records to a file while the text stays on standard output;
+  [the kizz build records](@/reference/build-report.md) lists their fields.
+* `print(..., debug=True)` lines go to standard error, so they never mix with the text or the records.
 
 ## Share common steps in modules
 
@@ -187,6 +203,36 @@ run("sh", "scripts/deploy.sh", task.args[0] if task.args else "staging", expect 
 ````
 
 `kizz run deploy -- production` then deploys to production.
+
+## Pin what you fetch, and keep mirrors out of Git
+
+Remote modules and `fetch()` bring network inputs into a build, as [fetching and vendoring](@/guide/fetching.md) explains.
+Some habits keep those builds reproducible and the project clean:
+
+* Pin a source where reproducibility matters: a `ref` that is a full commit ID for `github` and `git+` URLs,
+  or `sha256=` for a single file.
+  A pinned source is never checked again once it is in the cache, and a file with another hash fails the task.
+  A branch, and even a tag, can move.
+* Keep mirrors out of Git, for example with the directory in `.gitignore`, unless you mean to vendor them,
+  and keep your own files out of a mirrored directory, because a mirror stops on a file that no fetch wrote.
+* Put a vendoring `fetch()`, with `vendor=True`, in a task with a name and no targets,
+  run it with `kizz run <name>` when you want upstream's changes, and commit the result,
+  so that `kizz build` in CI never rewrites committed files:
+
+````markdown
+## Vendor the schemas
+
+```starlark name=vendor-schemas
+fetch("git+https://git.example.com/org/schemas.git//v2/?ref=main", "vendor/schemas/", vendor=True)
+```
+````
+
+* Choose `on_failure` deliberately.
+  `"fail"`, the default, stops a task when upstream does not answer, which suits CI;
+  `"warn"` or `"reuse"` let a build go on with the stored copy through an outage, which suits a source that rarely matters.
+  A definite answer, such as not found, fails the task whatever you choose.
+* Give a `ttl` to a source that changes rarely, so that every build does not ask upstream,
+  and set it from outside with `${VAR:-default}` in a `load` fragment, or with `env.caller()` in a task.
 
 ## Learn a tool's inputs with kizz execute first
 

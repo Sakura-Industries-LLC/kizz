@@ -56,8 +56,8 @@ kizz execute --output=report.txt -- sh -c 'cat notes.txt | wc -w'
 ## Where to read on
 
 * The [guide](@/guide/_index.md) explains [what kizz is](@/guide/what-is-kizz.md), how to [get started](@/guide/getting-started.md),
-  how to write [`kizz.md` files](@/guide/kizz-md.md), and how [caching](@/guide/caching.md),
-  [`kizz execute`](@/guide/execute.md) and [`kizz run`](@/guide/run.md) work.
+  how to write [`kizz.md` files](@/guide/kizz-md.md), and how [caching](@/guide/caching.md), [`kizz execute`](@/guide/execute.md),
+  [`kizz run`](@/guide/run.md) and [fetching and vendoring](@/guide/fetching.md) work.
 * The [reference](@/reference/_index.md) describes the [command line](@/reference/command-line.md),
   the [environment variables](@/reference/environment.md), the [report format](@/reference/execute-report.md),
   the [`kizz.md` format](@/reference/kizz-md.md) and the [Starlark functions](@/reference/starlark.md) of kizz.

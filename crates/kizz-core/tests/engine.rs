@@ -1428,7 +1428,8 @@ fn a_step_record_read_back_holds_every_field() -> TestResult {
     let after = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let request = tracer.requests().pop().ok_or("no request")?;
     assert_eq!(request.stdin.as_deref(), Some(&b"feed"[..]));
-    assert!(request.echo);
+    // A build echoes nothing live, whatever `stream` says.
+    assert!(!request.echo);
 
     let store = fixture.store()?;
     let stored = record(&store, &key)?;
@@ -1505,5 +1506,47 @@ fn malformed_patterns_fail_the_step_without_a_record() -> TestResult {
     assert_eq!(steps.decisions(), Vec::new());
     assert_eq!(tracer.requests(), Vec::new());
     assert_eq!(records(&store)?, Vec::new());
+    Ok(())
+}
+
+/// The engine of a build echoes nothing live, even for a step with `stream =
+/// True`, while the engine of `kizz run` ([`Engine::with_echo_every_step`]) echoes
+/// every step, with or without it; `stream` is in no step key.
+#[test]
+fn a_build_never_streams_and_kizz_run_streams_every_step() -> TestResult {
+    let fixture = Fixture::new()?;
+    let store = fixture.store()?;
+    let tracer = FakeTracer::quiet();
+    let mut streamed = fixture.step(&["tool", "build"]);
+    streamed.stream = true;
+    {
+        let engine = new_engine(&tracer, &store)?;
+        let steps = engine.task(PROGRAM, fixture.dir());
+        steps.execute(&streamed)?;
+    }
+    let built = tracer.requests();
+    assert_eq!(built.len(), 1, "{built:?}");
+    assert!(built.iter().all(|request| !request.echo), "{built:?}");
+
+    let plain = fixture.step(&["tool", "plain"]);
+    let mut run_streamed = fixture.step(&["tool", "streamed"]);
+    run_streamed.stream = true;
+    {
+        let engine = new_engine(&tracer, &store)?.with_echo_every_step(true);
+        let steps = engine.task(PROGRAM, fixture.dir());
+        steps.execute(&plain)?;
+        steps.execute(&run_streamed)?;
+    }
+    let requests = tracer.requests();
+    let run: Vec<&RunRequest> = requests.iter().skip(1).collect();
+    assert_eq!(run.len(), 2, "{requests:?}");
+    assert!(run.iter().all(|request| request.echo), "{requests:?}");
+
+    let mut quiet = streamed.clone();
+    quiet.stream = false;
+    assert_eq!(
+        step_key(PROGRAM, &streamed, 0)?,
+        step_key(PROGRAM, &quiet, 0)?
+    );
     Ok(())
 }

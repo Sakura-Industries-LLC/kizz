@@ -94,7 +94,7 @@ impl Project {
             root.join("kizz.md"),
             format!(
                 "# Deep\n\n```starlark deep name=deep\nnested = []\nfor _ in range({DEPTH}):\n    nested = \
-                 [nested]\nprint(\"built\")\n```\n\n# Ok\n\n```starlark ok name=ok\nprint(\"ok\")\n```\n"
+                 [nested]\nprint(\"built\")\n```\n\n# Ok\n\n```starlark ok name=ok\nprint(\"ok\", debug = True)\n```\n"
             ),
         )?;
         Ok(Self {
@@ -161,11 +161,18 @@ fn assert_stopped_cleanly(run: &Run) {
 }
 
 /// Require that `kizz build ok` in `project` succeeds after an overflow, and that
-/// its task printed.
+/// its task printed: its debug line, on standard error, since a build holds a
+/// plain `print()` line.
 fn assert_next_build_succeeds(project: &Project) -> TestResult {
     let next = project.kizz(&["build", "ok"], false)?;
     assert_eq!(next.status, Some(0), "{next:?}");
-    assert!(next.stdout.lines().any(|line| line == "ok: ok"), "{next:?}");
+    assert!(
+        next.stderr
+            .lines()
+            .any(|line| line == "ok  kizz.md:13  pass 1: ok"),
+        "{next:?}"
+    );
+    assert!(!next.stdout.contains("ok: ok"), "{next:?}");
     Ok(())
 }
 

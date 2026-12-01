@@ -24,10 +24,17 @@ Some commands run again anyway, such as one marked to run on every build or one 
 These are the commands of `kizz`:
 
 * `kizz build <targets>` runs every task tagged with the targets, in the current directory and below.
-* `kizz run <name>` runs one task by its name, once, showing each command and its output live.
+  It prints one line for each task that ran, counts the fully cached tasks, holds failures and warnings until the end,
+  and ends with one line that says how the build ended.
+* `kizz run <name>` runs one task by its name, once, showing each command and its output live;
+  `kizz run --quiet <name>` prints as a build does instead.
 * `kizz execute` runs any command under the tracer and reports what it touched, without a `kizz.md` and without the cache.
 * `kizz why` explains why each command of the most recent build ran or was cached, and `kizz list` lists the tasks.
 * `kizz cache clean` and `kizz cache reset` clean up the shared cache.
+
+A task program can also bring network inputs into a build by URL, which kizz fetches, caches and checks itself:
+a remote Starlark module with `load()`, and a file or a mirrored tree with `fetch()`,
+as [fetching and vendoring](@/guide/fetching.md) explains.
 
 Planned: `kizz graph`, to show the learned task graph, and `kizz image`, to build container images.
 Today both are parsed but not implemented, as [planned features](@/guide/planned.md) explains.
@@ -45,10 +52,12 @@ Kizz follows a few principles, which the [getting started](@/guide/getting-start
 * The user drives exceptions, never dependencies.
   Kizz never leaves a path out on its own; a task leaves out paths with `ignore` patterns.
 * Every decision is explainable: kizz says what changed and why it ran a command.
-* Nothing depends on Git or on a repository.
+* Discovery and build identity never depend on Git or on a repository.
   A build starts in the current directory and uses every `kizz.md` below it.
+  Git is needed only by a build that fetches from a `git+` URL.
 * Behavior kizz cannot observe, such as time, randomness and the network, is assumed absent.
   The user marks the commands that break that assumption, and kizz warns about the network connections it sees.
+  The exception is the network access that kizz performs and validates itself, for remote modules and `fetch()`.
 * A non-zero exit code never fails anything by itself.
   The task program decides which exit codes matter, and kizz warns loudly about the ones that it leaves unchecked.
 * Each task starts with an empty environment, and the task chooses every variable that its commands see.
@@ -64,7 +73,8 @@ It is not:
   Task programs read and write files anywhere and run any command, and a path such as `../../common.txt` is never a violation.
   Run kizz in a container when you want isolation.
 * A dependency manager.
-  It fetches nothing and resolves no versions; the only inputs that you manage are environment variables.
+  It resolves no versions and no transitive dependencies.
+  It fetches exactly the modules and files that a task program names by URL, and nothing else.
 * A remote cache.
   The cache belongs to one machine and one user, and a shared remote cache is not wanted.
 * A host for build daemons, such as the Gradle or Kotlin daemons or an `sccache` server.

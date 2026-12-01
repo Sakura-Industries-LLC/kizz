@@ -41,6 +41,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use kizz_store::{FetchDecision, FetchExplanation};
 use kizz_trace::{
     AbsolutePath, AccessKind, Connection, IncompleteReason, Observations, Outcome, ProcessTree,
     Program, Termination, TraceError,
@@ -230,6 +231,18 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::hierarchical("task_program.observations[].access.write"),
     JsonField::hierarchical("task_program.observations[].access.exec"),
     JsonField::hierarchical("task_program.observations[].access.xattr"),
+    JsonField::both("fetches"),
+    JsonField::both("fetches[].url"),
+    JsonField::both("fetches[].kind"),
+    JsonField::both("fetches[].decision"),
+    JsonField::both("fetches[].old_revision"),
+    JsonField::both("fetches[].new_revision"),
+    JsonField::both("fetches[].age"),
+    JsonField::both("fetches[].error"),
+    JsonField::both("fetches[].stale"),
+    JsonField::both("fetches[].written"),
+    JsonField::both("fetches[].removed"),
+    JsonField::both("fetches[].adopted"),
     JsonField::compact("observations"),
     JsonField::compact("observations[].path"),
     JsonField::compact("observations[].access"),
@@ -774,6 +787,9 @@ pub struct Report {
     pub commands: Vec<ReportCommand>,
     /// The task program's own accesses, for `kizz run`.
     pub task_program: Option<ReportTaskProgram>,
+    /// The task's fetches, remote modules included, in the order its program made
+    /// them, for `kizz run`.
+    pub fetches: Option<Vec<FetchExplanation>>,
     /// Every observation of every program of every command and of the task
     /// program, combined.
     pub observations: Observations,
@@ -819,10 +835,22 @@ impl Report {
         Self {
             commands,
             task_program,
+            fetches: None,
             observations,
             connections,
             totals,
         }
+    }
+
+    /// The report with the task's fetches `fetches`, remote modules included, in
+    /// the order its program made them, as `kizz run` reports them.
+    #[must_use]
+    pub fn with_fetches(
+        mut self,
+        fetches: Vec<FetchExplanation>,
+    ) -> Self {
+        self.fetches = Some(fetches);
+        self
     }
 
     /// Whether every command that ran was traced completely; cached commands do
@@ -865,6 +893,11 @@ impl Report {
                 text_groups(&mut block, &task_program.observations, None, 1);
             }
             blocks.push(block);
+        }
+        // The text block is left out when the task made no fetch; JSON still has
+        // `fetches: []`.
+        if let Some(fetches) = self.fetches.as_ref().filter(|fetches| !fetches.is_empty()) {
+            blocks.push(text_fetches(fetches));
         }
         if mode == ReportMode::Compact {
             let mut block = String::new();
@@ -957,6 +990,12 @@ impl Report {
                         }
                         Json::Object(members)
                     }),
+            ),
+            (
+                "fetches",
+                self.fetches.as_ref().map_or(Json::Null, |fetches| {
+                    Json::Array(fetches.iter().map(json_fetch).collect())
+                }),
             ),
         ];
         if mode == ReportMode::Compact {
@@ -1226,6 +1265,87 @@ fn text_command(
     text
 }
 
+/// The text block of the task's fetches: a line that counts them, then each fetch
+/// with its kind and URL, how kizz decided, its revisions, whether the copy used
+/// was stale, and the counts of files written, removed and adopted.
+fn text_fetches(fetches: &[FetchExplanation]) -> String {
+    let mut text = String::new();
+    line(&mut text, 0, &format!("fetches: {}", fetches.len()));
+    for (index, fetch) in fetches.iter().enumerate() {
+        line(
+            &mut text,
+            1,
+            &format!(
+                "fetch {}: {} {}",
+                index.saturating_add(1),
+                fetch.kind.name(),
+                escape_text(&fetch.url)
+            ),
+        );
+        let decision = match &fetch.decision {
+            FetchDecision::Fresh { age_seconds } => {
+                format!("fresh, age {age_seconds} seconds")
+            },
+            FetchDecision::ReusedAfterFailure { error } => {
+                format!("reused_after_failure, error: {}", escape_text(error))
+            },
+            other => other.name().to_owned(),
+        };
+        line(&mut text, 2, &format!("decision: {decision}"));
+        let revision = |revision: Option<&String>| {
+            revision.map_or_else(|| "none".to_owned(), |revision| escape_text(revision))
+        };
+        line(
+            &mut text,
+            2,
+            &format!(
+                "revision: {} before, {} now",
+                revision(fetch.old_revision.as_ref()),
+                revision(fetch.new_revision.as_ref())
+            ),
+        );
+        line(
+            &mut text,
+            2,
+            &format!("stale: {}", if fetch.stale { "yes" } else { "no" }),
+        );
+        line(
+            &mut text,
+            2,
+            &format!(
+                "files: written {}, removed {}, adopted {}",
+                fetch.written, fetch.removed, fetch.adopted
+            ),
+        );
+    }
+    text
+}
+
+/// The JSON object of one fetch, with its members in the order of
+/// "Observation report fields".
+fn json_fetch(fetch: &FetchExplanation) -> Json {
+    let optional_text =
+        |value: Option<&String>| value.map_or(Json::Null, |value| Json::text(value));
+    let (age, error) = match &fetch.decision {
+        FetchDecision::Fresh { age_seconds } => (Json::optional(Some(age_seconds)), Json::Null),
+        FetchDecision::ReusedAfterFailure { error } => (Json::Null, Json::text(error)),
+        _ => (Json::Null, Json::Null),
+    };
+    Json::Object(vec![
+        ("url", Json::text(&fetch.url)),
+        ("kind", Json::text(fetch.kind.name())),
+        ("decision", Json::text(fetch.decision.name())),
+        ("old_revision", optional_text(fetch.old_revision.as_ref())),
+        ("new_revision", optional_text(fetch.new_revision.as_ref())),
+        ("age", age),
+        ("error", error),
+        ("stale", Json::Bool(fetch.stale)),
+        ("written", Json::optional(Some(fetch.written))),
+        ("removed", Json::optional(Some(fetch.removed))),
+        ("adopted", Json::optional(Some(fetch.adopted))),
+    ])
+}
+
 /// Append the processes of one command to `text`, each nested under the process
 /// that created it, in the order they started.
 ///
@@ -1364,7 +1484,7 @@ impl Json {
 /// Append `value` to `text` as a JSON string, escaped as `serde_json` escapes it:
 /// `"` and `\` with a backslash, the control characters with a short escape where
 /// JSON has one and `\u00XX` otherwise, and everything else as it is.
-fn write_json_string(
+pub(crate) fn write_json_string(
     text: &mut String,
     value: &str,
 ) {

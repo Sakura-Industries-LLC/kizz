@@ -5,7 +5,9 @@
 //! Warnings found while discovering `kizz.md` files and parsing their task blocks.
 //!
 //! A warning never stops kizz, but it is probably a mistake, so the command line
-//! shows every warning loudly and repeats it in its final summary.
+//! shows every warning: a build prints each whole, once, when it ends, before the
+//! lines of its warning kinds; the other commands print it at once and repeat it in
+//! their final summary.
 
 use std::{
     fmt,

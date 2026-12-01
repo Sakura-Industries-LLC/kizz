@@ -20,7 +20,7 @@
 //! engine options say whether every command runs (`--no-cache`, see
 //! [`Engine::with_no_cache`]) and echoes its output live
 //! ([`Engine::with_echo_every_step`]), and the [`StepEvents`] follow each step as it
-//! starts or comes from the cache.
+//! starts, comes from the cache or ends.
 //!
 //! With [`Engine::with_report`] (`kizz run --output`), the run also keeps what its
 //! observation report needs ([`RunObservations`]): the command of each step that
@@ -220,9 +220,10 @@ impl RunReport {
     /// The observation report of the run, whose task program is named `task`, as
     /// output names the task, such as `kizz.md:3 (Build)`: one command for each
     /// step that the run reached, in order, each that ran the root of its own
-    /// process tree and each cache hit cached, without observations, and the task
-    /// program's own accesses as an entry of their own. `None` when the engine
-    /// wrote no report.
+    /// process tree and each cache hit cached, without observations, the task
+    /// program's own accesses as an entry of their own, and the task's fetches,
+    /// remote modules included, in the order its program made them. `None` when
+    /// the engine wrote no report.
     #[must_use]
     pub fn observation_report(
         &self,
@@ -236,6 +237,7 @@ impl RunReport {
                     observations: observed.task_program.clone(),
                 }),
             )
+            .with_fetches(self.result.fetches.clone())
         })
     }
 }

@@ -19,8 +19,15 @@
 //!   step names are compared and shown.
 //! * [`explanation`]: the contents of explanations: why a step ran, or that it was
 //!   cached, as the step-position records keep them for `kizz why`.
+//! * [`fetched`]: the records of the fetch store: one per fetched source, by its
+//!   canonical URL, and one per mirror that is not vendored, by its destination
+//!   directory.
+//! * [`content`]: the content files of the fetch store under `<cache>/fetch/`, named by
+//!   their BLAKE3 hash and written through a temporary file.
 
+pub mod content;
 pub mod explanation;
+pub mod fetched;
 pub mod identity;
 pub mod location;
 pub mod lock;
@@ -29,13 +36,23 @@ pub mod records;
 pub mod step;
 pub mod store;
 
+pub use content::{
+    COPY_BUFFER_SIZE, ContentError, ContentWriter, FETCH_DIR, FetchFiles, StoredContent,
+};
 pub use explanation::{
     BuildId, ChangedInput, EnvChange, Explanation, ModuleChange, ModuleChangeKind, Reason,
     SelfInflicted, TaskLabel, Verdict, Writer,
 };
+pub use fetched::{
+    ContentHashes, DestinationRecord, FileContent, RelativePath, Sha256Hash, SourceContent,
+    SourceKey, SourceKind, SourceRecord, TreeEntry, TreeEntryKind,
+};
 pub use identity::{
     CacheIdentity, IdentityDifference, IdentityKey, IdentityPart, identity_differences_text,
 };
+/// The validator that a source record keeps, from the fetch interface, so the users
+/// of the records need no second import.
+pub use kizz_fetch::{Validator, ValidatorKind};
 pub use location::{LocationError, cache_dir, cache_dir_from_env};
 pub use lock::{CacheLock, LOCK_FILE_NAME, LockDetails, LockError, LockOptions};
 pub use machine::{
@@ -43,16 +60,16 @@ pub use machine::{
     MachineStateRecord, MemoryRecord, machine_changes, machine_changes_text,
 };
 pub use records::{
-    Family, LastWriter, LearnedOrder, ModuleHash, PathKey, PositionKey, Record, RecordKey,
-    SchemaKey, SchemaVersion, StepKey, StepPosition, TaskId, TaskRecord, WrittenBy, database_key,
-    path_prefix,
+    Family, FetchDecision, FetchExplanation, FetchKind, LastWriter, LearnedOrder, ModuleHash,
+    ModuleName, PathKey, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, StepKey,
+    StepPosition, TaskId, TaskRecord, WrittenBy, database_key, path_prefix,
 };
 pub use step::{
     AccessBits, Attribute, Attributes, Capture, Change, ChangedRead, Connection, ContentHash,
     Difference, DirEntry, EntryKind, FileMeta, Listing, MAX_LISTED_NAMES, NotCachedReason,
     Observation, Owner, PERMISSION_BITS, PathState, ProgramPath, RecordedOutput, RunReason,
-    SpecialKind, StepExit, StepRecord, StepSpecRecord, Times, changed_reads_text, connections_text,
-    permission_bits, system_call_numbers,
+    SpecialKind, StepExit, StepRecord, StepSpecRecord, Times, changed_reads_head, connections_text,
+    permission_bits, system_call_numbers, unknown_calls_head,
 };
 pub use store::{
     DATABASE_DIR, EntryCounts, Inventory, SCHEMA_VERSION, STALL_THRESHOLD, Store, StoreError, Txn,

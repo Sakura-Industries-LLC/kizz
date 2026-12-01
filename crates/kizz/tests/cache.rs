@@ -25,6 +25,8 @@
               lock and print"
 )]
 
+mod support;
+
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -33,7 +35,11 @@ use std::{
     io::{self, BufRead as _, BufReader, Lines, Read as _, Write as _},
     os::{
         fd::{AsRawFd as _, FromRawFd as _},
-        unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _, process::CommandExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{FileTypeExt as _, OpenOptionsExt as _, symlink},
+            process::CommandExt as _,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
@@ -44,9 +50,11 @@ use std::{
 };
 
 use kizz_store::{
-    CacheIdentity, DATABASE_DIR, IdentityKey, IdentityPart, LOCK_FILE_NAME, LastWriter,
-    LearnedOrder, PathKey, PositionKey, SCHEMA_VERSION, SchemaKey, SchemaVersion, StepKey,
-    StepPosition, StepRecord, Store, StoreError, TaskId, TaskRecord, identity_differences_text,
+    AccessBits, CacheIdentity, DATABASE_DIR, DestinationRecord, FETCH_DIR, FileContent,
+    IdentityKey, IdentityPart, LOCK_FILE_NAME, LastWriter, LearnedOrder, PathKey, PositionKey,
+    RelativePath, SCHEMA_VERSION, SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord,
+    StepKey, StepPosition, StepRecord, Store, StoreError, StoredContent, TaskId, TaskRecord,
+    Validator, ValidatorKind, identity_differences_text,
 };
 use tempfile::TempDir;
 
@@ -69,9 +77,10 @@ const NO_TERMINAL: &str = "error: refusing to reset the cache without a terminal
 /// How long a test waits for output from a run on the pseudo-terminal.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A command that waits until the file `go` exists, after printing `started`.
-const HOLD: &str = "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 \
-                    ]; do sleep 0.1; i=$((i + 1)); done\", stream = True)";
+/// A command that waits until the file `go` exists, after creating the file
+/// `started`.
+const HOLD: &str = "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 \
+                    ]; do sleep 0.1; i=$((i + 1)); done\")";
 
 /// What one run of `kizz` produced.
 #[derive(Debug)]
@@ -440,13 +449,15 @@ impl Project {
         })
     }
 
-    /// Run `kizz build ci` in the directory `dir`, which must succeed.
+    /// Run `kizz build ci` in the directory `dir`, which must succeed and end with
+    /// its final line ([`support::final_line`]).
     fn build(
         &self,
         dir: &str,
     ) -> TestResult {
         let run = self.run(dir, &["build", "ci"])?;
         assert_eq!(run.status, Some(0), "{run:?}");
+        let _final = support::final_line(&run.stdout);
         Ok(())
     }
 
@@ -479,9 +490,10 @@ impl Project {
     }
 
     /// Start `kizz build ci` in the directory `dir`, with piped output, and wait
-    /// until its task's command prints `started`, which must be the first line of
-    /// output. Returns the process and the rest of its standard output, which the
-    /// caller keeps reading, so `kizz` can still write to it.
+    /// until its task's command creates the file `started` there
+    /// ([`support::wait_for_file`]): a build echoes no command output live. Returns
+    /// the process and its standard output, which the caller keeps reading, so
+    /// `kizz` can still write to it.
     fn start_build(
         &self,
         dir: &str,
@@ -492,12 +504,8 @@ impl Project {
             .stderr(Stdio::piped())
             .spawn()?;
         let stdout = child.stdout.take().ok_or("no standard output")?;
-        let mut lines = BufReader::new(stdout).lines();
-        let first = lines
-            .next()
-            .ok_or("kizz ended before its command started")??;
-        assert_eq!(first, "started");
-        Ok((child, lines))
+        support::wait_for_file(&self.root.join(dir).join("started"))?;
+        Ok((child, BufReader::new(stdout).lines()))
     }
 }
 
@@ -745,16 +753,25 @@ fn clean_removes_steps_on_deleted_files_and_keeps_steps_on_files_that_never_exis
     // The step on the deleted file runs again, and the other one stays cached.
     let rebuild = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(rebuild.status, Some(0), "{rebuild:?}");
+    let _final = support::final_line(&rebuild.stdout);
     assert!(
         rebuild
             .stdout
-            .starts_with("ran `cat input.txt` in kizz.md:3 (Read) step 1: never run"),
+            .starts_with("Read  step 1  cat input.txt  started\n"),
+        "{rebuild:?}"
+    );
+    assert!(
+        rebuild.stdout.contains("\nRead  kizz.md:3  new  OK  "),
+        "{rebuild:?}"
+    );
+    assert!(
+        rebuild.stdout.contains("\n  step 1  cat input.txt  OK"),
         "{rebuild:?}"
     );
     assert!(
         rebuild
             .stdout
-            .contains("cached `test -e never.txt` in kizz.md:10 (Probe) step 1\n"),
+            .contains("\nProbe  kizz.md:10  unchanged  OK  "),
         "{rebuild:?}"
     );
     Ok(())
@@ -999,6 +1016,181 @@ fn reset_all_empties_a_cache_with_another_schema_version() -> TestResult {
         )
     );
     assert!(project.entries()?.is_empty());
+    Ok(())
+}
+
+/// A file source record of the stored content `stored`, with one validator.
+fn file_source(stored: &StoredContent) -> SourceRecord {
+    SourceRecord {
+        validator: Validator::new([(ValidatorKind::ETag, "\"1\"".to_owned())]),
+        revision: Some("\"1\"".to_owned()),
+        checked_at_nanos: 1,
+        content: SourceContent::File {
+            file: FileContent {
+                hashes: stored.hashes,
+                size: stored.size,
+                executable: false,
+            },
+        },
+    }
+}
+
+/// The destination record of a mirror of `source` that wrote one file of `stored`.
+fn mirror_of(
+    source: &str,
+    stored: &StoredContent,
+) -> DestinationRecord {
+    DestinationRecord {
+        source: source.to_owned(),
+        files: [(RelativePath::new("a.md"), stored.hashes)].into(),
+        created_dirs: [RelativePath::new("")].into(),
+    }
+}
+
+/// `kizz cache reset --all --yes` on a cache with a `fetch/` directory wipes the
+/// fetch store with the database, says so, and counts its records; it leaves no
+/// `fetch/` directory. A cache whose only content is a `fetch/` directory is not
+/// empty, and the reset removes it too.
+#[test]
+fn reset_all_leaves_no_fetch_directory() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.build("")?;
+    let before = project.entries()?;
+    let cache = project.cache.path();
+    let fetch = cache.join(FETCH_DIR);
+    {
+        let store = Store::open(cache)?;
+        let files = store.fetch_files();
+        let stored = files.write(&mut &b"fetched\n"[..])?;
+        fs::create_dir_all(files.git_dir().join("remote.git"))?;
+        fs::write(files.temporary_dir().join("left"), "partial")?;
+        let url = "git+https://example.com/docs.git//a.md?ref=main";
+        let mut txn = store.write()?;
+        txn.put(&SourceKey(url.to_owned()), &file_source(&stored))?;
+        txn.put(
+            &PathKey(project.path("vendor/docs")),
+            &mirror_of(url, &stored),
+        )?;
+        txn.commit()?;
+        store.close()?;
+    }
+    assert!(fetch.is_dir());
+    let files = project.files()?;
+
+    let run = project.run("", &["cache", "reset", "--all", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "kizz cache reset --all wipes the whole cache at `{}`: {}, 1 source record, 1 \
+             destination record\nthe reset also removes the fetched content in `{}`\nwiped the \
+             whole cache: removed {}, 1 source record, 1 destination record, and the fetched \
+             content\n",
+            cache.display(),
+            before.description(),
+            fetch.display(),
+            before.counts()
+        )
+    );
+    assert!(!fetch.exists());
+    assert!(!cache.join("fetch.wiped").exists());
+    assert!(project.entries()?.is_empty());
+    assert_eq!(project.files()?, files);
+
+    // The cache now holds an empty database and, again, a fetch directory.
+    fs::create_dir_all(fetch.join("tmp"))?;
+    fs::write(fetch.join("tmp/left"), "partial")?;
+    let run = project.run("", &["cache", "reset", "--all", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let empty = Entries::default();
+    assert_eq!(
+        run.stdout,
+        format!(
+            "kizz cache reset --all wipes the whole cache at `{}`: {}\nthe reset also removes \
+             the fetched content in `{}`\nwiped the whole cache: removed {}, and the fetched \
+             content\n",
+            cache.display(),
+            empty.description(),
+            fetch.display(),
+            empty.counts()
+        )
+    );
+    assert!(!fetch.exists());
+    Ok(())
+}
+
+/// `kizz cache clean` cleans the fetch store without asking: with two content files
+/// of which a source record references one, it removes the other; it removes the
+/// destination record of a mirror whose directory is gone and keeps the one whose
+/// directory exists; it removes a leftover temporary file; it says how many of each
+/// it removed; and it changes no project file. A second clean finds nothing more.
+#[test]
+fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> TestResult {
+    let project = Project::new()?;
+    project.write("vendor/docs/a.md", "a\n")?;
+    project.write("old/docs/a.md", "a\n")?;
+    let mirror = project.path("vendor/docs");
+    let gone_mirror = project.path("old/docs");
+    let cache = project.cache.path();
+    let url = "git+https://example.com/docs.git//?ref=main";
+    let (referenced, unreferenced) = {
+        let store = Store::open(cache)?;
+        let files = store.fetch_files();
+        let referenced = files.write(&mut &b"referenced\n"[..])?;
+        let unreferenced = files.write(&mut &b"unreferenced\n"[..])?;
+        fs::write(files.temporary_dir().join("left"), "partial")?;
+        let mut txn = store.write()?;
+        txn.put(&SourceKey(url.to_owned()), &file_source(&referenced))?;
+        txn.put(&PathKey(mirror.clone()), &mirror_of(url, &referenced))?;
+        txn.put(&PathKey(gone_mirror.clone()), &mirror_of(url, &referenced))?;
+        txn.commit()?;
+        store.close()?;
+        (referenced, unreferenced)
+    };
+    fs::remove_dir_all(project.path("old"))?;
+    let files = project.files()?;
+
+    let run = project.run("", &["cache", "clean"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(
+        run.stdout,
+        "checked 2 recorded paths; 1 no longer exists\nremoved 0 step records, 0 step \
+         positions, 0 task records, 0 learned-order entries, 0 last-writer entries, 1 \
+         destination record; 1 content file that no source record references and 1 temporary \
+         file from the fetch store\n"
+    );
+    assert_eq!(project.files()?, files);
+    {
+        let store = Store::open(cache)?;
+        let fetch_files = store.fetch_files();
+        assert!(fetch_files.contains(&referenced.hashes.blake3));
+        assert!(!fetch_files.contains(&unreferenced.hashes.blake3));
+        assert_eq!(fs::read_dir(fetch_files.temporary_dir())?.count(), 0);
+        let txn = store.read()?;
+        assert_eq!(txn.scan::<SourceRecord>(&[])?.len(), 1);
+        let mirrors: Vec<PathBuf> = txn
+            .scan::<DestinationRecord>(&[])?
+            .into_iter()
+            .map(|(key, _)| key.0)
+            .collect();
+        assert_eq!(mirrors, [mirror]);
+        drop(txn);
+        store.close()?;
+    }
+
+    let again = project.run("", &["cache", "clean"])?;
+    assert_eq!(again.status, Some(0), "{again:?}");
+    assert_eq!(
+        again.stdout,
+        "checked 1 recorded path; 0 no longer exist\nnothing to remove: no cache entry is \
+         about a file that no longer exists\n"
+    );
     Ok(())
 }
 
@@ -1311,9 +1503,9 @@ const FIRST: &str = "cat in.txt && echo v1";
 /// The last argument of the second configuration of the steps in [`Owned`].
 const SECOND: &str = "cat in.txt && echo v2";
 
-/// The line of a verbose build that says the first configuration of `Mine` was
-/// cached.
-const MINE_CACHED: &str = "cached `sh -c cat in.txt && echo v1` in inside/kizz.md:3 (Mine) step 1";
+/// The start of the line of a verbose build that says that `Mine`, in its first
+/// configuration, was fully cached.
+const MINE_CACHED: &str = "Mine  inside/kizz.md:3  unchanged  OK  ";
 
 /// The projects of the end-to-end reset regressions: `inside/kizz.md` has the task
 /// `Mine`, whose step runs with an absolute `cwd` outside `inside`, and
@@ -1392,11 +1584,13 @@ impl<'p> Owned<'p> {
         ])
     }
 
-    /// Run `kizz --verbose build ci` in the projects' directory, which must succeed,
-    /// and return its standard output.
+    /// Run `kizz --verbose build ci` in the projects' directory, which must succeed
+    /// and end with its final line ([`support::final_line`]), and return its
+    /// standard output.
     fn build(&self) -> TestResult<String> {
         let run = self.project.run("", &["--verbose", "build", "ci"])?;
         assert_eq!(run.status, Some(0), "{run:?}");
+        let _final = support::final_line(&run.stdout);
         Ok(run.stdout)
     }
 
@@ -1551,9 +1745,10 @@ fn a_reset_follows_the_owners_of_step_records_not_their_working_directories() ->
     owned.configure("v1", "v1")?;
     let rebuilt = owned.build()?;
     for line in [
-        "ran `sh -c cat in.txt && echo v1` in inside/kizz.md:3 (Mine) step 1",
-        "cached `sh -c cat in.txt && echo v1` in outside/kizz.md:3 (Theirs) step 1",
-        "cached `cat shared.txt` in inside/kizz.md:10 (Shared) step 1",
+        "Mine  inside/kizz.md:3  new  OK  ",
+        "\n  step 1  sh -c cat in.txt && echo v1  OK",
+        "\nTheirs  outside/kizz.md:3  unchanged  OK  ",
+        "\nShared  inside/kizz.md:10  unchanged  OK  ",
     ] {
         assert!(rebuilt.contains(line), "{line}: {rebuilt}");
     }
@@ -1570,5 +1765,744 @@ fn a_reset_follows_the_owners_of_step_records_not_their_working_directories() ->
         owned.inside_shared.clone(),
         owned.outside_shared.clone()
     ]);
+    Ok(())
+}
+
+/// The question of a reset on a terminal that would leave mirrored files without a
+/// record and has no mirror option.
+const QUESTION_KEEPING: &str =
+    "Remove these entries and leave the mirrored files in place, untracked? [y/N] ";
+
+/// The source of the mirrors that the tests record straight into the cache.
+const MIRROR_URL: &str = "git+https://example.com/docs.git//docs/?ref=main";
+
+/// The files of the recorded mirror of most mirror tests: what the fetch wrote.
+const MIRROR_FILES: [(&str, &str); 4] = [
+    ("a.md", "a\n"),
+    ("deep/b.md", "b\n"),
+    ("keep/c.md", "c\n"),
+    ("edited.md", "fetched\n"),
+];
+
+/// The directories that the fetch of the recorded mirror created.
+const MIRROR_DIRS: [&str; 3] = ["", "deep", "keep"];
+
+/// Writes the files of a mirror in the project directory `dir`, each with the
+/// content that the fetch wrote, and records the mirror's destination record, with
+/// the directories `dirs` that the fetch created, and the content in the fetch
+/// store; returns the mirror's directory.
+fn put_mirror(
+    project: &Project,
+    dir: &str,
+    files: &[(&str, &str)],
+    dirs: &[&str],
+) -> TestResult<PathBuf> {
+    let root = project.path(dir);
+    let store = Store::open(project.cache.path())?;
+    let fetch = store.fetch_files();
+    let mut record = DestinationRecord {
+        source: MIRROR_URL.to_owned(),
+        files: BTreeMap::new(),
+        created_dirs: dirs.iter().map(|&dir| RelativePath::new(dir)).collect(),
+    };
+    for &(path, content) in files {
+        project.write(&format!("{dir}/{path}"), content)?;
+        let stored = fetch.write(&mut content.as_bytes())?;
+        record.files.insert(RelativePath::new(path), stored.hashes);
+    }
+    let mut txn = store.write()?;
+    txn.put(&PathKey(root.clone()), &record)?;
+    txn.commit()?;
+    store.close()?;
+    Ok(root)
+}
+
+/// The directories of the destination records in the cache, in key order.
+fn destinations(project: &Project) -> TestResult<Vec<PathBuf>> {
+    let store = Store::open(project.cache.path())?;
+    let keys = store
+        .read()?
+        .scan::<DestinationRecord>(&[])?
+        .into_iter()
+        .map(|(key, _)| key.0)
+        .collect();
+    store.close()?;
+    Ok(keys)
+}
+
+/// A project with a built task, a recorded mirror in `docs` whose `edited.md` was
+/// edited since it was fetched and which holds a stray file in `keep`, a vendored
+/// directory, and a single fetched file; returns the mirror's directory.
+fn mirrored_project(project: &Project) -> TestResult<PathBuf> {
+    project.kizz_md("", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.build("")?;
+    let docs = put_mirror(project, "docs", &MIRROR_FILES, &MIRROR_DIRS)?;
+    project.write("docs/edited.md", "mine\n")?;
+    project.write("docs/keep/stray.txt", "no fetch wrote this\n")?;
+    project.write("vendored/.kizz.vendor", "")?;
+    project.write("vendored/a.md", "a\n")?;
+    project.write("single.txt", "a\n")?;
+    let store = Store::open(project.cache.path())?;
+    let stored = store.fetch_files().write(&mut &b"a\n"[..])?;
+    let mut txn = store.write()?;
+    txn.put(
+        &SourceKey("https://example.com/single.txt".to_owned()),
+        &file_source(&stored),
+    )?;
+    txn.commit()?;
+    store.close()?;
+    Ok(docs)
+}
+
+/// `--yes --remove-mirrors` asks nothing, lists the mirror and its file changed
+/// since it was fetched, deletes exactly the recorded files, the edited one
+/// included, and the created directory that ends up empty, and keeps the stray
+/// file and the directories that hold it, a vendored directory and a single fetched
+/// file; then it removes the destination record with the other entries.
+#[test]
+fn remove_mirrors_deletes_only_recorded_files_and_emptied_directories() -> TestResult {
+    let project = Project::new()?;
+    let docs = mirrored_project(&project)?;
+    let before = project.entries()?;
+
+    let run = project.run("", &["cache", "reset", "--yes", "--remove-mirrors"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert!(!run.stdout.contains("[y/N]"), "{run:?}");
+    for line in [
+        format!(
+            ": {}, 1 destination record\n",
+            before.under(&project.root).description()
+        ),
+        "the reset removes the destination record of 1 mirror whose files are in the \
+         project:\n"
+            .to_owned(),
+        format!(
+            "  `{}` from `{MIRROR_URL}`: 3 recorded files as fetched, 1 changed since fetched, \
+             1 directory that the fetch created\n",
+            docs.display()
+        ),
+        format!(
+            "    changed since fetched: `{}`\n",
+            docs.join("edited.md").display()
+        ),
+        "deleted 4 mirrored files and 1 directory of 1 mirror\n".to_owned(),
+        format!("removed {}, 1 destination record\n", before.counts()),
+    ] {
+        assert!(run.stdout.contains(&line), "{line:?}: {run:?}");
+    }
+    for gone in ["a.md", "deep", "keep/c.md", "edited.md"] {
+        assert!(!docs.join(gone).exists(), "{gone}");
+    }
+    assert!(docs.join("keep/stray.txt").is_file());
+    assert!(project.path("vendored/.kizz.vendor").is_file());
+    assert!(project.path("vendored/a.md").is_file());
+    assert!(project.path("single.txt").is_file());
+    assert_eq!(destinations(&project)?, Vec::<PathBuf>::new());
+    assert!(project.entries()?.is_empty());
+    Ok(())
+}
+
+/// The files of a mirror are deleted before any record is removed: when a file
+/// cannot be deleted, the reset stops with status 2, says what it could not delete
+/// and what it deleted before, and keeps every entry, the destination record
+/// included, which still lists the files that remain. The recorded `deep/b.md`
+/// becomes a directory that holds a file once the question is shown, which no
+/// user, root included, can delete as a file.
+#[test]
+fn a_failed_deletion_keeps_every_record() -> TestResult {
+    let project = Project::new()?;
+    let docs = mirrored_project(&project)?;
+    let before = project.entries()?;
+    let b_md = docs.join("deep/b.md");
+
+    let mut session = Session::start(project.command("", &["cache", "reset", "--remove-mirrors"]))?;
+    session.wait_for(QUESTION)?;
+    fs::remove_file(&b_md)?;
+    project.write("docs/deep/b.md/inside.txt", "not a file of the mirror\n")?;
+    session.answer("y")?;
+    let (status, output) = session.finish()?;
+    assert_eq!(status, Some(2), "{output}");
+    assert!(
+        output.contains(&format!("error: cannot delete `{}`: ", b_md.display())),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "; deleted 1 mirrored file and 0 directories before it; no cache entry was \
+             removed, so the mirrors' destination records still list the files that remain"
+        ),
+        "{output}"
+    );
+    assert!(!docs.join("a.md").exists());
+    assert!(b_md.join("inside.txt").is_file());
+    assert!(docs.join("keep/c.md").is_file() && docs.join("edited.md").is_file());
+    assert_eq!(destinations(&project)?, [docs]);
+    assert_eq!(project.entries()?, before);
+    Ok(())
+}
+
+/// A destination record that names an absolute path or a path with a `..`
+/// component is refused by `--yes --remove-mirrors` with status 2 before anything
+/// is deleted or removed, and the message names the mirror and each rejected path;
+/// the files those paths point at, outside the mirror, and every entry stay.
+#[test]
+fn remove_mirrors_refuses_a_record_with_rejected_paths() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.build("")?;
+    let docs = project.path("docs");
+    let absolute = project.path("outside/abs.md");
+    let absolute_text = absolute.to_str().ok_or("not UTF-8")?.to_owned();
+    project.write("docs/a.md", "a\n")?;
+    project.write("outside/abs.md", "abs\n")?;
+    project.write("outside/up.md", "up\n")?;
+    let store = Store::open(project.cache.path())?;
+    let fetch = store.fetch_files();
+    let mut record = DestinationRecord {
+        source: MIRROR_URL.to_owned(),
+        files: BTreeMap::new(),
+        created_dirs: [RelativePath::new("")].into_iter().collect(),
+    };
+    for (path, content) in [
+        ("a.md", "a\n"),
+        (absolute_text.as_str(), "abs\n"),
+        ("../outside/up.md", "up\n"),
+    ] {
+        let stored = fetch.write(&mut content.as_bytes())?;
+        record.files.insert(RelativePath::new(path), stored.hashes);
+    }
+    let mut txn = store.write()?;
+    txn.put(&PathKey(docs.clone()), &record)?;
+    txn.commit()?;
+    store.close()?;
+    let before = project.entries()?;
+    let files = project.files()?;
+
+    let run = project.run("", &["cache", "reset", "--yes", "--remove-mirrors"])?;
+    assert_eq!(run.status, Some(2), "{run:?}");
+    for part in [
+        "error: --remove-mirrors stopped before any change, because the fetch store names \
+         paths that are rejected: "
+            .to_owned(),
+        format!("the mirror `{}` from `{MIRROR_URL}`: ", docs.display()),
+        format!("the recorded file {absolute_text:?} ("),
+        "the recorded file \"../outside/up.md\" (".to_owned(),
+    ] {
+        assert!(run.stderr.contains(&part), "{part:?}: {run:?}");
+    }
+    assert!(!run.stderr.contains("\"a.md\""), "{run:?}");
+    assert!(absolute.is_file());
+    assert!(project.path("outside/up.md").is_file());
+    assert!(docs.join("a.md").is_file());
+    assert_eq!(project.files()?, files);
+    assert_eq!(project.entries()?, before);
+    assert_eq!(destinations(&project)?, [docs]);
+    Ok(())
+}
+
+/// A created directory of a mirror replaced by a symbolic link to a directory
+/// outside the mirror is never deleted through: `--yes --remove-mirrors` deletes
+/// the other recorded files and leaves the file with the recorded name in the
+/// linked directory, and the link itself.
+#[test]
+fn remove_mirrors_never_deletes_through_a_symbolic_link() -> TestResult {
+    let project = Project::new()?;
+    let docs = mirrored_project(&project)?;
+    project.write("outside/b.md", "b\n")?;
+    fs::remove_dir_all(docs.join("deep"))?;
+    symlink(project.path("outside"), docs.join("deep"))?;
+
+    let run = project.run("", &["cache", "reset", "--yes", "--remove-mirrors"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        run.stdout
+            .contains("deleted 3 mirrored files and 0 directories of 1 mirror\n"),
+        "{run:?}"
+    );
+    assert!(project.path("outside/b.md").is_file());
+    assert!(docs.join("deep").is_symlink());
+    assert!(!docs.join("a.md").exists() && !docs.join("edited.md").exists());
+    assert_eq!(destinations(&project)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+/// Without a terminal, or with `--yes`, a reset that would leave mirrored files
+/// without a record and has no mirror option exits with status 2 and names both
+/// options, and changes nothing; both options together are a usage error;
+/// `--keep-mirrors` still needs `--yes` without a terminal, and with it removes the
+/// records and keeps every file.
+#[test]
+fn without_a_question_a_mirror_option_is_required() -> TestResult {
+    let project = Project::new()?;
+    let docs = mirrored_project(&project)?;
+    let before = project.entries()?;
+    let files = project.files()?;
+    let no_terminal = format!("{NO_TERMINAL}\n");
+    let needed = "error: the reset would leave the files of 1 mirror without a record; pass \
+                  --remove-mirrors to delete them or --keep-mirrors to leave them in place, \
+                  untracked\n";
+
+    for (args, error) in [
+        (&["cache", "reset"][..], needed),
+        (&["cache", "reset", "--yes"][..], needed),
+        (&["cache", "reset", "--all"][..], needed),
+        (&["cache", "reset", "--all", "--yes"][..], needed),
+        (
+            &[
+                "cache",
+                "reset",
+                "--yes",
+                "--remove-mirrors",
+                "--keep-mirrors",
+            ][..],
+            "error: `--remove-mirrors` and `--keep-mirrors` contradict each other; pass one of \
+             them\n",
+        ),
+        (
+            &["cache", "reset", "--keep-mirrors"][..],
+            no_terminal.as_str(),
+        ),
+        (
+            &["cache", "reset", "--remove-mirrors"][..],
+            no_terminal.as_str(),
+        ),
+    ] {
+        let run = project.run("", args)?;
+        assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
+        assert_eq!(run.stderr, error, "{args:?}: {run:?}");
+        assert_eq!(project.entries()?, before, "{args:?}");
+        assert_eq!(destinations(&project)?, slice::from_ref(&docs), "{args:?}");
+        assert_eq!(project.files()?, files, "{args:?}");
+    }
+
+    let run = project.run("", &["cache", "reset", "--yes", "--keep-mirrors"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        run.stdout
+            .contains("--keep-mirrors leaves their files in place, untracked\n"),
+        "{run:?}"
+    );
+    assert_eq!(destinations(&project)?, Vec::<PathBuf>::new());
+    assert!(project.entries()?.is_empty());
+    assert_eq!(project.files()?, files);
+    Ok(())
+}
+
+/// On a terminal without a mirror option, the reset lists the mirror and asks
+/// whether to remove the entries and leave the mirrored files untracked: "no"
+/// aborts the whole reset, removing no entry of any family and deleting no file;
+/// "yes" resets and keeps the files.
+#[test]
+fn on_a_terminal_the_question_says_the_mirrored_files_stay_untracked() -> TestResult {
+    let project = Project::new()?;
+    let docs = mirrored_project(&project)?;
+    let before = project.entries()?;
+    let files = project.files()?;
+
+    let mut session = Session::start(project.command("", &["cache", "reset"]))?;
+    session.wait_for(QUESTION_KEEPING)?;
+    session.answer("n")?;
+    let (status, output) = session.finish()?;
+    assert_eq!(status, Some(0), "{output}");
+    assert!(
+        output.contains(&format!("  `{}` from `{MIRROR_URL}`: ", docs.display())),
+        "{output}"
+    );
+    assert!(!output.contains(QUESTION), "{output}");
+    assert!(
+        output.ends_with(&format!(
+            "{QUESTION_KEEPING}n\nreset declined; nothing was removed\n"
+        )),
+        "{output}"
+    );
+    assert_eq!(project.entries()?, before);
+    assert_eq!(destinations(&project)?, slice::from_ref(&docs));
+    assert_eq!(project.files()?, files);
+
+    let mut session = Session::start(project.command("", &["cache", "reset"]))?;
+    session.wait_for(QUESTION_KEEPING)?;
+    session.answer("y")?;
+    let (status, output) = session.finish()?;
+    assert_eq!(status, Some(0), "{output}");
+    assert!(
+        output.contains(&format!("{QUESTION_KEEPING}y\nremoved ")),
+        "{output}"
+    );
+    assert!(project.entries()?.is_empty());
+    assert_eq!(destinations(&project)?, Vec::<PathBuf>::new());
+    assert_eq!(project.files()?, files);
+    Ok(())
+}
+
+/// Either mirror option on a reset that leaves no mirrored file changes nothing
+/// about it: it prints and removes what the reset without it does, and deletes
+/// nothing. A mirror whose files are all gone leaves nothing behind and needs no
+/// option.
+#[test]
+fn a_mirror_option_without_a_mirror_changes_nothing() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"echo a > a.txt\")")])?;
+    project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\")")])?;
+    project.kizz_md("c", &[("C", "run(\"sh\", \"-c\", \"echo c > c.txt\")")])?;
+    project.build("")?;
+    let files = project.files()?;
+    let plain = project.run("a", &["cache", "reset", "--yes"])?;
+    let removing = project.run("b", &["cache", "reset", "--yes", "--remove-mirrors"])?;
+    let keeping = project.run("c", &["cache", "reset", "--yes", "--keep-mirrors"])?;
+    for run in [&plain, &removing, &keeping] {
+        assert_eq!(run.status, Some(0), "{run:?}");
+    }
+    let path_of = |dir: &str| project.path(dir).display().to_string();
+    assert_eq!(
+        removing.stdout.replace(&path_of("b"), &path_of("a")),
+        plain.stdout
+    );
+    assert_eq!(
+        keeping.stdout.replace(&path_of("c"), &path_of("a")),
+        plain.stdout
+    );
+    assert!(project.entries()?.is_empty());
+    assert_eq!(project.files()?, files);
+
+    let gone = put_mirror(&project, "gone", &[("a.md", "a\n")], &[""])?;
+    fs::remove_dir_all(&gone)?;
+    let run = project.run("", &["cache", "reset", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(!run.stdout.contains("mirror"), "{run:?}");
+    assert_eq!(destinations(&project)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+/// `kizz cache reset --all` follows the same rules: with `--yes` and no mirror
+/// option it is refused, and with `--yes --remove-mirrors` it deletes the mirrored
+/// files and leaves no `fetch/` directory.
+#[test]
+fn reset_all_removes_mirrors_with_the_cache() -> TestResult {
+    let project = Project::new()?;
+    let docs = mirrored_project(&project)?;
+    let run = project.run("", &[
+        "cache",
+        "reset",
+        "--all",
+        "--yes",
+        "--remove-mirrors",
+    ])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        run.stdout.contains(
+            "deleted 4 mirrored files and 1 directory of 1 mirror\nwiped the whole cache"
+        ),
+        "{run:?}"
+    );
+    assert!(docs.join("keep/stray.txt").is_file());
+    assert!(!docs.join("a.md").exists() && !docs.join("deep").exists());
+    assert!(project.path("vendored/a.md").is_file());
+    assert!(project.path("single.txt").is_file());
+    assert!(!project.cache.path().join(FETCH_DIR).exists());
+    assert!(project.entries()?.is_empty());
+    Ok(())
+}
+
+/// A cache that kizz cannot read as its own, of another identity or another schema
+/// version, needs no mirror option for `reset --all --yes`, which wipes it and
+/// leaves the mirrored files, and refuses `--remove-mirrors`, since its paths
+/// describe another machine, changing nothing.
+#[test]
+fn a_foreign_cache_refuses_remove_mirrors_and_needs_no_option() -> TestResult {
+    for foreign in ["identity", "schema"] {
+        let project = Project::new()?;
+        let docs = mirrored_project(&project)?;
+        {
+            let store = Store::open(project.cache.path())?;
+            let mut txn = store.write()?;
+            if foreign == "identity" {
+                let mut other = CacheIdentity::current();
+                other.host.push_str(".elsewhere");
+                txn.put(&IdentityKey, &other)?;
+            } else {
+                let version = SCHEMA_VERSION
+                    .checked_add(1)
+                    .ok_or("no next schema version")?;
+                txn.put(&SchemaKey, &SchemaVersion { version })?;
+            }
+            txn.commit()?;
+            store.close()?;
+        }
+        let inventory = Store::inventory(project.cache.path())?;
+        let files = project.files()?;
+
+        let run = project.run("", &[
+            "cache",
+            "reset",
+            "--all",
+            "--yes",
+            "--remove-mirrors",
+        ])?;
+        assert_eq!(run.status, Some(2), "{foreign}: {run:?}");
+        assert!(
+            run.stderr
+                .contains("its paths describe another machine or another kizz"),
+            "{foreign}: {run:?}"
+        );
+        assert_eq!(
+            Store::inventory(project.cache.path())?,
+            inventory,
+            "{foreign}"
+        );
+        assert_eq!(project.files()?, files, "{foreign}");
+
+        let run = project.run("", &["cache", "reset", "--all", "--yes"])?;
+        assert_eq!(run.status, Some(0), "{foreign}: {run:?}");
+        assert!(!run.stdout.contains("mirror"), "{foreign}: {run:?}");
+        assert!(docs.join("a.md").is_file(), "{foreign}");
+        assert_eq!(project.files()?, files, "{foreign}");
+        assert_eq!(
+            Store::inventory(project.cache.path())?,
+            kizz_store::Inventory::default(),
+            "{foreign}"
+        );
+    }
+    Ok(())
+}
+
+/// Runs `git` with `arguments` in `dir`, with a home of its own and no system
+/// configuration, and returns its standard output.
+fn git(
+    home: &Path,
+    dir: &Path,
+    arguments: &[&str],
+) -> TestResult<String> {
+    let output = Command::new("git")
+        .args(arguments)
+        .env_clear()
+        .envs(git_environment(home))
+        .env("GIT_AUTHOR_NAME", "Kizz Test")
+        .env("GIT_AUTHOR_EMAIL", "test@kizz.invalid")
+        .env("GIT_COMMITTER_NAME", "Kizz Test")
+        .env("GIT_COMMITTER_EMAIL", "test@kizz.invalid")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// The environment that `git`, and `kizz` when it fetches with git, gets besides
+/// the cache: the test's `PATH`, a home of its own, and no system configuration.
+fn git_environment(home: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", home.display().to_string()),
+        ("XDG_CONFIG_HOME", home.display().to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_owned()),
+    ]
+}
+
+/// The content files of the fetch store, sorted.
+fn content_files(project: &Project) -> TestResult<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut pending = vec![project.cache.path().join(FETCH_DIR)];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                if path.file_name() != Some(OsStr::new("git")) {
+                    pending.push(path);
+                }
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// End to end with real mirrors of a local repository:
+/// `kizz cache reset <path> --yes --keep-mirrors` removes the destination record of
+/// the mirror under the path and not the one outside it, keeps every source record
+/// and content file, and leaves the mirrored files in place; the next build treats
+/// them as files with no record and adopts them, since they hold upstream's
+/// content, without rewriting them.
+#[test]
+fn a_path_reset_keeping_mirrors_leaves_files_the_next_build_adopts() -> TestResult {
+    let project = Project::new()?;
+    let home = project.path("home");
+    let upstream = project.path("upstream");
+    fs::create_dir_all(&home)?;
+    project.write("upstream/docs/a.md", "a\n")?;
+    project.write("upstream/docs/sub/b.md", "b\n")?;
+    git(&home, &upstream, &[
+        "init",
+        "--quiet",
+        "--initial-branch=main",
+    ])?;
+    git(&home, &upstream, &["add", "--all"])?;
+    git(&home, &upstream, &["commit", "--quiet", "-m", "first"])?;
+    let url = format!("git+file://{}//docs/?ref=main", upstream.display());
+    for dir in ["inside", "outside"] {
+        project.kizz_md(dir, &[(
+            "Mirror",
+            &format!("fetch(\"{url}\", \"mirror/\")"),
+        )])?;
+    }
+    let kizz = |dir: &str, args: &[&str]| -> TestResult<Run> {
+        let output = project
+            .command(dir, args)
+            .envs(git_environment(&home))
+            .output()?;
+        Ok(Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    };
+    for dir in ["inside", "outside"] {
+        let run = kizz(dir, &["build", "ci"])?;
+        assert_eq!(run.status, Some(0), "{dir}: {run:?}");
+        let _final = support::final_line(&run.stdout);
+    }
+    let inside = project.path("inside/mirror");
+    let outside = project.path("outside/mirror");
+    assert_eq!(destinations(&project)?, [inside.clone(), outside.clone()]);
+    let store = Store::open(project.cache.path())?;
+    let (sources, recorded) = {
+        let txn = store.read()?;
+        (
+            txn.scan::<SourceRecord>(&[])?,
+            txn.get::<DestinationRecord>(&PathKey(inside.clone()))?
+                .ok_or("no record of the mirror")?,
+        )
+    };
+    store.close()?;
+    let contents = content_files(&project)?;
+    let modified = fs::metadata(inside.join("a.md"))?.modified()?;
+    let files = project.files()?;
+
+    let run = kizz("", &["cache", "reset", "inside", "--yes", "--keep-mirrors"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        run.stdout.contains(&format!(
+            "  `{}` from `{url}`: 2 recorded files as fetched, 0 changed since fetched, 2 \
+             directories that the fetch created\n",
+            inside.display()
+        )),
+        "{run:?}"
+    );
+    assert!(run.stdout.contains(", 1 destination record\n"), "{run:?}");
+    assert_eq!(destinations(&project)?, slice::from_ref(&outside));
+    let store = Store::open(project.cache.path())?;
+    assert_eq!(store.read()?.scan::<SourceRecord>(&[])?, sources);
+    store.close()?;
+    assert_eq!(content_files(&project)?, contents);
+    assert_eq!(project.files()?, files);
+
+    let run = kizz("inside", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let _final = support::final_line(&run.stdout);
+    assert_eq!(destinations(&project)?, [inside.clone(), outside]);
+    let store = Store::open(project.cache.path())?;
+    let adopted = store
+        .read()?
+        .get::<DestinationRecord>(&PathKey(inside.clone()))?
+        .ok_or("no record of the adopted mirror")?;
+    store.close()?;
+    assert_eq!(adopted.files, recorded.files);
+    assert_eq!(fs::metadata(inside.join("a.md"))?.modified()?, modified);
+    assert_eq!(fs::read_to_string(inside.join("sub/b.md"))?, "b\n");
+    Ok(())
+}
+
+/// The path of `bash` in [`PATH`], if there is one.
+fn bash() -> Option<PathBuf> {
+    PATH.split(':')
+        .map(|dir| Path::new(dir).join("bash"))
+        .find(|path| path.is_file())
+}
+
+/// Whether `path` is a character or block device, following symbolic links.
+fn is_device(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| {
+        metadata.file_type().is_char_device() || metadata.file_type().is_block_device()
+    })
+}
+
+/// A write to a device is no output (the "last writers" item under "Database" in
+/// the architecture), so a reset has nothing of it
+/// to count or remove: `kizz build` runs on a pseudo-terminal that the test opens
+/// and makes its controlling terminal, so the commands of two unrelated tasks, which
+/// run through `bash -c`, have a controlling terminal, and each opens `/dev/tty`
+/// read-write, as bash does on a terminal; the command opens it itself too, so the
+/// test does not depend on the version of bash, and fails if there is no
+/// controlling terminal. The build stores no last-writer entry for `/dev/tty` or
+/// any other device and no learned order, while the step records still hold the
+/// write. Without bash the test is skipped, and says so.
+#[test]
+fn a_write_to_the_terminal_makes_no_last_writer_and_no_order() -> TestResult {
+    if bash().is_none() {
+        writeln!(
+            io::stderr(),
+            "NOTICE: a_write_to_the_terminal_makes_no_last_writer_and_no_order: skipped, \
+             no bash in {PATH}, so no command runs through `bash -c`"
+        )?;
+        return Ok(());
+    }
+    let tty = Path::new("/dev/tty");
+    let project = Project::new()?;
+    project.kizz_md("", &[
+        (
+            "One",
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo one > one.txt\")",
+        ),
+        (
+            "Two",
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo two > two.txt\")",
+        ),
+    ])?;
+    let mut command = project.command("", &["build", "ci"]);
+    // SAFETY: the closure runs in the child between fork and exec, after its standard
+    // input became the terminal side, and calls only `setsid` and `ioctl`, which are
+    // async-signal-safe, and reads `errno`.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (status, output) = Session::start(command)?.finish()?;
+    assert_eq!(status, Some(0), "{output}");
+    let entries = project.entries()?;
+    let written = entries.steps.iter().any(|(_, record)| {
+        record.observations.iter().any(|observation| {
+            observation.path == tty && observation.access.contains(AccessBits::WRITE)
+        })
+    });
+    assert!(
+        written,
+        "no step record holds the write to /dev/tty: {entries:#?}"
+    );
+    assert!(
+        entries
+            .writers
+            .iter()
+            .all(|(key, _)| key.0 != tty && !is_device(&key.0)),
+        "{entries:#?}"
+    );
+    assert!(entries.orders.is_empty(), "{entries:#?}");
     Ok(())
 }

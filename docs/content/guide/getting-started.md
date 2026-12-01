@@ -91,19 +91,24 @@ kizz --no-banner build ci
 ```
 
 ```text
-ran `wc -w notes.txt` in kizz.md:5 (Count the words) step 1: never run: there is no record for this step
-pass 2: a command ran and a task program changed a file in pass 1, so every selected task is checked again
-build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached
+Count the words  kizz.md:5  new  OK  0.1s
+  step 1  wc -w notes.txt  OK  0.1s
+build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
-Kizz printed each command it ran, with the reason it ran.
-Because a command ran, kizz checked the task again in a second pass, in which nothing ran, so the build was finished.
-[The kizz.md page](@/guide/kizz-md.md) explains passes.
+Kizz printed one line for the task that ran, with its status, `new`, and its time, and one line under it for each command that ran.
+The task's one command has the task's status, so its line leaves the status out rather than repeat it.
+Because a command ran, kizz checked the task again in a second pass, in which nothing ran, so the build was finished;
+the second pass prints nothing.
+The last line says how the build ended: 1 task, none failed, 1 ran, none fully cached, and how long the build took.
+[The kizz.md page](@/guide/kizz-md.md) explains passes,
+and [the command-line reference](@/reference/command-line.md#output-of-a-build) every status.
 
-Build again, and the command is cached:
+Build again, and the task is fully cached, so kizz only counts it:
 
 ```text
-build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached
+ok: 1 task unchanged  0.0s
+build succeeded: 1 task, 0 failed, 0 ran, 1 cached  0.0s
 ```
 
 The task program itself ran again, as it does in every build, but `run()` gave it the recorded result of `wc`.
@@ -111,14 +116,16 @@ The task program itself ran again, as it does in every build, but `run()` gave i
 Now change `notes.txt` to `one two three four` and build again:
 
 ```text
-ran `wc -w notes.txt` in kizz.md:5 (Count the words) step 1: `notes.txt` changed (size changed from 14 to 19 bytes)
-pass 2: a command ran and a task program changed a file in pass 1, so every selected task is checked again
-build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached
+Count the words  kizz.md:5  changed (1 file)  OK  0.1s
+  step 1  wc -w notes.txt  OK  0.1s
+build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
+
+The status says how many inputs changed and never which: `kizz why`, `--explain` and `--verbose` name them.
 
 ## Asking why
 
-`kizz why` prints the reasons that the most recent build recorded:
+`kizz why` prints the reasons that the most recent build recorded, and how each command ended:
 
 ```sh
 kizz --no-banner why
@@ -129,12 +136,37 @@ The most recent build ran 1 task under `.`.
 
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
+    exit: 0
     ran because:
       1 input changed:
         `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 1 line, stderr: 0 lines
+```
+
+The build named the task `kizz.md:5`; give that to `kizz why` to see that task alone, with the whole output of each command:
+
+```sh
+kizz --no-banner why kizz.md:5
+```
+
+```text
+The most recent build ran 1 task under `kizz.md:5`.
+
+kizz.md:5 (Count the words) [ci]
+  step 1: `wc -w notes.txt`
+    exit: 0
+    ran because:
+      1 input changed:
+        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+    untracked /proc and /sys accesses: none
+    connections: none
+    ignored accesses: 0
+    stdout:
+      4 notes.txt
+    stderr: none
 ```
 
 `kizz build --explain` prints the full reasons as the build runs, for cached commands too.
@@ -189,9 +221,21 @@ kizz --no-banner run greet -- kizz
 ```
 
 ```text
-run `echo hello, kizz` (step 1): the arguments changed: word 3: `world` became `kizz`
+run `echo hello, kizz` (step 1): the arguments changed (1 word)
 hello, kizz
 run succeeded: kizz.md:13 (Greet); 1 command ran, 0 cached
+```
+
+With `--quiet` after `run`, it prints what a build prints, without the command's output:
+
+```sh
+kizz --no-banner run --quiet greet -- again
+```
+
+```text
+greet  kizz.md:13  args changed  OK  0.0s
+  step 1  echo hello, again  OK
+run succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.1s
 ```
 
 [Running one task](@/guide/run.md) explains `kizz run` in full.

@@ -26,6 +26,9 @@
         ".git/**",
         ".gitignore",
         ".vscode/**",
+        ".rumdl_cache/**",
+        "docs/public/**",
+        "docs/static/rustdoc/**",
         "target/**",
         "Cargo.lock",
         "vendor/**"

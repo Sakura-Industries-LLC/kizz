@@ -1,6 +1,6 @@
 [package]
 name = "kizz"
-version = "0.0.2"
+version = "0.0.4"
 description = "A Linux build engine that traces the commands of kizz.md tasks and caches their results."
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-kizz-core = { path = "../kizz-core", version = "0.0.2" }
-kizz-store = { path = "../kizz-store", version = "0.0.2" }
+kizz-core = { path = "../kizz-core", version = "0.0.4" }
+kizz-fetch = { path = "../kizz-fetch", version = "0.0.1" }
+kizz-fetch-net = { path = "../kizz-fetch-net", version = "0.0.1" }
+kizz-store = { path = "../kizz-store", version = "0.0.4" }
 kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
 kizz-trace = { path = "../kizz-trace", version = "0.0.2" }
 kizz-trace-linux = { path = "../kizz-trace-linux", version = "0.0.2" }

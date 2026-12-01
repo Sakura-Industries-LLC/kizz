@@ -1,5 +1,5 @@
 # Starlark uses Python-compatible syntax; use formatting without Python lint rules.
 include = ["**/*.star"]
 extension = { star = "python" }
-exclude = [".git", "target", "vendor"]
+exclude = [".git", ".rumdl_cache", "docs/public", "docs/static/rustdoc", "target", "vendor"]
 line-length = 132

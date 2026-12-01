@@ -12,10 +12,23 @@
 //!
 //! Programs use the extended Starlark dialect, so top-level `if` and `for` work.
 //! The globals are the standard ones with `json.encode` and `json.decode`, plus
-//! `run`, `env`, `fs`, `print`, and `fail`; `load` is a statement, and `task`
-//! describes the running task. Functions from modules act on the task that calls
-//! them, and calling `run()` while a module is being loaded, outside any task, is
-//! an error.
+//! `run`, `fetch`, `env`, `fs`, `print`, and `fail`; `load` is a statement, and
+//! `task` describes the running task. Functions from modules act on the task that
+//! calls them, and calling `run()` while a module is being loaded, outside any task,
+//! is an error.
+//!
+//! `fetch()` writes one file of a remote source to a destination, in a task and
+//! while a module loads, through the build's fetch cache: the source is checked as
+//! the cache's rules say, and the destination is written from the fetch store, as
+//! `fs.write` writes, only when its content differs. It returns a `fetch_result`.
+//!
+//! A `load` target that starts with a scheme and `://` names a remote module, which
+//! a build fetches through its fetch cache ([`RemoteLoads`]), with the `ttl` and
+//! `on_failure` of the URL's fragment, whose `${VAR}` takes its value from the
+//! caller environment. A remote module's identity is its canonical URL; the Starlark
+//! parser names it by that URL and its revision, so errors and tracebacks name both,
+//! and a module that it loads by a relative path resolves against its location and
+//! is read at its commit. Every other target is a local path, as before.
 //!
 //! Each positional argument of `run()` is a string, or a list or tuple of strings,
 //! lists or tuples, which expands in place, in order and at any depth, into the
@@ -53,15 +66,22 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, fs,
     io::{self, ErrorKind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use allocative::Allocative;
-use kizz_store::MachinePart;
+use kizz_fetch::{
+    OnFailure, Scheme, Source, SourceError, SourceKind, ValidatorKind, is_remote, parse_fragment,
+};
+use kizz_store::{
+    ContentHash, FetchDecision, FetchExplanation, FetchKind, MachinePart, ModuleHash, ModuleName,
+    Sha256Hash, SourceContent,
+};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, NotAbsoluteError, Termination,
 };
@@ -79,8 +99,8 @@ use starlark::{
     starlark_module,
     syntax::{AstModule, Dialect},
     values::{
-        AllocValue, Heap, StarlarkValue, Value, ValueIdentity, ValueLike,
-        dict::{Dict, UnpackDictEntries},
+        AllocValue, Heap, StarlarkValue, UnpackValue, Value, ValueIdentity, ValueLike,
+        dict::{Dict, DictRef, UnpackDictEntries},
         list::ListRef,
         list_or_tuple::UnpackListOrTuple,
         none::{NoneOr, NoneType},
@@ -93,7 +113,11 @@ use starlark::{
 use crate::{
     cells,
     dotenv::{self, DotenvError},
-    files::{AccessOutcomes, FileChanges, FileError, Files},
+    fetch::{
+        AtCommit, FetchCache, FetchOptions, Fetched, FileCounts, LoadNotice, UpdateOutcome, lexical,
+    },
+    files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
+    mirror::{self, TreeMatch},
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
     tasks::Task,
 };
@@ -194,12 +218,29 @@ impl TaskInfo {
 
 /// Where the lines that task programs `print` go.
 pub trait PrintSink {
-    /// Show one line of `print` output, already prefixed with the task's
-    /// [`TaskInfo::display_name`]: its name, else its heading, else its location.
+    /// Take one line of plain `print` output, already prefixed with the task's
+    /// [`TaskInfo::display_name`]: its name, else its heading, else its location. A
+    /// build holds it with the task's run; `kizz run` shows it at once.
     fn print_line(
         &self,
         line: &str,
     );
+
+    /// Show one line `text` of `print(..., debug=True)` at once: it is never held.
+    /// `task` is the task's [`TaskInfo::display_name`], and `file` and `line` are
+    /// where the `print()` call is: the absolute path of the task's `kizz.md` for a
+    /// call in its block, else the module's path or canonical URL, and the line,
+    /// counting from 1. The sink adds the pass. Without its own way, it takes the
+    /// line as [`PrintSink::print_line`] does, as `<task>  <file>:<line>: <text>`.
+    fn debug_line(
+        &self,
+        task: &str,
+        file: &Path,
+        line: usize,
+        text: &str,
+    ) {
+        self.print_line(&format!("{task}  {}:{line}: {text}", file.display()));
+    }
 }
 
 /// The BLAKE3 hash of a task program: the block and every module the task loads.
@@ -237,6 +278,9 @@ impl fmt::Display for ProgramHash {
 pub struct UnexpectedExit {
     /// The step's argument vector.
     pub argv: Vec<String>,
+    /// The step's working directory: the task directory, or its `run()`'s `cwd=`
+    /// resolved against it.
+    pub cwd: AbsolutePath,
     /// How the command ended.
     pub termination: Termination,
     /// The acceptable exit codes.
@@ -291,6 +335,9 @@ pub struct UncheckedExit {
     pub position: u32,
     /// The step's argument vector.
     pub argv: Vec<String>,
+    /// The step's working directory: the task directory, or its `run()`'s `cwd=`
+    /// resolved against it.
+    pub cwd: AbsolutePath,
     /// How the command ended: never with exit code 0.
     pub termination: Termination,
     /// The command's raw captured output.
@@ -331,19 +378,29 @@ fn unchecked_message(
     exits: &[UncheckedExit],
     invoked: &str,
 ) -> String {
-    let mut message = format!(
-        "the task program left {} unchecked, and `{invoked} --fail-unchecked` makes that fail \
-         the task\n",
-        if exits.len() == 1 {
-            "a non-zero exit".to_owned()
-        } else {
-            format!("{} non-zero exits", exits.len())
-        }
-    );
+    let mut message = unchecked_headline(exits.len(), invoked);
+    message.push('\n');
     for exit in exits {
         message.push_str(&exit.to_string());
     }
     message
+}
+
+/// The line that says that the task program left `count` non-zero exits
+/// unchecked, and that `invoked --fail-unchecked` makes that fail the task.
+pub(crate) fn unchecked_headline(
+    count: usize,
+    invoked: &str,
+) -> String {
+    format!(
+        "the task program left {} unchecked, and `{invoked} --fail-unchecked` makes that fail \
+         the task",
+        if count == 1 {
+            "a non-zero exit".to_owned()
+        } else {
+            format!("{count} non-zero exits")
+        }
+    )
 }
 
 /// Write one captured stream under a header, decoded as UTF-8 with invalid bytes
@@ -645,6 +702,13 @@ enum RunError {
     /// because a result exists only while its task runs.
     #[error("a run() result exists only while its task runs, so it cannot be stored")]
     NotStored,
+    /// A `fetch()` call failed.
+    #[error("fetch(): {0}")]
+    Fetch(String),
+    /// A `fetch()` result was to be stored as a frozen value, which never happens,
+    /// because a result exists only while its program runs.
+    #[error("a fetch() result exists only while its program runs, so it cannot be stored")]
+    FetchResultNotStored,
 }
 
 /// The state of the task whose program is being evaluated, reached by `run()`
@@ -655,6 +719,8 @@ struct TaskState<'a> {
     task: &'a TaskInfo,
     /// Runs the task's steps.
     executor: &'a dyn StepExecutor,
+    /// Where the program's `print()` lines go.
+    printer: &'a TaskPrinter<'a>,
     /// The caller environment, which `env.caller` and `env.inherit` read.
     caller: &'a BTreeMap<String, String>,
     /// The task environment, which starts empty.
@@ -671,10 +737,20 @@ struct TaskState<'a> {
     /// The number of `run()` calls that reached the executor so far, which is the
     /// position of the next step in the task's run.
     started: Cell<u32>,
+    /// The position of the step whose `run()` failed the program, by an exit
+    /// status that `expect` did not accept or by a failure of the executor.
+    failed_step: Cell<Option<u32>>,
     /// The steps that exited with a non-zero code or were killed by a signal and
     /// had no `expect`, in the order they ran, each with whether the program
     /// checked its result.
     watched: Cell<Vec<Watched>>,
+    /// The fetch cache of the build, through which `fetch()` reaches upstream, or
+    /// `None` when the program runs outside a build.
+    fetch: Option<&'a FetchCache<'a>>,
+    /// The fetches of the program, in the order it made them.
+    fetches: Cell<Vec<FetchExplanation>>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    fetch_nanos: Cell<Vec<u64>>,
 }
 
 /// A step that is unchecked unless the program checks its result before it ends:
@@ -689,11 +765,14 @@ struct Watched {
 
 /// Marks an evaluator that loads a module, outside any task.
 #[derive(ProvidesStaticType)]
-struct LoadingModule {
-    /// The module being loaded.
-    path: AbsolutePath,
+struct LoadingModule<'a> {
+    /// The module being loaded, as messages name it: its path, or its canonical URL
+    /// and revision.
+    module: String,
     /// The directory of the task that loads it, against which `fs` paths resolve.
     dir: AbsolutePath,
+    /// Where the `print()` lines of the module's top-level code go.
+    printer: &'a TaskPrinter<'a>,
     /// Every file access the module's top-level code makes.
     accesses: Cell<Accesses>,
     /// Every file the module's top-level code changes.
@@ -701,6 +780,13 @@ struct LoadingModule {
     /// How each file access of the module's top-level code ended, when the run
     /// notes it, and otherwise `None`.
     outcomes: Cell<Option<AccessOutcomes>>,
+    /// The fetch cache of the build, through which `fetch()` reaches upstream, or
+    /// `None` when the program is loaded outside a build.
+    fetch: Option<&'a FetchCache<'a>>,
+    /// The fetches of the module's top-level code, in the order it made them.
+    fetches: Cell<Vec<FetchExplanation>>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    fetch_nanos: Cell<Vec<u64>>,
 }
 
 /// The error for `call`, a function that needs the running task, when `eval`
@@ -714,7 +800,7 @@ fn outside_task(
         .and_then(|extra| extra.downcast_ref::<LoadingModule>())
         .map_or_else(
             || "a module".to_owned(),
-            |loading| format!("the module {}", loading.path),
+            |loading| format!("the module {}", loading.module),
         );
     starlark::Error::new_other(RunError::WhileLoading { call, module })
 }
@@ -774,12 +860,803 @@ fn with_files<R>(
     };
     let result = cells::update(accesses, |accesses| {
         cells::update(changes, |changes| {
-            cells::update(outcomes, |outcomes| {
+            let start = changes.len();
+            let result = cells::update(outcomes, |outcomes| {
                 f(&mut Files::new(dir, accesses, changes).noting(outcomes.as_mut()))
-            })
+            });
+            if call == "fetch()" {
+                changes.fetched_after(start);
+            }
+            result
         })
     });
     result.map_err(starlark::Error::new_other)
+}
+
+/// The names of the attributes of a `fetch()` result, `fetch_result`, in the order
+/// that the value shows them.
+pub const FETCH_RESULT_ATTRIBUTES: &[&str] =
+    &["path", "files", "changed", "revision", "checked", "stale"];
+
+/// The directory that `fetch()` destinations of the program that `eval` evaluates
+/// resolve against, the task directory, and the build's fetch cache, when the
+/// program runs in a build; `None` when `eval` evaluates neither a task nor a
+/// module that loads.
+fn fetch_context<'e>(
+    eval: &'e Evaluator<'_, '_, '_>
+) -> Option<(&'e AbsolutePath, Option<&'e FetchCache<'e>>)> {
+    let extra = eval.extra?;
+    if let Some(state) = extra.downcast_ref::<TaskState>() {
+        return Some((&state.task.dir, state.fetch));
+    }
+    extra
+        .downcast_ref::<LoadingModule>()
+        .map(|loading| (&loading.dir, loading.fetch))
+}
+
+/// The `fetch()` call that `eval` is making, as messages name it: the file that
+/// holds it and its line.
+fn fetch_site(eval: &Evaluator<'_, '_, '_>) -> String {
+    eval.call_stack_top_location().map_or_else(
+        || "fetch()".to_owned(),
+        |span| {
+            format!(
+                "{}:{}",
+                span.filename(),
+                span.resolve_span().begin.line.saturating_add(1)
+            )
+        },
+    )
+}
+
+/// Note `explanation`, a fetch that the program that `eval` evaluates made, with
+/// the running task or the module being loaded; outside both it goes nowhere.
+fn note_fetch(
+    eval: &Evaluator<'_, '_, '_>,
+    explanation: FetchExplanation,
+) {
+    let Some(extra) = eval.extra else {
+        return;
+    };
+    let cell = if let Some(state) = extra.downcast_ref::<TaskState>() {
+        &state.fetches
+    } else if let Some(loading) = extra.downcast_ref::<LoadingModule>() {
+        &loading.fetches
+    } else {
+        return;
+    };
+    cells::update(cell, |fetches| fetches.push(explanation));
+}
+
+/// Give each fetch that the program that `eval` evaluates noted since the
+/// `fetch()` call that began at `started`, and that has no time yet, the time
+/// since then, so the times stay in step with the fetches.
+fn time_fetches(
+    eval: &Evaluator<'_, '_, '_>,
+    started: Instant,
+) {
+    let Some(extra) = eval.extra else {
+        return;
+    };
+    let (fetches, times) = if let Some(state) = extra.downcast_ref::<TaskState>() {
+        (&state.fetches, &state.fetch_nanos)
+    } else if let Some(loading) = extra.downcast_ref::<LoadingModule>() {
+        (&loading.fetches, &loading.fetch_nanos)
+    } else {
+        return;
+    };
+    let count = cells::update(fetches, |fetches| fetches.len());
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    cells::update(times, |times| times.resize(count.max(times.len()), nanos));
+}
+
+/// The explanation of a fetch of `kind` from `source` that used what it found
+/// without a check and without the store, offline: an existing destination used
+/// as it is, which is `stale` when it could not be verified.
+fn offline_explanation(
+    source: &Source,
+    kind: FetchKind,
+    stale: bool,
+) -> FetchExplanation {
+    FetchExplanation {
+        url: source.canonical().to_owned(),
+        kind,
+        decision: FetchDecision::Offline,
+        old_revision: None,
+        new_revision: None,
+        stale,
+        written: 0,
+        removed: 0,
+        adopted: 0,
+    }
+}
+
+/// The value of the hexadecimal digit `digit`, in either case, if it is one.
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => digit.checked_sub(b'0'),
+        b'a'..=b'f' => {
+            digit
+                .checked_sub(b'a')
+                .and_then(|value| value.checked_add(10))
+        },
+        b'A'..=b'F' => {
+            digit
+                .checked_sub(b'A')
+                .and_then(|value| value.checked_add(10))
+        },
+        _ => None,
+    }
+}
+
+/// The SHA-256 hash whose 64 hexadecimal digits are `text`, if they are.
+fn parse_sha256(text: &str) -> Option<Sha256Hash> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut digits = text.bytes().map(hex_value);
+    let mut hash = [0_u8; 32];
+    for byte in &mut hash {
+        let high = digits.next()??;
+        let low = digits.next()??;
+        *byte = high.wrapping_shl(4) | low;
+    }
+    Some(Sha256Hash(hash))
+}
+
+/// The options of a `fetch()` call from its keyword arguments, each checked: `ttl`
+/// an integer of 0 or more, `on_failure` one of the policies, `sha256` 64
+/// hexadecimal digits, and `headers` a dict of strings. No message holds a header
+/// value.
+fn fetch_options(
+    ttl: Option<Value<'_>>,
+    on_failure: &str,
+    sha256: Option<&str>,
+    headers: Option<Value<'_>>,
+) -> Result<FetchOptions, RunError> {
+    let ttl = match ttl {
+        None => 0,
+        Some(value) => {
+            // `unpack_value` errs on an integer outside `u64`, and gives `None` for
+            // a value that is not an integer; both get the one message.
+            u64::unpack_value(value).ok().flatten().ok_or_else(|| {
+                RunError::Fetch(format!(
+                    "`ttl` accepts an integer of 0 or more seconds, not {}",
+                    value.to_repr()
+                ))
+            })?
+        },
+    };
+    let on_failure = OnFailure::from_name(on_failure).ok_or_else(|| {
+        RunError::Fetch(format!(
+            "`on_failure` accepts \"fail\", \"warn\" or \"reuse\", not {on_failure:?}"
+        ))
+    })?;
+    let sha256 = sha256
+        .map(|text| {
+            parse_sha256(text).ok_or_else(|| {
+                RunError::Fetch(format!(
+                    "`sha256` accepts 64 hexadecimal digits, not {text:?}"
+                ))
+            })
+        })
+        .transpose()?;
+    let mut pairs = Vec::new();
+    if let Some(value) = headers.filter(|value| !value.is_none()) {
+        let dict = DictRef::from_value(value).ok_or_else(|| {
+            RunError::Fetch(format!(
+                "`headers` accepts a dict of strings, such as {{\"Authorization\": token}}, not a \
+                 value of type {}",
+                value.get_type()
+            ))
+        })?;
+        for (name, header) in dict.iter() {
+            let (Some(name_text), Some(header_text)) = (name.unpack_str(), header.unpack_str())
+            else {
+                return Err(RunError::Fetch(format!(
+                    "`headers` accepts a dict of strings, but it maps a value of type {} to a \
+                     value of type {}",
+                    name.get_type(),
+                    header.get_type()
+                )));
+            };
+            pairs.push((name_text.to_owned(), header_text.to_owned()));
+        }
+    }
+    Ok(FetchOptions {
+        ttl,
+        on_failure,
+        sha256,
+        headers: pairs,
+        at_commit: None,
+    })
+}
+
+/// The patterns of a `fetch()` call's `match`: `None` when it is omitted or `None`,
+/// and otherwise its strings, which must be a list.
+fn fetch_match(value: Option<Value<'_>>) -> Result<Option<Vec<String>>, RunError> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    let not_a_list = || {
+        RunError::Fetch(format!(
+            "`match` accepts a list of patterns, strings such as \"**/*.md\", not {}",
+            value.to_repr()
+        ))
+    };
+    let list = ListRef::from_value(value).ok_or_else(not_a_list)?;
+    list.content()
+        .iter()
+        .map(|item| item.unpack_str().map(str::to_owned).ok_or_else(not_a_list))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The source of a `fetch()` call's `url`, which must parse and have no fragment,
+/// and take `headers` only on `https` and `http`.
+fn fetch_source(
+    url: &str,
+    options: &FetchOptions,
+) -> Result<Source, RunError> {
+    let source = Source::parse(url).map_err(|error| RunError::Fetch(error.to_string()))?;
+    let shown = source.display();
+    if source.fragment().is_some() {
+        return Err(RunError::Fetch(format!(
+            "`{shown}` has a fragment after `#`, which only a `load` URL takes; give `fetch()` \
+             its options as the keyword arguments `ttl` and `on_failure`, such as \
+             fetch(url, to, ttl=3600, on_failure=\"warn\")"
+        )));
+    }
+    if !options.headers.is_empty() && !matches!(source.scheme(), Scheme::Https | Scheme::Http) {
+        return Err(RunError::Fetch(format!(
+            "`headers` is for `https` and `http` URLs only, and `{shown}` is a `{}` URL",
+            source.scheme()
+        )));
+    }
+    Ok(source)
+}
+
+/// The destination file of a `fetch()` of `source` to `to`, relative to `dir`
+/// unless absolute, and its name: a `to` that ends in `/` is a directory, in which
+/// the file takes the last segment of the URL's path, and any other `to` names the
+/// file, which must not be an existing directory.
+fn fetch_destination(
+    dir: &AbsolutePath,
+    to: &str,
+    source: &Source,
+) -> Result<(AbsolutePath, String), RunError> {
+    if to.is_empty() {
+        return Err(RunError::Fetch(
+            "`to` is empty: name the file, or a directory that ends in `/`".to_owned(),
+        ));
+    }
+    let path = if to.ends_with('/') {
+        let name = source
+            .file_name()
+            .map_err(|error| RunError::Fetch(error.to_string()))?;
+        dir.join(to).join(name)
+    } else {
+        dir.join(to)
+    };
+    if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(RunError::Fetch(if to.ends_with('/') {
+            format!(
+                "{path} is a directory, and it is in the way of the file that `to` names; remove \
+                 it, or give `to` another directory or a file name"
+            )
+        } else {
+            format!(
+                "`to` names {path}, which is a directory; end `to` with `/` to fetch the file \
+                 into it under the URL's file name, or name the file"
+            )
+        }));
+    }
+    let name = path
+        .as_path()
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    Ok((path, name))
+}
+
+/// The result of a `fetch()` of `shown` to `path`, offline and never stored: an
+/// existing destination is used as it is. Given `sha256`, its hash is checked: a
+/// match uses it silently, and anything else fails naming both hashes. Without
+/// `sha256` it cannot be verified, which a notice says, and the result is stale. A
+/// missing destination fails. Nothing is recorded in the store.
+fn fetch_offline_never_stored(
+    eval: &Evaluator<'_, '_, '_>,
+    fetch: &FetchCache<'_>,
+    path: &AbsolutePath,
+    name: String,
+    site: String,
+    shown: String,
+    sha256: Option<Sha256Hash>,
+) -> starlark::Result<FetchResult> {
+    let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
+    let missing = || {
+        fail(format!(
+            "the build is offline, and `{shown}` was never fetched on this machine, so {path} \
+             cannot be written"
+        ))
+    };
+    let target = path.to_string();
+    let stale = if let Some(expected) = sha256 {
+        let found = with_files(eval, "fetch()", |files| {
+            files.sha256_if_present(path).map_err(|error| {
+                RunError::File {
+                    call: "fetch()",
+                    error,
+                }
+            })
+        })?;
+        let actual = Sha256Hash(found.ok_or_else(missing)?);
+        if actual != expected {
+            return Err(fail(format!(
+                "the build is offline, and `{shown}` was never fetched on this machine; {path} \
+                 has the SHA-256 hash {actual}, but `sha256` asks for {expected}"
+            )));
+        }
+        false
+    } else {
+        if !with_files(eval, "fetch()", |files| Ok(files.exists(&target)))? {
+            return Err(missing());
+        }
+        fetch
+            .notify(LoadNotice::Unverified {
+                site,
+                url: shown,
+                path: target.clone(),
+            })
+            .map_err(starlark::Error::new_other)?;
+        true
+    };
+    Ok(FetchResult {
+        path: target,
+        files: vec![name],
+        changed: false,
+        revision: None,
+        checked: false,
+        stale,
+    })
+}
+
+/// The keyword arguments of a `fetch()` call, as the call gave them.
+#[derive(Clone, Copy)]
+struct FetchArguments<'v, 'a> {
+    /// `ttl`.
+    ttl: Option<Value<'v>>,
+    /// `on_failure`.
+    on_failure: &'a str,
+    /// `sha256`.
+    sha256: Option<&'a str>,
+    /// `headers`.
+    headers: Option<Value<'v>>,
+    /// `match`.
+    matching: Option<Value<'v>>,
+    /// `vendor`.
+    vendor: bool,
+}
+
+/// The `match` of a `fetch()` of `source` with `arguments`, for a tree; `None` for a
+/// file, which takes neither `match` nor `vendor`.
+fn tree_match(
+    source: &Source,
+    arguments: FetchArguments<'_, '_>,
+) -> Result<Option<TreeMatch>, RunError> {
+    let patterns = fetch_match(arguments.matching)?;
+    if source.kind() == SourceKind::Tree {
+        return TreeMatch::new(patterns.as_deref())
+            .map(Some)
+            .map_err(RunError::Fetch);
+    }
+    let shown = source.display();
+    let given = if patterns.is_some() {
+        "match"
+    } else if arguments.vendor {
+        "vendor"
+    } else {
+        return Ok(None);
+    };
+    Err(RunError::Fetch(format!(
+        "`{given}` is for trees only, and `{shown}` names one file; a `git+` or `s3` URL whose \
+         path ends in `/` names a tree"
+    )))
+}
+
+/// Fetch `url` to `to` for the program that `eval` evaluates, with the keyword
+/// arguments of `fetch()`, and return its result.
+///
+/// The arguments are checked before anything is asked. The source is brought up to
+/// date through the build's fetch cache, with the rules of "When a source is
+/// checked" and "Failure policy", and the destination is written from the content
+/// store with [`Files::write_stored`], as `fs.write` writes, so the write is
+/// recorded against the task, the task becomes the file's last writer when it
+/// changed, and a destination that holds the content is not touched. Two calls of
+/// one build that write one file from different sources fail the later one.
+/// Offline, with no stored copy, an existing destination is used as it is (with
+/// a notice, or checked against `sha256` when given), and nothing is recorded in
+/// the store.
+///
+/// A tree source is mirrored into `to` by [`fetch_tree`]; `match` and `vendor` on a
+/// file source fail.
+fn fetch_file(
+    eval: &Evaluator<'_, '_, '_>,
+    url: &str,
+    to: &str,
+    arguments: FetchArguments<'_, '_>,
+) -> starlark::Result<FetchResult> {
+    let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
+    let Some((dir, fetch)) = fetch_context(eval) else {
+        return Err(outside_task(eval, "fetch()"));
+    };
+    let options = fetch_options(
+        arguments.ttl,
+        arguments.on_failure,
+        arguments.sha256,
+        arguments.headers,
+    )
+    .map_err(starlark::Error::new_other)?;
+    let source = fetch_source(url, &options).map_err(starlark::Error::new_other)?;
+    let matcher = tree_match(&source, arguments).map_err(starlark::Error::new_other)?;
+    let shown = source.display().to_owned();
+    let Some(fetch) = fetch else {
+        return Err(fail(format!(
+            "`{shown}` cannot be fetched here: files are fetched only in a build, through its \
+             fetch cache"
+        )));
+    };
+    if let Some(matcher) = matcher {
+        return fetch_tree(
+            eval,
+            fetch,
+            dir,
+            to,
+            &source,
+            &options,
+            &matcher,
+            arguments.vendor,
+        );
+    }
+    let (path, name) = fetch_destination(dir, to, &source).map_err(starlark::Error::new_other)?;
+    let site = fetch_site(eval);
+    fetch
+        .claim_destination(path.as_path(), &source, &site)
+        .map_err(|error| fail(error.to_string()))?;
+    let fetched = match fetch.update(&source, &options) {
+        Ok(UpdateOutcome::Current(fetched)) => {
+            mirror::remove_temporaries_beside(&path).map_err(fail)?;
+            *fetched
+        },
+        Ok(UpdateOutcome::NotStoredOffline) => {
+            let result =
+                fetch_offline_never_stored(eval, fetch, &path, name, site, shown, options.sha256)?;
+            note_fetch(
+                eval,
+                offline_explanation(&source, FetchKind::File, result.stale),
+            );
+            return Ok(result);
+        },
+        Err(error) => return Err(fail(error.to_string())),
+    };
+    let SourceContent::File { file } = &fetched.record.content else {
+        return Err(fail(format!(
+            "`{shown}`: upstream has a tree here, not a file: add a trailing `/` to the URL to \
+             fetch the tree"
+        )));
+    };
+    let stored = StoredFile {
+        size: file.size,
+        blake3: file.hashes.blake3.0,
+        executable: file.executable,
+    };
+    let changed = with_files(eval, "fetch()", |files| {
+        files
+            .write_stored(&path, &stored, || {
+                fetch.open_file(file).map_err(io::Error::other)
+            })
+            .map_err(|error| {
+                RunError::File {
+                    call: "fetch()",
+                    error,
+                }
+            })
+    })?;
+    note_fetch(
+        eval,
+        fetched.explanation(source.canonical(), FetchKind::File, FileCounts {
+            written: u64::from(changed),
+            ..FileCounts::default()
+        }),
+    );
+    Ok(FetchResult {
+        path: path.to_string(),
+        files: vec![name],
+        changed,
+        revision: fetched.record.revision,
+        checked: fetched.decision.checked(),
+        stale: fetched.decision.stale(),
+    })
+}
+
+/// Mirror the tree `source` into the directory `to`, relative to `dir` unless
+/// absolute, for the `fetch()` call that `eval` makes, with the entries that pass
+/// `matcher`, and return the call's result; a `vendor` mirror keeps its record in
+/// its `.kizz.vendor`.
+///
+/// The directory is compared and recorded by its lexical form, with `.` and `..`
+/// collapsed. It must not be a file, and it must not lie inside another mirror or
+/// hold one. The source is brought up to date through the build's fetch cache, and
+/// the whole mirror plan is computed and checked before anything is written
+/// ([`mirror::plan`]). Offline, a vendored mirror that has its `.kizz.vendor` is
+/// verified against it and nothing is written ([`fetch_vendored_offline`]); with
+/// no stored copy, an existing directory is used as it is, with a notice, and
+/// nothing is recorded; a missing one fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call's context, its source and destination, and the keyword arguments \
+              that a tree takes"
+)]
+fn fetch_tree(
+    eval: &Evaluator<'_, '_, '_>,
+    fetch: &FetchCache<'_>,
+    dir: &AbsolutePath,
+    to: &str,
+    source: &Source,
+    options: &FetchOptions,
+    matcher: &TreeMatch,
+    vendor: bool,
+) -> starlark::Result<FetchResult> {
+    let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
+    let shown = source.display().to_owned();
+    if to.is_empty() {
+        return Err(fail(
+            "`to` is empty: name the directory to mirror the tree into".to_owned(),
+        ));
+    }
+    let path = AbsolutePath::new(lexical(dir.join(to).as_path()))
+        .map_err(|error| fail(error.to_string()))?;
+    if fs::metadata(&path).is_ok_and(|metadata| !metadata.is_dir()) {
+        return Err(fail(format!(
+            "`to` names {path}, which is a file; `{shown}` is a tree, which is mirrored into a \
+             directory"
+        )));
+    }
+    let site = fetch_site(eval);
+    fetch
+        .claim_mirror(path.as_path(), source, &site)
+        .map_err(|error| fail(error.to_string()))?;
+    if vendor
+        && fetch.is_offline()
+        && let Some(result) = fetch_vendored_offline(fetch, &path, &site, &shown)?
+    {
+        note_fetch(
+            eval,
+            offline_explanation(source, FetchKind::Tree, result.stale),
+        );
+        return Ok(result);
+    }
+    let fetched = match fetch.update(source, options) {
+        Ok(UpdateOutcome::Current(fetched)) => *fetched,
+        Ok(UpdateOutcome::NotStoredOffline) => {
+            if !with_files(eval, "fetch()", |files| Ok(files.exists(&path.to_string())))? {
+                return Err(fail(format!(
+                    "the build is offline, and `{shown}` was never fetched on this machine, so \
+                     {path} cannot be written"
+                )));
+            }
+            fetch
+                .notify(LoadNotice::Unverified {
+                    site,
+                    url: shown,
+                    path: path.to_string(),
+                })
+                .map_err(starlark::Error::new_other)?;
+            note_fetch(eval, offline_explanation(source, FetchKind::Tree, true));
+            return Ok(FetchResult {
+                files: mirror::local_files(&path, matcher).map_err(fail)?,
+                path: path.to_string(),
+                changed: false,
+                revision: None,
+                checked: false,
+                stale: true,
+            });
+        },
+        Err(error) => return Err(fail(error.to_string())),
+    };
+    let plan =
+        mirror::plan(fetch, source, &path, &fetched.record, matcher, vendor).map_err(fail)?;
+    let files = plan.files();
+    let applied = with_files(eval, "fetch()", |operations| {
+        plan.apply(operations, fetch, source, &site)
+            .map_err(RunError::Fetch)
+    })?;
+    note_fetch(
+        eval,
+        fetched.explanation(source.canonical(), FetchKind::Tree, applied.counts),
+    );
+    Ok(FetchResult {
+        path: path.to_string(),
+        files,
+        changed: applied.changed,
+        revision: fetched.record.revision,
+        checked: fetched.decision.checked(),
+        stale: fetched.decision.stale(),
+    })
+}
+
+/// The result of an offline `fetch()` of `shown` with `vendor=True`, at `site`,
+/// into `path`, when it has a `.kizz.vendor`: the directory is verified against
+/// the file, each mismatch is a notice, and nothing is written; `None` without the
+/// file. The result lists the files of `.kizz.vendor`, and it is stale when a file
+/// does not match.
+fn fetch_vendored_offline(
+    fetch: &FetchCache<'_>,
+    path: &AbsolutePath,
+    site: &str,
+    shown: &str,
+) -> starlark::Result<Option<FetchResult>> {
+    let fail = |message: String| starlark::Error::new_other(RunError::Fetch(message));
+    let Some(verified) = mirror::verify_vendored(path).map_err(fail)? else {
+        return Ok(None);
+    };
+    for (file, problem) in &verified.mismatches {
+        fetch
+            .notify(LoadNotice::VendorMismatch {
+                site: site.to_owned(),
+                url: shown.to_owned(),
+                path: file.clone(),
+                problem: (*problem).to_owned(),
+            })
+            .map_err(starlark::Error::new_other)?;
+    }
+    Ok(Some(FetchResult {
+        path: path.to_string(),
+        stale: !verified.mismatches.is_empty(),
+        files: verified.files,
+        changed: false,
+        revision: None,
+        checked: false,
+    }))
+}
+
+/// The value `fetch()` returns, of the Starlark type `fetch_result`, with the
+/// attributes of [`FETCH_RESULT_ATTRIBUTES`].
+#[derive(Debug, Clone, PartialEq, Eq, ProvidesStaticType, Allocative)]
+struct FetchResult {
+    /// The destination file.
+    path: String,
+    /// The names of the files written, sorted: one for a single file.
+    files: Vec<String>,
+    /// Whether the call created or changed the destination.
+    changed: bool,
+    /// The revision of the content: a commit ID, an `ETag`, or `None`.
+    revision: Option<String>,
+    /// Whether upstream was checked in this build.
+    checked: bool,
+    /// Whether a stored or existing copy was used without a successful check.
+    stale: bool,
+}
+
+impl fmt::Display for FetchResult {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        /// A bool as Starlark shows it.
+        const fn shown(value: bool) -> &'static str {
+            if value { "True" } else { "False" }
+        }
+        let files: Vec<String> = self.files.iter().map(|file| format!("{file:?}")).collect();
+        write!(
+            f,
+            "fetch_result(path={:?}, files=[{}], changed={}, revision={}, checked={}, stale={})",
+            self.path,
+            files.join(", "),
+            shown(self.changed),
+            self.revision
+                .as_ref()
+                .map_or_else(|| "None".to_owned(), |revision| format!("{revision:?}")),
+            shown(self.checked),
+            shown(self.stale)
+        )
+    }
+}
+
+impl<'v> AllocValue<'v> for FetchResult {
+    fn alloc_value(
+        self,
+        heap: Heap<'v>,
+    ) -> Value<'v> {
+        heap.alloc_simple(self)
+    }
+}
+
+/// The JSON encoding of `json.encode` and `fs.write_json`: an object of the
+/// attributes, in their order.
+impl serde::Serialize for FetchResult {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        let mut map = serializer.serialize_map(Some(FETCH_RESULT_ATTRIBUTES.len()))?;
+        map.serialize_entry("path", &self.path)?;
+        map.serialize_entry("files", &self.files)?;
+        map.serialize_entry("changed", &self.changed)?;
+        map.serialize_entry("revision", &self.revision)?;
+        map.serialize_entry("checked", &self.checked)?;
+        map.serialize_entry("stale", &self.stale)?;
+        map.end()
+    }
+}
+
+/// A `fetch()` result exists only while its program runs and is never stored as a
+/// frozen value, so this storage, which is not JSON, refuses it.
+impl StarlarkSerialize for FetchResult {
+    fn starlark_serialize(
+        &self,
+        _ctx: &mut dyn StarlarkSerializeContext,
+    ) -> starlark::Result<()> {
+        Err(starlark::Error::new_other(RunError::FetchResultNotStored))
+    }
+}
+
+/// A `fetch()` result is never stored, so it is never read back from storage
+/// either.
+impl StarlarkDeserialize for FetchResult {
+    fn starlark_deserialize(
+        _ctx: &mut dyn StarlarkDeserializeContext<'_>
+    ) -> starlark::Result<Self> {
+        Err(starlark::Error::new_other(RunError::FetchResultNotStored))
+    }
+}
+
+#[starlark_value(type = "fetch_result")]
+impl<'v> StarlarkValue<'v> for FetchResult {
+    fn get_attr(
+        &self,
+        attribute: &str,
+        heap: Heap<'v>,
+    ) -> Option<Value<'v>> {
+        Some(match attribute {
+            "path" => heap.alloc(self.path.as_str()),
+            "files" => heap.alloc(self.files.clone()),
+            "changed" => Value::new_bool(self.changed),
+            "revision" => {
+                self.revision
+                    .as_deref()
+                    .map_or_else(Value::new_none, |revision| heap.alloc(revision))
+            },
+            "checked" => Value::new_bool(self.checked),
+            "stale" => Value::new_bool(self.stale),
+            _ => return None,
+        })
+    }
+
+    fn has_attr(
+        &self,
+        attribute: &str,
+        _heap: Heap<'v>,
+    ) -> bool {
+        FETCH_RESULT_ATTRIBUTES.contains(&attribute)
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        FETCH_RESULT_ATTRIBUTES
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect()
+    }
+
+    fn equals(
+        &self,
+        other: Value<'v>,
+    ) -> starlark::Result<bool> {
+        Ok(other
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other))
+    }
 }
 
 /// Check that `name` and `value` can be a variable of an environment: a name that
@@ -866,8 +1743,48 @@ impl FileLoader for ModuleMap {
 struct TaskPrinter<'a> {
     /// The prefix: the task's name, else its heading, else `path/kizz.md:LINE`.
     name: String,
+    /// The name under which the task's block is parsed, which a call location in
+    /// the block names.
+    block: String,
+    /// The absolute path of the task's `kizz.md`, which a debug line names for a
+    /// call in the block.
+    file: PathBuf,
     /// Where the lines go.
     sink: &'a dyn PrintSink,
+}
+
+impl<'a> TaskPrinter<'a> {
+    /// The printer of the task `task`, whose lines go to `sink`.
+    fn new(
+        task: &TaskInfo,
+        sink: &'a dyn PrintSink,
+    ) -> Self {
+        Self {
+            name: task.display_name(),
+            block: task.relative_file.display().to_string(),
+            file: task.file.as_path().to_path_buf(),
+            sink,
+        }
+    }
+
+    /// Show `text`, which `print(..., debug=True)` printed in the file `file`, as
+    /// the call location names it, at line `line`: one debug line for each of its
+    /// lines, at once.
+    fn debug(
+        &self,
+        file: &str,
+        line: usize,
+        text: &str,
+    ) {
+        let path = if file == self.block {
+            self.file.clone()
+        } else {
+            PathBuf::from(file)
+        };
+        for part in text.split('\n') {
+            self.sink.debug_line(&self.name, &path, line, part);
+        }
+    }
 }
 
 impl PrintHandler for TaskPrinter<'_> {
@@ -882,9 +1799,56 @@ impl PrintHandler for TaskPrinter<'_> {
     }
 }
 
+/// The printer of the task program or module that `eval` evaluates, or `None`
+/// outside both.
+fn printer_of<'e>(eval: &'e Evaluator<'_, '_, '_>) -> Option<&'e TaskPrinter<'e>> {
+    let extra = eval.extra?;
+    if let Some(state) = extra.downcast_ref::<TaskState>() {
+        return Some(state.printer);
+    }
+    extra
+        .downcast_ref::<LoadingModule>()
+        .map(|loading| loading.printer)
+}
+
 /// The globals of task programs and modules.
 #[starlark_module]
 fn kizz_globals(builder: &mut GlobalsBuilder) {
+    /// Print the values, each as `str()` shows it, separated by spaces.
+    ///
+    /// A plain `print()` line is held with the task's run: `kizz build` shows it
+    /// under `--verbose` and in the block of a failing task, and `kizz run` shows it
+    /// at once. With `debug = True`, a keyword-only bool, the line goes to standard
+    /// error at once, never held, in every pass, as `<task>  <file>:<line>  pass N:
+    /// <text>`, where `file:line` is the call; it is for finding out why a script
+    /// does not do what is expected. `debug` is in no step key or record.
+    fn print<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(require = named, default = false)] debug: bool,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneType> {
+        let texts: Vec<String> = args.items.iter().map(|value| value.to_str()).collect();
+        let text = texts.join(" ");
+        let location = eval.call_stack_top_location();
+        if let Some(printer) = printer_of(eval) {
+            if debug {
+                let (file, line) = location.map_or_else(
+                    || (String::new(), 0),
+                    |span| {
+                        (
+                            span.filename().to_owned(),
+                            span.resolve_span().begin.line.saturating_add(1),
+                        )
+                    },
+                );
+                printer.debug(&file, line, &text);
+            } else {
+                printer.println(&text)?;
+            }
+        }
+        Ok(NoneType)
+    }
+
     /// Run a command and return its result.
     ///
     /// The positional arguments are the program, then its arguments. Each is a
@@ -984,10 +1948,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         };
         let position = state.started.get();
         state.started.set(position.saturating_add(1));
-        let outcome = state
-            .executor
-            .execute(&step)
-            .map_err(|error| starlark::Error::new_other(RunError::from(error)))?;
+        let outcome = state.executor.execute(&step).map_err(|error| {
+            state.failed_step.set(Some(position));
+            starlark::Error::new_other(RunError::from(error))
+        })?;
         if let Some(expect) = &step.expect
             && !matches!(outcome.termination, Termination::Exited(code) if expect.contains(&code))
         {
@@ -995,8 +1959,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
                 command: step.command(),
                 termination: outcome.termination,
             };
+            state.failed_step.set(Some(position));
             state.unexpected.set(Some(UnexpectedExit {
                 argv: step.argv,
+                cwd: step.cwd,
                 termination: outcome.termination,
                 expect: expect.clone(),
                 output: outcome.output,
@@ -1009,6 +1975,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
                 exit: UncheckedExit {
                     position,
                     argv: step.argv,
+                    cwd: step.cwd,
                     termination: outcome.termination,
                     output: outcome.output,
                     cached: outcome.cached,
@@ -1017,6 +1984,47 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             };
             cells::update(&state.watched, |steps| steps.push(watched));
         }
+        Ok(eval.heap().alloc(result))
+    }
+
+    /// Fetch the file or tree `url` to `to` and return its `fetch_result`.
+    ///
+    /// `to` is relative to the task directory unless absolute; a `to` that ends in
+    /// `/` is a directory, and the file takes the last segment of the URL's path.
+    /// The source is checked upstream as `ttl` and `on_failure` say, and the file is
+    /// written from the fetch store only when its content differs. `sha256` makes the
+    /// content's hash required and the source immutable, and `headers` adds request
+    /// headers to an `https` or `http` request, which are never stored or printed. A
+    /// tree is mirrored into the directory `to`, with the files whose paths in the
+    /// tree pass the patterns of `match`; with `vendor`, the mirror's record is its
+    /// `.kizz.vendor`, for a mirror that the project commits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fetch() takes every parameter that \"Fetching a file\", \"Mirroring a \
+                  tree\" and \"Vendoring\" list, as Starlark keywords"
+    )]
+    fn fetch<'v>(
+        url: &str,
+        to: &str,
+        #[starlark(require = named)] ttl: Option<Value<'v>>,
+        #[starlark(require = named, default = "fail")] on_failure: &str,
+        #[starlark(require = named, default = NoneOr::None)] sha256: NoneOr<&str>,
+        #[starlark(require = named)] headers: Option<Value<'v>>,
+        #[starlark(require = named)] r#match: Option<Value<'v>>,
+        #[starlark(require = named, default = false)] vendor: bool,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let started = Instant::now();
+        let fetched = fetch_file(eval, url, to, FetchArguments {
+            ttl,
+            on_failure,
+            sha256: sha256.into_option(),
+            headers,
+            matching: r#match,
+            vendor,
+        });
+        time_fetches(eval, started);
+        let result = fetched?;
         Ok(eval.heap().alloc(result))
     }
 }
@@ -1615,7 +2623,7 @@ fn json_value<'v>(
 
 /// The globals of task programs and modules.
 fn globals() -> Globals {
-    GlobalsBuilder::extended_by(&[LibraryExtension::Json, LibraryExtension::Print])
+    GlobalsBuilder::extended_by(&[LibraryExtension::Json])
         .with(kizz_globals)
         .with_namespace("env", env_functions)
         .with_namespace("fs", fs_functions)
@@ -1689,6 +2697,10 @@ pub struct ProgramNames {
     pub run_parameters: Vec<String>,
     /// The attributes of a `run()` result in either capture mode, each once.
     pub result_attributes: Vec<String>,
+    /// The parameters of `fetch()`, in the order of its signature.
+    pub fetch_parameters: Vec<String>,
+    /// The attributes of a `fetch()` result, [`FETCH_RESULT_ATTRIBUTES`].
+    pub fetch_result_attributes: Vec<String>,
 }
 
 /// What `item`, the documentation of a global or a member, says the name is.
@@ -1716,9 +2728,10 @@ fn parameter_names(function: &DocFunction) -> Vec<String> {
 
 /// Everything that task programs use beyond Starlark's standard globals: the
 /// globals of task programs that the standard ones lack, with the members of each
-/// module, `run()`'s parameters from its signature, `task` with [`TASK_MEMBERS`],
-/// and the result's attributes from [`SPLIT_RESULT_ATTRIBUTES`] and
-/// [`MERGED_RESULT_ATTRIBUTES`].
+/// module, `run()`'s and `fetch()`'s parameters from their signatures, `task` with
+/// [`TASK_MEMBERS`], the attributes of a `run()` result from
+/// [`SPLIT_RESULT_ATTRIBUTES`] and [`MERGED_RESULT_ATTRIBUTES`], and those of a
+/// `fetch()` result from [`FETCH_RESULT_ATTRIBUTES`].
 #[must_use]
 pub fn program_names() -> ProgramNames {
     let standard = GlobalsBuilder::standard().build();
@@ -1736,10 +2749,12 @@ pub fn program_names() -> ProgramNames {
                 });
             }
         }
-        if let DocItem::Member(DocMember::Function(function)) = &item
-            && name == "run"
-        {
-            names.run_parameters = parameter_names(function);
+        if let DocItem::Member(DocMember::Function(function)) = &item {
+            match name.as_str() {
+                "run" => names.run_parameters = parameter_names(function),
+                "fetch" => names.fetch_parameters = parameter_names(function),
+                _ => {},
+            }
         }
         names.globals.push(ProgramName {
             kind: name_kind(&item),
@@ -1770,6 +2785,10 @@ pub fn program_names() -> ProgramNames {
             names.result_attributes.push((*attribute).to_owned());
         }
     }
+    names.fetch_result_attributes = FETCH_RESULT_ATTRIBUTES
+        .iter()
+        .map(|&attribute| attribute.to_owned())
+        .collect();
     names
 }
 
@@ -1805,6 +2824,225 @@ fn parent_dir(path: &AbsolutePath) -> AbsolutePath {
         .unwrap_or_else(|| path.clone())
 }
 
+/// What remote `load()`s need: the fetch cache of the build, through which remote
+/// modules are fetched and stored, and the caller environment, the only place that
+/// the `${VAR}` of a `load` URL's fragment takes its value from.
+#[derive(Clone, Copy)]
+pub struct RemoteLoads<'a> {
+    /// The fetch cache of the build.
+    pub fetch: &'a FetchCache<'a>,
+    /// The caller environment.
+    pub caller: &'a BTreeMap<String, String>,
+}
+
+impl fmt::Debug for RemoteLoads<'_> {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.debug_struct("RemoteLoads")
+            .field("fetch", self.fetch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The identity of a loaded module: the absolute path of a local module, or the
+/// canonical URL of a remote one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ModuleId {
+    /// A local module.
+    Local(AbsolutePath),
+    /// A remote module, by its canonical URL.
+    Remote(String),
+}
+
+/// A module whose loading finished: its identity, the revision of a remote module,
+/// and its source, which the program hash covers.
+struct LoadedSource {
+    /// The module.
+    id: ModuleId,
+    /// The revision of a remote module, when upstream gives one.
+    revision: Option<String>,
+    /// The module's source.
+    source: String,
+}
+
+/// A remote module being loaded, against which its own `load` statements resolve.
+struct RemoteModule {
+    /// The module's source URL.
+    source: Source,
+    /// The options it was fetched with, which a module that it loads by a relative
+    /// path inherits.
+    options: FetchOptions,
+    /// The commit it was read at, for a `github` or `git+` module, at which a
+    /// module that it loads by a relative path is read too, with the time of the
+    /// check of a `ref` that gave that commit: the module's own check, or, for a
+    /// module read at its parent's commit, the time its parent passed on.
+    at_commit: Option<AtCommit>,
+}
+
+/// The file whose `load` statements are being resolved.
+#[derive(Clone, Copy)]
+enum LoadingFrom<'p> {
+    /// The task block or a local module, whose relative paths resolve against
+    /// this directory.
+    Local(&'p AbsolutePath),
+    /// A remote module.
+    Remote(&'p RemoteModule),
+}
+
+/// The name that the Starlark parser, and so every error and traceback, gives the
+/// remote module with the canonical URL `url` at `revision`: the URL, which holds
+/// no fragment and no password, and the revision when upstream gives one.
+fn remote_name(
+    url: &str,
+    revision: Option<&str>,
+) -> String {
+    match revision {
+        Some(revision) => format!("{url} (revision {revision})"),
+        None => url.to_owned(),
+    }
+}
+
+/// The built-in default of the fragment option `option`, `ttl` or `on_failure`,
+/// as a fragment writes it.
+fn built_in_default(option: &str) -> &'static str {
+    if option == "ttl" { "0" } else { "fail" }
+}
+
+/// The failure of the `load` statement at `site`, a file and its line, with
+/// `message`.
+fn load_failure(
+    site: &str,
+    message: impl fmt::Display,
+) -> TaskFailure {
+    TaskFailure::program(format!("{site}: load: {message}"))
+}
+
+/// The options with which the `load` statement at `site` fetches `source`, which
+/// it names as `id`, from a remote module `parent` or from a local file.
+///
+/// A module loaded by a relative path from a remote module takes that module's
+/// options and is read at its commit. Such a target never has a fragment of its
+/// own: [`Source::resolve_module`] percent-encodes a `#` in a relative path, so the
+/// `#` is part of the file name, as in a local module's path, and nothing of the
+/// path is read as options. Only a full URL has a fragment of its own, which is
+/// read against the caller environment; each option that falls back to its
+/// built-in default because a variable is unset or empty becomes a notice of the
+/// build.
+///
+/// # Errors
+///
+/// A [`TaskFailure`] for a fragment that kizz cannot read, or notices that stay
+/// locked.
+fn remote_options(
+    remote: RemoteLoads<'_>,
+    source: &Source,
+    id: &str,
+    parent: Option<&RemoteModule>,
+    site: &str,
+) -> Result<FetchOptions, TaskFailure> {
+    if let Some(parent) = parent.filter(|_| !is_remote(id)) {
+        return Ok(FetchOptions {
+            at_commit: parent.at_commit.clone(),
+            ..parent.options.clone()
+        });
+    }
+    let url = source.display();
+    let fragment = parse_fragment(source.fragment(), remote.caller)
+        .map_err(|error| load_failure(site, format_args!("`{url}`: {error}")))?;
+    for (option, variable) in fragment.fallbacks() {
+        remote
+            .fetch
+            .notify(LoadNotice::UnsetVariable {
+                site: site.to_owned(),
+                url: url.to_owned(),
+                option,
+                variable: variable.to_owned(),
+                default: built_in_default(option),
+            })
+            .map_err(TaskFailure::program)?;
+    }
+    Ok(FetchOptions {
+        ttl: fragment.ttl.value,
+        on_failure: fragment.on_failure.value,
+        ..FetchOptions::default()
+    })
+}
+
+/// Fetch the remote module `source` with `options` through the fetch cache, for
+/// the `load` statement at `site`, and read its source from the content store.
+///
+/// When the content that the store holds for the module's URL differs from what it
+/// held before this use, because a check found new content or a read at a commit
+/// moved the module's record to a newer commit, the build gets a notice that names
+/// the module and both revisions. A use that changes nothing gets none.
+///
+/// # Errors
+///
+/// A [`TaskFailure`] when the fetch fails, when the build is offline and the
+/// store holds no copy, when the content cannot be read or is not UTF-8 text, or
+/// when the notices stay locked.
+fn fetch_module(
+    remote: RemoteLoads<'_>,
+    source: &Source,
+    options: &FetchOptions,
+    site: &str,
+) -> Result<(Fetched, String), TaskFailure> {
+    let url = source.display();
+    let fetched = match remote.fetch.update(source, options) {
+        Ok(UpdateOutcome::Current(fetched)) => *fetched,
+        Ok(UpdateOutcome::NotStoredOffline) => {
+            return Err(load_failure(
+                site,
+                format_args!(
+                    "the module `{url}` was never fetched on this machine, and the build is \
+                     offline, so it cannot be loaded"
+                ),
+            ));
+        },
+        Err(error) => {
+            return Err(load_failure(
+                site,
+                format_args!("cannot fetch the module `{url}`: {error}"),
+            ));
+        },
+    };
+    let SourceContent::File { file } = &fetched.record.content else {
+        return Err(load_failure(
+            site,
+            format_args!("`{url}` names a tree, but a module is one file: remove the trailing `/`"),
+        ));
+    };
+    let bytes = remote.fetch.read_file(file).map_err(|error| {
+        load_failure(
+            site,
+            format_args!("cannot read the module `{url}`: {error}"),
+        )
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        load_failure(
+            site,
+            format_args!("the module `{url}` is not UTF-8 text, so it is not a Starlark module"),
+        )
+    })?;
+    if fetched
+        .previous_content
+        .as_ref()
+        .is_some_and(|previous| *previous != fetched.record.content)
+    {
+        remote
+            .fetch
+            .notify(LoadNotice::ModuleChanged {
+                url: source.canonical().to_owned(),
+                old_revision: fetched.previous_revision.clone(),
+                new_revision: fetched.record.revision.clone(),
+            })
+            .map_err(TaskFailure::program)?;
+    }
+    Ok((fetched, text))
+}
+
 /// Loads the modules of one task program, depth first.
 struct ModuleLoader<'a> {
     /// The task whose program is loaded.
@@ -1813,6 +3051,9 @@ struct ModuleLoader<'a> {
     globals: &'a Globals,
     /// Where module `print` output goes.
     printer: &'a TaskPrinter<'a>,
+    /// The fetch cache and the caller environment of remote modules, or `None`
+    /// when the program is loaded outside a build, where a remote module fails.
+    remote: Option<RemoteLoads<'a>>,
     /// Every module read, and every module path found missing.
     accesses: Accesses,
     /// Every file the modules' top-level code changed.
@@ -1820,46 +3061,67 @@ struct ModuleLoader<'a> {
     /// How each module read and each file access of the modules' top-level code
     /// ended, when the run notes it, and otherwise `None`.
     outcomes: Option<AccessOutcomes>,
-    /// The modules loaded so far, by absolute path.
-    loaded: HashMap<AbsolutePath, FrozenModule>,
+    /// The modules loaded so far, by absolute path or canonical URL.
+    loaded: HashMap<ModuleId, FrozenModule>,
     /// The modules being loaded, outermost first, to find load cycles.
-    loading: Vec<AbsolutePath>,
-    /// The path and source of each loaded module, in the order loading finished.
-    sources: Vec<(AbsolutePath, String)>,
+    loading: Vec<ModuleId>,
+    /// Each loaded module, in the order loading finished.
+    sources: Vec<LoadedSource>,
+    /// The fetches of the program's loading, remote modules and the `fetch()` calls
+    /// of the modules' top-level code, in the order they were made.
+    fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    fetch_nanos: Vec<u64>,
 }
 
 impl ModuleLoader<'_> {
-    /// Load every module that `ast`, in the file `from` in `dir`, loads.
+    /// Load every module that `ast`, in the file `from`, loads; relative paths
+    /// resolve as `loading_from` says.
     fn load_imports(
         &mut self,
         ast: &AstModule,
-        dir: &AbsolutePath,
+        loading_from: LoadingFrom<'_>,
         from: &str,
     ) -> Result<ModuleMap, TaskFailure> {
-        let ids: Vec<String> = ast
+        let loads: Vec<(String, usize)> = ast
             .loads()
             .iter()
-            .map(|load| load.module_id.to_owned())
+            .map(|load| {
+                (
+                    load.module_id.to_owned(),
+                    load.span.resolve_span().begin.line.saturating_add(1),
+                )
+            })
             .collect();
         let mut imports = ModuleMap::default();
-        for id in ids {
-            let module = self.load_module(&dir.join(&id), &id, from)?;
+        for (id, line) in loads {
+            let site = format!("{from}:{line}");
+            let module = match loading_from {
+                LoadingFrom::Local(dir) if !is_remote(&id) => {
+                    self.load_module(&dir.join(&id), &id, from)?
+                },
+                LoadingFrom::Local(_) => self.load_remote(Source::parse(&id), &id, None, &site)?,
+                LoadingFrom::Remote(parent) => {
+                    self.load_remote(parent.source.resolve_module(&id), &id, Some(parent), &site)?
+                },
+            };
             imports.modules.insert(id, module);
         }
         Ok(imports)
     }
 
-    /// Load the module at `path`, which the file `from` loads as `id`.
+    /// Load the local module at `path`, which the file `from` loads as `id`.
     fn load_module(
         &mut self,
         path: &AbsolutePath,
         id: &str,
         from: &str,
     ) -> Result<FrozenModule, TaskFailure> {
-        if let Some(module) = self.loaded.get(path) {
+        let key = ModuleId::Local(path.clone());
+        if let Some(module) = self.loaded.get(&key) {
             return Ok(module.clone());
         }
-        if self.loading.contains(path) {
+        if self.loading.contains(&key) {
             return Err(TaskFailure::program(format!(
                 "{from}: load(\"{id}\"): the module {path} loads itself, directly or indirectly"
             )));
@@ -1884,24 +3146,129 @@ impl ModuleLoader<'_> {
         let name = path.to_string();
         let ast = AstModule::parse(&name, source.clone(), &Dialect::Extended)
             .map_err(TaskFailure::program)?;
-        self.loading.push(path.clone());
-        let imports = self.load_imports(&ast, &parent_dir(path), &name);
+        self.loading.push(key.clone());
+        let imports = self.load_imports(&ast, LoadingFrom::Local(&parent_dir(path)), &name);
         self.loading.pop();
-        let imports = imports?;
-        let module = evaluate_module(
+        let module = self.evaluate(ast, &name, &imports?)?;
+        self.sources.push(LoadedSource {
+            id: key.clone(),
+            revision: None,
+            source,
+        });
+        self.loaded.insert(key, module.clone());
+        Ok(module)
+    }
+
+    /// Load the remote module that the `load` statement at `site` names as `id`:
+    /// `parsed` is its source URL, or why it is not one, and `parent` is the remote
+    /// module that holds the statement, if one does.
+    ///
+    /// A full URL's fragment is read against the caller environment; a module that a
+    /// remote module loads by a relative path takes its options and is read at its
+    /// commit, and has no fragment of its own (see [`remote_options`]). The module is
+    /// fetched through the fetch cache of the build, which checks it at most once per
+    /// build, and its source is read from the content store.
+    ///
+    /// Within one task program a module is fetched once: a later load of the same
+    /// canonical URL, in the block or in a module, gets the module that the first
+    /// load gave, whatever its fragment, so the first load's options decide. Its
+    /// fragment is still read, so a fragment that kizz cannot read fails the task.
+    fn load_remote(
+        &mut self,
+        parsed: Result<Source, SourceError>,
+        id: &str,
+        parent: Option<&RemoteModule>,
+        site: &str,
+    ) -> Result<FrozenModule, TaskFailure> {
+        let failure = |message: String| load_failure(site, message);
+        let source = parsed.map_err(|error| failure(error.to_string()))?;
+        let url = source.display().to_owned();
+        let Some(remote) = self.remote else {
+            return Err(failure(format!(
+                "`{url}` is a remote module, and remote modules load only in a build, through \
+                 its fetch cache"
+            )));
+        };
+        if source.kind() == SourceKind::Tree {
+            return Err(failure(format!(
+                "`{url}` names a tree, but a module is one file: remove the trailing `/`"
+            )));
+        }
+        let options = remote_options(remote, &source, id, parent, site)?;
+        let canonical = source.canonical().to_owned();
+        let key = ModuleId::Remote(canonical.clone());
+        if let Some(module) = self.loaded.get(&key) {
+            return Ok(module.clone());
+        }
+        if self.loading.contains(&key) {
+            return Err(failure(format!(
+                "the module `{canonical}` loads itself, directly or indirectly"
+            )));
+        }
+        let started = Instant::now();
+        let (fetched, text) = fetch_module(remote, &source, &options, site)?;
+        self.fetches.push(fetched.explanation(
+            &canonical,
+            FetchKind::Module,
+            FileCounts::default(),
+        ));
+        self.fetch_nanos
+            .push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let revision = fetched.record.revision.clone();
+        let module = RemoteModule {
+            at_commit: fetched
+                .record
+                .validator
+                .get(ValidatorKind::Commit)
+                .map(|commit| {
+                    AtCommit {
+                        commit: commit.to_owned(),
+                        checked_at_nanos: options
+                            .at_commit
+                            .as_ref()
+                            .map_or(fetched.record.checked_at_nanos, |at| at.checked_at_nanos),
+                    }
+                }),
+            source,
+            options,
+        };
+        let name = remote_name(&canonical, revision.as_deref());
+        let ast = AstModule::parse(&name, text.clone(), &Dialect::Extended)
+            .map_err(TaskFailure::program)?;
+        self.loading.push(key.clone());
+        let imports = self.load_imports(&ast, LoadingFrom::Remote(&module), &name);
+        self.loading.pop();
+        let frozen = self.evaluate(ast, &name, &imports?)?;
+        self.sources.push(LoadedSource {
+            id: key.clone(),
+            revision,
+            source: text,
+        });
+        self.loaded.insert(key, frozen.clone());
+        Ok(frozen)
+    }
+
+    /// Evaluate and freeze the module `ast`, named `name`, with its `imports`.
+    fn evaluate(
+        &mut self,
+        ast: AstModule,
+        name: &str,
+        imports: &ModuleMap,
+    ) -> Result<FrozenModule, TaskFailure> {
+        evaluate_module(
             ast,
-            path,
-            &imports,
+            name,
+            imports,
             self.task,
             self.globals,
             self.printer,
             &mut self.accesses,
             &mut self.changes,
             self.outcomes.as_mut(),
-        )?;
-        self.sources.push((path.clone(), source));
-        self.loaded.insert(path.clone(), module.clone());
-        Ok(module)
+            self.remote.map(|remote| remote.fetch),
+            &mut self.fetches,
+            &mut self.fetch_nanos,
+        )
     }
 
     /// Record that loading touched the module at `path` in the way `kind` names,
@@ -1920,16 +3287,17 @@ impl ModuleLoader<'_> {
     }
 }
 
-/// Evaluate and freeze one module, outside any task, recording the file accesses
-/// of its top-level code in `accesses`, the files it changed in `changes`, and,
-/// when `outcomes` is `Some`, how each access ended in it.
+/// Evaluate and freeze one module, named `name` in messages, outside any task,
+/// recording the file accesses of its top-level code in `accesses`, the files it
+/// changed in `changes`, and, when `outcomes` is `Some`, how each access ended in
+/// it; its `fetch()` calls reach upstream through `fetch`, the build's fetch cache.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a separate part of the loading context"
 )]
 fn evaluate_module(
     ast: AstModule,
-    path: &AbsolutePath,
+    name: &str,
     imports: &ModuleMap,
     task: &TaskInfo,
     globals: &Globals,
@@ -1937,13 +3305,20 @@ fn evaluate_module(
     accesses: &mut Accesses,
     changes: &mut FileChanges,
     outcomes: Option<&mut AccessOutcomes>,
+    fetch: Option<&FetchCache<'_>>,
+    fetches: &mut Vec<FetchExplanation>,
+    fetch_nanos: &mut Vec<u64>,
 ) -> Result<FrozenModule, TaskFailure> {
     let marker = LoadingModule {
-        path: path.clone(),
+        module: name.to_owned(),
         dir: task.dir.clone(),
+        printer,
         accesses: Cell::new(Accesses::new()),
         changes: Cell::new(FileChanges::new()),
         outcomes: Cell::new(outcomes.is_some().then(AccessOutcomes::new)),
+        fetch,
+        fetches: Cell::new(Vec::new()),
+        fetch_nanos: Cell::new(Vec::new()),
     };
     let result = Module::with_temp_heap(|module| {
         set_task_value(&module, task);
@@ -1957,13 +3332,15 @@ fn evaluate_module(
         }
         module.freeze().map_err(|error| {
             TaskFailure::program(format!(
-                "cannot freeze the module {path}: {}",
+                "cannot freeze the module {name}: {}",
                 error.err_msg
             ))
         })
     });
     accesses.merge(marker.accesses.into_inner());
     changes.merge(marker.changes.into_inner());
+    fetches.append(&mut marker.fetches.into_inner());
+    fetch_nanos.append(&mut marker.fetch_nanos.into_inner());
     if let (Some(outcomes), Some(noted)) = (outcomes, marker.outcomes.into_inner()) {
         outcomes.merge(noted);
     }
@@ -1986,9 +3363,50 @@ fn hash_field(
 pub struct ProgramParts {
     /// The BLAKE3 hash of the block's source.
     pub block: [u8; 32],
-    /// The absolute path of every module the block loads, directly or indirectly,
-    /// with the BLAKE3 hash of its source, sorted by path.
-    pub modules: Vec<(PathBuf, [u8; 32])>,
+    /// Every module the block loads, directly or indirectly, by its absolute path
+    /// or its canonical URL, with the BLAKE3 hash of its source and, for a remote
+    /// module, its revision, sorted by module.
+    pub modules: Vec<ModuleHash>,
+}
+
+/// The hash of the program whose block has the source `block` and whose modules,
+/// in the order their loading finished, are `sources`, and its parts.
+///
+/// The hash covers the block's source, then each module's identity, its absolute
+/// path or its canonical URL, and its source. A remote module's fragment is in
+/// neither, so a fragment changed through a variable changes no hash.
+fn program_hash(
+    block: &str,
+    sources: &[LoadedSource],
+) -> (ProgramHash, ProgramParts) {
+    let mut hasher = blake3::Hasher::new_derive_key(PROGRAM_HASH_CONTEXT);
+    hash_field(&mut hasher, block.as_bytes());
+    for loaded in sources {
+        let identity = match &loaded.id {
+            ModuleId::Local(path) => path.as_path().as_os_str().as_encoded_bytes(),
+            ModuleId::Remote(url) => url.as_bytes(),
+        };
+        hash_field(&mut hasher, identity);
+        hash_field(&mut hasher, loaded.source.as_bytes());
+    }
+    let mut modules: Vec<ModuleHash> = sources
+        .iter()
+        .map(|loaded| {
+            ModuleHash {
+                module: match &loaded.id {
+                    ModuleId::Local(path) => ModuleName::local(path.as_path()),
+                    ModuleId::Remote(url) => ModuleName::remote(url.as_str()),
+                },
+                hash: ContentHash(*blake3::hash(loaded.source.as_bytes()).as_bytes()),
+                revision: loaded.revision.clone(),
+            }
+        })
+        .collect();
+    modules.sort();
+    (ProgramHash(*hasher.finalize().as_bytes()), ProgramParts {
+        block: *blake3::hash(block.as_bytes()).as_bytes(),
+        modules,
+    })
 }
 
 /// The result of [`TaskProgram::load`] and [`TaskProgram::load_noting`].
@@ -2003,6 +3421,11 @@ pub struct ProgramLoad {
     /// How each of those accesses ended, when the load noted it, and otherwise
     /// `None`.
     pub outcomes: Option<AccessOutcomes>,
+    /// The fetches of the load: each remote module, and each `fetch()` of the
+    /// modules' top-level code, in the order they were made.
+    pub fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    pub fetch_nanos: Vec<u64>,
     /// The loaded program, or why it could not be loaded.
     pub program: Result<TaskProgram, TaskFailure>,
 }
@@ -2067,7 +3490,8 @@ fn padded_source(
 
 impl TaskProgram {
     /// Parse the task block and load every module it loads, directly or
-    /// indirectly.
+    /// indirectly, outside a build: a remote module fails the task here, because
+    /// only a build's fetch cache fetches remote modules.
     ///
     /// A `load` path is relative to the loading file, or absolute. Each module is
     /// evaluated once per task, outside the task, with `print` output going to
@@ -2077,34 +3501,44 @@ impl TaskProgram {
         task: TaskInfo,
         print: &dyn PrintSink,
     ) -> ProgramLoad {
-        Self::load_noting(task, print, false)
+        Self::load_noting(task, print, false, None)
     }
 
-    /// Load the task program as [`TaskProgram::load`] does; when `noting` is set,
-    /// also note how each module read and each file access ended, in
-    /// [`ProgramLoad::outcomes`] and then in [`TaskRun::outcomes`] of its run, for
-    /// the observation report of `kizz run --output`.
+    /// Load the task program as [`TaskProgram::load`] does, with the remote modules
+    /// that `remote` fetches, when it is given; when `noting` is set, also note how
+    /// each module read and each file access ended, in [`ProgramLoad::outcomes`] and
+    /// then in [`TaskRun::outcomes`] of its run, for the observation report of `kizz
+    /// run --output`.
+    ///
+    /// A `load` target that starts with a scheme and `://` is a remote module: it is
+    /// fetched through the build's fetch cache, by the options of its URL's fragment,
+    /// whose `${VAR}` takes values from the caller environment of `remote`; a module
+    /// that a remote module loads resolves against that module's location. Its
+    /// identity is its canonical URL, and its source is part of the program hash
+    /// with that URL. Any other target is a local path. Every remote module is
+    /// fetched before any statement of the block runs.
     #[must_use]
     pub fn load_noting(
         task: TaskInfo,
         print: &dyn PrintSink,
         noting: bool,
+        remote: Option<RemoteLoads<'_>>,
     ) -> ProgramLoad {
         let globals = globals();
-        let printer = TaskPrinter {
-            name: task.display_name(),
-            sink: print,
-        };
+        let printer = TaskPrinter::new(&task, print);
         let mut loader = ModuleLoader {
             task: &task,
             globals: &globals,
             printer: &printer,
+            remote,
             accesses: Accesses::new(),
             changes: FileChanges::new(),
             outcomes: noting.then(AccessOutcomes::new),
             loaded: HashMap::new(),
             loading: Vec::new(),
             sources: Vec::new(),
+            fetches: Vec::new(),
+            fetch_nanos: Vec::new(),
         };
         let file_name = task.relative_file.display().to_string();
         // Blank lines before the source make Starlark's line numbers those of the
@@ -2115,7 +3549,8 @@ impl TaskProgram {
                     .map_err(TaskFailure::program)
             })
             .and_then(|ast| {
-                let imports = loader.load_imports(&ast, &task.dir, &file_name)?;
+                let imports =
+                    loader.load_imports(&ast, LoadingFrom::Local(&task.dir), &file_name)?;
                 Ok((ast, imports))
             });
         let ModuleLoader {
@@ -2123,30 +3558,12 @@ impl TaskProgram {
             changes,
             outcomes,
             sources,
+            fetches,
+            fetch_nanos,
             ..
         } = loader;
         let program = parsed.map(|(ast, imports)| {
-            let mut hasher = blake3::Hasher::new_derive_key(PROGRAM_HASH_CONTEXT);
-            hash_field(&mut hasher, task.source.as_bytes());
-            for (path, source) in &sources {
-                hash_field(&mut hasher, path.as_path().as_os_str().as_encoded_bytes());
-                hash_field(&mut hasher, source.as_bytes());
-            }
-            let hash = ProgramHash(*hasher.finalize().as_bytes());
-            let mut modules: Vec<(PathBuf, [u8; 32])> = sources
-                .iter()
-                .map(|(path, source)| {
-                    (
-                        path.as_path().to_path_buf(),
-                        *blake3::hash(source.as_bytes()).as_bytes(),
-                    )
-                })
-                .collect();
-            modules.sort();
-            let parts = ProgramParts {
-                block: *blake3::hash(task.source.as_bytes()).as_bytes(),
-                modules,
-            };
+            let (hash, parts) = program_hash(&task.source, &sources);
             Self {
                 task,
                 ast,
@@ -2160,6 +3577,8 @@ impl TaskProgram {
             accesses,
             changes,
             outcomes,
+            fetches,
+            fetch_nanos,
             program,
         }
     }
@@ -2193,12 +3612,29 @@ impl TaskProgram {
     /// program ends, whether it succeeded or failed, each step that exited with a
     /// non-zero code or was killed by a signal, whose `run()` had no `expect`, and
     /// whose result's `rc` and `signal` the program never read.
+    ///
+    /// The program runs outside a build, so its `fetch()` calls fail; a build runs
+    /// it with [`TaskProgram::run_fetching`].
     #[must_use]
     pub fn run(
         self,
         caller: &BTreeMap<String, String>,
         executor: &dyn StepExecutor,
         print: &dyn PrintSink,
+    ) -> TaskRun {
+        self.run_fetching(caller, executor, print, None)
+    }
+
+    /// Run the task block as [`TaskProgram::run`] does, with its `fetch()` calls
+    /// reaching upstream through `fetch`, the fetch cache of the build, when it is
+    /// given.
+    #[must_use]
+    pub fn run_fetching(
+        self,
+        caller: &BTreeMap<String, String>,
+        executor: &dyn StepExecutor,
+        print: &dyn PrintSink,
+        fetch: Option<&FetchCache<'_>>,
     ) -> TaskRun {
         let Self {
             task,
@@ -2208,21 +3644,23 @@ impl TaskProgram {
             ..
         } = self;
         let globals = globals();
-        let printer = TaskPrinter {
-            name: task.display_name(),
-            sink: print,
-        };
+        let printer = TaskPrinter::new(&task, print);
         let state = TaskState {
             task: &task,
             executor,
+            printer: &printer,
             caller,
             env: Cell::new(BTreeMap::new()),
             accesses: Cell::new(Accesses::new()),
             changes: Cell::new(FileChanges::new()),
             outcomes: Cell::new(noting.then(AccessOutcomes::new)),
             unexpected: Cell::new(None),
+            failed_step: Cell::new(None),
             started: Cell::new(0),
             watched: Cell::new(Vec::new()),
+            fetch,
+            fetches: Cell::new(Vec::new()),
+            fetch_nanos: Cell::new(Vec::new()),
         };
         let result = Module::with_temp_heap(|module| {
             set_task_value(&module, &task);
@@ -2255,6 +3693,9 @@ impl TaskProgram {
             accesses: state.accesses.into_inner(),
             changes: state.changes.into_inner(),
             outcomes: state.outcomes.into_inner(),
+            fetches: state.fetches.into_inner(),
+            fetch_nanos: state.fetch_nanos.into_inner(),
+            failed_step: state.failed_step.get(),
             result,
             unchecked,
         }
@@ -2274,12 +3715,21 @@ pub struct TaskRun {
     /// How each of those accesses ended, when the program was loaded with
     /// [`TaskProgram::load_noting`], and otherwise `None`.
     pub outcomes: Option<AccessOutcomes>,
+    /// The fetches of the program's `fetch()` calls while it ran, in the order it
+    /// made them, whether or not it failed.
+    pub fetches: Vec<FetchExplanation>,
+    /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
+    pub fetch_nanos: Vec<u64>,
     /// Whether the program succeeded, or why it failed. Unchecked steps never fail
     /// the run here; `kizz build --fail-unchecked` turns them into a failure.
     pub result: Result<(), TaskFailure>,
     /// Every step the program left unchecked, in the order they ran, with its
     /// command, how it ended, and its output; results from the cache included.
     pub unchecked: Vec<UncheckedExit>,
+    /// The position of the step whose `run()` failed the program, by an exit
+    /// status that `expect` did not accept or by a failure of the executor, when
+    /// one did.
+    pub failed_step: Option<u32>,
 }
 
 /// Unit tests for the runtime's own logic.
@@ -2293,9 +3743,41 @@ mod tests {
     use std::{cell::RefCell, collections::BTreeMap, path::PathBuf};
 
     use kizz_trace::{AbsolutePath, CapturedOutput, Termination};
+    use starlark::{
+        environment::Module,
+        eval::Evaluator,
+        syntax::{AstModule, Dialect},
+    };
 
-    use super::{PrintSink, TaskFailure, TaskInfo, TaskProgram, UnexpectedExit, padded_source};
+    use super::{
+        PrintSink, TaskFailure, TaskInfo, TaskProgram, UnexpectedExit, globals, padded_source,
+    };
     use crate::step::{StepError, StepExecutor, StepOutcome, StepSpec};
+
+    /// D8.1: `fetch()` evaluated with neither a running task nor a module being
+    /// loaded fails with the error of a function called outside any task, before it
+    /// looks at its arguments.
+    #[test]
+    fn fetch_outside_a_task_and_a_loading_module_is_an_error() {
+        let ast = AstModule::parse(
+            "x.star",
+            "fetch(\"https://h/a\", \"a\")\n".to_owned(),
+            &Dialect::Extended,
+        )
+        .unwrap();
+        let globals = globals();
+        let error = Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).map(|_| ())
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "fetch() cannot be called while a module is being loaded, outside any task"
+            ),
+            "{error}"
+        );
+    }
 
     /// Records each step and answers with exit status 0 and no output.
     #[derive(Default)]
@@ -2390,6 +3872,7 @@ mod tests {
     fn unexpected_exit_shows_command_status_and_output() {
         let exit = UnexpectedExit {
             argv: vec!["make".to_owned(), "all".to_owned()],
+            cwd: AbsolutePath::new("/work").unwrap(),
             termination: Termination::Signaled(9),
             expect: vec![0],
             output: CapturedOutput::Merged {
@@ -2723,8 +4206,9 @@ mod names_tests {
 
     /// The members, result attributes and `task` members that `program_names` lists
     /// are those that a task program sees with `dir()`; the globals are those that
-    /// kizz adds to Starlark's standard ones, `task` included, and `run()`'s
-    /// parameters come from its signature, the positional arguments first.
+    /// kizz adds to Starlark's standard ones, `task` included, and `run()`'s and
+    /// `fetch()`'s parameters come from their signatures, the positional arguments
+    /// first; a `fetch()` result's attributes are [`FETCH_RESULT_ATTRIBUTES`].
     #[test]
     fn program_names_are_what_programs_see() {
         let names = program_names();
@@ -2737,7 +4221,9 @@ mod names_tests {
             sorted(MERGED_RESULT_ATTRIBUTES),
         ]);
         let globals: Vec<String> = names.globals.iter().map(ProgramName::written).collect();
-        assert_eq!(globals, ["env", "fs", "json", "print()", "run()", "task"]);
+        assert_eq!(globals, [
+            "env", "fetch()", "fs", "json", "print()", "run()", "task"
+        ]);
         let members: Vec<String> = names.members.iter().map(ProgramName::written).collect();
         assert!(members.contains(&"env.inherit()".to_owned()), "{members:?}");
         assert!(members.contains(&"task.args".to_owned()), "{members:?}");
@@ -2759,6 +4245,19 @@ mod names_tests {
         ]);
         assert_eq!(names.result_attributes, [
             "rc", "signal", "stdout", "stderr", "cached", "output"
+        ]);
+        assert_eq!(names.fetch_parameters, [
+            "url",
+            "to",
+            "ttl",
+            "on_failure",
+            "sha256",
+            "headers",
+            "match",
+            "vendor",
+        ]);
+        assert_eq!(names.fetch_result_attributes, [
+            "path", "files", "changed", "revision", "checked", "stale"
         ]);
     }
 

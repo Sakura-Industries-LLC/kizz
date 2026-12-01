@@ -885,12 +885,14 @@ fn ignored_non_zero_exits_and_signals_are_unchecked() -> TestResult {
         "a = run(\"fails\", \"one\")\nb = run(\"killed\", capture = \"merged\")\nc = \
          run(\"ok\")\n",
     )?;
+    let cwd = task.dir.clone();
     let (run, _) = run_whole(task, &exits())?;
     run.result?;
     assert_eq!(run.unchecked, [
         UncheckedExit {
             position: 0,
             argv: vec!["fails".to_owned(), "one".to_owned()],
+            cwd: cwd.clone(),
             termination: Termination::Exited(3),
             output: CapturedOutput::Split {
                 stdout: b"out\n".to_vec(),
@@ -901,6 +903,7 @@ fn ignored_non_zero_exits_and_signals_are_unchecked() -> TestResult {
         UncheckedExit {
             position: 1,
             argv: vec!["killed".to_owned()],
+            cwd,
             termination: Termination::Signaled(9),
             output: CapturedOutput::Merged {
                 output: b"out\nerr\n".to_vec(),
@@ -1021,11 +1024,13 @@ fn cached_results_and_failed_programs_report_unchecked_steps() -> TestResult {
 /// the failure's first line names the command that was given `--fail-unchecked`,
 /// `kizz build` or `kizz run`, and only its first line depends on it.
 #[test]
-fn unchecked_failures_show_each_command_status_and_output() {
+fn unchecked_failures_show_each_command_status_and_output() -> TestResult {
+    let cwd = AbsolutePath::new("/work")?;
     let exits = vec![
         UncheckedExit {
             position: 0,
             argv: vec!["false".to_owned()],
+            cwd: cwd.clone(),
             termination: Termination::Exited(1),
             output: CapturedOutput::Split {
                 stdout: b"out".to_vec(),
@@ -1036,6 +1041,7 @@ fn unchecked_failures_show_each_command_status_and_output() {
         UncheckedExit {
             position: 2,
             argv: vec!["sleep".to_owned(), "9".to_owned()],
+            cwd,
             termination: Termination::Signaled(9),
             output: CapturedOutput::Merged {
                 output: b"partial\n".to_vec(),
@@ -1073,6 +1079,7 @@ fn unchecked_failures_show_each_command_status_and_output() {
              makes that fail the task\n{steps}"
         )
     );
+    Ok(())
 }
 
 /// An executor for the encoding tests, by the step's first argument: `one` exits
@@ -1365,6 +1372,119 @@ fn equivalent_forms_give_one_step_specification_and_key() -> TestResult {
     for spec in &specs {
         assert_eq!(spec, first);
         assert_eq!(kizz_core::step_key(program, spec, 0)?, key);
+    }
+    Ok(())
+}
+
+/// Collects the plain `print()` lines and, apart, the `print(..., debug=True)`
+/// lines, each with its task, file and line.
+#[derive(Default)]
+struct Debugged {
+    /// The plain lines, in order.
+    lines: RefCell<Vec<String>>,
+    /// The debug lines, in order: task, file, line and text.
+    debug: RefCell<Vec<(String, PathBuf, usize, String)>>,
+}
+
+impl PrintSink for Debugged {
+    fn print_line(
+        &self,
+        line: &str,
+    ) {
+        self.lines.borrow_mut().push(line.to_owned());
+    }
+
+    fn debug_line(
+        &self,
+        task: &str,
+        file: &Path,
+        line: usize,
+        text: &str,
+    ) {
+        self.debug
+            .borrow_mut()
+            .push((task.to_owned(), file.to_path_buf(), line, text.to_owned()));
+    }
+}
+
+/// `print(..., debug=True)` gives the sink a debug line for each line of its text,
+/// with the task and where the call is: the `kizz.md` and the line of the call in
+/// the block, or the module's file and line; it is not a plain `print()` line too.
+/// A plain `print()` line stays a plain line.
+#[test]
+fn print_with_debug_names_where_the_call_is() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "lib.star",
+        "def hello():\n    print(\"from lib\", debug = True)\n",
+    )?;
+    let task = fixture.block(
+        "load(\"lib.star\", \"hello\")\nprint(\"held\")\nprint(\"a\\nb\", debug = True)\nhello()\n",
+    )?;
+    let file = task.file.as_path().to_path_buf();
+    let sink = Debugged::default();
+    let program = TaskProgram::load(task, &sink).program?;
+    program
+        .run(&BTreeMap::new(), &FakeExecutor::new(), &sink)
+        .result?;
+    assert_eq!(sink.lines.borrow().clone(), ["Build it: held"]);
+    let module = fixture.path().join("lib.star");
+    assert_eq!(sink.debug.borrow().clone(), [
+        ("Build it".to_owned(), file.clone(), 6, "a".to_owned()),
+        ("Build it".to_owned(), file, 6, "b".to_owned()),
+        ("Build it".to_owned(), module, 2, "from lib".to_owned()),
+    ]);
+    Ok(())
+}
+
+/// `debug` of `print()` takes only a bool, by keyword: `debug = 1` is a script
+/// error that names `debug`, and a positional `True` is one more value to print,
+/// on a plain line.
+#[test]
+fn print_debug_is_a_keyword_only_bool() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (result, printed) = run(
+        fixture.block("print(\"x\", debug = 1)\n")?,
+        &FakeExecutor::new(),
+    )?;
+    let message = program_message(result)?;
+    assert!(message.contains("debug"), "{message}");
+    assert_eq!(printed, Vec::<String>::new());
+
+    let sink = Debugged::default();
+    let program = TaskProgram::load(fixture.block("print(\"x\", True)\n")?, &sink).program?;
+    program
+        .run(&BTreeMap::new(), &FakeExecutor::new(), &sink)
+        .result?;
+    assert_eq!(sink.lines.borrow().clone(), ["Build it: x True"]);
+    assert!(sink.debug.borrow().is_empty());
+    Ok(())
+}
+
+/// `debug` of `print()` is in no step specification, so with the same program
+/// hash, the step keys of a task are the same with `debug = True` and `debug =
+/// False`.
+#[test]
+fn print_debug_is_in_no_step_key() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut specs = Vec::new();
+    for debug in ["True", "False"] {
+        let executor = FakeExecutor::new();
+        let source = format!("print(\"x\", debug = {debug})\nrun(\"tool\", \"one\")\n");
+        let (result, _) = run(fixture.block(&source)?, &executor)?;
+        result?;
+        let [spec] = <[StepSpec; 1]>::try_from(executor.steps())
+            .map_err(|steps| format!("one step, not {steps:?}"))?;
+        specs.push(spec);
+    }
+    let program = ProgramHash::from_bytes([1; 32]);
+    let first = specs.first().ok_or("no specification")?;
+    for spec in &specs {
+        assert_eq!(spec, first);
+        assert_eq!(
+            kizz_core::step_key(program, spec, 0)?,
+            kizz_core::step_key(program, first, 0)?
+        );
     }
     Ok(())
 }

@@ -40,12 +40,22 @@ struct Run {
 
 /// Run the `kizz` binary with `args` and a temporary cache and working directory.
 fn kizz(args: &[&str]) -> io::Result<Run> {
+    kizz_with(args, &[])
+}
+
+/// Run the `kizz` binary with `args`, a temporary cache and working directory, and
+/// the variables `env`, with piped output.
+fn kizz_with(
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> io::Result<Run> {
     let cache = tempfile::tempdir()?;
     let work = tempfile::tempdir()?;
     let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
         .args(args)
         .env_clear()
         .env("KIZZ_CACHE_DIR", cache.path())
+        .envs(env.iter().copied())
         .current_dir(work.path())
         .output()?;
     Ok(Run {
@@ -253,39 +263,67 @@ fn command_line_errors_exit_with_status_2() {
     }
 }
 
-/// The banner is shown by default and suppressed by `--quiet` or `--no-banner`.
+/// The banner is printed only when standard output is a terminal, so piped output
+/// never has it: not by default, not with `--color always`, and not for `kizz
+/// list` or `kizz why`; `--quiet` and `--no-banner` leave it out too. The
+/// terminal case is in `terminal.rs`.
 #[test]
 fn quiet_and_no_banner_suppress_the_banner() {
-    let shown = kizz(&["graph"]).unwrap();
-    assert!(shown.stdout.contains(BANNER_MARKER), "{shown:?}");
-    assert!(
-        shown.stdout.contains(env!("CARGO_PKG_VERSION")),
-        "{shown:?}"
-    );
-
-    for flag in ["--quiet", "--no-banner"] {
-        let run = kizz(&[flag, "graph"]).unwrap();
-        assert_eq!(run.status, Some(2), "{flag}: {run:?}");
-        assert!(!run.stdout.contains(BANNER_MARKER), "{flag}: {run:?}");
-        assert!(run.stdout.contains(STUB_MARKER), "{flag}: {run:?}");
+    for args in [
+        &["graph"][..],
+        &["--color", "always", "graph"],
+        &["--quiet", "graph"],
+        &["--no-banner", "graph"],
+    ] {
+        let run = kizz(args).unwrap();
+        assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
+        assert!(!run.stdout.contains(BANNER_MARKER), "{args:?}: {run:?}");
+        assert!(run.stdout.contains(STUB_MARKER), "{args:?}: {run:?}");
+    }
+    for args in [&["list"][..], &["why"]] {
+        let run = kizz(args).unwrap();
+        assert!(!run.stdout.contains(BANNER_MARKER), "{args:?}: {run:?}");
+        assert!(!run.stderr.contains(BANNER_MARKER), "{args:?}: {run:?}");
     }
 }
 
-/// `--color never` output has no escape sequences, and `--color always` output is
-/// styled, on both standard output and standard error.
+/// Piped, `--color auto` and `--color never` output has no escape sequences, and
+/// `--color always` output is styled, on both standard output and standard error.
+/// `NO_COLOR` keeps `--color auto` plain and does not turn `--color always` off;
+/// `CLICOLOR_FORCE` styles both streams under `--color auto`, as the test of
+/// standard output decides for both.
 #[test]
 fn color_option_controls_styling() {
-    let plain = kizz(&["--color", "never", "build", "ci"]).unwrap();
-    assert!(plain.stdout.contains(BANNER_MARKER), "{plain:?}");
-    assert!(!plain.stdout.contains(ESCAPE), "{plain:?}");
-    let plain_error = kizz(&["--color", "never", "build", "--parallel"]).unwrap();
-    assert!(plain_error.stderr.contains("error:"), "{plain_error:?}");
-    assert!(!plain_error.stderr.contains(ESCAPE), "{plain_error:?}");
+    for color in ["never", "auto"] {
+        let plain = kizz(&["--color", color, "graph"]).unwrap();
+        assert!(plain.stdout.contains(STUB_MARKER), "{plain:?}");
+        assert!(!plain.stdout.contains(ESCAPE), "{plain:?}");
+        let plain_error = kizz(&["--color", color, "build", "--parallel"]).unwrap();
+        assert!(plain_error.stderr.contains("error:"), "{plain_error:?}");
+        assert!(!plain_error.stderr.contains(ESCAPE), "{plain_error:?}");
+    }
 
-    let styled = kizz(&["--color", "always", "build", "ci"]).unwrap();
+    let styled = kizz(&["--color", "always", "graph"]).unwrap();
     assert!(styled.stdout.contains(ESCAPE), "{styled:?}");
+    assert!(!styled.stdout.contains(BANNER_MARKER), "{styled:?}");
     let quiet_styled = kizz(&["--color", "always", "--quiet", "graph"]).unwrap();
     assert!(quiet_styled.stdout.contains(ESCAPE), "{quiet_styled:?}");
     let styled_error = kizz(&["--color", "always", "build", "--parallel"]).unwrap();
     assert!(styled_error.stderr.contains(ESCAPE), "{styled_error:?}");
+
+    let no_color = kizz_with(&["--color", "auto", "graph"], &[("NO_COLOR", "1")]).unwrap();
+    assert!(!no_color.stdout.contains(ESCAPE), "{no_color:?}");
+    let forced = kizz_with(&["--color", "always", "graph"], &[("NO_COLOR", "1")]).unwrap();
+    assert!(forced.stdout.contains(ESCAPE), "{forced:?}");
+
+    for args in [&["graph"][..], &["build", "--parallel"]] {
+        let forced = kizz_with(args, &[("CLICOLOR_FORCE", "1")]).unwrap();
+        assert!(
+            forced.stdout.contains(ESCAPE) || forced.stderr.contains(ESCAPE),
+            "{args:?}: {forced:?}"
+        );
+        let off = kizz_with(args, &[("CLICOLOR_FORCE", "0")]).unwrap();
+        assert!(!off.stdout.contains(ESCAPE), "{args:?}: {off:?}");
+        assert!(!off.stderr.contains(ESCAPE), "{args:?}: {off:?}");
+    }
 }

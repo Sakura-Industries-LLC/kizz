@@ -11,13 +11,34 @@ Each task starts with an empty environment.
 This page covers the variables that kizz itself reads, not those that a task gives its commands.
 
 * `KIZZ_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME` locate the cache, and `HOME` also stands for `~` in output and in patterns.
-* `PATH` is where `kizz execute` looks up its program.
-* `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`.
+* `PATH` is where `kizz execute` looks up its program, and where a remote `load()` or a `fetch()` of a `git+` URL finds `git`.
+* The proxy variables, upper- and lower-case,
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` set how kizz reaches remote modules and fetched files over `https` and `http`.
+* `GITHUB_TOKEN`, `GH_TOKEN` and `KIZZ_GITHUB_API` are for `github://` sources, and the `AWS_` variables for `s3://` sources,
+  whether a remote `load()` or a `fetch()` names them.
+* `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
+  together with whether standard output is a terminal.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
 
 Kizz reads each variable from its own environment, which the command was started with.
 A task's commands see a variable only when the task program puts it into the task environment.
+
+The variables of remote sources are read from the caller's environment, as kizz was started,
+by the fetchers that kizz runs for a [remote `load()`](@/reference/starlark.md#remote-modules) and
+for [`fetch()`](@/reference/starlark.md#fetch).
+Their values are credentials and transport settings: they are never stored in the cache, never printed,
+and never part of a source's identity or of a task program's hash.
+`git`, which kizz runs for `git+` URLs, gets the whole caller's environment, so its own settings work as they do outside kizz:
+ssh keys through an ssh agent, credential helpers, and git's own choice of ssh,
+such as `core.sshCommand` in its configuration or the `GIT_SSH_COMMAND` and `GIT_SSH` variables.
+Kizz neither reads nor sets those two variables; they reach `git` untouched,
+and [git and ssh](@/guide/fetching.md#git-and-ssh) explains what that means for prompts.
+
+Kizz reaches upstream with fixed time limits, which no variable changes: a connection, proxy and TLS handshake included,
+may take 30 seconds, and a transfer fails after 60 seconds in which no byte was received or sent;
+a transfer has no limit on its total time.
+`git` is held to the same 60 seconds without progress, where git offers the setting.
 
 ## The caller's environment
 
@@ -78,8 +99,10 @@ The first location that holds a regular file with an execute bit is the program,
 and every location checked is an observation of the command's first program in the report.
 When `PATH` is unset, a name without `/` is not found, and `kizz execute` exits with 127.
 
-`kizz build` and `kizz run` do not use kizz's own `PATH`: `run()` looks a program up in the `PATH` of the task environment,
-which a task usually copies with `env.inherit("PATH")`.
+`kizz build` and `kizz run` do not use kizz's own `PATH` for commands:
+`run()` looks a program up in the `PATH` of the task environment, which a task usually copies with `env.inherit("PATH")`.
+They use it to find `git` for a remote `load()` or a `fetch()` of a `git+https`, `git`, `git+ssh` or `git+file` URL;
+a build that uses no such URL needs no `git`.
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
@@ -88,7 +111,8 @@ PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
 ## `NO_COLOR`
 
 Turns color off: when `NO_COLOR` is set, to any value, an empty one included, kizz styles neither of its output streams.
-It applies only under `--color=auto`, the default, and `CLICOLOR_FORCE` overrides it.
+It applies only under `--color=auto`, the default: `--color=always` still styles, and `CLICOLOR_FORCE` overrides it.
+It leaves the banner and the live status line of `kizz build` on a terminal as they are: they need a terminal, not color.
 It is unset by default.
 
 ```sh
@@ -100,6 +124,7 @@ NO_COLOR=1 kizz build ci
 `CLICOLOR=0` turns color off, as `NO_COLOR` does.
 Any other value, and an unset `CLICOLOR`, leave the choice to the other rules.
 It applies only under `--color=auto`, and `CLICOLOR_FORCE` overrides it.
+It leaves the banner and the live status line as they are.
 
 ## `CLICOLOR_FORCE`
 
@@ -107,6 +132,7 @@ Turns color on: when `CLICOLOR_FORCE` is set to anything but `0`, an empty value
 also when they go to a file or a pipe.
 It wins over `NO_COLOR`, `CLICOLOR` and `TERM`.
 It applies only under `--color=auto`: `--color=never` turns color off whatever it says.
+It styles only: the banner and the live status line still need standard output to be a terminal.
 It is unset by default, which is the same as `0`.
 
 ```sh
@@ -116,15 +142,176 @@ CLICOLOR_FORCE=1 kizz build ci | less -R
 ## `TERM`
 
 The type of the terminal.
-Under `--color=auto`, kizz styles a stream that is a terminal only when `TERM` is set and is not `dumb`,
+Under `--color=auto`, kizz styles its output, when standard output is a terminal, only when `TERM` is set and is not `dumb`,
 unless `CLICOLOR_FORCE` turns color on.
 It changes nothing else in kizz's own output: a task's commands see it only when the task copies it into the task environment.
 
-Under `--color=auto`, kizz decides for standard output and standard error apart, from these four variables:
-a stream is styled when `CLICOLOR_FORCE` is set and not `0`, or when the stream is a terminal, `NO_COLOR` is unset,
+Under `--color=auto`, kizz decides once, for standard output, from these four variables, and styles both streams the same:
+both are styled when `CLICOLOR_FORCE` is set and not `0`, or when standard output is a terminal, `NO_COLOR` is unset,
 `TERM` is set and not `dumb`, and `CLICOLOR` is not `0`.
+Standard error is styled only when standard output is, whether or not standard error is a terminal itself.
 A value that is not valid UTF-8 counts as unset for each of the four.
-These rules belong to the terminal library that kizz uses, `console`.
+The test of each variable belongs to the terminal library that kizz uses, `console`.
+`TERM` does not decide the banner or the live status line, which show whenever standard output is a terminal.
+
+## `HTTPS_PROXY`
+
+The proxy of `https` requests: those of `https://` and `github://` sources, and those of `s3://` sources to an `https` endpoint.
+It is an `http://`, `https://` or `socks5://` URL; an `http` or `https` proxy carries the request through a `CONNECT` tunnel.
+`https_proxy` wins when both are set.
+When neither is set, `ALL_PROXY` applies.
+It is unset by default, and then kizz connects directly.
+`git` reads its own proxy settings for `git+` URLs.
+
+```sh
+HTTPS_PROXY=http://proxy.internal:3128 kizz build ci
+```
+
+## `https_proxy`
+
+The lower-case form of `HTTPS_PROXY`, with the same meaning.
+When both are set, `https_proxy` wins, as in curl.
+
+## `HTTP_PROXY`
+
+The proxy of plain `http` requests: those of `http://` sources, and those of `s3://` sources to an `http` endpoint.
+`http_proxy` wins when both are set.
+When neither is set, `ALL_PROXY` applies.
+It is unset by default.
+
+## `http_proxy`
+
+The lower-case form of `HTTP_PROXY`, with the same meaning.
+When both are set, `http_proxy` wins.
+
+## `ALL_PROXY`
+
+The proxy of every request that its own scheme's variable does not give one.
+`all_proxy` wins when both are set.
+It is unset by default.
+
+## `all_proxy`
+
+The lower-case form of `ALL_PROXY`, with the same meaning.
+When both are set, `all_proxy` wins.
+
+## `NO_PROXY`
+
+The hosts that kizz reaches directly, without a proxy: a list separated by commas or spaces of host names, domains and addresses,
+each with an optional port, or `*` for every host.
+A domain, written with or without a leading `.` or `*.`, also covers the names under it.
+`no_proxy` wins when both are set: its list replaces this one, and the two are not merged.
+It is unset by default, so every request goes through a proxy when one is set.
+A local S3 endpoint over `http` with keys set belongs here,
+because kizz refuses to send a signed request through a proxy over `http`
+(see [`AWS_ENDPOINT_URL_S3`](@/reference/environment.md#aws-endpoint-url-s3)).
+
+```sh
+NO_PROXY=localhost,127.0.0.1,.internal HTTPS_PROXY=http://proxy.internal:3128 kizz build ci
+```
+
+## `no_proxy`
+
+The lower-case form of `NO_PROXY`, with the same meaning.
+When both are set, `no_proxy` wins.
+
+## `SSL_CERT_FILE`
+
+A file of trusted certificate authorities, in PEM form, for `https` requests.
+When it or `SSL_CERT_DIR` is set, kizz trusts the authorities that they name instead of the system trust store.
+It is unset by default, and then kizz uses the system trust store, the distribution's bundle.
+
+```sh
+SSL_CERT_FILE=/etc/company/ca.pem kizz build ci
+```
+
+## `SSL_CERT_DIR`
+
+Directories of trusted certificate authorities, in PEM files, separated by `:`, for `https` requests, with `SSL_CERT_FILE` or alone.
+It is unset by default.
+
+## `GITHUB_TOKEN`
+
+The token of the requests of `github://` sources to the GitHub API, sent as `Authorization: Bearer` to the API's origin only.
+It wins over `GH_TOKEN`.
+Without either, the requests are anonymous, which works for public repositories within GitHub's lower rate limit;
+a refusal for that limit says when it resets and suggests a token.
+A token is sent over `https` only: with a token set and `KIZZ_GITHUB_API` an `http` URL,
+every `github://` load or fetch fails before any request, with an error that names `KIZZ_GITHUB_API`.
+
+```sh
+GITHUB_TOKEN=$(gh auth token) kizz build ci
+```
+
+## `GH_TOKEN`
+
+The token of `github://` sources when `GITHUB_TOKEN` is not set, the name that the GitHub command-line tool uses.
+
+## `KIZZ_GITHUB_API`
+
+The URL of the GitHub API, for GitHub Enterprise, in place of `https://api.github.com`, the default.
+It is an `https` URL, or an `http` URL used without a token.
+
+```sh
+KIZZ_GITHUB_API=https://github.example.com/api/v3 kizz build ci
+```
+
+## `AWS_ACCESS_KEY_ID`
+
+The access key that signs the requests of `s3://` sources with AWS Signature Version 4.
+Without it, the requests are anonymous, which works for public buckets.
+With it, `AWS_SECRET_ACCESS_KEY` is required.
+Kizz reads no profile, no file under `~/.aws`, no SSO session, no instance role and no assumed role: static keys only.
+
+## `AWS_SECRET_ACCESS_KEY`
+
+The secret of `AWS_ACCESS_KEY_ID`, required with it;
+an access key without its secret fails every `s3://` load or fetch with an error that names this variable.
+
+## `AWS_SESSION_TOKEN`
+
+The optional session token of temporary keys, sent with signed requests.
+It is unset by default.
+
+## `AWS_REGION`
+
+The region of `s3://` requests.
+It wins over `AWS_DEFAULT_REGION`; without either, the region is `us-east-1`.
+
+## `AWS_DEFAULT_REGION`
+
+The region of `s3://` requests when `AWS_REGION` is not set.
+
+## `AWS_ENDPOINT_URL_S3`
+
+The URL of the S3 endpoint, in place of the AWS endpoint of the region, for an S3-compatible service;
+it wins over `AWS_ENDPOINT_URL`.
+A custom endpoint uses path-style addressing, `<endpoint>/<bucket>/<key>`.
+Without either variable, kizz uses the AWS endpoint of the region.
+
+How the endpoint's scheme and the keys go together:
+
+* With no key set, an `http` endpoint is used anonymously.
+* With keys set and an `https` endpoint, requests are signed.
+* With keys set and an `http` endpoint, requests are signed and sent only when the endpoint's address is a loopback,
+  private or link-local address: `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`,
+  `169.254.0.0/16` or `fe80::/10`, whether the endpoint is written as an address or reached through a host name.
+  An IPv4-mapped IPv6 address counts as its IPv4 address.
+  Every other address is refused, carrier-grade NAT `100.64.0.0/10` included.
+  For a host name, `localhost` included, every address that it resolves to must be in those ranges,
+  and kizz connects only to an address that passed the check.
+  Otherwise every `s3://` load or fetch fails before anything is sent,
+  with an error that names the endpoint variable and the key's variable and holds no key, token or signature.
+* A signed request to an `http` endpoint that a proxy would carry is refused the same way,
+  because it would cross the proxy in clear text; the error says to add the endpoint to `no_proxy`.
+
+```sh
+AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio-secret kizz build ci
+```
+
+## `AWS_ENDPOINT_URL`
+
+The URL of the S3 endpoint when `AWS_ENDPOINT_URL_S3` is not set, with the same rules.
 
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 

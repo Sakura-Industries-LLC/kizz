@@ -644,6 +644,8 @@ fn a_reset_follows_the_owners_that_the_engine_stored() -> TestResult {
         task_records: 2,
         orders: 1,
         writers: 0,
+        sources: 0,
+        destinations: 0,
     });
     plan.apply(&store)?;
     scene.assert_only_outside_tasks_remain(&store)?;

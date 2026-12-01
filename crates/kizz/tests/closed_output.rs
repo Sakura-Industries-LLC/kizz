@@ -24,6 +24,8 @@
     reason = "test code: the tests assert, lock and print"
 )]
 
+mod support;
+
 use std::{
     error::Error,
     fs, io,
@@ -45,21 +47,23 @@ const PANICKED: &str = "panicked";
 /// The exit status of a Rust process that panicked.
 const PANIC_STATUS: i32 = 101;
 
-/// The task of every project: it prints with `print`, and runs a command whose
-/// output kizz echoes live with `stream = True`, so a build writes a task
-/// program's line, the echo of a command, and its own lines.
+/// The task of every project: it prints with `print`, held in a build, and with
+/// `print(..., debug=True)`, which goes to standard error at once, and runs a
+/// command with `stream = True`, whose output a build does not echo, so a build
+/// writes a debug line to standard error and its own lines to standard output.
 const KIZZ_MD: &str = concat!(
     "# Echo\n",
     "\n",
     "```starlark ci\n",
     "env.inherit(\"PATH\")\n",
     "print(\"from the program\")\n",
+    "print(\"debugging\", debug = True)\n",
     "run(\"sh\", \"-c\", \"echo streamed; echo also >&2\", stream = True)\n",
     "```\n",
 );
 
-/// The summary of a build whose one step came from the cache.
-const CACHED: &str = "build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached";
+/// The final line of a build whose one task was fully cached, up to its time.
+const CACHED: &str = "build succeeded: 1 task, 0 failed, 0 ran, 1 cached  ";
 
 /// Which standard stream of `kizz` goes to a pipe that nobody reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +83,8 @@ struct Run {
     /// error when standard output was closed, and the other way around; both,
     /// one after the other, for a run with no stream closed.
     read: String,
+    /// Standard output, when the test read it: empty when it was closed.
+    stdout: String,
 }
 
 impl Run {
@@ -87,6 +93,19 @@ impl Run {
     fn check_no_panic(&self) {
         assert_ne!(self.status, Some(PANIC_STATUS), "{self:?}");
         assert!(!self.read.contains(PANICKED), "{self:?}");
+    }
+
+    /// When `args` run a build, which reaches its end, check that its final line is
+    /// the last line of its standard output ([`support::final_line`]); a build
+    /// whose standard output was closed has none that the test can read.
+    fn check_final_line(
+        &self,
+        args: &[&str],
+        closed: Option<Closed>,
+    ) {
+        if args.contains(&"build") && closed != Some(Closed::Stdout) {
+            let _final = support::final_line(&self.stdout);
+        }
     }
 }
 
@@ -136,11 +155,13 @@ impl Project {
         args: &[&str],
     ) -> TestResult<Run> {
         let output = self.command(args).output()?;
-        let mut read = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let mut read = stdout.clone();
         read.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(Run {
             status: output.status.code(),
             read,
+            stdout,
         })
     }
 
@@ -163,9 +184,15 @@ impl Project {
             Closed::Stdout => output.stderr,
             Closed::Stderr => output.stdout,
         };
+        let read = String::from_utf8_lossy(&read).into_owned();
+        let stdout = match closed {
+            Closed::Stdout => String::new(),
+            Closed::Stderr => read.clone(),
+        };
         Ok(Run {
             status: output.status.code(),
-            read: String::from_utf8_lossy(&read).into_owned(),
+            read,
+            stdout,
         })
     }
 }
@@ -181,25 +208,32 @@ fn same_status_when_closed(
 ) -> TestResult {
     let open = Project::new()?;
     for earlier in before {
-        open.run_open(earlier)?.check_no_panic();
+        let run = open.run_open(earlier)?;
+        run.check_no_panic();
+        run.check_final_line(earlier, None);
     }
     let with_open = open.run_open(args)?;
     with_open.check_no_panic();
     assert_eq!(with_open.status, Some(0), "{with_open:?}");
+    with_open.check_final_line(args, None);
 
     let project = Project::new()?;
     for earlier in before {
-        project.run_open(earlier)?.check_no_panic();
+        let run = project.run_open(earlier)?;
+        run.check_no_panic();
+        run.check_final_line(earlier, None);
     }
     let with_closed = project.run_closed(args, closed)?;
     with_closed.check_no_panic();
     assert_eq!(with_closed.status, with_open.status, "{with_closed:?}");
+    with_closed.check_final_line(args, Some(closed));
     Ok(())
 }
 
 /// `kizz list` with standard output closed, as in `kizz list | head -1` after
 /// `head` exited, lists nothing that anyone reads and exits with status 0, as it
-/// does with an open output, with and without its banner.
+/// does with an open output, with and without `--no-banner`: output that is not a
+/// terminal never has the banner.
 #[test]
 fn list_with_a_closed_standard_output_exits_as_with_an_open_one() -> TestResult {
     same_status_when_closed(&["--color", "never", "list"], &[], Closed::Stdout)?;
@@ -227,9 +261,9 @@ fn why_with_a_closed_standard_error_exits_as_with_an_open_one() -> TestResult {
 }
 
 /// `kizz build` with standard output closed, whose task prints with `print` and
-/// echoes a command's output live with `stream = True`, succeeds with status 0;
-/// its step is cached as with an open output, so the next build, with an open
-/// output, runs nothing and says that the step came from the cache.
+/// runs a command with `stream = True`, succeeds with status 0; its step is cached
+/// as with an open output, so the next build, with an open output, runs nothing
+/// and says that the step came from the cache.
 #[test]
 fn build_with_a_closed_standard_output_succeeds_and_caches_its_step() -> TestResult {
     same_status_when_closed(&["--color", "never", "build", "ci"], &[], Closed::Stdout)?;
@@ -240,26 +274,30 @@ fn build_with_a_closed_standard_output_succeeds_and_caches_its_step() -> TestRes
     let again = project.run_open(&["--color", "never", "--no-banner", "build", "ci"])?;
     again.check_no_panic();
     assert_eq!(again.status, Some(0), "{again:?}");
+    again.check_final_line(&["build"], None);
     assert!(
-        again.read.lines().any(|line| line == CACHED),
+        again.read.lines().any(|line| line.starts_with(CACHED)),
         "the step was not cached: {again:?}"
     );
     Ok(())
 }
 
 /// `kizz build` with standard error closed, whose command also writes to standard
-/// error, succeeds with status 0, and its step is cached.
+/// error and whose program writes a debug line there, succeeds with status 0, and
+/// its step is cached.
 #[test]
 fn build_with_a_closed_standard_error_succeeds_and_caches_its_step() -> TestResult {
     same_status_when_closed(&["--color", "never", "build", "ci"], &[], Closed::Stderr)?;
     let project = Project::new()?;
     let closed = project.run_closed(&["--color", "never", "build", "ci"], Closed::Stderr)?;
     closed.check_no_panic();
+    closed.check_final_line(&["build"], Some(Closed::Stderr));
     assert_eq!(closed.status, Some(0), "{closed:?}");
     let again = project.run_open(&["--color", "never", "--no-banner", "build", "ci"])?;
+    again.check_final_line(&["build"], None);
     again.check_no_panic();
     assert!(
-        again.read.lines().any(|line| line == CACHED),
+        again.read.lines().any(|line| line.starts_with(CACHED)),
         "the step was not cached: {again:?}"
     );
     Ok(())

@@ -59,8 +59,9 @@
 //! [`TaskSteps::with_events`] tells its [`StepEvents`] when a step starts to run,
 //! before its command starts and so before any of its output, and when a step comes
 //! from the cache, with the result that the step returns. With
-//! [`Engine::with_echo_every_step`], every command's output is echoed live, as if
-//! every `run()` had `stream = True`; the option is in no step key or record.
+//! [`Engine::with_echo_every_step`], every command's output is echoed live, as `kizz
+//! run` asks; without it, as in a build, no command's output is echoed, whatever
+//! `stream` says. Neither the option nor `stream` is in a step key.
 //!
 //! Observation reports ("Running one task with `kizz run`"): with
 //! [`Engine::with_report`] (`kizz run --output`), every request asks the tracer for
@@ -129,7 +130,8 @@
 //!
 //! Explanations ("Explaining decisions"): before a step runs, the engine turns the
 //! cache check's reason into an [`Explanation`] (see [`explain`](crate::explain)), and
-//! each step's [`StepDecision`] is kept for the line `kizz build` prints. For a task
+//! each step's [`StepDecision`] is kept for the step line and status that `kizz build`
+//! prints. For a task
 //! run made with [`Engine::task_for`], which knows its [`TaskIdentity`], the engine
 //! also stores, with each step record it writes, a last-writer record for every path
 //! the step wrote and the step-position record with the explanation; a cached step's
@@ -169,18 +171,19 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
+use kizz_fetch::Registry;
 use kizz_store::{
     AccessBits, BuildId, Capture, Connection, ContentHash, DiskRecord, Explanation,
-    FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange, MachinePart,
-    MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey, PositionKey,
-    ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition, StepRecord,
-    StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy,
+    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
+    MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
+    PositionKey, ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition,
+    StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy,
     machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
@@ -196,12 +199,13 @@ use crate::{
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-        changed_inputs, spec_reasons,
+        changed_inputs, combine_fetches, spec_reasons,
     },
+    fetch::{FetchCache, FetchWarning, LoadNotice, WallClock},
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
-    observe::{changed_after_read, observe},
+    observe::{changed_after_read, is_device, is_device_state, observe},
     patterns::PathPatterns,
     pool::WorkerPool,
     report::{CommandInput, CommandOutcome, Execution},
@@ -210,8 +214,8 @@ use crate::{
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
 };
 
-/// Follows the steps of a task run as they start or come from the cache, for the
-/// live output of `kizz run`.
+/// Follows the steps of a task run as they start, end or come from the cache, for
+/// the live output of `kizz run` and for the step events of a build.
 pub trait StepEvents {
     /// The step `decision` starts to run: its command has not started yet, so this
     /// comes before any of its output.
@@ -230,6 +234,16 @@ pub trait StepEvents {
         _result: &Result<StepOutcome, StepError>,
     ) {
     }
+
+    /// The step `decision`, which [`StepEvents::step_started`] announced, ended
+    /// with `result`: its exit status and captured output, or its failure. The
+    /// decision holds how long its command ran.
+    fn step_finished(
+        &self,
+        _decision: &StepDecision,
+        _result: &Result<StepOutcome, StepError>,
+    ) {
+    }
 }
 
 /// Follows no step.
@@ -241,20 +255,18 @@ impl StepEvents for NoStepEvents {}
 /// Which commands' output the engine echoes live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveOutput {
-    /// Only the output of a `run()` with `stream = True`, as in a build.
-    Streamed,
-    /// Every command's output, as if every `run()` had `stream = True`, as `kizz
-    /// run` asks.
+    /// No command's output, whatever `stream` says, as in a build: a build never
+    /// streams, and shows captured output only once a step ended.
+    Nothing,
+    /// Every command's output, as `kizz run` asks, which is what `stream = True`
+    /// means.
     Every,
 }
 
 impl LiveOutput {
-    /// Whether the output of `step` is echoed live.
-    const fn echoes(
-        self,
-        step: &StepSpec,
-    ) -> bool {
-        step.stream || matches!(self, Self::Every)
+    /// Whether the output of a step is echoed live.
+    const fn echoes(self) -> bool {
+        matches!(self, Self::Every)
     }
 }
 
@@ -298,6 +310,8 @@ struct NotCachedRun {
     /// When the engine began recording the states, in nanoseconds since the Unix
     /// epoch.
     recorded_at_nanos: u64,
+    /// How long the run took, in nanoseconds, as its record holds it.
+    duration_nanos: u64,
     /// What the step returned.
     result: Result<StepOutcome, StepError>,
 }
@@ -334,7 +348,7 @@ pub struct Engine<'a> {
     tracer: &'a dyn Tracer,
     /// Holds the step records.
     store: &'a Store,
-    /// Where live output goes for steps with `stream = True`.
+    /// Where live output goes, under `kizz run`.
     echo: &'a dyn EchoSink,
     /// Stops a running command when set.
     cancel: Cancellation,
@@ -384,14 +398,16 @@ pub struct Engine<'a> {
     /// Whether every step runs, as if it were marked `always`, and is still
     /// recorded, as `kizz run --no-cache` asks.
     no_cache: bool,
-    /// Which commands' output is echoed live: every command's, as if every `run()`
-    /// had `stream = True`, as `kizz run` asks, or only that of a `run()` with
-    /// `stream = True`.
+    /// Which commands' output is echoed live: every command's, as `kizz run` asks,
+    /// or none, as in a build, whatever `stream` says.
     live_output: LiveOutput,
     /// Whether every request asks for the process tree and each task run keeps the
     /// commands of its steps for the observation report, as `kizz run --output`
     /// asks.
     report: ReportKeeping,
+    /// The fetch cache of the build: the scheme registry, the memo of the fetched
+    /// sources, the offline switch and the wall clock that ages their checks.
+    fetch: FetchCache<'a>,
 }
 
 impl fmt::Debug for Engine<'_> {
@@ -421,6 +437,7 @@ impl fmt::Debug for Engine<'_> {
             .field("no_cache", &self.no_cache)
             .field("live_output", &self.live_output)
             .field("report", &self.report)
+            .field("fetch", &self.fetch)
             .finish_non_exhaustive()
     }
 }
@@ -484,6 +501,7 @@ impl<'a> Engine<'a> {
             tracer,
             store,
             echo,
+            fetch: FetchCache::new(store, cancel.clone()),
             cancel,
             home,
             states: FileStates::new(pool.clone()),
@@ -500,7 +518,7 @@ impl<'a> Engine<'a> {
             machine_compared: Mutex::new(HashSet::new()),
             lock_patience: LOCK_PATIENCE,
             no_cache: false,
-            live_output: LiveOutput::Streamed,
+            live_output: LiveOutput::Nothing,
             report: ReportKeeping::Nothing,
         }
     }
@@ -515,7 +533,75 @@ impl<'a> Engine<'a> {
         patience: Duration,
     ) -> Self {
         self.lock_patience = patience;
+        self.fetch.set_lock_patience(patience);
         self
+    }
+
+    /// The engine, whose fetches of remote modules and files reach upstream through
+    /// the fetchers of `registry`, one per scheme, which the binary builds from the
+    /// fetchers it is compiled with. Without it, the registry is empty, and every
+    /// source fails with the error that lists the supported schemes. The registry
+    /// is in no step key or record.
+    #[must_use]
+    pub fn with_fetchers(
+        mut self,
+        registry: Registry,
+    ) -> Self {
+        self.fetch.set_registry(registry);
+        self
+    }
+
+    /// The engine, whose fetches never check upstream when `offline` is set, and
+    /// use the content of the fetch store instead. Without it, the build is online.
+    /// The switch is in no step key or record.
+    #[must_use]
+    pub const fn with_offline(
+        mut self,
+        offline: bool,
+    ) -> Self {
+        self.fetch.set_offline(offline);
+        self
+    }
+
+    /// The engine, whose fetch cache ages the checks of fetched sources by `clock`
+    /// instead of the system's wall clock, as tests ask.
+    #[must_use]
+    pub fn with_wall_clock(
+        mut self,
+        clock: Arc<dyn WallClock>,
+    ) -> Self {
+        self.fetch.set_clock(clock);
+        self
+    }
+
+    /// The fetch cache of the build, through which remote modules, fetched files
+    /// and mirrors reach upstream.
+    #[must_use]
+    pub const fn fetch_cache(&self) -> &FetchCache<'a> {
+        &self.fetch
+    }
+
+    /// The warnings of the `"warn"` failure policy so far: each stored copy that a
+    /// fetch used because upstream gave no answer, one per source, in order, for
+    /// the caller to print and repeat in the summary.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the warnings stay locked.
+    pub fn fetch_warnings(&self) -> Result<Vec<FetchWarning>, LockError> {
+        self.fetch.warnings()
+    }
+
+    /// The notices of remote `load()`s so far: each remote module whose content
+    /// changed since the previous build, and each fragment option that fell back to
+    /// its built-in default because a variable was unset or empty, each once, in
+    /// order, for the caller to print and repeat in the summary.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the notices stay locked.
+    pub fn load_notices(&self) -> Result<Vec<LoadNotice>, LockError> {
+        self.fetch.notices()
     }
 
     /// Hold the build's warnings for repeated reasons locked until the returned
@@ -568,9 +654,9 @@ impl<'a> Engine<'a> {
     }
 
     /// The engine, which echoes every command's output live when `echo` is set, as
-    /// if every `run()` had `stream = True`, as `kizz run` asks. Without it, only
-    /// the output of a `run()` with `stream = True` is echoed. The option is in no
-    /// step key or record.
+    /// `kizz run` asks. Without it, as in a build, no command's output is echoed,
+    /// even that of a `run()` with `stream = True`. The option is in no step key or
+    /// record.
     #[must_use]
     pub const fn with_echo_every_step(
         mut self,
@@ -579,7 +665,7 @@ impl<'a> Engine<'a> {
         self.live_output = if echo {
             LiveOutput::Every
         } else {
-            LiveOutput::Streamed
+            LiveOutput::Nothing
         };
         self
     }
@@ -737,7 +823,8 @@ impl<'a> Engine<'a> {
     /// `changes`, the files it changed through `fs.write` and `fs.write_json` in this
     /// build, with the time of each change, and drop their cached hashes. A file
     /// whose last writer wrote it later, such as a step that the program ran after
-    /// its write, keeps that writer.
+    /// its write, keeps that writer, and a device gets no last writer (see
+    /// [`is_device_state`]).
     ///
     /// # Errors
     ///
@@ -757,6 +844,9 @@ impl<'a> Engine<'a> {
         self.states.forget_written(&written);
         let mut txn = self.store.write()?;
         for file in changes.files() {
+            if is_device(file.path.as_path()) {
+                continue;
+            }
             let key = PathKey(file.path.as_path().to_path_buf());
             if txn
                 .get::<LastWriter>(&key)?
@@ -1007,13 +1097,17 @@ struct Pending {
     /// The self-inflicted inputs that made the step run in its task's previous
     /// build, for its step position.
     carried: Vec<PathBuf>,
+    /// The duration of the record that the cache check compared the step with, in
+    /// nanoseconds, when it compared one.
+    previous_duration_nanos: Option<u64>,
 }
 
 /// Whether a step runs, as the cache check decided.
 enum Decision {
     /// The step runs, for this reason; with the recorded state the cache check
-    /// compared, when it compared one.
-    Run(RunReason, Option<Baseline>),
+    /// compared, when it compared one, and the duration of the record or result
+    /// that holds that state, in nanoseconds.
+    Run(RunReason, Option<Baseline>, Option<u64>),
     /// The record is a cache hit.
     Hit {
         /// The record.
@@ -1280,7 +1374,7 @@ fn run_request(
         cwd: step.cwd.clone(),
         stdin: step.stdin.as_ref().map(|text| text.as_bytes().to_vec()),
         capture: step.capture,
-        echo: live_output.echoes(step),
+        echo: live_output.echoes(),
         tree,
         terminal: false,
     }
@@ -1488,12 +1582,36 @@ impl TaskSteps<'_> {
     /// record that the task already owns is not written again for its owners. A step
     /// that ran stored its position and became its record's owner when it ran.
     ///
+    /// The task record holds no fetch; [`TaskSteps::finish_with_fetches`] stores
+    /// the fetches of the run.
+    ///
     /// # Errors
     ///
     /// A [`StoreError`] when the records cannot be written.
     pub fn finish(
         &self,
         succeeded: bool,
+    ) -> Result<(), StoreError> {
+        self.finish_with_fetches(succeeded, Vec::new())
+    }
+
+    /// End the run of the task as [`TaskSteps::finish`] does, and record `fetches`,
+    /// the fetches of the run in the order its program made them, with the task.
+    ///
+    /// When the task record already holds a run of this build, an earlier pass, the
+    /// fetches of the two runs are combined ([`combine_fetches`]): a later run that
+    /// asked upstream replaces the earlier decision, one that made no upstream call
+    /// and no download keeps it, and the counts add up the files of both runs, so
+    /// the record says how the build decided each fetch, and what it wrote, removed
+    /// and adopted in all its passes.
+    ///
+    /// # Errors
+    ///
+    /// A [`StoreError`] when the records cannot be read or written.
+    pub fn finish_with_fetches(
+        &self,
+        succeeded: bool,
+        fetches: Vec<FetchExplanation>,
     ) -> Result<(), StoreError> {
         let Some(identity) = &self.identity else {
             return Ok(());
@@ -1513,9 +1631,15 @@ impl TaskSteps<'_> {
                 txn.delete::<StepPosition>(&key)?;
             }
         }
+        let fetches = match txn.get::<TaskRecord>(&identity.id)? {
+            Some(earlier) if earlier.build == self.engine.build => {
+                combine_fetches(&earlier.fetches, fetches)
+            },
+            _ => fetches,
+        };
         txn.put(
             &identity.id,
-            &identity.task_record(succeeded, self.engine.build, steps),
+            &identity.task_record(succeeded, self.engine.build, steps, fetches),
         )?;
         txn.commit()
     }
@@ -1568,9 +1692,10 @@ impl TaskSteps<'_> {
     }
 
     /// Store `record`, the record of a run of the step `pending`, and, with a task
-    /// identity, a last-writer record for every path the step wrote and the step's
-    /// position with its explanation, all in one transaction; then forget any
-    /// result of the build under its key that was not cached.
+    /// identity, a last-writer record for every path the step wrote except a device
+    /// (see [`is_device_state`]), and the step's position with its explanation, all
+    /// in one transaction; then forget any result of the build under its key that
+    /// was not cached.
     ///
     /// The record keeps the owners of the record it replaces under the same key,
     /// whether the run is a run for changed inputs or one whose result is not
@@ -1592,7 +1717,9 @@ impl TaskSteps<'_> {
             txn.put(&pending.key, record)?;
             if let Some(identity) = &self.identity {
                 for observation in &record.observations {
-                    if observation.access.contains(AccessBits::WRITE) {
+                    if observation.access.contains(AccessBits::WRITE)
+                        && !is_device_state(&observation.state)
+                    {
                         txn.put(&PathKey(observation.path.clone()), &LastWriter {
                             task: identity.id.clone(),
                             by: WrittenBy::Step {
@@ -1672,7 +1799,7 @@ impl TaskSteps<'_> {
             } else {
                 RunReason::RunNoCache
             };
-            return Ok(Decision::Run(reason, None));
+            return Ok(Decision::Run(reason, None, None));
         }
         if let Some(run) = remembered {
             let checked = check(
@@ -1691,11 +1818,12 @@ impl TaskSteps<'_> {
                         differences: checked.differences,
                     },
                     Some(Baseline::new(&run.observations, run.recorded_at_nanos)),
+                    Some(run.duration_nanos),
                 )
             });
         }
         let Some(record) = self.record(&key)? else {
-            return Ok(Decision::Run(RunReason::NeverRun, None));
+            return Ok(Decision::Run(RunReason::NeverRun, None, None));
         };
         let checked_at_nanos = now_nanos();
         let checked = check(
@@ -1717,6 +1845,7 @@ impl TaskSteps<'_> {
                     &record.observations,
                     record.recorded_at_nanos,
                 )),
+                Some(record.duration_nanos),
             ));
         }
         let machine = self.changed_machine(key, &record, marks)?;
@@ -1736,6 +1865,7 @@ impl TaskSteps<'_> {
                     &record.observations,
                     record.recorded_at_nanos,
                 )),
+                Some(record.duration_nanos),
             )
         })
     }
@@ -1886,21 +2016,25 @@ impl TaskSteps<'_> {
     }
 
     /// Note that the step `step` at `position`, whose key is `key`, was cached and
-    /// returns `result`, and tell the run's step events; its position is stored,
-    /// and its task becomes an owner of the record under `key`, when the run
-    /// finishes, unless it already ran in this build with the same key, whose
-    /// reasons it keeps and whose record its run made it an owner of.
+    /// returns `result`, and tell the run's step events; `previous` is the duration
+    /// of the record the cache check compared, when it compared one. Its position
+    /// is stored, and its task becomes an owner of the record under `key`, when
+    /// the run finishes, unless it already ran in this build with the same key,
+    /// whose reasons it keeps and whose record its run made it an owner of.
     fn note_cached(
         &self,
         position: u32,
         key: StepKey,
         step: &StepSpec,
         result: &Result<StepOutcome, StepError>,
+        previous: Option<u64>,
     ) -> Result<(), StepError> {
         let decision = StepDecision {
             position,
             command: step.command(),
             verdict: Verdict::Cached,
+            duration_nanos: None,
+            previous_duration_nanos: previous,
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -1961,10 +2095,49 @@ impl TaskSteps<'_> {
             position: pending.position,
             command,
             verdict: Verdict::Ran(pending.explanation.clone()),
+            duration_nanos: None,
+            previous_duration_nanos: pending.previous_duration_nanos,
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
         Ok(())
+    }
+
+    /// Note in the decision of the step at `position` that its command ran for
+    /// `duration`.
+    fn note_duration(
+        &self,
+        position: u32,
+        duration: Duration,
+    ) {
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == position)
+            {
+                decision.duration_nanos = Some(nanos(duration));
+            }
+        });
+    }
+
+    /// Tell the run's step events that the step at `position`, which was noted as
+    /// ran, ended with `result`.
+    fn note_finished(
+        &self,
+        position: u32,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        let decision = cells::update(&self.decisions, |decisions| {
+            decisions
+                .iter()
+                .rev()
+                .find(|decision| decision.position == position)
+                .cloned()
+        });
+        if let Some(decision) = decision {
+            self.events.step_finished(&decision, result);
+        }
     }
 
     /// Return the result of the cache hit on `record`, stored under `key`, after
@@ -2028,6 +2201,7 @@ impl TaskSteps<'_> {
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();
+        self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
         self.keep_run(
             step,
@@ -2281,6 +2455,7 @@ impl TaskSteps<'_> {
             untraced: step.untraced,
             observations: record.observations,
             recorded_at_nanos: record.recorded_at_nanos,
+            duration_nanos: record.duration_nanos,
             result,
         });
         Ok(())
@@ -2467,6 +2642,7 @@ impl TaskSteps<'_> {
             };
             ran_command(step, program, outcome, None, observed)
         });
+        self.note_duration(pending.position, Duration::ZERO);
         let stored = self.store(step, pending, Finished {
             program: None,
             accesses: lookup.checked().clone(),
@@ -2513,21 +2689,22 @@ impl StepExecutor for TaskSteps<'_> {
         }
         let mut marks = Marks::default();
         let decided = self.decide(key, step, &mut marks);
-        let (reason, baseline) = match decided {
-            Ok(Decision::Run(reason, baseline)) => (reason, baseline),
+        let (reason, baseline, previous_duration_nanos) = match decided {
+            Ok(Decision::Run(reason, baseline, previous)) => (reason, baseline, previous),
             Ok(Decision::Hit {
                 record,
                 checked,
                 checked_at_nanos,
             }) => {
                 self.keep(key, || cached_command(step, &record));
+                let previous = Some(record.duration_nanos);
                 let result = self.hit(&key, *record, checked, checked_at_nanos);
-                self.note_cached(position, key, step, &result)?;
+                self.note_cached(position, key, step, &result, previous)?;
                 return result;
             },
             Ok(Decision::Replay(result)) => {
                 self.keep(key, || self.replayed_command(key, step, &result));
-                self.note_cached(position, key, step, &result)?;
+                self.note_cached(position, key, step, &result, None)?;
                 return result;
             },
             Err(error) => return Err(self.not_started(key, marks, error)),
@@ -2544,6 +2721,7 @@ impl StepExecutor for TaskSteps<'_> {
                     position,
                     explanation,
                     carried,
+                    previous_duration_nanos,
                 };
                 self.look_up_and_run(step, name, &pending, &mut marks)
             },
@@ -2553,6 +2731,7 @@ impl StepExecutor for TaskSteps<'_> {
             Attempt::NotStarted(error) => return Err(self.not_started(key, marks, error)),
             Attempt::Ran(result) => result,
         };
+        self.note_finished(position, &result);
         if self.runs_always(step) {
             self.engine.finish_always(key, &result)?;
         }

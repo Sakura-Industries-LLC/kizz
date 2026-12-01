@@ -3,29 +3,38 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The report of `kizz why`: the reasons stored by the most recent build for the
-//! tasks under a path, with each step's untracked `/proc` and `/sys` accesses, its
+//! tasks under a path, with how each step's command ended and its stored output,
+//! whole or as line counts, each step's untracked `/proc` and `/sys` accesses, its
 //! connections to the network and to Unix sockets, the system calls it made that
 //! the tracer does not know, the recorded machine state of the parts it names, or
-//! of every part with `--verbose`, and how many accesses it ignored.
+//! of every part with `--verbose`, and how many accesses it ignored; and each
+//! task's fetches, remote modules included, with how kizz decided each, which its
+//! task record holds.
 //!
 //! The tasks under a directory are the task records whose `kizz.md` is under it; a
-//! path that names a file selects the tasks of that file. Among those, the most
-//! recent build is the one with the largest build identity, and the report holds
-//! the tasks that build ran, each with the step positions of that run. The caller
-//! holds the cache lock while it reads, so no build changes the records meanwhile.
+//! path that names a file selects the tasks of that file, and `<kizz.md>:<line>`
+//! selects the task of that file whose block opens on that line. Among those, the
+//! most recent build is the one with the largest build identity, and the report
+//! holds the tasks that build ran, each with the step positions of that run. It
+//! reads only what the store holds. The caller holds the cache lock while it reads,
+//! so no build changes the records meanwhile.
 
 use std::{
+    collections::BTreeSet,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
 };
 
 use kizz_store::{
-    AccessBits, BuildId, Connection, MachinePart, MachineStateRecord, PathState, StepKey,
-    StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Verdict,
-    path_prefix,
+    AccessBits, BuildId, Connection, MachinePart, MachineStateRecord, PathState, RecordedOutput,
+    StepExit, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord,
+    Verdict, path_prefix,
 };
 
-use crate::{explain::RepeatedWarning, render::Render};
+use crate::{
+    explain::RepeatedWarning,
+    render::{Detail, Entry, Render, detail_lines},
+};
 
 /// One step of a task in the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +64,10 @@ pub struct WhyStep {
     /// The machine state that the step's command started with, as its record keeps
     /// it; every part is unknown when the step record is gone.
     pub machine: MachineStateRecord,
+    /// How the command ended, or `None` when the step record is gone.
+    pub exit: Option<StepExit>,
+    /// The raw captured output, or `None` when the step record is gone.
+    pub output: Option<RecordedOutput>,
 }
 
 impl WhyStep {
@@ -97,6 +110,10 @@ impl WhyTask {
 pub struct WhyReport {
     /// The absolute path the report is for.
     pub path: PathBuf,
+    /// The line on which the one selected task's block opens, when the report is
+    /// for `<kizz.md>:<line>`; such a report shows the whole stored output of each
+    /// step.
+    pub line: Option<u32>,
     /// The most recent build that ran a task under the path, or `None` when no
     /// build did.
     pub build: Option<BuildId>,
@@ -141,16 +158,71 @@ pub fn why(
     store: &Store,
     path: &Path,
 ) -> Result<WhyReport, StoreError> {
-    let txn = store.read()?;
     let prefix = if path.is_file() {
-        // The tasks of one `kizz.md`: its path, then the zero byte of task keys.
-        let mut prefix = path.as_os_str().as_bytes().to_vec();
-        prefix.push(0);
-        prefix
+        file_prefix(path)
     } else {
         path_prefix(path)
     };
-    let records = txn.scan::<TaskRecord>(&prefix)?;
+    report(store, path, &prefix, None)
+}
+
+/// The report of the one task of `file`, the absolute path of a `kizz.md`, whose
+/// block opens on `line`, from the most recent build that recorded a task of the
+/// file on that line, read from `store`. The report holds no task when no recorded
+/// task of the file opens on that line; [`task_lines`] then gives the lines that do.
+///
+/// # Errors
+///
+/// A [`StoreError`] when a record cannot be read.
+pub fn why_at(
+    store: &Store,
+    file: &Path,
+    line: u32,
+) -> Result<WhyReport, StoreError> {
+    report(store, file, &file_prefix(file), Some(line))
+}
+
+/// The lines on which the recorded tasks of `file`, the absolute path of a
+/// `kizz.md`, open, sorted and without repeats.
+///
+/// # Errors
+///
+/// A [`StoreError`] when a record cannot be read.
+pub fn task_lines(
+    store: &Store,
+    file: &Path,
+) -> Result<Vec<u32>, StoreError> {
+    let txn = store.read()?;
+    let lines: BTreeSet<u32> = txn
+        .scan::<TaskRecord>(&file_prefix(file))?
+        .into_iter()
+        .map(|(_, record)| record.line)
+        .collect();
+    Ok(lines.into_iter().collect())
+}
+
+/// The key prefix of the task records of one `kizz.md`: its path, then the zero
+/// byte of task keys.
+fn file_prefix(file: &Path) -> Vec<u8> {
+    let mut prefix = file.as_os_str().as_bytes().to_vec();
+    prefix.push(0);
+    prefix
+}
+
+/// The report of the most recent build for the task records under `prefix`, only
+/// those whose block opens on `line` when it is set, as the report of `path`.
+fn report(
+    store: &Store,
+    path: &Path,
+    prefix: &[u8],
+    line: Option<u32>,
+) -> Result<WhyReport, StoreError> {
+    let txn = store.read()?;
+    let records: Vec<(TaskId, TaskRecord)> = txn
+        .scan::<TaskRecord>(prefix)?
+        .into_iter()
+        .filter(|(_, record)| line.is_none_or(|line| record.line == line))
+        .collect();
     let build = records.iter().map(|(_, record)| record.build).max();
     let mut tasks = Vec::new();
     for (id, record) in records {
@@ -172,6 +244,7 @@ pub fn why(
     }
     Ok(WhyReport {
         path: path.to_path_buf(),
+        line,
         build,
         tasks,
     })
@@ -184,64 +257,64 @@ fn step(
     position: u32,
     stored: StepPosition,
 ) -> WhyStep {
-    let (argv, untracked, ignored, unknown_system_calls, connections, machine_names, machine) =
-        record.map_or_else(
-            || {
-                (
-                    None,
-                    Vec::new(),
-                    0,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    MachineStateRecord::default(),
-                )
-            },
-            |record| {
-                let untracked = record
-                    .observations
-                    .iter()
-                    .filter(|observation| observation.state == PathState::Untracked)
-                    .map(|observation| (observation.path.clone(), observation.access))
-                    .collect();
-                (
-                    Some(record.spec.argv),
-                    untracked,
-                    record.ignored,
-                    record.unknown_system_calls,
-                    record.connections,
-                    record.spec.machine,
-                    record.machine,
-                )
-            },
-        );
+    let Some(record) = record else {
+        return WhyStep {
+            position,
+            key: stored.step,
+            verdict: stored.verdict,
+            argv: None,
+            untracked: Vec::new(),
+            ignored: 0,
+            unknown_system_calls: Vec::new(),
+            connections: Vec::new(),
+            machine_names: Vec::new(),
+            machine: MachineStateRecord::default(),
+            exit: None,
+            output: None,
+        };
+    };
+    let untracked = record
+        .observations
+        .iter()
+        .filter(|observation| observation.state == PathState::Untracked)
+        .map(|observation| (observation.path.clone(), observation.access))
+        .collect();
     WhyStep {
         position,
         key: stored.step,
         verdict: stored.verdict,
-        argv,
+        argv: Some(record.spec.argv),
         untracked,
-        ignored,
-        unknown_system_calls,
-        connections,
-        machine_names,
-        machine,
+        ignored: record.ignored,
+        unknown_system_calls: record.unknown_system_calls,
+        connections: record.connections,
+        machine_names: record.spec.machine,
+        machine: record.machine,
+        exit: Some(record.exit),
+        output: Some(record.output),
     }
 }
 
 impl Render {
     /// The report of `kizz why` as text: each task with its targets, and each step
-    /// with its command, its full reasons, its untracked `/proc` and `/sys` accesses,
-    /// on a line of their own its connections, or that it made none, and the system
-    /// calls it made that the tracer does not know, when there are any, the recorded
-    /// machine state of each part it names, or with `--verbose` of every part, one
-    /// line for each, and how many accesses it ignored.
+    /// with its command, how it ended, its full reasons, its untracked `/proc` and
+    /// `/sys` accesses, on a line of their own its connections, or that it made none,
+    /// and the system calls it made that the tracer does not know, when there are
+    /// any, the recorded machine state of each part it names, or with `--verbose` of
+    /// every part, one line for each, how many accesses it ignored, and its stored
+    /// output: whole with `--verbose` or for a report of `<kizz.md>:<line>`, and
+    /// otherwise the number of lines of each stream; then each fetch of the task,
+    /// remote modules included, with its full decision.
     #[must_use]
     pub fn why(
         &self,
         report: &WhyReport,
     ) -> String {
-        let path = format!("`{}`", self.path(&report.path));
+        let path = match report.line {
+            Some(line) => format!("`{}:{line}`", self.path(&report.path)),
+            None => format!("`{}`", self.path(&report.path)),
+        };
+        let whole = self.verbose || report.line.is_some();
         if report.tasks.is_empty() {
             if report.build.is_some() {
                 return format!(
@@ -277,23 +350,38 @@ impl Render {
                     step.position.saturating_add(1),
                     step.command()
                 ));
+                if let Some(exit) = step.exit {
+                    lines.push(format!("    {}", exit_text(exit)));
+                }
                 lines.extend(
                     self.full(&step.verdict)
                         .into_iter()
                         .map(|line| format!("    {line}")),
                 );
-                lines.push(format!("    {}", self.untracked(&step.untracked)));
-                lines.push(format!("    {}", self.connections(&step.connections)));
+                lines.extend(
+                    self.untracked(&step.untracked)
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                );
+                lines.extend(
+                    self.connections(&step.connections)
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                );
                 if !step.unknown_system_calls.is_empty() {
-                    let numbers: Vec<String> = step
-                        .unknown_system_calls
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect();
-                    lines.push(format!(
-                        "    system calls that the tracer does not know: {}",
-                        numbers.join(", ")
-                    ));
+                    let detail = Detail {
+                        reason: "system calls that the tracer does not know".to_owned(),
+                        entries: step
+                            .unknown_system_calls
+                            .iter()
+                            .map(|number| Entry::plain(format!("system call {number}")))
+                            .collect(),
+                    };
+                    lines.extend(
+                        detail_lines(&detail, None)
+                            .into_iter()
+                            .map(|line| format!("    {line}")),
+                    );
                 }
                 if step.argv.is_some() {
                     lines.extend(
@@ -303,6 +391,21 @@ impl Render {
                     );
                 }
                 lines.push(format!("    ignored accesses: {}", step.ignored));
+                if let Some(output) = &step.output {
+                    lines.extend(output_lines(output, whole));
+                }
+            }
+            for (index, fetch) in task.record.fetches.iter().enumerate() {
+                lines.push(format!(
+                    "  fetch {}: {}",
+                    index.saturating_add(1),
+                    Self::fetch_named(fetch)
+                ));
+                lines.extend(
+                    Self::fetch_full(fetch)
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                );
             }
         }
         lines.push(String::new());
@@ -330,40 +433,221 @@ impl Render {
             .collect()
     }
 
-    /// The connections of a step on one line, each Unix socket path relative to the
-    /// base and in backticks, or `none`.
+    /// The connections of a step: `connections: none`, or the reason line and
+    /// each connection on its own line, each Unix socket path relative to the
+    /// base and in backticks.
     fn connections(
         &self,
         connections: &[Connection],
-    ) -> String {
+    ) -> Vec<String> {
         if connections.is_empty() {
-            return "connections: none".to_owned();
+            return vec!["connections: none".to_owned()];
         }
-        let shown: Vec<String> = connections
-            .iter()
-            .map(|connection| connection.text(|path| format!("`{}`", self.path(path))))
-            .collect();
-        format!("connections: {}", shown.join(", "))
+        let detail = Detail {
+            reason: "connections".to_owned(),
+            entries: connections
+                .iter()
+                .map(|connection| {
+                    Entry::plain(connection.text(|path| format!("`{}`", self.path(path))))
+                })
+                .collect(),
+        };
+        detail_lines(&detail, None)
     }
 
-    /// The untracked `/proc` and `/sys` accesses of a step on one line.
+    /// The untracked `/proc` and `/sys` accesses of a step: `none`, or the reason
+    /// line and each path on its own line with its access kinds.
     fn untracked(
         &self,
         untracked: &[(PathBuf, AccessBits)],
-    ) -> String {
+    ) -> Vec<String> {
         if untracked.is_empty() {
-            return "untracked /proc and /sys accesses: none".to_owned();
+            return vec!["untracked /proc and /sys accesses: none".to_owned()];
         }
-        let shown: Vec<String> = untracked
+        let detail = Detail {
+            reason: "untracked /proc and /sys accesses".to_owned(),
+            entries: untracked
+                .iter()
+                .map(|(path, access)| {
+                    Entry::noted(
+                        format!("`{}`", self.path(path)),
+                        crate::render::access_kinds(*access),
+                    )
+                })
+                .collect(),
+        };
+        detail_lines(&detail, None)
+    }
+}
+
+/// How a recorded command ended, as `kizz why` shows it: its exit code, the signal
+/// that killed it, or why it never started.
+fn exit_text(exit: StepExit) -> String {
+    match exit {
+        StepExit::Exited { code } => format!("exit: {code}"),
+        StepExit::Signaled { signal } => format!("signal: {}", signal_name(signal)),
+        StepExit::ProgramNotFound => "exit: none, the program was not found".to_owned(),
+        StepExit::ProgramNotExecutable => "exit: none, the program is not executable".to_owned(),
+        StepExit::NotStarted => "exit: none, the command could not start".to_owned(),
+    }
+}
+
+/// The name of the Linux signal with number `signal`, such as `SIGKILL`, or the
+/// number for a signal without a name, such as a real-time signal.
+pub(crate) fn signal_name(signal: i32) -> String {
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        16 => "SIGSTKFLT",
+        17 => "SIGCHLD",
+        18 => "SIGCONT",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
+        21 => "SIGTTIN",
+        22 => "SIGTTOU",
+        23 => "SIGURG",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        26 => "SIGVTALRM",
+        27 => "SIGPROF",
+        28 => "SIGWINCH",
+        29 => "SIGIO",
+        30 => "SIGPWR",
+        31 => "SIGSYS",
+        _ => return signal.to_string(),
+    };
+    name.to_owned()
+}
+
+/// The lines of `bytes`, with invalid UTF-8 replaced: a final line without a
+/// newline counts, and nothing after a final newline does.
+pub(crate) fn text_lines(bytes: &[u8]) -> Vec<String> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    text.split('\n').map(str::to_owned).collect()
+}
+
+/// `count` lines, as `1 line` or `N lines`.
+fn line_count(count: usize) -> String {
+    if count == 1 {
+        "1 line".to_owned()
+    } else {
+        format!("{count} lines")
+    }
+}
+
+/// A step's stored output, indented under its step: with `whole`, each stream
+/// under its heading, `stdout:` and `stderr:` for split capture or `output:` for
+/// merged capture, or the heading followed by `none` when the stream is empty;
+/// without it, one line with the number of lines of each stream.
+fn output_lines(
+    output: &RecordedOutput,
+    whole: bool,
+) -> Vec<String> {
+    let streams: Vec<(&str, Vec<String>)> = match output {
+        RecordedOutput::Split { stdout, stderr } => {
+            vec![
+                ("stdout", text_lines(stdout)),
+                ("stderr", text_lines(stderr)),
+            ]
+        },
+        RecordedOutput::Merged { output } => vec![("output", text_lines(output))],
+    };
+    if !whole {
+        let counts: Vec<String> = streams
             .iter()
-            .map(|(path, access)| {
-                format!(
-                    "`{}` ({})",
-                    self.path(path),
-                    crate::render::access_kinds(*access)
-                )
-            })
+            .map(|(name, lines)| format!("{name}: {}", line_count(lines.len())))
             .collect();
-        format!("untracked /proc and /sys accesses: {}", shown.join(", "))
+        return vec![format!("    {}", counts.join(", "))];
+    }
+    let mut shown = Vec::new();
+    for (name, lines) in streams {
+        if lines.is_empty() {
+            shown.push(format!("    {name}: none"));
+            continue;
+        }
+        shown.push(format!("    {name}:"));
+        shown.extend(lines.into_iter().map(|line| format!("      {line}")));
+    }
+    shown
+}
+
+/// Unit tests for how a step ended and its output.
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "test code: the tests assert"
+)]
+mod tests {
+    use kizz_store::{RecordedOutput, StepExit};
+
+    use super::{exit_text, output_lines, signal_name, text_lines};
+
+    /// Every way a command ends has its text, and a signal is named when it has a
+    /// name.
+    #[test]
+    fn exits_are_shown() {
+        assert_eq!(exit_text(StepExit::Exited { code: 3 }), "exit: 3");
+        assert_eq!(
+            exit_text(StepExit::Signaled { signal: 9 }),
+            "signal: SIGKILL"
+        );
+        assert_eq!(exit_text(StepExit::Signaled { signal: 40 }), "signal: 40");
+        assert_eq!(
+            exit_text(StepExit::ProgramNotFound),
+            "exit: none, the program was not found"
+        );
+        assert_eq!(signal_name(15), "SIGTERM");
+        assert_eq!(signal_name(0), "0");
+    }
+
+    /// A final line without a newline counts; an empty output has no lines.
+    #[test]
+    fn lines_are_split() {
+        assert_eq!(text_lines(b""), Vec::<String>::new());
+        assert_eq!(text_lines(b"a\nb\n"), ["a", "b"]);
+        assert_eq!(text_lines(b"a\n\nb"), ["a", "", "b"]);
+        assert_eq!(text_lines(b"\n"), [""]);
+    }
+
+    /// Split output shows each stream under its heading, or `none`, and its counts
+    /// without `whole`; merged output has one `output:` heading.
+    #[test]
+    fn output_is_shown_whole_or_counted() {
+        let split = RecordedOutput::Split {
+            stdout: b"one\ntwo\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(output_lines(&split, false), [
+            "    stdout: 2 lines, stderr: 0 lines"
+        ]);
+        assert_eq!(output_lines(&split, true), [
+            "    stdout:",
+            "      one",
+            "      two",
+            "    stderr: none"
+        ]);
+        let merged = RecordedOutput::Merged {
+            output: b"x".to_vec(),
+        };
+        assert_eq!(output_lines(&merged, false), ["    output: 1 line"]);
+        assert_eq!(output_lines(&merged, true), ["    output:", "      x"]);
     }
 }

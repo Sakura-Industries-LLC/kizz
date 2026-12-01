@@ -36,6 +36,8 @@ use kizz_store::{
 use serde_json::Value;
 use tempfile::TempDir;
 
+mod support;
+
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -327,15 +329,19 @@ fn run_shows_each_command_and_its_output_then_replays_it_from_the_cache() -> Tes
     assert_eq!(
         other.stdout,
         text(&[
-            &run_line(
-                "echo args: c",
-                1,
-                "the arguments changed: word 3: `a` became `c`, word 4 removed: `b`"
-            ),
+            &run_line("echo args: c", 1, "the arguments changed (2 words)"),
             "args: c",
             &cached_line(error, 2),
             "run succeeded: kizz.md:3 (Greet); 1 command ran, 1 cached",
         ])
+    );
+    // The one-line reason counts the words; `--explain` names each, one to a line.
+    let explained = project.run("", &["run", "--explain", "greet", "--", "d"])?;
+    assert_eq!(explained.status, Some(0), "{explained:?}");
+    assert!(
+        explained.stdout.contains("  the arguments changed:\n")
+            && explained.stdout.contains("  word 3: `c` became `d`\n"),
+        "{explained:?}"
     );
     Ok(())
 }
@@ -633,9 +639,17 @@ fn a_build_waits_for_a_run_and_says_what_it_waits_for() -> TestResult {
     let second = second.wait_with_output()?;
     let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
     assert_eq!(second.status.code(), Some(0), "{second:?} {rest:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
     assert_eq!(
-        String::from_utf8_lossy(&second.stdout),
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        support::final_line(&stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached"
+    );
+    assert_eq!(
+        support::untimed(&stdout),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     assert!(!project.has_lock_file());
     Ok(())
@@ -1170,5 +1184,217 @@ fn an_untraced_command_can_use_ptrace_and_reports_incomplete_observation() -> Te
             .to_string()
             .contains("dependency tracing explicitly disabled")
     );
+    Ok(())
+}
+
+/// `kizz run` prints a `print(..., debug=True)` line on standard error, with the
+/// task, the line of the call and `pass 1`, and still prints a plain `print()` line
+/// at once, on standard output.
+#[test]
+fn run_prints_a_debug_line_on_standard_error_with_pass_1() -> TestResult {
+    let project = Project::new()?;
+    project.task(
+        "kizz.md",
+        "Debug",
+        "name=dbg",
+        "print(\"plain\")\nprint(\"here\", debug = True)",
+    )?;
+    let run = project.run("", &["run", "dbg"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "dbg  kizz.md:6  pass 1: here\n", "{run:?}");
+    assert!(
+        run.stdout.lines().any(|line| line == "dbg: plain"),
+        "{run:?}"
+    );
+    assert!(!run.stdout.contains("here"), "{run:?}");
+    Ok(())
+}
+
+/// The standard output of `kizz run --quiet`, which reached its end, with its
+/// time fields removed ([`support::untimed`]), after asserting that its final line
+/// is its last line ([`support::final_line`]).
+fn untimed(run: &Run) -> String {
+    let _final = support::final_line(&run.stdout);
+    support::untimed(&run.stdout)
+}
+
+/// A task named `hello` whose one command prints a line; its block opens on line
+/// 3.
+const HELLO: &str = "# Hello
+
+```starlark name=hello
+env.inherit(\"PATH\")
+run(\"echo\", \"hello-from-echo\")
+```
+";
+
+/// `kizz run --quiet NAME` prints what a build prints: the task line and the step
+/// line, without the command's output, and the final line of a run; a second run
+/// prints the `ok:` line and the final line, and replays no stored output;
+/// `--no-cache` shows the status `always`.
+#[test]
+fn run_quiet_prints_the_build_format() -> TestResult {
+    let project = Project::new()?;
+    project.write("kizz.md", HELLO)?;
+
+    let first = project.run("", &["run", "--quiet", "hello"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(
+        untimed(&first),
+        text(&[
+            "hello  kizz.md:3  new  OK",
+            "  step 1  echo hello-from-echo  OK",
+            "run succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(first.stderr, "", "{first:?}");
+
+    let second = project.run("", &["run", "--quiet", "hello"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert_eq!(
+        untimed(&second),
+        text(&[
+            "ok: 1 task unchanged",
+            "run succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
+    );
+    assert_eq!(second.stderr, "", "{second:?}");
+
+    let forced = project.run("", &["run", "--quiet", "--no-cache", "hello"])?;
+    assert_eq!(forced.status, Some(0), "{forced:?}");
+    assert_eq!(
+        untimed(&forced),
+        text(&[
+            "hello  kizz.md:3  always  OK",
+            "  step 1  echo hello-from-echo  OK",
+            "run succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(forced.stderr, "", "{forced:?}");
+    Ok(())
+}
+
+/// The global `kizz --quiet run NAME` only leaves out the banner: it prints the
+/// live output of `kizz run NAME`, word for word.
+#[test]
+fn the_global_quiet_keeps_the_live_output_of_run() -> TestResult {
+    let project = Project::new()?;
+    project.write("kizz.md", HELLO)?;
+    let live = project.run("", &["--quiet", "run", "hello"])?;
+    assert_eq!(live.status, Some(0), "{live:?}");
+    assert_eq!(
+        live.stdout,
+        text(&[
+            &run_line("echo hello-from-echo", 1, NEVER_RUN),
+            "hello-from-echo",
+            "run succeeded: kizz.md:3 (Hello); 1 command ran, 0 cached",
+        ])
+    );
+    Ok(())
+}
+
+/// A failing task under `kizz run --quiet` prints its failure block after its
+/// lines, then `run failed: …`, and exits with status 1, with nothing on standard
+/// error.
+#[test]
+fn run_quiet_holds_the_failure_block() -> TestResult {
+    let project = Project::new()?;
+    project.task(
+        "kizz.md",
+        "Fail",
+        "name=fail",
+        "run(\"false\", expect = [0])",
+    )?;
+    let failed = project.run("", &["run", "--quiet", "fail"])?;
+    assert_eq!(failed.status, Some(1), "{failed:?}");
+    // The paths that looking up `false` did not find depend on the machine: the
+    // missing-path line, its count or each path on its own indented line.
+    let whole = untimed(&failed);
+    let shown: Vec<&str> = whole
+        .lines()
+        .filter(|line| {
+            !line.starts_with("looked for and did not find:") && !line.starts_with("  `")
+        })
+        .collect();
+    assert_eq!(
+        text(&shown),
+        text(&[
+            "fail  kizz.md:3  new  FAIL",
+            "  step 1  false  FAIL",
+            "━━ FAIL fail  kizz.md:3  step 1 ━━",
+            "command: false",
+            "cwd: .",
+            "exit: 1 (expect accepts 0)",
+            "stdout: none",
+            "stderr: none",
+            "error: run(): command `false`: exit code 1, which `expect` does not accept",
+            "   --> kizz.md:5:1",
+            "    |",
+            "  5 | run(\"false\", expect = [0])",
+            "    | ^^^^^^^^^^^^^^^^^^^^^^^^^^",
+            "    |",
+            "  Traceback (most recent call last):",
+            "    * kizz.md:5, in <module>",
+            "        run(\"false\", expect = [0])",
+            "run failed: 1 task, 1 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(failed.stderr, "", "{failed:?}");
+    Ok(())
+}
+
+/// An unchecked non-zero exit under `kizz run --quiet` gives one warning line of
+/// its kind, before the final line.
+#[test]
+fn run_quiet_holds_an_unchecked_exit_as_one_warning_line() -> TestResult {
+    let project = Project::new()?;
+    project.task("kizz.md", "Ignore", "name=ignore", "run(\"false\")")?;
+    let run = project.run("", &["run", "--quiet", "ignore"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        untimed(&run),
+        text(&[
+            "ignore  kizz.md:3  new  OK",
+            "  step 1  false  OK",
+            "warning: 1 unchecked non-zero exit (--fail-unchecked fails it); first: kizz.md:3; \
+             details: kizz why kizz.md:3",
+            "run succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(run.stderr, "", "{run:?}");
+    Ok(())
+}
+
+/// The exit statuses of [`exit_statuses_follow_kizz_build`] hold under `kizz run
+/// --quiet`: 1 for a task that fails, and 2, with nothing run, for a word after the
+/// name without `--`, an unknown name and a tie.
+#[test]
+fn exit_statuses_hold_with_run_quiet() -> TestResult {
+    let project = Project::new()?;
+    project.write("kizz.md", GREET)?;
+    project.task(
+        "fail/kizz.md",
+        "Fail",
+        "name=fail",
+        "run(\"false\", expect = [0])",
+    )?;
+    project.task("a/kizz.md", "A", "name=dup", "run(\"echo\", \"a\")")?;
+    project.task("b/kizz.md", "B", "name=dup", "run(\"echo\", \"b\")")?;
+    let failed = project.run("", &["run", "--quiet", "fail"])?;
+    assert_eq!(failed.status, Some(1), "{failed:?}");
+    assert_eq!(
+        support::final_line(&failed.stdout),
+        "run failed: 1 task, 1 failed, 1 ran, 0 cached"
+    );
+    for args in [
+        &["run", "--quiet", "greet", "extra"][..],
+        &["run", "--quiet", "nothing"][..],
+        &["run", "--quiet", "dup"][..],
+    ] {
+        let run = project.run("", args)?;
+        assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
+        assert_eq!(run.stdout, "", "{args:?}: {run:?}");
+    }
+    assert!(!project.has_lock_file());
     Ok(())
 }

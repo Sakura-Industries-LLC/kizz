@@ -36,8 +36,9 @@
 //! Unix sockets under their output directories and, through UDP sockets, to
 //! loopback addresses on fixed ports, one for each call. The end-to-end test
 //! compares the record's connections with those for its platform exactly, and the
-//! build must warn about them once and repeat the warning in its summary. Each
-//! call that connects has a connection line of its own, made through `syscall()`.
+//! build, run with `--verbose`, must print the line of their kind once, with the whole
+//! warning under it. Each call that connects has a connection line of its own, made
+//! through `syscall()`.
 //!
 //! Another end-to-end test builds `coverage-changes` in its own copy, after
 //! `coverage-build` and a reset: each of its steps, [`CHANGES`], runs the program in
@@ -69,7 +70,7 @@
 //! `architecture.md` gives under [`UNTRACEABLE_HEADING`], so its result is not
 //! cached and its reason names the call, or one of [`UNKNOWN_NUMBERS`], which the
 //! tracer does not know, so its result is not cached and its reason names the
-//! number, and the build warns about it and repeats the warning in its summary.
+//! number, and the build prints the line of its kind, with the whole warning under it.
 //! With `--cache-unknown-syscalls` the steps of the numbers are cached, with the
 //! numbers in their records; a later build without the option finds them cached
 //! and warns about neither, and `kizz why` lists their numbers. Of the calls,
@@ -126,6 +127,8 @@
     reason = "test code: the tests assert, lock and print"
 )]
 
+mod support;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -134,7 +137,10 @@ use std::{
     fs,
     io::{self, Write as _},
     mem::MaybeUninit,
-    os::unix::{ffi::OsStrExt as _, fs::symlink},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{PermissionsExt as _, symlink},
+    },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
@@ -1430,7 +1436,8 @@ fn tracked_names() -> Vec<&'static str> {
 }
 
 /// Copy the directory `from` to `to`, which must not exist, recreating symbolic
-/// links as links.
+/// links as links. An executable file, which a build of the copy may run, is
+/// copied through a short child process ([`copy_through_child`]).
 fn copy_tree(
     from: &Path,
     to: &Path,
@@ -1445,10 +1452,35 @@ fn copy_tree(
             symlink(fs::read_link(&source)?, &destination)?;
         } else if file_type.is_dir() {
             copy_tree(&source, &destination)?;
+        } else if entry.metadata()?.permissions().mode() & 0o111 != 0 {
+            copy_through_child(&source, &destination)?;
         } else {
             fs::copy(&source, &destination)?;
         }
     }
+    Ok(())
+}
+
+/// Copy the file `from` to the new file `to` through a short child process,
+/// `/bin/sh` running `cat`, and give the copy the permissions of `from`. The test
+/// process never holds the copy open for writing, so no child that another test
+/// starts can hold a copy of a write handle on it when a build executes it, which
+/// would fail with "Text file busy" (`ETXTBSY`).
+fn copy_through_child(
+    from: &Path,
+    to: &Path,
+) -> TestResult {
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-c", "cat < \"$1\" > \"$2\"", "sh"])
+        .arg(from)
+        .arg(to)
+        .status()?;
+    if !status.success() {
+        return Err(format!("copying {} failed: {status}", from.display()).into());
+    }
+    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
     Ok(())
 }
 
@@ -1482,7 +1514,8 @@ impl fmt::Display for Run {
 }
 
 /// Run `kizz` with `args` in `dir`, with the cache `cache`, `PATH`, and no other
-/// environment, and with no standard input.
+/// environment, and with no standard input. A build reaches its end, so its final
+/// line must be the last line of its standard output ([`support::final_line`]).
 fn run_kizz(
     dir: &Path,
     cache: &Path,
@@ -1497,12 +1530,16 @@ fn run_kizz(
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()?;
-    Ok(Run {
+    let run = Run {
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         status: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    };
+    if args.contains(&"build") {
+        let _final = support::final_line(&run.stdout);
+    }
+    Ok(run)
 }
 
 /// Every step record of the cache `cache`, with the database closed again.
@@ -1829,10 +1866,10 @@ fn write_notice(
 /// step that `coverage-test` recorded with the expectation file, leaving out the
 /// entries that name an unavailable gated call, as the test's own check and the
 /// program's report, which must agree, find. The step's connections must be
-/// exactly those of the expectation file for the platform, and the build must warn
-/// about them once, naming them, and repeat the warning in its summary. Every
-/// problem is reported at once, with the output of `kizz` and of the program, and
-/// a notice names each unavailable gated call.
+/// exactly those of the expectation file for the platform, and the build, run with
+/// `--verbose`, must print the line of their kind once, with the whole warning that names
+/// them under it. Every problem is reported at once, with the output of `kizz` and of the
+/// program, and a notice names each unavailable gated call.
 #[test]
 fn the_tracer_records_every_access_of_the_coverage_program() -> TestResult {
     let (available, mut problems) = own_availability()?;
@@ -1863,7 +1900,11 @@ fn the_tracer_records_every_access_of_the_coverage_program() -> TestResult {
     if !after_reset.is_empty() {
         problems.push(format!("the reset left {} step records", after_reset.len()));
     }
-    let run = run_kizz(&copy, cache.path(), &["build", "coverage-test"])?;
+    let run = run_kizz(&copy, cache.path(), &[
+        "--verbose",
+        "build",
+        "coverage-test",
+    ])?;
     if run.status != Some(0) {
         problems.push("kizz build coverage-test failed".to_owned());
     }
@@ -1871,14 +1912,14 @@ fn the_tracer_records_every_access_of_the_coverage_program() -> TestResult {
         &run,
         &[
             "`./coverage`",
-            "made socket calls targeting",
-            "127.0.0.1:47011",
-            "127.0.0.1:47012",
-            "Unix socket `out/core/stream.sock`",
+            "made socket calls to ",
+            "\n    127.0.0.1:47011",
+            "\n    127.0.0.1:47012",
+            "\n    Unix socket `out/core/stream.sock`",
             "kizz cannot see what came back, and its result is still cached",
             "set `network = True` if this is expected",
         ],
-        false,
+        "network or socket connection",
     ));
     runs.push(run);
 
@@ -1992,7 +2033,7 @@ fn each_way_of_first_reading_a_file_is_checked_for_a_rewrite() -> TestResult {
     }
     if runs
         .iter()
-        .any(|run| run.stderr.contains("something else changed"))
+        .any(|run| run.stdout.contains("by something else"))
     {
         problems.push("a step that rewrote its own input was warned about".to_owned());
     }
@@ -2410,30 +2451,41 @@ fn number_problems(
     problems
 }
 
-/// The problems of the warnings of `run` that hold every one of `parts`: there must
-/// be exactly one, which starts with `warning: `. When `summarize` is set, the
-/// summary must repeat it once, indented by two spaces.
+/// The problems of the warnings of `run`, a build with `--verbose`, about those
+/// that hold every one of `parts`: there must be exactly one line of standard
+/// output that starts with `warning: ` and holds `kind`, the line of their kind,
+/// and exactly one whole warning under it, indented by two spaces, that holds every
+/// part. A whole warning is its first line with the lines of its list, each
+/// indented by four spaces, joined by line breaks.
 fn warning_problems(
     run: &Run,
     parts: &[&str],
-    summarize: bool,
+    kind: &str,
 ) -> Vec<String> {
-    let holds = |line: &str| parts.iter().all(|part| line.contains(part));
-    let warned = run
-        .stderr
+    let holds = |warning: &str| parts.iter().all(|part| warning.contains(part));
+    let kinds = run
+        .stdout
         .lines()
-        .filter(|line| line.starts_with("warning: ") && holds(line))
+        .filter(|line| line.starts_with("warning: ") && line.contains(kind))
         .count();
-    let repeated = run
-        .stderr
-        .lines()
-        .filter(|line| line.starts_with("  ") && holds(line))
-        .count();
-    if (warned, repeated) == (1, usize::from(summarize)) {
+    let mut warnings: Vec<String> = Vec::new();
+    for line in run.stdout.lines() {
+        if line.starts_with("    ") {
+            if let Some(last) = warnings.last_mut() {
+                last.push('\n');
+                last.push_str(line);
+            }
+        } else if line.starts_with("  ") {
+            warnings.push(line.to_owned());
+        }
+    }
+    let whole = warnings.iter().filter(|warning| holds(warning)).count();
+    if (kinds, whole) == (1, 1) {
         Vec::new()
     } else {
         vec![format!(
-            "kizz {} warned {warned} times and repeated it {repeated} times in its summary, with summary repetition expected: {summarize}, about {parts:?}",
+            "kizz {} printed {kinds} lines of the kind {kind:?} and {whole} whole warnings about \
+             {parts:?}, where one of each is expected",
             run.args.join(" ")
         )]
     }
@@ -2463,7 +2515,7 @@ impl IncompleteBuild {
         copy_tree(&fixture_dir(), &copy)?;
         let cache = tempfile::tempdir()?;
         let copy_text = copy.to_str().ok_or("the copy's path is not UTF-8")?;
-        let mut incomplete: Vec<&str> = vec!["build"];
+        let mut incomplete: Vec<&str> = vec!["--verbose", "build"];
         incomplete.extend_from_slice(options);
         incomplete.push("coverage-incomplete");
         let mut built = Self {
@@ -2529,7 +2581,7 @@ impl IncompleteBuild {
                 problems.extend(warning_problems(
                     run,
                     &[command.as_str(), "was traced incompletely", named.as_str()],
-                    true,
+                    "traced incompletely",
                 ));
             }
         }
@@ -2571,8 +2623,8 @@ impl IncompleteBuild {
 /// the test's own check and the program's report find, the step may be cached, and
 /// a notice names the call. The step of each unknown number is not cached, with
 /// the reason that names the number, its record lists only that number, and the
-/// build warns about it, names the option, and repeats the warning in its summary.
-/// A call or number that the tracer never saw fails the test, unless
+/// build, run with `--verbose`, prints the line of its kind with the whole warning, which
+/// names the option. A call or number that the tracer never saw fails the test, unless
 /// [`SKIP_VARIABLE`] is `1`, when a notice names it instead.
 #[test]
 fn each_call_that_marks_a_run_and_each_unknown_number_leaves_its_result_uncached() -> TestResult {
@@ -2626,7 +2678,7 @@ fn each_call_that_marks_a_run_and_each_unknown_number_leaves_its_result_uncached
                 made.as_str(),
                 "`kizz build --cache-unknown-syscalls`",
             ],
-            true,
+            "system call",
         ));
     }
     skips.write_notice(test)?;
@@ -2635,11 +2687,11 @@ fn each_call_that_marks_a_run_and_each_unknown_number_leaves_its_result_uncached
 
 /// Build `coverage-incomplete` with `--cache-unknown-syscalls` in a copy of the
 /// fixture, after `coverage-build` and a reset: the steps of the unknown numbers are
-/// cached and list their numbers, the build warns that the option cached them and
-/// repeats the warning in its summary, and the steps of the calls that mark a run
-/// are still not cached. A following build without the option finds the steps of
-/// the numbers cached and warns about neither, and `kizz why` lists their numbers.
-/// A call or number that the tracer never saw fails the test, unless
+/// cached and list their numbers, the build, run with `--verbose`, prints the line of
+/// their kind with the whole warning that says the option cached them, and the steps of
+/// the calls that mark a run are still not cached. A following build without the option
+/// finds the steps of the numbers cached and warns about neither, and `kizz why` lists
+/// their numbers. A call or number that the tracer never saw fails the test, unless
 /// [`SKIP_VARIABLE`] is `1`, when a notice names it instead.
 #[test]
 fn with_the_option_the_steps_of_unknown_numbers_are_cached() -> TestResult {
@@ -2670,12 +2722,12 @@ fn with_the_option_the_steps_of_unknown_numbers_are_cached() -> TestResult {
         problems.extend(warning_problems(
             run,
             &[command.as_str(), made.as_str()],
-            true,
+            "system call",
         ));
     }
 
     let again = built.run(&["build", "coverage-incomplete"])?;
-    if again.stderr.contains("which the tracer does not know") {
+    if again.stdout.contains("the tracer does not know") {
         problems.push("a build that found the unknown numbers cached warned about them".to_owned());
     }
     let later = step_records(built.cache.path())?;
@@ -2699,9 +2751,15 @@ fn with_the_option_the_steps_of_unknown_numbers_are_cached() -> TestResult {
         if unseen.contains(&number) {
             continue;
         }
-        let line = format!("system calls that the tracer does not know: {number}");
-        if !why.stdout.lines().any(|shown| shown.trim() == line) {
-            problems.push(format!("kizz why does not show `{line}`"));
+        // The heading, then each number on a line of its own.
+        let heading = "system calls that the tracer does not know:";
+        let line = format!("system call {number}");
+        let shown: Vec<&str> = why.stdout.lines().map(str::trim).collect();
+        let listed = shown
+            .windows(2)
+            .any(|pair| pair.first() == Some(&heading) && pair.get(1) == Some(&line.as_str()));
+        if !listed {
+            problems.push(format!("kizz why does not show `{heading}` and `{line}`"));
         }
     }
     problems.extend(built.problems.iter().cloned());

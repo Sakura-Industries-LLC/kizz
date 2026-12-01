@@ -29,10 +29,14 @@ pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 
 /// Every variable that the `kizz` command reads from its own environment: the three
 /// that locate the cache, `HOME` also for `~` in output and in path patterns; the
-/// `PATH` in which `kizz execute` looks up its program; and `NO_COLOR`, `CLICOLOR`,
-/// `CLICOLOR_FORCE` and `TERM`, which `console` reads to decide whether to style
-/// standard output and standard error under `--color=auto`.
-pub const VARIABLES: [&str; 8] = [
+/// `PATH` in which `kizz execute` looks up its program, and in which the git fetcher
+/// finds `git`; `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, which `console`
+/// reads to decide whether to style standard output and standard error under
+/// `--color=auto`; and the names that the fetchers of remote modules read in the
+/// caller environment ([`kizz_fetch_net::VARIABLES`]): the proxies, upper- and
+/// lower-case, the trusted certificates, the GitHub token and API, and the S3 keys,
+/// region and endpoints.
+pub const VARIABLES: [&str; 28] = [
     KIZZ_CACHE_DIR,
     XDG_CACHE_HOME,
     HOME,
@@ -41,8 +45,51 @@ pub const VARIABLES: [&str; 8] = [
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "TERM",
+    kizz_fetch_net::HTTPS_PROXY,
+    kizz_fetch_net::HTTP_PROXY,
+    kizz_fetch_net::ALL_PROXY,
+    kizz_fetch_net::NO_PROXY,
+    kizz_fetch_net::HTTPS_PROXY_LOWER,
+    kizz_fetch_net::HTTP_PROXY_LOWER,
+    kizz_fetch_net::ALL_PROXY_LOWER,
+    kizz_fetch_net::NO_PROXY_LOWER,
+    kizz_fetch_net::SSL_CERT_FILE,
+    kizz_fetch_net::SSL_CERT_DIR,
+    kizz_fetch_net::GITHUB_TOKEN,
+    kizz_fetch_net::GH_TOKEN,
+    kizz_fetch_net::KIZZ_GITHUB_API,
+    kizz_fetch_net::AWS_ACCESS_KEY_ID,
+    kizz_fetch_net::AWS_SECRET_ACCESS_KEY,
+    kizz_fetch_net::AWS_SESSION_TOKEN,
+    kizz_fetch_net::AWS_REGION,
+    kizz_fetch_net::AWS_DEFAULT_REGION,
+    kizz_fetch_net::AWS_ENDPOINT_URL_S3,
+    kizz_fetch_net::AWS_ENDPOINT_URL,
 ];
 
 /// The variables that only the tests of kizz and its debug builds read, which the
 /// reference documents for developers.
 pub const DEVELOPER_VARIABLES: [&str; 3] = [SKIP_BLOCKED_SYSCALLS, FAIL_THREAD_STARTS, TEST_FAULT];
+
+/// Unit tests for the lists of variables.
+#[cfg(test)]
+#[allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
+mod tests {
+    use super::VARIABLES;
+
+    /// Every name that the fetchers read in the caller environment is listed, the
+    /// four lower-case proxy names included, and no name is listed twice.
+    #[test]
+    fn the_fetcher_variables_are_listed_once() {
+        for name in kizz_fetch_net::VARIABLES {
+            assert!(VARIABLES.contains(&name), "{name} is not listed");
+        }
+        for name in ["https_proxy", "http_proxy", "all_proxy", "no_proxy"] {
+            assert!(VARIABLES.contains(&name), "{name} is not listed");
+        }
+        let mut sorted = VARIABLES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), VARIABLES.len());
+    }
+}

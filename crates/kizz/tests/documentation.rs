@@ -15,14 +15,16 @@
 //!   of the built `kizz`, each run with an explicit environment that holds only
 //!   `KIZZ_CACHE_DIR`, set to a temporary directory;
 //! * the fields of the observation report's JSON, from `kizz_core::report::JSON_FIELDS`;
+//! * the fields of the records of `kizz build --json` and `--output`, as `type.field`,
+//!   from `kizz_core::records::RECORD_FIELDS`;
 //! * the environment variables, from `kizz::environment::VARIABLES`, which a scan of the
 //!   crates' sources checks: every variable that their production code reads through
 //!   `std::env::var` or `var_os` must be in it or among the developer variables, and
 //!   every other route to the environment that the scan knows is reported with its file
-//!   and line, but three known collections of the whole environment and two known lookups
-//!   in it; `read_variables` lists what the scan finds and reports, and what remains
-//!   outside it: reads that dependencies make, lookups through a renamed binding of a
-//!   collected environment, and names that a macro pastes together.
+//!   and line, but three known collections of the whole environment and three known
+//!   lookups in it; `read_variables` lists what the scan finds and reports, and what
+//!   remains outside it: reads that dependencies make, lookups through a renamed binding
+//!   of a collected environment, and names that a macro pastes together.
 //!
 //! The entries follow the headings of the reference pages: a level 2 heading for
 //! each command, global and variable, with a level 3 heading for each option,
@@ -65,6 +67,7 @@ use std::{
 };
 
 use kizz_core::{
+    records::field_paths,
     report::JSON_FIELDS,
     runtime::{NameKind, ProgramName, ProgramNames, program_names},
     tasks::TASK_OPTION_KEYS,
@@ -79,6 +82,9 @@ const ENVIRONMENT: &str = "reference/environment.md";
 /// The reference page of the observation report.
 const EXECUTE_REPORT: &str = "reference/execute-report.md";
 
+/// The reference page of the records of `kizz build`.
+const BUILD_REPORT: &str = "reference/build-report.md";
+
 /// The reference page of `kizz.md`, with the task options.
 const KIZZ_MD: &str = "reference/kizz-md.md";
 
@@ -91,6 +97,10 @@ const TASK_OPTIONS: &str = "Task options";
 /// The written name of `run()`, whose section holds its parameters and the
 /// attributes of its result.
 const RUN: &str = "run()";
+
+/// The written name of `fetch()`, whose section holds its parameters and the
+/// attributes of its result.
+const FETCH: &str = "fetch()";
 
 /// The words of a help text that mark a command or an option as planned.
 const NOT_IMPLEMENTED: &str = "not implemented yet";
@@ -280,7 +290,7 @@ fn missing(
 }
 
 /// The problems of the Starlark reference `text`, named `page`, for the globals,
-/// members, `run()` parameters and result attributes of `names`.
+/// members, `run()` and `fetch()` parameters and result attributes of `names`.
 fn check_starlark(
     page: &str,
     text: &str,
@@ -327,6 +337,25 @@ fn check_starlark(
                 page,
                 &format!("the `{RUN}` result attribute `{attribute}`"),
                 &format!("a level 4 heading named `{attribute}` under `{RUN}`"),
+            ));
+        }
+    }
+    let fetch = named_section(&headings, 2, FETCH).unwrap_or_default();
+    for parameter in &names.fetch_parameters {
+        if !has_entry(fetch.iter().copied(), 3, parameter) {
+            problems.push(missing(
+                page,
+                &format!("the `{FETCH}` parameter `{parameter}`"),
+                &format!("a level 3 heading named `{parameter}` under `{FETCH}`"),
+            ));
+        }
+    }
+    for attribute in &names.fetch_result_attributes {
+        if !has_entry(fetch.iter().copied(), 4, attribute) {
+            problems.push(missing(
+                page,
+                &format!("the `{FETCH}` result attribute `{attribute}`"),
+                &format!("a level 4 heading named `{attribute}` under `{FETCH}`"),
             ));
         }
     }
@@ -994,9 +1023,9 @@ const KNOWN_COLLECTIONS: [KnownLine; 3] = [
     },
 ];
 
-/// The two lookups in a collected `caller` environment that the scan knows, each
+/// The three lookups in a collected `caller` environment that the scan knows, each
 /// allowed once in its file.
-const KNOWN_LOOKUPS: [KnownLine; 2] = [
+const KNOWN_LOOKUPS: [KnownLine; 3] = [
     KnownLine {
         file: "kizz-core/src/runtime.rs",
         line: "Ok(state.caller.get(name).cloned())",
@@ -1006,6 +1035,12 @@ const KNOWN_LOOKUPS: [KnownLine; 2] = [
         file: "kizz-core/src/runtime.rs",
         line: "if let Some(value) = state.caller.get(name) {",
         reason: "`env.inherit`, which looks up the names that the task program gives",
+    },
+    KnownLine {
+        file: "kizz-fetch/src/fragment.rs",
+        line: "let value = caller.get(name).filter(|value| !value.is_empty());",
+        reason: "the `${VAR}` expansion of a remote `load()` URL's fragment, which looks up \
+                 the names that the task program gives",
     },
 ];
 
@@ -1335,6 +1370,10 @@ fn the_reference_covers_the_starlark_runtime() -> io::Result<()> {
         !names.run_parameters.is_empty() && !names.result_attributes.is_empty(),
         "{names:?}"
     );
+    assert!(
+        !names.fetch_parameters.is_empty() && !names.fetch_result_attributes.is_empty(),
+        "{names:?}"
+    );
     assert_none(&check_starlark(STARLARK, &read_page(STARLARK)?, &names));
     Ok(())
 }
@@ -1364,6 +1403,43 @@ fn the_reference_covers_the_report_fields() -> io::Result<()> {
         3,
         fields,
     ));
+    Ok(())
+}
+
+/// Every field of every record of `kizz build --json` and `--output` has its
+/// entry, `type.field`, in the reference of the records.
+#[test]
+fn the_reference_covers_the_build_record_fields() -> io::Result<()> {
+    let fields = field_paths();
+    assert!(fields.len() > 6, "{fields:?}");
+    assert_none(&check_entries(
+        BUILD_REPORT,
+        &read_page(BUILD_REPORT)?,
+        "the record field",
+        3,
+        fields.iter().map(String::as_str),
+    ));
+    Ok(())
+}
+
+/// A reference of the records without the entry of a field fails with a message
+/// that names the field and the page.
+#[test]
+fn a_missing_build_record_field_entry_fails() -> io::Result<()> {
+    let lacking = replace_line(
+        &read_page(BUILD_REPORT)?,
+        "### `failure.output_lines`",
+        "No heading.",
+    );
+    let fields = field_paths();
+    let problems = check_entries(
+        BUILD_REPORT,
+        &lacking,
+        "the record field",
+        3,
+        fields.iter().map(String::as_str),
+    );
+    assert_names(&problems, "`failure.output_lines`", BUILD_REPORT);
     Ok(())
 }
 
@@ -1459,7 +1535,7 @@ fn kizz_reads_only_listed_variables() -> io::Result<()> {
 }
 
 /// Each line that the scan knows, the three collections of the whole environment
-/// and the two lookups in a collected one, stands exactly once among the
+/// and the three lookups in a collected one, stands exactly once among the
 /// production lines of its file, so the lists name only lines that exist, each
 /// with its reason.
 #[test]
@@ -3034,4 +3110,33 @@ fn built_headings_parse() {
         expected_link("/x/", "the thing".to_owned(), None, Placement::Visible),
         Err("/x/: no heading with an anchor for the thing".to_owned())
     );
+}
+
+/// The rows of the status table in `text`: the table lines from the one of `new`
+/// to the one of `unchanged`, each trimmed.
+fn status_rows(text: &str) -> Vec<&str> {
+    let mut rows = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if rows.is_empty() && !line.starts_with("| `new` |") {
+            continue;
+        }
+        rows.push(line);
+        if line.starts_with("| `unchanged` (task)") {
+            break;
+        }
+    }
+    rows
+}
+
+/// The command-line reference lists the statuses of the build output exactly as
+/// the spec, `architecture.md`, does.
+#[test]
+fn the_reference_lists_the_statuses_of_the_spec() -> io::Result<()> {
+    let spec =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../architecture.md"))?;
+    let reference = read_page(COMMAND_LINE)?;
+    let expected = status_rows(&spec);
+    assert_eq!(expected.len(), 12, "{expected:?}");
+    assert_eq!(status_rows(&reference), expected);
+    Ok(())
 }

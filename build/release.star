@@ -4,7 +4,7 @@
 
 """Manage the Git tag that triggers the release workflow."""
 
-load("common.star", "task_env")
+load("common.star", "cargo_ignores", "task_env")
 
 
 def release_env():
@@ -29,7 +29,7 @@ def release_env():
 
 
 def release_tag():
-    metadata = run("cargo", "metadata", "--no-deps", "--format-version", "1", expect=[0])
+    metadata = run("cargo", "metadata", "--no-deps", "--format-version", "1", ignore=cargo_ignores(), expect=[0])
     for package in json.decode(metadata.stdout)["packages"]:
         if package["name"] == "kizz":
             return "v" + package["version"]

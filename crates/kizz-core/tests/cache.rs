@@ -1583,7 +1583,8 @@ fn a_run_with_unknown_system_calls_is_not_cached_without_the_option() -> TestRes
     });
     assert_eq!(
         why.to_string(),
-        "the command made system calls 400 and 1000000, which the tracer does not know"
+        "the command made 2 system calls that the tracer does not know:\n  system call \
+         400\n  system call 1000000"
     );
     Ok(())
 }

@@ -20,21 +20,37 @@
 //! `stream = True`; for each cache hit, a line tagged `cached` with
 //! `` `COMMAND` (step N) ``, then its stored output, standard error to standard
 //! error and the rest to standard output. `--explain` prints the full reasons
-//! under each of those lines instead of the one-line reason. The task's `print`
-//! output, its failure and every warning print as in a build, the warnings about
-//! unchecked exits once the run ends, and the summary is one line:
-//! `VERDICT: TASK; N commands ran, M cached`. `--no-cache` runs every command, as
+//! under each of those lines instead of the one-line reason. A `fetch()` that
+//! changed files gets a line that says how many once the run ends, and with
+//! `--explain` every fetch, remote modules included, gets its full decision. The
+//! task's `print()` lines print at once on standard output, its failure at once on
+//! standard error, and each warning on standard error as it comes, the warnings
+//! about unchecked exits once the run ends. The summary is one line,
+//! `VERDICT: TASK; N commands ran, M cached`, and every warning except the
+//! network or socket connection ones, which print once, is then repeated in a
+//! summary on standard error. `--no-cache` runs every command, as
 //! if each had `always = True`, and still records each result; nothing forces
 //! caching.
+//!
+//! `--quiet` prints what a build prints instead ("Output of a build"): no live
+//! output and no replay of stored output; when the run ends, the task line and the
+//! lines of its steps that ran, or the `ok:` line when every step came from the
+//! cache; the held failure block; the held warnings, one line per kind; and the
+//! final line, `VERDICT: 1 task, F failed, R ran, C cached  time`, with the
+//! verdict `run succeeded`, `run failed` or `run interrupted`. `--verbose` adds
+//! what it adds to a build, `--no-cache` shows the status `always`, and the global
+//! `kizz --quiet` still only leaves out the banner.
 //!
 //! Report: `--output=FILE` writes the observation report of `kizz execute` for the
 //! commands of the run once it ends, in the form that `--json` and `--compact`
 //! choose, as `kizz execute` writes its own: each command that ran is the root of
 //! its own process tree, each cache hit is listed as cached, without
 //! observations, and the task program's own accesses are an entry of their own,
-//! named as output names the task. Only then does the engine ask the tracer for
-//! process trees. `--compact` or `--json` without `--output`, and an `--output`
-//! that names a directory or a file in a directory that does not exist, are usage
+//! named as output names the task, and the task's fetches, remote modules
+//! included, are listed with how kizz decided each. Only then does the engine ask
+//! the tracer for process trees. `--compact` or `--json` without `--output`, and an
+//! `--output` that names a directory or a file in a directory that does not
+//! exist, are usage
 //! errors, checked before the cache lock is taken, so nothing waits and nothing
 //! runs. The report is written to a new file in the directory of `--output` and
 //! renamed over it, whether the run succeeded, failed or was interrupted; it is not
@@ -59,8 +75,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, Render, ReportFormat, ReportMode, RunReport, StepDecision, StepError, StepEvents,
-    StepOutcome, TaskInfo, select_by_name, task_label,
+    BuildEvents, Engine, Render, ReportFormat, ReportMode, RunReport, StepDecision, StepError,
+    StepEvents, StepOutcome, TaskInfo, select_by_name, task_label,
 };
 use kizz_store::{CacheLock, LockDetails, Store, cache_dir_from_env};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
@@ -74,7 +90,7 @@ use crate::{
     },
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    ui,
+    fetchers, ui,
 };
 
 /// The error of `--compact` or `--json` without `--output`.
@@ -83,6 +99,10 @@ const REPORT_NEEDS_OUTPUT: &str =
 
 /// What `kizz run` runs, and how.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line flags of `kizz run`"
+)]
 pub(crate) struct Options {
     /// The name of the task.
     pub name: String,
@@ -90,6 +110,9 @@ pub(crate) struct Options {
     pub args: Vec<String>,
     /// Run every command of the task, as if each had `always = True`.
     pub no_cache: bool,
+    /// Print what a build prints, with no live output and no replayed output,
+    /// `kizz run --quiet`.
+    pub quiet: bool,
     /// The file that the observation report replaces, `--output`, if any.
     pub output: Option<PathBuf>,
     /// Whether the report combines every process's observations, `--compact`.
@@ -240,7 +263,16 @@ fn run_named(
     let Some(project) = load_project(cwd, &pool) else {
         return USAGE_ERROR;
     };
-    let warnings = print_warnings(&project.warnings);
+    // Under `--quiet`, the warnings that belong to no task are held, as a build
+    // holds them, and printed whole when the run ends.
+    let (warnings, loose) = if options.quiet {
+        (
+            Vec::new(),
+            project.warnings.iter().map(ToString::to_string).collect(),
+        )
+    } else {
+        (print_warnings(&project.warnings), Vec::new())
+    };
     let task = match select_by_name(&project.tasks, &options.name)
         .map_err(|error| error.to_string())
         .and_then(|task| {
@@ -248,6 +280,9 @@ fn run_named(
         }) {
         Ok(task) => task,
         Err(message) => {
+            for message in &loose {
+                ui::print_warning(message);
+            }
             ui::print_error(&message);
             ui::print_warning_summary(&warnings);
             return USAGE_ERROR;
@@ -271,10 +306,12 @@ fn run_named(
     )
     .with_cache_unknown_system_calls(options.build.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.build.engine.fail_unchecked)
+    .with_offline(options.build.engine.offline)
     .with_no_cache(options.no_cache)
-    .with_echo_every_step(true)
+    .with_echo_every_step(!options.quiet)
     .with_command_name("kizz run")
-    .with_report(destination.is_some());
+    .with_report(destination.is_some())
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let render = Render {
         base: cwd.to_path_buf(),
         home,
@@ -292,9 +329,23 @@ fn run_named(
         warnings,
         "kizz run",
     );
-    let status = match kizz_core::run(&engine, &task, &caller, &output, &live) {
+    let output = if options.quiet {
+        output.holding_warnings(loose)
+    } else {
+        output
+    };
+    let quiet = QuietSteps {
+        output: &output,
+        task: &task,
+    };
+    let events: &dyn StepEvents = if options.quiet { &quiet } else { &live };
+    let status = match kizz_core::run(&engine, &task, &caller, &output, events) {
         Ok(report) => {
-            let status = finish(&output, &render, &report);
+            let status = if options.quiet {
+                output.finish_run(&report)
+            } else {
+                finish(&output, &render, &report)
+            };
             match destination {
                 Some(destination) => write_report(destination, &render, &report, status),
                 None => status,
@@ -302,11 +353,40 @@ fn run_named(
         },
         Err(error) => {
             ui::print_error(&format!("cannot use the cache: {error}"));
+            output.print_held_warnings();
             USAGE_ERROR
         },
     };
     ui::print_warning_summary(&output.take_warnings());
     status
+}
+
+/// Follows the steps of `kizz run --quiet` as a build follows them, in its one
+/// pass: under `--verbose`, a `started` line, then the step line and its captured
+/// output; on a terminal, the live status line. A cache hit prints nothing, and no
+/// stored output is replayed.
+struct QuietSteps<'o, 'a> {
+    /// The output of the run, which prints as a build's.
+    output: &'o Output<'a>,
+    /// The task that runs.
+    task: &'o TaskInfo,
+}
+
+impl StepEvents for QuietSteps<'_, '_> {
+    fn step_started(
+        &self,
+        decision: &StepDecision,
+    ) {
+        BuildEvents::step_started(self.output, 1, self.task, decision);
+    }
+
+    fn step_finished(
+        &self,
+        decision: &StepDecision,
+        result: &Result<StepOutcome, StepError>,
+    ) {
+        BuildEvents::step_finished(self.output, 1, self.task, decision, result);
+    }
 }
 
 /// Write the observation report of the run `report` to `destination`, with its task
@@ -345,6 +425,7 @@ fn finish(
     report: &RunReport,
 ) -> u8 {
     let task = render.task(&task_label(&report.result.task));
+    output.print_fetches(&task, &report.result);
     if let Err(error) = output.check_warnings() {
         output.unreadable(&error);
     }
@@ -494,6 +575,7 @@ mod tests {
             name: "lint".to_owned(),
             args: Vec::new(),
             no_cache: false,
+            quiet: false,
             output: output.map(PathBuf::from),
             compact,
             json,
@@ -503,6 +585,7 @@ mod tests {
                 engine: build::EngineOptions {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
+                    offline: false,
                 },
             },
         }
@@ -558,6 +641,8 @@ mod tests {
             position: 2,
             command: "tool a b".to_owned(),
             verdict: Verdict::Cached,
+            duration_nanos: None,
+            previous_duration_nanos: None,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

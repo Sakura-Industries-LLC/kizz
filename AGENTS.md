@@ -6,10 +6,18 @@ Implement it as written, and raise anything it leaves open instead of guessing.
 
 ## Quality gate
 
-[kizz.md](kizz.md) defines the build tasks.
+Kizz has no Justfile: it builds itself with the build tasks that [kizz.md](kizz.md) defines.
 Run `kizz build fix+ci` from the worktree after your last edit.
 It must pass.
+It is the only gate, and no other command stands in for it.
+With a kizz built from this tree, its last line says how the build ended,
+such as `build failed: 40 tasks, 1 failed, 3 ran, 37 cached  2m05s`; the block of each failing task comes before it,
+with the last 40 lines of its output, and `kizz why <kizz.md>:<line>` shows that task's whole output.
 Use `./bootstrap.sh` to build and install kizz and its pinned tools on a new checkout.
+Kizz builds with itself, so the gate runs the installed kizz.
+When a change to kizz is needed for the gate to pass,
+because the build tasks use a new feature or the installed kizz is otherwise too old for the worktree,
+run `./bootstrap.sh` from the worktree first, so that the installed kizz is built from the worktree, and then run the gate.
 
 * `kizz run sort-dictionary` sorts `.config/dictionaries/project.dic` case-insensitively and removes duplicates.
 * `kizz build fix` runs the automated fixers.
@@ -29,5 +37,8 @@ If a seccomp filter refuses calls before kizz's tracer sees them, `KIZZ_TEST_SKI
   Never sort or rewrite the file by hand; the build task sorts it and removes duplicates.
 * Tests never use the real cache: every test that runs the engine
   or the `kizz` binary sets `KIZZ_CACHE_DIR` to a temporary directory and gives each child process an explicit environment.
+* Tests never use the real network: `kizz-core` tests use the fake fetcher of `kizz-fetch`,
+  and the tests of `kizz-fetch-net` and the end-to-end tests of the `kizz` crate use loopback servers that they start
+  and local repositories that they create, reached through `git+file://`.
 * The documentation site in `docs/` is a Zola site, whose pages link to each other with `@/` links.
   Its build output, `docs/public/`, is ignored by Git.

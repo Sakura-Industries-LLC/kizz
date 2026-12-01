@@ -27,12 +27,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kizz_core::{WorkerPool, clean, plan_reset};
+use kizz_core::{WorkerPool, all_mirrors, clean, plan_reset};
 use kizz_store::{
-    AccessBits, BuildId, Capture, ContentHash, EntryCounts, FileMeta, LastWriter, LearnedOrder,
-    Observation, Owner, PathKey, PathState, PositionKey, RecordedOutput, RunReason, StepExit,
-    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, Verdict,
-    WrittenBy,
+    AccessBits, BuildId, Capture, ContentHash, ContentHashes, DestinationRecord, EntryCounts,
+    FetchDecision, FetchExplanation, FetchKind, FileContent, FileMeta, LastWriter, LearnedOrder,
+    Observation, Owner, PathKey, PathState, PositionKey, RecordedOutput, RelativePath, RunReason,
+    Sha256Hash, SourceContent, SourceKey, SourceRecord, StepExit, StepKey, StepPosition,
+    StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, TreeEntry, TreeEntryKind, Validator,
+    Verdict, WrittenBy,
 };
 
 /// The result of a test.
@@ -152,7 +154,7 @@ fn task(dir: &Path) -> TaskId {
     }
 }
 
-/// A task record of one step.
+/// A task record of one step, whose run fetched one file.
 fn task_record() -> TaskRecord {
     TaskRecord {
         program_hash: [0; 32],
@@ -164,6 +166,17 @@ fn task_record() -> TaskRecord {
         targets: vec!["ci".to_owned()],
         block: ContentHash([0; 32]),
         modules: Vec::new(),
+        fetches: vec![FetchExplanation {
+            url: "https://h/data.txt".to_owned(),
+            kind: FetchKind::File,
+            decision: FetchDecision::Changed,
+            old_revision: None,
+            new_revision: Some("\"v1\"".to_owned()),
+            stale: false,
+            written: 1,
+            removed: 0,
+            adopted: 0,
+        }],
     }
 }
 
@@ -341,6 +354,8 @@ fn clean_removes_entries_about_gone_paths_and_keeps_the_rest() -> TestResult {
         task_records: 1,
         orders: 1,
         writers: 2,
+        sources: 0,
+        destinations: 0,
     });
     // `gone/in.txt`, `gone/kizz.md`, `gone`, and `keep/deleted.txt`.
     assert_eq!(cleaned.gone, 4);
@@ -378,6 +393,120 @@ fn clean_removes_entries_about_gone_paths_and_keeps_the_rest() -> TestResult {
         clean(&store, &WorkerPool::new()?)?.removed,
         EntryCounts::default()
     );
+    store.close()?;
+    Ok(())
+}
+
+/// `clean` cleans the fetch store: of two content files it removes the one that no
+/// source record references and keeps the one that a source record does, the content
+/// of a tree's stored entry included; it removes the destination record of a mirror
+/// whose directory is gone and keeps the one whose directory exists; it removes a
+/// leftover temporary file; and it keeps every source record and the git
+/// repositories.
+#[test]
+fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> TestResult {
+    let root_dir = tempfile::tempdir()?;
+    let root = root_dir.path().canonicalize()?;
+    let mirror = root.join("vendor/docs");
+    let gone_mirror = root.join("old/docs");
+    for dir in [&mirror, &gone_mirror] {
+        fs::create_dir_all(dir)?;
+    }
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let files = store.fetch_files();
+    let referenced = files.write(&mut &b"referenced"[..])?;
+    let in_tree = files.write(&mut &b"in a tree"[..])?;
+    let unreferenced = files.write(&mut &b"unreferenced"[..])?;
+    let leftover = files.writer()?;
+    let temporary = leftover.temporary().to_path_buf();
+    std::mem::forget(leftover);
+    let repository = files.git_dir().join("remote.git");
+    fs::create_dir_all(&repository)?;
+
+    let file_source = SourceRecord {
+        validator: Validator::none(),
+        revision: None,
+        checked_at_nanos: 1,
+        content: SourceContent::File {
+            file: FileContent {
+                hashes: referenced.hashes,
+                size: referenced.size,
+                executable: false,
+            },
+        },
+    };
+    let entry = |stored| {
+        TreeEntry {
+            upstream_id: "blob".to_owned(),
+            size: Some(1),
+            executable: false,
+            stored,
+            kind: TreeEntryKind::File,
+        }
+    };
+    let tree_source = SourceRecord {
+        validator: Validator::none(),
+        revision: Some("1234abcd".to_owned()),
+        checked_at_nanos: 1,
+        content: SourceContent::Tree {
+            entries: [
+                (RelativePath::new("a.md"), entry(Some(in_tree.hashes))),
+                (RelativePath::new("b.md"), entry(None)),
+            ]
+            .into(),
+        },
+    };
+    let destination = |source: &str| {
+        DestinationRecord {
+            source: source.to_owned(),
+            files: [(RelativePath::new("a.md"), in_tree.hashes)].into(),
+            created_dirs: [RelativePath::new("")].into(),
+        }
+    };
+    let file_url = SourceKey("https://example.com/file.txt".to_owned());
+    let tree_url = SourceKey("git+https://example.com/docs.git//?ref=main".to_owned());
+    let mut txn = store.write()?;
+    txn.put(&file_url, &file_source)?;
+    txn.put(&tree_url, &tree_source)?;
+    txn.put(&PathKey(mirror.clone()), &destination(&tree_url.0))?;
+    txn.put(&PathKey(gone_mirror.clone()), &destination(&tree_url.0))?;
+    txn.commit()?;
+    fs::remove_dir_all(&gone_mirror)?;
+
+    let cleaned = clean(&store, &WorkerPool::new()?)?;
+    assert_eq!(cleaned.removed, EntryCounts {
+        destinations: 1,
+        ..EntryCounts::default()
+    });
+    assert_eq!(cleaned.content_files, 1);
+    assert_eq!(cleaned.temporary_files, 1);
+    // The two destination directories; one is gone.
+    assert_eq!((cleaned.checked, cleaned.gone), (2, 1));
+    assert!(files.contains(&referenced.hashes.blake3));
+    assert!(files.contains(&in_tree.hashes.blake3));
+    assert!(!files.contains(&unreferenced.hashes.blake3));
+    assert!(!temporary.exists());
+    assert!(repository.is_dir());
+    let txn = store.read()?;
+    let sources: Vec<SourceKey> = txn
+        .scan::<SourceRecord>(&[])?
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(sources, [tree_url, file_url]);
+    let destinations: Vec<PathBuf> = txn
+        .scan::<DestinationRecord>(&[])?
+        .into_iter()
+        .map(|(key, _)| key.0)
+        .collect();
+    assert_eq!(destinations, [mirror]);
+    drop(txn);
+
+    // Nothing is left to clean.
+    let again = clean(&store, &WorkerPool::new()?)?;
+    assert!(again.removed.is_empty());
+    assert_eq!((again.content_files, again.temporary_files), (0, 0));
     store.close()?;
     Ok(())
 }
@@ -464,7 +593,8 @@ fn put_reset_entries(
 /// directory. It selects nothing for a sibling whose name only starts with the
 /// directory's. Its counts count the removed step records and, apart from them, the
 /// shared records, and every task under the directory, those that only own step
-/// records included. Applying the plan removes and changes exactly those.
+/// records included. Applying the plan removes and changes exactly those, and the
+/// fetch explanations of the removed task records go with them.
 #[test]
 fn a_reset_plan_selects_exactly_the_entries_for_tasks_under_the_directory() -> TestResult {
     let root = Path::new("/w");
@@ -486,6 +616,8 @@ fn a_reset_plan_selects_exactly_the_entries_for_tasks_under_the_directory() -> T
         task_records: 1,
         orders: 1,
         writers: 1,
+        sources: 0,
+        destinations: 0,
     });
     // Planning changes nothing.
     assert_eq!(keys(&store)?.steps.len(), 8);
@@ -523,6 +655,16 @@ fn a_reset_plan_selects_exactly_the_entries_for_tasks_under_the_directory() -> T
     assert_eq!(tasks, [task(root), task(&subway)]);
     assert_eq!(orders, [task(root)]);
     assert_eq!(writers, [root.join("out"), subway.join("out")]);
+    // The fetch explanations live in the task records, so those of the task under
+    // the directory went with its record, and those of the tasks outside stay.
+    let txn = store.read()?;
+    assert!(txn.get::<TaskRecord>(&task(&sub))?.is_none());
+    assert_eq!(
+        txn.get::<TaskRecord>(&task(root))?
+            .map(|record| record.fetches),
+        Some(task_record().fetches)
+    );
+    drop(txn);
 
     // Nothing is left under the directory: the record with no owner that ran in it
     // is no task's entry.
@@ -566,6 +708,304 @@ fn a_reset_that_only_changes_owners_is_not_empty() -> TestResult {
     assert_eq!(keys(&store)?.steps, [shared]);
     assert_eq!(owners_of(&store, &shared)?, [task(root)]);
     assert!(plan_reset(&store, &sub)?.counts().is_empty());
+    store.close()?;
+    Ok(())
+}
+
+/// The hashes of `content`: its real BLAKE3 hash, which tells whether a mirrored
+/// file changed, and a SHA-256 hash that no check reads.
+fn hashes_of(content: &[u8]) -> ContentHashes {
+    ContentHashes {
+        blake3: ContentHash(*blake3::hash(content).as_bytes()),
+        sha256: Sha256Hash([0; 32]),
+    }
+}
+
+/// Writes `content` to `path`, creating its parents.
+fn write_file(
+    path: &Path,
+    content: &str,
+) -> TestResult {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+/// The destination record of a mirror of `source` that wrote `files`, with their
+/// content, and created `dirs`.
+fn mirror_record(
+    source: &str,
+    files: &[(&str, &str)],
+    dirs: &[&str],
+) -> DestinationRecord {
+    DestinationRecord {
+        source: source.to_owned(),
+        files: files
+            .iter()
+            .map(|&(path, content)| (RelativePath::new(path), hashes_of(content.as_bytes())))
+            .collect(),
+        created_dirs: dirs.iter().map(|&dir| RelativePath::new(dir)).collect(),
+    }
+}
+
+/// `plan_reset` selects the destination records of the mirrors under the directory
+/// and at the directory itself, and none beside it; for each it tells the recorded
+/// files with their fetched content from those changed since they were fetched,
+/// skips a recorded file that is gone, and lists the created directories that end
+/// up empty, never one that holds a file no fetch wrote. Planning changes no file.
+/// `MirrorFiles::remove` deletes exactly those files and directories, and applying
+/// the plan removes the destination records and keeps the source record and the
+/// fetched content. `all_mirrors` lists every mirror of the cache.
+#[test]
+fn a_reset_plan_selects_mirrors_and_what_removing_them_deletes() -> TestResult {
+    let root_dir = tempfile::tempdir()?;
+    let root = root_dir.path().canonicalize()?;
+    let sub = root.join("sub");
+    let docs = sub.join("docs");
+    let beside = root.join("subway/docs");
+    let url = "git+https://example.com/docs.git//?ref=main";
+    for (path, content) in [("a.md", "a\n"), ("deep/b.md", "b\n"), ("keep/c.md", "c\n")] {
+        write_file(&docs.join(path), content)?;
+    }
+    write_file(&docs.join("edited.md"), "mine\n")?;
+    write_file(&docs.join("keep/stray.txt"), "no fetch wrote this\n")?;
+    write_file(&beside.join("a.md"), "a\n")?;
+    let record = mirror_record(
+        url,
+        &[
+            ("a.md", "a\n"),
+            ("deep/b.md", "b\n"),
+            ("keep/c.md", "c\n"),
+            ("edited.md", "fetched\n"),
+            ("gone.md", "gone\n"),
+        ],
+        &["", "deep", "keep"],
+    );
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let stored = store.fetch_files().write(&mut &b"a\n"[..])?;
+    let source = SourceRecord {
+        validator: Validator::none(),
+        revision: None,
+        checked_at_nanos: 1,
+        content: SourceContent::File {
+            file: FileContent {
+                hashes: stored.hashes,
+                size: stored.size,
+                executable: false,
+            },
+        },
+    };
+    let mut txn = store.write()?;
+    txn.put(&SourceKey(url.to_owned()), &source)?;
+    txn.put(&PathKey(docs.clone()), &record)?;
+    txn.put(
+        &PathKey(beside.clone()),
+        &mirror_record(url, &[("a.md", "a\n")], &[""]),
+    )?;
+    txn.commit()?;
+
+    assert_eq!(all_mirrors(&store)?.len(), 2);
+    let at_dir = plan_reset(&store, &docs)?;
+    assert_eq!(at_dir.counts().destinations, 1);
+    assert_eq!(at_dir.mirrors().len(), 1);
+
+    let plan = plan_reset(&store, &sub)?;
+    assert_eq!(plan.counts(), EntryCounts {
+        destinations: 1,
+        ..EntryCounts::default()
+    });
+    let [mirror] = plan.mirrors() else {
+        return Err(format!("not one mirror: {:?}", plan.mirrors()).into());
+    };
+    assert_eq!(mirror.dir(), docs.as_path());
+    assert_eq!(mirror.source(), url);
+    assert_eq!(mirror.unchanged(), [
+        docs.join("a.md"),
+        docs.join("deep/b.md"),
+        docs.join("keep/c.md")
+    ]);
+    assert_eq!(mirror.changed(), [docs.join("edited.md")]);
+    assert_eq!(mirror.emptied(), [docs.join("deep")]);
+    assert!(mirror.leaves_files());
+    assert!(docs.join("edited.md").is_file());
+
+    let removed = mirror.remove()?;
+    assert_eq!((removed.files, removed.dirs), (4, 1));
+    assert!(!docs.join("deep").exists());
+    assert!(!docs.join("a.md").exists() && !docs.join("edited.md").exists());
+    assert_eq!(fs::read_dir(&docs)?.count(), 1);
+    assert_eq!(fs::read_dir(docs.join("keep"))?.count(), 1);
+    assert!(docs.join("keep/stray.txt").is_file());
+    assert!(beside.join("a.md").is_file());
+
+    plan.apply(&store)?;
+    let txn = store.read()?;
+    let destinations: Vec<PathBuf> = txn
+        .scan::<DestinationRecord>(&[])?
+        .into_iter()
+        .map(|(key, _)| key.0)
+        .collect();
+    assert_eq!(destinations, [beside]);
+    assert_eq!(txn.scan::<SourceRecord>(&[])?.len(), 1);
+    drop(txn);
+    assert!(store.fetch_files().contains(&stored.hashes.blake3));
+    store.close()?;
+    Ok(())
+}
+
+/// A mirror whose created directories all end up empty is removed whole, its own
+/// directory included; a mirror whose files are all gone leaves nothing behind,
+/// and removing it deletes nothing.
+#[test]
+fn removing_a_whole_mirror_removes_its_directory() -> TestResult {
+    let root_dir = tempfile::tempdir()?;
+    let root = root_dir.path().canonicalize()?;
+    let docs = root.join("docs");
+    let gone = root.join("gone");
+    write_file(&docs.join("sub/a.md"), "a\n")?;
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let url = "git+https://example.com/docs.git//?ref=main";
+    let mut txn = store.write()?;
+    txn.put(
+        &PathKey(docs.clone()),
+        &mirror_record(url, &[("sub/a.md", "a\n")], &["", "sub"]),
+    )?;
+    txn.put(
+        &PathKey(gone.clone()),
+        &mirror_record(url, &[("a.md", "a\n")], &[""]),
+    )?;
+    txn.commit()?;
+
+    let mirrors = plan_reset(&store, &root)?.mirrors().to_vec();
+    let [whole, empty] = mirrors.as_slice() else {
+        return Err(format!("not two mirrors: {mirrors:?}").into());
+    };
+    assert_eq!(whole.emptied(), [docs.join("sub"), docs.clone()]);
+    assert!(!empty.leaves_files());
+    let removed = whole.remove()?;
+    assert_eq!((removed.files, removed.dirs), (1, 2));
+    assert!(!docs.exists());
+    assert_eq!(empty.remove()?.files, 0);
+    store.close()?;
+    Ok(())
+}
+
+/// A destination record that names an absolute path or a path with a `..`
+/// component is checked by the rule mirroring applies to stored paths: the mirror
+/// lists none of its files, names every rejected path, leaves files behind, and
+/// removing it deletes nothing, so the files those paths point at, outside the
+/// mirror, stay.
+#[test]
+fn a_mirror_with_rejected_recorded_paths_deletes_nothing() -> TestResult {
+    let root_dir = tempfile::tempdir()?;
+    let root = root_dir.path().canonicalize()?;
+    let docs = root.join("docs");
+    let outside = root.join("outside");
+    write_file(&docs.join("a.md"), "a\n")?;
+    write_file(&outside.join("abs.md"), "abs\n")?;
+    write_file(&outside.join("up.md"), "up\n")?;
+    let absolute = outside.join("abs.md");
+    let absolute_text = absolute.to_str().ok_or("not UTF-8")?;
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let url = "git+https://example.com/docs.git//?ref=main";
+    let mut txn = store.write()?;
+    txn.put(
+        &PathKey(docs.clone()),
+        &mirror_record(
+            url,
+            &[
+                ("a.md", "a\n"),
+                (absolute_text, "abs\n"),
+                ("../outside/up.md", "up\n"),
+            ],
+            &["", "../outside"],
+        ),
+    )?;
+    txn.commit()?;
+
+    let plan = plan_reset(&store, &docs)?;
+    let [mirror] = plan.mirrors() else {
+        return Err(format!("not one mirror: {:?}", plan.mirrors()).into());
+    };
+    let rejected = mirror.rejected().join("; ");
+    assert_eq!(mirror.rejected().len(), 3, "{rejected}");
+    assert!(rejected.contains(absolute_text), "{rejected}");
+    assert!(rejected.contains("../outside/up.md"), "{rejected}");
+    assert!(
+        rejected.contains("the recorded created directory \"../outside\""),
+        "{rejected}"
+    );
+    assert_eq!(mirror.unchanged(), Vec::<PathBuf>::new());
+    assert_eq!(mirror.changed(), Vec::<PathBuf>::new());
+    assert_eq!(mirror.emptied(), Vec::<PathBuf>::new());
+    assert!(mirror.leaves_files());
+    let removed = mirror.remove()?;
+    assert_eq!((removed.files, removed.dirs), (0, 0));
+    assert!(absolute.is_file());
+    assert!(outside.join("up.md").is_file());
+    assert!(docs.join("a.md").is_file());
+    store.close()?;
+    Ok(())
+}
+
+/// A created directory that is replaced by a symbolic link to a directory outside
+/// the mirror is never deleted through: the recorded file below it is not listed,
+/// and when the link appears only after the plan was made, removing the mirror
+/// still leaves the file it points at in place.
+#[test]
+fn a_mirror_never_deletes_through_a_symbolic_link() -> TestResult {
+    let root_dir = tempfile::tempdir()?;
+    let root = root_dir.path().canonicalize()?;
+    let docs = root.join("docs");
+    let outside = root.join("outside");
+    write_file(&docs.join("a.md"), "a\n")?;
+    write_file(&outside.join("b.md"), "b\n")?;
+    std::os::unix::fs::symlink(&outside, docs.join("deep"))?;
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let url = "git+https://example.com/docs.git//?ref=main";
+    let mut txn = store.write()?;
+    txn.put(
+        &PathKey(docs.clone()),
+        &mirror_record(url, &[("a.md", "a\n"), ("deep/b.md", "b\n")], &["", "deep"]),
+    )?;
+    txn.commit()?;
+
+    let plan = plan_reset(&store, &docs)?;
+    let [mirror] = plan.mirrors() else {
+        return Err(format!("not one mirror: {:?}", plan.mirrors()).into());
+    };
+    assert_eq!(mirror.rejected(), Vec::<String>::new());
+    assert_eq!(mirror.unchanged(), [docs.join("a.md")]);
+    assert_eq!(mirror.changed(), Vec::<PathBuf>::new());
+    assert_eq!(mirror.emptied(), Vec::<PathBuf>::new());
+    let removed = mirror.remove()?;
+    assert_eq!((removed.files, removed.dirs), (1, 0));
+    assert!(outside.join("b.md").is_file());
+    assert!(docs.join("deep").is_symlink());
+
+    // The link appears after the plan listed the file below a real directory.
+    fs::remove_file(docs.join("deep"))?;
+    write_file(&docs.join("deep/b.md"), "b\n")?;
+    write_file(&docs.join("a.md"), "a\n")?;
+    let plan = plan_reset(&store, &docs)?;
+    let [mirror] = plan.mirrors() else {
+        return Err(format!("not one mirror: {:?}", plan.mirrors()).into());
+    };
+    assert_eq!(mirror.unchanged(), [
+        docs.join("a.md"),
+        docs.join("deep/b.md")
+    ]);
+    fs::remove_dir_all(docs.join("deep"))?;
+    std::os::unix::fs::symlink(&outside, docs.join("deep"))?;
+    let removed = mirror.remove()?;
+    assert_eq!(removed.files, 1);
+    assert!(outside.join("b.md").is_file());
     store.close()?;
     Ok(())
 }

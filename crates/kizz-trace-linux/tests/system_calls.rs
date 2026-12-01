@@ -1401,34 +1401,28 @@ fn a_missing_program_is_reported_with_its_probe() {
     );
 }
 
-/// Write the executable file `relative` in `workspace` with `content`.
+/// Write the executable file `relative` in `workspace` with `content`, through a
+/// short child process, `/bin/sh`. The test process never holds the file open for
+/// writing, so no child that another test forks can hold a copy of a write handle
+/// on it when the file is run, which would fail with "Text file busy"
+/// (`ETXTBSY`).
 fn write_executable(
     workspace: &Workspace,
     relative: &str,
     content: &str,
 ) -> Outcome<PathBuf> {
     let path = workspace.path(relative);
-    fs::write(&path, content)?;
+    let status = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", "printf '%s' \"$2\" > \"$1\"", "sh"])
+        .arg(&path)
+        .arg(content)
+        .status()?;
+    if !status.success() {
+        return Err(format!("writing {} failed: {status}", path.display()).into());
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
     Ok(path)
-}
-
-/// Run a request that runs a file the test just wrote, again while starting it
-/// fails with `ETXTBSY`: a child that another test forks may hold a copy of the
-/// descriptor that wrote the file until that child runs its own program.
-fn run_written(request: &RunRequest) -> Result<RunResult, TraceError> {
-    let mut tries = 0_u32;
-    loop {
-        match run(request) {
-            Err(TraceError::StartFailed { ref source, .. })
-                if source.raw_os_error() == Some(libc::ETXTBSY) && tries < 500 =>
-            {
-                tries = tries.saturating_add(1);
-                thread::sleep(Duration::from_millis(10));
-            },
-            other => return other,
-        }
-    }
 }
 
 /// The little-endian field of `size` bytes, at most eight, at `offset` in `bytes`.
@@ -1497,7 +1491,7 @@ fn a_chain_of_scripts_records_each_interpreter_and_the_loader_from_the_exec_alon
     // directory, and the second names `/bin/sh`, which runs it and exits.
     let outer = write_executable(&workspace, "outer", "#!inner first\n").unwrap();
     let inner = write_executable(&workspace, "inner", "#! /bin/sh\nexit 0\n").unwrap();
-    let result = run_written(&request(&outer, &["outer"], &workspace.root).unwrap()).unwrap();
+    let result = run(&request(&outer, &["outer"], &workspace.root).unwrap()).unwrap();
     assert_eq!(result.termination, Termination::Exited(0));
     assert!(result.is_complete(), "{:?}", result.incomplete);
     let shell = Path::new("/bin/sh");
@@ -1530,7 +1524,7 @@ fn a_dynamically_linked_program_records_its_loader() {
 fn a_script_whose_interpreter_is_missing_records_the_interpreter_as_probed() {
     let workspace = Workspace::new().unwrap();
     let script = write_executable(&workspace, "broken", "#!missing-interpreter\n").unwrap();
-    let error = run_written(&request(&script, &["broken"], &workspace.root).unwrap()).unwrap_err();
+    let error = run(&request(&script, &["broken"], &workspace.root).unwrap()).unwrap_err();
     let TraceError::ProgramNotFound { accesses, .. } = error else {
         panic!("expected a missing interpreter, got {error:?}");
     };
@@ -2335,7 +2329,7 @@ fn a_script_that_runs_reports_its_own_first_read() {
     let workspace = Workspace::new().unwrap();
     let script = write_executable(&workspace, "script", "#!/bin/sh\nexit 0\n").unwrap();
     let before = FileMetadata::at(&script).unwrap();
-    let result = run_written(&request(&script, &["script"], &workspace.root).unwrap()).unwrap();
+    let result = run(&request(&script, &["script"], &workspace.root).unwrap()).unwrap();
     assert_eq!(result.termination, Termination::Exited(0));
     assert_eq!(
         first_read(&workspace, &result, "script").unwrap(),

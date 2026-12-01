@@ -100,6 +100,12 @@ Each of these runs a command, and its explanation says which one did:
 * `kizz run --no-cache` was given;
 * the previous run could not be cached, and why.
 
+`kizz build` shows the first of these on each line of a task or a step that ran, as one short status, such as `new`,
+`changed (1 file)` or `always`: the kind of reason and at most a count, never a path or a name;
+[the command-line reference](@/reference/command-line.md#output-of-a-build) lists every status.
+`kizz build --verbose` prints the detail of each status under its line, `kizz build --explain` and `kizz why` the full explanation,
+each path or name on its own line.
+
 ## Results that are not cached
 
 Some results are never a cache hit in a later build: their commands run again in the next build that reaches them.
@@ -136,7 +142,8 @@ It runs at most once per build, when a pass first reaches it, and later passes o
 Its dependencies are still recorded, and if it rewrites files with the same content, the steps that read them stay cached.
 
 ```text
-ran `sh -c echo uploading` in kizz.md:5 (Upload) step 1: marked `always`
+Upload  kizz.md:5  always  OK  0.4s
+  step 1  sh -c echo uploading  OK  0.4s
 ```
 
 ### timestamps
@@ -224,17 +231,56 @@ the machine architecture and the CPU model.
 If any of them differs later, kizz refuses to use the cache, names each value that differs, and exits with status 2.
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
 
+## Fetched content
+
+Remote modules and the files that `fetch()` brings in are kept in the fetch store, a part of the cache,
+under the same lock and the same [cache identity](#the-cache-identity) as every other record:
+
+* A source record for each canonical URL holds what kizz last fetched from it: its content, its revision,
+  what the next check compares, and when it was last checked successfully.
+  There is one record per URL, with the latest content only.
+* The content itself is kept in files in the cache directory, named by their hash, so content that several sources share,
+  or that a build needs again, is stored once.
+* Each git remote has one bare, partial repository in the cache, which holds the commits and directories that kizz fetched,
+  and the content only of the files that builds used.
+  It keeps one ref under `refs/kizz/` for each commit that kizz fetched, so that git keeps that commit.
+  These refs accumulate: `kizz cache clean` and a path reset keep the repositories, and only `kizz cache reset --all` removes them.
+* A mirror that is not vendored has a destination record: the files it wrote and the directories it created.
+
+A source is checked upstream once per build: the first use of it in a build asks upstream, and every later use in that build,
+by another task or in a later pass, reuses that answer, so one build sees one version of each source.
+A [`ttl`](@/reference/starlark.md#ttl-1) can skip the check while an earlier one is recent,
+and a source pinned to a full commit ID or a `sha256` is never checked again once stored.
+Kizz writes a fetched file into the project only when its content differs, so a command that reads it is cached as usual,
+and runs again only when the file changes.
+Fetched content belongs to this cache: it cannot be copied from another machine.
+
+An offline build, [`--offline`](@/reference/command-line.md#offline), asks no upstream,
+so it works only with content that was fetched before into this cache; with a new or emptied cache,
+a fetched file or mirror is used as it is in the project
+(a file with `sha256=` is checked against the hash: a match is used with no warning, a mismatch fails naming both hashes;
+a vendored tree is still checked against its `.kizz.vendor`), and otherwise it is used unverified, with a warning;
+a remote module cannot be loaded.
+`--offline` does not change how commands are cached, and does not stop a command's own network access.
+[Working offline](@/guide/fetching.md#working-offline) shows the details.
+
 ## Cleaning up the cache
 
 The cache only grows during builds.
-These commands clean it up; they change cache entries only, never project files.
+These commands clean it up; they change cache entries only, never project files,
+except for the one case of [mirrors](#cleaning-up-mirrors) below.
 
 * `kizz cache clean` removes the entries about files and dependencies that existed when kizz recorded them but no longer exist.
   A step record that depends on such a file is removed as a whole.
   A dependency on a file that was already missing when kizz recorded it is kept, because it is still valid.
   It asks for no confirmation, because the worst case is a rebuild.
-* `kizz cache reset [path]` wipes every entry for the tasks under the path, which defaults to the current directory.
-* `kizz cache reset --all` wipes the whole cache.
+  It also removes the fetched content that no source record references, the temporary files left in the fetch store,
+  and the destination records of mirrors whose directory no longer exists, and keeps the source records,
+  their content and the git repositories.
+* `kizz cache reset [path]` wipes every entry for the tasks under the path, which defaults to the current directory,
+  their recorded fetches included, and the destination records of the mirrors under it.
+  It keeps the source records, the fetched content and the git repositories, which builds share by URL.
+* `kizz cache reset --all` wipes the whole cache, the fetch store and the git repositories with their `refs/kizz/` refs included.
 
 Both resets show what they will remove and ask for confirmation first.
 `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.
@@ -244,12 +290,48 @@ checked 7 recorded paths; 0 no longer exist
 nothing to remove: no cache entry is about a file that no longer exists
 ```
 
+### Cleaning up mirrors
+
+A mirror that `fetch()` keeps in the project has a destination record in the cache:
+the files it wrote and the directories it created.
+
+* `kizz cache clean` removes the destination record of a mirror whose directory no longer exists,
+  and the fetched content that no source record references; it never touches the project.
+* `kizz cache reset [path]` removes the destination records of the mirrors at the path and under it,
+  and keeps the source records and the fetched content, which builds share by URL.
+  `kizz cache reset --all` removes them all with the rest of the cache.
+
+A reset that removes the record of a mirror whose files are still in the project would leave them untracked,
+so it asks you to choose, and it lists each such mirror and its files that changed since they were fetched:
+
+* `--remove-mirrors` deletes only the mirror's recorded files, changed ones included,
+  and the directories that the fetch created and that end up empty.
+  A file that no fetch wrote stays, with the directories that hold it.
+  It never deletes a path below a symbolic link or below anything else that is not a real directory.
+  A record that holds a path that is not a valid mirror path, such as an absolute one or one with `..`,
+  stops the reset with status 2 before anything is deleted or removed, and the message names those paths.
+  When a file cannot be deleted, the reset stops with status 2, says what it already deleted, and removes no entry.
+  This is the one case where a cache command changes project files.
+* `--keep-mirrors` leaves the files in place, untracked.
+  The next build that fetches there adopts the files that hold upstream's content, overwrites the others,
+  and stops at a file that upstream does not have.
+* On a terminal without either option, the question asks whether to leave the mirrored files untracked,
+  and "no" cancels the whole reset.
+* With `--yes`, or without a terminal, one of the options is required.
+
+Vendored trees and files fetched one at a time have no destination record, so no reset touches them.
+A cache of another machine, user or schema version is wiped without a mirror option, and `--remove-mirrors` is refused for it,
+because its paths describe another machine.
+The [command-line reference](@/reference/command-line.md#kizz-cache-reset) gives every rule.
+
 ## Explanations
 
 Kizz says why it ran each command, so nobody has to guess why something keeps rebuilding.
 
-* `kizz build` prints a one-line reason for each command it runs, and `--explain` prints the full reasons, for cached commands too.
-* `--verbose` also lists the cached commands, and shows the values of changed environment variables.
+* `kizz build` prints a short status for each task and command that ran, and `--explain` prints the full reasons,
+  for cached commands too, one path or name to a line.
+* `--verbose` also lists the cached commands, prints the detail of each status under its line, at most 20 entries of a list,
+  and shows the values of changed environment variables.
 * `kizz why [path]` prints the reasons that the most recent build stored, for the tasks under the path.
   It also lists each step's untracked `/proc` and `/sys` accesses, its connections, its ignored accesses,
   and the system calls it made that the tracer does not know.

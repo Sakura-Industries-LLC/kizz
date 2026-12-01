@@ -115,6 +115,12 @@ run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time go build ./...", expect = [
 ```
 ````
 
+These measurements were taken before a build stopped streaming.
+`stream = True` showed the `inner` line live then; today a build never streams, whatever `stream` says,
+so the same line is in the step's stored output, which `kizz build --verbose` prints once the step ends,
+and `kizz why <kizz.md>:<line>` shows.
+`stream = True` means live output under `kizz run` only, which without `--quiet` shows every command live anyway.
+
 The fixed cost of `kizz` was measured with a task that runs only `true`:
 
 ````markdown

@@ -41,10 +41,10 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, BuildId, ChangedInput, ContentHash, Difference, EnvChange, LastWriter,
-    ModuleChange, ModuleChangeKind, ModuleHash, Observation, PathKey, PositionKey, Reason,
-    SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId, TaskLabel,
-    TaskRecord, Txn, Verdict, Writer, WrittenBy,
+    AccessBits, BuildId, ChangedInput, ContentHash, Difference, EnvChange, FetchExplanation,
+    LastWriter, ModuleChange, ModuleChangeKind, ModuleHash, ModuleName, Observation, PathKey,
+    PositionKey, Reason, SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId,
+    TaskLabel, TaskRecord, Txn, Verdict, Writer, WrittenBy,
 };
 use kizz_trace::AbsolutePath;
 
@@ -99,14 +99,15 @@ impl TaskIdentity {
         }
     }
 
-    /// The task record of a run in `build` that had `steps` steps and ended as
-    /// `succeeded` says.
+    /// The task record of a run in `build` that had `steps` steps, ended as
+    /// `succeeded` says, and made the fetches `fetches`.
     #[must_use]
     pub fn task_record(
         &self,
         succeeded: bool,
         build: BuildId,
         steps: u32,
+        fetches: Vec<FetchExplanation>,
     ) -> TaskRecord {
         TaskRecord {
             program_hash: *self.program.as_bytes(),
@@ -117,17 +118,8 @@ impl TaskIdentity {
             heading: self.heading.clone(),
             targets: self.targets.clone(),
             block: ContentHash(self.parts.block),
-            modules: self
-                .parts
-                .modules
-                .iter()
-                .map(|(path, hash)| {
-                    ModuleHash {
-                        path: path.clone(),
-                        hash: ContentHash(*hash),
-                    }
-                })
-                .collect(),
+            modules: self.parts.modules.clone(),
+            fetches,
         }
     }
 }
@@ -142,6 +134,13 @@ pub struct StepDecision {
     pub command: String,
     /// What the build decided.
     pub verdict: Verdict,
+    /// How long the command ran in this run, in nanoseconds, as the engine measures
+    /// it for the step record's duration; `None` for a step that came from the
+    /// cache or was returned again within the build.
+    pub duration_nanos: Option<u64>,
+    /// The duration, in nanoseconds, of the record that the cache check compared
+    /// the step with; `None` when it compared none. Nothing new is stored for it.
+    pub previous_duration_nanos: Option<u64>,
 }
 
 /// The loud warning for a step that re-ran in consecutive builds for the same
@@ -300,33 +299,37 @@ fn program_reason(
     if old_task.program_hash != old.program_hash.0 {
         return unknown;
     }
-    let old_modules: BTreeMap<&PathBuf, &ContentHash> = old_task
+    let old_modules: BTreeMap<&ModuleName, &ModuleHash> = old_task
         .modules
         .iter()
-        .map(|module| (&module.path, &module.hash))
+        .map(|module| (&module.module, module))
         .collect();
-    let new_modules: BTreeMap<&PathBuf, ContentHash> = new_parts
+    let new_modules: BTreeMap<&ModuleName, &ModuleHash> = new_parts
         .modules
         .iter()
-        .map(|(path, hash)| (path, ContentHash(*hash)))
+        .map(|module| (&module.module, module))
         .collect();
-    let paths: BTreeSet<&PathBuf> = old_modules
+    let names: BTreeSet<&ModuleName> = old_modules
         .keys()
         .chain(new_modules.keys())
         .copied()
         .collect();
-    let modules = paths
+    let modules = names
         .into_iter()
-        .filter_map(|path| {
-            let kind = match (old_modules.get(path), new_modules.get(path)) {
-                (Some(old), Some(new)) if *old == new => return None,
+        .filter_map(|name| {
+            let old = old_modules.get(name);
+            let new = new_modules.get(name);
+            let kind = match (old, new) {
+                (Some(old), Some(new)) if old.hash == new.hash => return None,
                 (Some(_), Some(_)) => ModuleChangeKind::Changed,
                 (None, _) => ModuleChangeKind::Added,
                 (Some(_), None) => ModuleChangeKind::Removed,
             };
             Some(ModuleChange {
-                path: path.clone(),
+                module: name.clone(),
                 kind,
+                old_revision: old.and_then(|module| module.revision.clone()),
+                new_revision: new.and_then(|module| module.revision.clone()),
             })
         })
         .collect();
@@ -516,6 +519,72 @@ pub fn carried_from(
     }
 }
 
+/// The fetches of a task's runs in one build: `earlier`, those of its earlier
+/// passes, combined with `latest`, those of its latest run, in the order of
+/// `latest`.
+///
+/// The `n`th fetch of a URL and kind in `latest` is the `n`th of the same URL and
+/// kind in `earlier`. When there is one, the rule is stated by what the latest
+/// run did, not by its decision's name:
+///
+/// * A latest run that asked upstream (`changed`, `unchanged`, `reused_after_failure`)
+///   replaces the earlier pass: its decision, new revision and staleness are the combined
+///   fetch's.
+/// * A latest run that made no upstream call and no download (`reused`, `fresh`,
+///   `immutable` and `at_commit` served from what the store holds, and `offline`) keeps
+///   the earlier pass's decision, revisions and staleness, so a check or download made
+///   earlier in the build is never hidden by a later pass that only served its result.
+///
+/// Either way the combined fetch keeps the revision that the store held before
+/// the build, and adds the files that both runs wrote, removed and adopted. The
+/// counts cannot count one file twice: a fetch writes a file only when its
+/// content differs, so a file written in the first pass and found identical in
+/// the second counts once. A fetch that the latest run did not make is left out,
+/// as in its task's last run.
+#[must_use]
+pub fn combine_fetches(
+    earlier: &[FetchExplanation],
+    latest: Vec<FetchExplanation>,
+) -> Vec<FetchExplanation> {
+    let mut seen: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+    latest
+        .into_iter()
+        .map(|fetch| {
+            let occurrence = seen
+                .entry((fetch.url.clone(), fetch.kind.name()))
+                .or_default();
+            let nth = *occurrence;
+            *occurrence = nth.saturating_add(1);
+            let Some(before) = earlier
+                .iter()
+                .filter(|before| before.url == fetch.url && before.kind == fetch.kind)
+                .nth(nth)
+            else {
+                return fetch;
+            };
+            let written = before.written.saturating_add(fetch.written);
+            let removed = before.removed.saturating_add(fetch.removed);
+            let adopted = before.adopted.saturating_add(fetch.adopted);
+            if fetch.decision.asked_upstream() {
+                FetchExplanation {
+                    old_revision: before.old_revision.clone(),
+                    written,
+                    removed,
+                    adopted,
+                    ..fetch
+                }
+            } else {
+                FetchExplanation {
+                    written,
+                    removed,
+                    adopted,
+                    ..before.clone()
+                }
+            }
+        })
+        .collect()
+}
+
 /// Unit tests for the comparison of specifications and the carried inputs.
 #[cfg(test)]
 #[allow(
@@ -566,15 +635,37 @@ mod tests {
             targets: Vec::new(),
             block: ContentHash([7; 32]),
             modules: vec![
-                ModuleHash {
-                    path: PathBuf::from("/w/a.star"),
-                    hash: ContentHash([2; 32]),
-                },
-                ModuleHash {
-                    path: PathBuf::from("/w/b.star"),
-                    hash: ContentHash([3; 32]),
-                },
+                local("/w/a.star", 2),
+                local("/w/b.star", 3),
+                remote("https://h/r.star", 6, "\"1\""),
             ],
+            fetches: Vec::new(),
+        }
+    }
+
+    /// The hash of the local module `path` whose source hashes to `byte` repeated.
+    fn local(
+        path: &str,
+        byte: u8,
+    ) -> ModuleHash {
+        ModuleHash {
+            module: ModuleName::local(path),
+            hash: ContentHash([byte; 32]),
+            revision: None,
+        }
+    }
+
+    /// The hash of the remote module `url` at `revision` whose source hashes to
+    /// `byte` repeated.
+    fn remote(
+        url: &str,
+        byte: u8,
+        revision: &str,
+    ) -> ModuleHash {
+        ModuleHash {
+            module: ModuleName::remote(url),
+            hash: ContentHash([byte; 32]),
+            revision: Some(revision.to_owned()),
         }
     }
 
@@ -613,9 +704,10 @@ mod tests {
         let parts = ProgramParts {
             block: [7; 32],
             modules: vec![
-                (PathBuf::from("/w/a.star"), [2; 32]),
-                (PathBuf::from("/w/b.star"), [4; 32]),
-                (PathBuf::from("/w/c.star"), [5; 32]),
+                local("/w/a.star", 2),
+                local("/w/b.star", 4),
+                local("/w/c.star", 5),
+                remote("https://h/r.star", 8, "\"2\""),
             ],
         };
         let reasons = spec_reasons(&spec(), &new, Some(&old_task()), Some(&parts));
@@ -624,12 +716,22 @@ mod tests {
                 block: false,
                 modules: vec![
                     ModuleChange {
-                        path: PathBuf::from("/w/b.star"),
+                        module: ModuleName::local("/w/b.star"),
                         kind: ModuleChangeKind::Changed,
+                        old_revision: None,
+                        new_revision: None,
                     },
                     ModuleChange {
-                        path: PathBuf::from("/w/c.star"),
+                        module: ModuleName::local("/w/c.star"),
                         kind: ModuleChangeKind::Added,
+                        old_revision: None,
+                        new_revision: None,
+                    },
+                    ModuleChange {
+                        module: ModuleName::remote("https://h/r.star"),
+                        kind: ModuleChangeKind::Changed,
+                        old_revision: Some("\"1\"".to_owned()),
+                        new_revision: Some("\"2\"".to_owned()),
                     },
                 ],
             },
@@ -693,15 +795,20 @@ mod tests {
         new.program_hash = ContentHash([9; 32]);
         let parts = ProgramParts {
             block: [8; 32],
-            modules: vec![(PathBuf::from("/w/a.star"), [2; 32])],
+            modules: vec![
+                local("/w/a.star", 2),
+                remote("https://h/r.star", 6, "\"1\""),
+            ],
         };
         assert_eq!(
             spec_reasons(&spec(), &new, Some(&old_task()), Some(&parts)),
             vec![Reason::ProgramChanged {
                 block: true,
                 modules: vec![ModuleChange {
-                    path: PathBuf::from("/w/b.star"),
+                    module: ModuleName::local("/w/b.star"),
                     kind: ModuleChangeKind::Removed,
+                    old_revision: None,
+                    new_revision: None,
                 }],
             }]
         );

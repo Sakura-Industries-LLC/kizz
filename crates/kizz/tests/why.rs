@@ -32,7 +32,9 @@ use std::{
 use kizz_core::{
     Engine, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity, WorkerPool,
 };
-use kizz_store::{CacheLock, LockDetails, Store, TaskId};
+use kizz_store::{
+    CacheLock, FetchDecision, FetchExplanation, FetchKind, LockDetails, Store, TaskId,
+};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Disk, EchoSink,
     FileSystem, FirstReads, Kernel, MachineState, Memory, OutputStream, ProcessTree, ResourceLimit,
@@ -60,11 +62,25 @@ const FIRST_REPORT: &str = "The most recent build ran 1 task under `.`.
 
 kizz.md:3 (Build) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
+    exit: 0
     ran because:
       never run: there is no record for this step
-    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
     connections: none
     ignored accesses: 1
+    stdout: 0 lines, stderr: 0 lines
+";
+
+/// Every part of the fixed machine state, as `kizz why --verbose` shows it for a
+/// step that names none.
+const MACHINE: &str = "    machine kernel: kernel release 6.12.0, kernel version #1 SMP
+    machine limits: soft limit of nofile 1024, hard limit of nofile unlimited
+    machine affinity: CPUs 0-3
+    machine memory: total memory 8000 bytes, available memory 4000 bytes
+    machine filesystem: file system type 0xef53, mount flags 0x1020
+    machine disk: file system size 100000 bytes, free space 40000 bytes
 ";
 
 /// A tracer failure from `error`.
@@ -78,7 +94,10 @@ fn tracer_failure(error: &dyn Error) -> TraceError {
 /// A tracer that runs nothing and reports, for each argument `read:PATH`,
 /// `kernel:PATH`, or `probe:PATH`, a read, a read, or a check of the path, relative
 /// to the working directory, noting the metadata of each file read as its first
-/// read, as the Linux tracer does; its machine query answers with a fixed state.
+/// read, as the Linux tracer does; for `lines:N`, the lines `line 1` to `line N` on
+/// standard output, for `err:TEXT` the line `TEXT` on standard error, after
+/// standard output when the capture is merged, for `exit:N` the exit code `N` and
+/// for `signal:N` death by signal `N`. Its machine query answers with a fixed state.
 struct FakeTracer;
 
 impl Tracer for FakeTracer {
@@ -92,14 +111,36 @@ impl Tracer for FakeTracer {
         let mut first_reads = FirstReads::new();
         first_reads.note_at(&request.program, &accesses);
         accesses.record(request.program.clone(), AccessKind::Exec);
+        let mut termination = Termination::Exited(0);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
         for arg in request.args.iter().skip(1) {
             let arg = arg.to_str().unwrap_or_default();
             let Some((op, path)) = arg.split_once(':') else {
                 continue;
             };
+            let number = || path.parse::<i32>().map_err(|error| tracer_failure(&error));
             let kind = match op {
                 "read" | "kernel" => AccessKind::Read,
                 "probe" => AccessKind::Probe,
+                "lines" => {
+                    for line in 1..=number()? {
+                        stdout.extend_from_slice(format!("line {line}\n").as_bytes());
+                    }
+                    continue;
+                },
+                "err" => {
+                    stderr.extend_from_slice(format!("{path}\n").as_bytes());
+                    continue;
+                },
+                "exit" => {
+                    termination = Termination::Exited(number()?);
+                    continue;
+                },
+                "signal" => {
+                    termination = Termination::Signaled(number()?);
+                    continue;
+                },
                 _ => continue,
             };
             let path = AbsolutePath::new(request.cwd.as_path().join(path))
@@ -109,12 +150,19 @@ impl Tracer for FakeTracer {
             }
             accesses.record(path, kind);
         }
+        let output = match request.capture {
+            CaptureMode::Split => CapturedOutput::Split { stdout, stderr },
+            CaptureMode::Merged => {
+                stdout.append(&mut stderr);
+                CapturedOutput::Merged { output: stdout }
+            },
+        };
         Ok(RunResult {
-            termination: Termination::Exited(0),
-            output: CapturedOutput::empty(request.capture),
+            termination,
+            output,
             tree: request
                 .tree
-                .then(|| ProcessTree::of_request(request, &accesses, Some(Termination::Exited(0)))),
+                .then(|| ProcessTree::of_request(request, &accesses, Some(termination))),
             accesses,
             incomplete: None,
             first_reads,
@@ -280,6 +328,30 @@ impl Fixture {
         &self,
         tasks: &[(&str, &[StepSpec])],
     ) -> TestResult {
+        let tasks: Vec<_> = tasks
+            .iter()
+            .map(|&(heading, commands)| (heading, commands, Vec::new()))
+            .collect();
+        self.build_fetching(&tasks)
+    }
+
+    /// Run the given tasks together so their records share one build, each with
+    /// its commands and the fetches its record keeps.
+    fn build_fetching(
+        &self,
+        tasks: &[(&str, &[StepSpec], Vec<FetchExplanation>)],
+    ) -> TestResult {
+        self.build_in("kizz.md", tasks)
+    }
+
+    /// Run the given tasks of the `kizz.md` at `file`, relative to the project,
+    /// together so their records share one build, each with its commands and the
+    /// fetches its record keeps. The task with index `i` opens on line `7 i + 3`.
+    fn build_in(
+        &self,
+        file: &str,
+        tasks: &[(&str, &[StepSpec], Vec<FetchExplanation>)],
+    ) -> TestResult {
         let store = Store::open(self.cache.path())?;
         let engine = Engine::new(
             &FakeTracer,
@@ -289,14 +361,14 @@ impl Fixture {
             None,
             &WorkerPool::new()?,
         );
-        for (index, (heading, commands)) in tasks.iter().enumerate() {
+        for (index, (heading, commands, fetches)) in tasks.iter().enumerate() {
             let index = u32::try_from(index)?;
             let steps = engine.task_for(TaskIdentity {
                 id: TaskId {
-                    file: self.root.join("kizz.md"),
+                    file: self.root.join(file),
                     index,
                 },
-                line: index.saturating_mul(6).saturating_add(3),
+                line: index.saturating_mul(7).saturating_add(3),
                 heading: Some((*heading).to_owned()),
                 targets: vec!["ci".to_owned()],
                 program: ProgramHash::from_bytes([7; 32]),
@@ -304,9 +376,11 @@ impl Fixture {
                 dir: AbsolutePath::new(&self.root)?,
             });
             for command in *commands {
-                steps.execute(command)?;
+                // The outcome does not matter here: the reports show what the step
+                // records hold, whatever the step's result.
+                let _outcome: Result<_, _> = steps.execute(command);
             }
-            steps.finish(true)?;
+            steps.finish_with_fetches(true, fetches.clone())?;
         }
         drop(engine);
         store.close()?;
@@ -335,11 +409,25 @@ impl Fixture {
         global: &[&str],
         args: &[&str],
     ) -> TestResult<Run> {
+        self.why_in("", global, args)
+    }
+
+    /// Run `kizz --color never --no-banner` with `global` options, then `why` with
+    /// `args`, in the directory `dir` of the project.
+    fn why_in(
+        &self,
+        dir: &str,
+        global: &[&str],
+        args: &[&str],
+    ) -> TestResult<Run> {
         let mut all = PLAIN.to_vec();
         all.extend_from_slice(global);
         all.push("why");
         all.extend_from_slice(args);
-        let output = self.command(&all).output()?;
+        let output = self
+            .command(&all)
+            .current_dir(self.root.join(dir))
+            .output()?;
         Ok(Run {
             status: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -436,32 +524,36 @@ fn why_shows_environment_values_only_with_verbose() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.build(&[("TOKEN", "secret-one")])?;
     fixture.build(&[("TOKEN", "secret-two")])?;
-    let expected = |change: &str, machine: &str| {
+    let expected = |change: &str, machine: &str, output: &str| {
         format!(
             "The most recent build ran 1 task under `.`.
 
 kizz.md:3 (Build) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
+    exit: 0
     ran because:
       the environment changed:
         {change}
-    untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
     connections: none
 {machine}    ignored accesses: 1
-"
+{output}"
         )
     };
-    let machine = "    machine kernel: kernel release 6.12.0, kernel version #1 SMP
-    machine limits: soft limit of nofile 1024, hard limit of nofile unlimited
-    machine affinity: CPUs 0-3
-    machine memory: total memory 8000 bytes, available memory 4000 bytes
-    machine filesystem: file system type 0xef53, mount flags 0x1020
-    machine disk: file system size 100000 bytes, free space 40000 bytes
-";
 
     let plain = fixture.why(&[], &[])?;
     assert_eq!(plain.status, Some(0), "{plain:?}");
-    assert_eq!(plain.stdout, expected("changed TOKEN", ""), "{plain:?}");
+    assert_eq!(
+        plain.stdout,
+        expected(
+            "changed TOKEN",
+            "",
+            "    stdout: 0 lines, stderr: 0 lines\n"
+        ),
+        "{plain:?}"
+    );
     assert!(!plain.stdout.contains("secret"), "{plain:?}");
 
     for verbose in ["-v", "--verbose"] {
@@ -469,7 +561,11 @@ kizz.md:3 (Build) [ci]
         assert_eq!(shown.status, Some(0), "{shown:?}");
         assert_eq!(
             shown.stdout,
-            expected("changed TOKEN from `secret-one` to `secret-two`", machine),
+            expected(
+                "changed TOKEN from `secret-one` to `secret-two`",
+                MACHINE,
+                "    stdout: none\n    stderr: none\n"
+            ),
             "{shown:?}"
         );
     }
@@ -515,5 +611,356 @@ fn why_waits_for_the_cache_lock() -> TestResult {
     assert_eq!(output.status.code(), Some(0), "{rest:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout), FIRST_REPORT);
     assert_eq!(rest, Vec::<String>::new());
+    Ok(())
+}
+
+/// A fetch of `https://h/a.txt` that wrote one file, changed from revision `v1` to
+/// `v2`.
+fn changed_fetch() -> FetchExplanation {
+    FetchExplanation {
+        url: "https://h/a.txt".to_owned(),
+        kind: FetchKind::File,
+        decision: FetchDecision::Changed,
+        old_revision: Some("v1".to_owned()),
+        new_revision: Some("v2".to_owned()),
+        stale: false,
+        written: 1,
+        removed: 0,
+        adopted: 0,
+    }
+}
+
+/// `kizz why` prints a task's fetches after its steps, shows a task that only
+/// fetches and has no commands, and the `--cached` filters still select tasks by
+/// their commands: a task without commands matches neither filter.
+#[test]
+fn why_shows_fetches_and_a_task_that_only_fetches() -> TestResult {
+    let fixture = Fixture::new()?;
+    let reads_input = fixture.step(&[])?;
+    let tasks: [(&str, &[StepSpec], Vec<FetchExplanation>); 2] = [
+        ("Runs", &[reads_input], vec![changed_fetch()]),
+        ("Only fetches", &[], vec![changed_fetch()]),
+    ];
+    fixture.build_fetching(&tasks)?;
+
+    let run = fixture.why(&[], &[])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let fetch = "  fetch 1: file `https://h/a.txt`
+    checked upstream: changed
+    revision: `v1` before, `v2` now
+    files: 1 written, 0 removed, 0 adopted
+";
+    assert_eq!(
+        run.stdout,
+        format!(
+            "The most recent build ran 2 tasks under `.`.
+
+kizz.md:3 (Runs) [ci]
+  step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
+    exit: 0
+    ran because:
+      never run: there is no record for this step
+    untracked /proc and /sys accesses:
+      `/proc/cpuinfo`: read
+      `/sys/kernel`: probe
+    connections: none
+    ignored accesses: 1
+    stdout: 0 lines, stderr: 0 lines
+{fetch}
+kizz.md:10 (Only fetches) [ci]
+  no commands ran
+{fetch}"
+        ),
+        "{run:?}"
+    );
+
+    for (args, runs) in [
+        (&["--cached=false"][..], true),
+        (&["--cached=true"][..], false),
+    ] {
+        let run = fixture.why(&[], args)?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert_eq!(run.stdout.contains("(Runs)"), runs, "{run:?}");
+        assert!(!run.stdout.contains("(Only fetches)"), "{run:?}");
+    }
+    Ok(())
+}
+
+/// The fixture's step, with the arguments `args` after `tool` and the capture
+/// `capture`.
+fn command_step(
+    fixture: &Fixture,
+    arguments: &[&str],
+    capture: CaptureMode,
+) -> TestResult<StepSpec> {
+    let mut words = vec!["tool".to_owned()];
+    words.extend(arguments.iter().map(|&arg| arg.to_owned()));
+    Ok(StepSpec {
+        argv: words,
+        capture,
+        ..fixture.step(&[])?
+    })
+}
+
+/// The lines `line 1` to `line 60`, each indented as `kizz why` shows output.
+fn sixty_lines() -> String {
+    let mut lines = String::new();
+    for line in 1..=60 {
+        lines.push_str("      line ");
+        lines.push_str(&line.to_string());
+        lines.push('\n');
+    }
+    lines
+}
+
+/// The report of one task with one step that never ran before and had no
+/// accesses to show: the task `label`, the command `command`, how it ended
+/// `exit`, the lines `extra` before the output, and the output lines `output`.
+fn task_report(
+    label: &str,
+    command: &str,
+    exit: &str,
+    extra: &str,
+    output: &str,
+) -> String {
+    format!(
+        "{label} [ci]
+  step 1: `{command}`
+    {exit}
+    ran because:
+      never run: there is no record for this step
+    untracked /proc and /sys accesses: none
+    connections: none
+{extra}    ignored accesses: 0
+{output}"
+    )
+}
+
+/// `kizz why kizz.md:10` shows only the task whose block opens on line 10, with
+/// how its step ended and the whole output of its command, every one of its 60
+/// lines in order; `kizz why` shows both tasks with line counts and no output
+/// line, and `--verbose` shows every step's whole output. `--cached` filters a
+/// selected task as it filters any task.
+#[test]
+fn why_selects_a_task_by_file_and_line_and_shows_its_output() -> TestResult {
+    let fixture = Fixture::new()?;
+    let first = command_step(&fixture, &["lines:60", "first"], CaptureMode::Merged)?;
+    let second = command_step(&fixture, &["lines:60"], CaptureMode::Merged)?;
+    fixture.build_tasks(&[("First", &[first]), ("Second", &[second])])?;
+    let whole = format!("    output:\n{}", sixty_lines());
+    let second_whole = task_report(
+        "kizz.md:10 (Second)",
+        "tool lines:60",
+        "exit: 0",
+        "",
+        &whole,
+    );
+
+    let selected = fixture.why(&[], &["kizz.md:10"])?;
+    assert_eq!(selected.status, Some(0), "{selected:?}");
+    assert_eq!(
+        selected.stdout,
+        format!("The most recent build ran 1 task under `kizz.md:10`.\n\n{second_whole}"),
+        "{selected:?}"
+    );
+    assert_eq!(selected.stderr, "", "{selected:?}");
+
+    let all = fixture.why(&[], &[])?;
+    assert_eq!(all.status, Some(0), "{all:?}");
+    let counted = "    output: 60 lines\n";
+    assert_eq!(
+        all.stdout,
+        format!(
+            "The most recent build ran 2 tasks under `.`.\n\n{}\n{}",
+            task_report(
+                "kizz.md:3 (First)",
+                "tool lines:60 first",
+                "exit: 0",
+                "",
+                counted
+            ),
+            task_report(
+                "kizz.md:10 (Second)",
+                "tool lines:60",
+                "exit: 0",
+                "",
+                counted
+            )
+        ),
+        "{all:?}"
+    );
+
+    let verbose = fixture.why(&["--verbose"], &[])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert_eq!(
+        verbose.stdout,
+        format!(
+            "The most recent build ran 2 tasks under `.`.\n\n{}\n{}",
+            task_report(
+                "kizz.md:3 (First)",
+                "tool lines:60 first",
+                "exit: 0",
+                MACHINE,
+                &whole
+            ),
+            task_report(
+                "kizz.md:10 (Second)",
+                "tool lines:60",
+                "exit: 0",
+                MACHINE,
+                &whole
+            )
+        ),
+        "{verbose:?}"
+    );
+
+    let ran = fixture.why(&[], &["--cached=false", "kizz.md:10"])?;
+    assert_eq!(ran.status, Some(0), "{ran:?}");
+    assert_eq!(ran.stdout, selected.stdout, "{ran:?}");
+    let cached = fixture.why(&[], &["--cached=true", "kizz.md:10"])?;
+    assert_eq!(cached.status, Some(0), "{cached:?}");
+    assert_eq!(
+        cached.stdout, "No tasks matched the filter in the most recent build under `kizz.md:10`.\n",
+        "{cached:?}"
+    );
+    Ok(())
+}
+
+/// Split capture shows standard output and standard error under their own
+/// headings, a failing command shows its non-zero exit code, and a command killed
+/// by a signal shows the signal.
+#[test]
+fn why_shows_split_output_exit_codes_and_signals() -> TestResult {
+    let fixture = Fixture::new()?;
+    let fails = command_step(
+        &fixture,
+        &["lines:2", "err:oops", "exit:3"],
+        CaptureMode::Split,
+    )?;
+    let killed = command_step(&fixture, &["signal:9"], CaptureMode::Split)?;
+    fixture.build_tasks(&[("Fails", &[fails]), ("Killed", &[killed])])?;
+
+    let failing = fixture.why(&[], &["kizz.md:3"])?;
+    assert_eq!(failing.status, Some(0), "{failing:?}");
+    assert_eq!(
+        failing.stdout,
+        format!(
+            "The most recent build ran 1 task under `kizz.md:3`.\n\n{}",
+            task_report(
+                "kizz.md:3 (Fails)",
+                "tool lines:2 err:oops exit:3",
+                "exit: 3",
+                "",
+                "    stdout:\n      line 1\n      line 2\n    stderr:\n      oops\n"
+            )
+        ),
+        "{failing:?}"
+    );
+
+    let signaled = fixture.why(&[], &["kizz.md:10"])?;
+    assert_eq!(signaled.status, Some(0), "{signaled:?}");
+    assert_eq!(
+        signaled.stdout,
+        format!(
+            "The most recent build ran 1 task under `kizz.md:10`.\n\n{}",
+            task_report(
+                "kizz.md:10 (Killed)",
+                "tool signal:9",
+                "signal: SIGKILL",
+                "",
+                "    stdout: none\n    stderr: none\n"
+            )
+        ),
+        "{signaled:?}"
+    );
+
+    let all = fixture.why(&[], &[])?;
+    assert_eq!(all.status, Some(0), "{all:?}");
+    assert!(
+        all.stdout.contains(
+            "    exit: 3\n    ran because:\n      never run: there is no record for this step\n"
+        ),
+        "{all:?}"
+    );
+    assert!(
+        all.stdout
+            .contains("    ignored accesses: 0\n    stdout: 2 lines, stderr: 1 line\n"),
+        "{all:?}"
+    );
+    assert!(all.stdout.contains("    signal: SIGKILL\n"), "{all:?}");
+    Ok(())
+}
+
+/// A line on which no recorded task of the file opens is an error with status 2
+/// that lists the lines on which its recorded tasks open, and so is a line that is
+/// not a number; neither prints anything on standard output.
+#[test]
+fn why_refuses_a_line_on_which_no_task_opens() -> TestResult {
+    let fixture = Fixture::new()?;
+    let first = command_step(&fixture, &["first"], CaptureMode::Split)?;
+    let second = command_step(&fixture, &["second"], CaptureMode::Split)?;
+    fixture.build_tasks(&[("First", &[first]), ("Second", &[second])])?;
+
+    let missing = fixture.why(&[], &["kizz.md:11"])?;
+    assert_eq!(missing.status, Some(2), "{missing:?}");
+    assert_eq!(missing.stdout, "", "{missing:?}");
+    assert_eq!(
+        missing.stderr,
+        "error: no recorded task of `kizz.md` opens on line 11; its recorded tasks open on \
+         lines 3 and 10\n",
+        "{missing:?}"
+    );
+
+    let malformed = fixture.why(&[], &["kizz.md:x"])?;
+    assert_eq!(malformed.status, Some(2), "{malformed:?}");
+    assert_eq!(malformed.stdout, "", "{malformed:?}");
+    assert_eq!(
+        malformed.stderr,
+        "error: `kizz.md:x` is neither an existing path nor `<kizz.md>:<line>` with a line \
+         number\n",
+        "{malformed:?}"
+    );
+    assert!(!fixture.cache.path().join("kizz.lock").exists());
+    Ok(())
+}
+
+/// `kizz why sub/kizz.md:3` from the project and `kizz why kizz.md:3` from `sub`
+/// select the same task, the one of `sub/kizz.md`, with paths shown relative to
+/// where each runs.
+#[test]
+fn why_selects_the_same_task_from_any_directory() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "sub/kizz.md",
+        "# Sub\n\n```starlark ci\nrun(\"tool\")\n```\n",
+    )?;
+    let top = command_step(&fixture, &["top"], CaptureMode::Merged)?;
+    let nested = command_step(&fixture, &["lines:1", "nested"], CaptureMode::Merged)?;
+    fixture.build_tasks(&[("Top", &[top])])?;
+    fixture.build_in("sub/kizz.md", &[("Nested", &[nested], Vec::new())])?;
+    let report = |path: &str| {
+        format!(
+            "The most recent build ran 1 task under `{path}:3`.\n\n{}",
+            task_report(
+                &format!("{path}:3 (Nested)"),
+                "tool lines:1 nested",
+                "exit: 0",
+                "",
+                "    output:\n      line 1\n"
+            )
+        )
+    };
+
+    let from_project = fixture.why(&[], &["sub/kizz.md:3"])?;
+    assert_eq!(from_project.status, Some(0), "{from_project:?}");
+    assert_eq!(
+        from_project.stdout,
+        report("sub/kizz.md"),
+        "{from_project:?}"
+    );
+
+    let from_sub = fixture.why_in("sub", &[], &["kizz.md:3"])?;
+    assert_eq!(from_sub.status, Some(0), "{from_sub:?}");
+    assert_eq!(from_sub.stdout, report("kizz.md"), "{from_sub:?}");
     Ok(())
 }

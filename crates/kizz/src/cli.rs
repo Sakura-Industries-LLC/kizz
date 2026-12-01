@@ -8,8 +8,14 @@
 //! its options; `kizz build` runs in the `build` module, `kizz run` in the `run`
 //! module, `kizz list` in the `list` module, `kizz why` in the `why` module, `kizz
 //! cache` in the `cache` module, and `kizz execute` in the `execute` module, and the
-//! other commands are scaffolds until later phases implement them. `kizz execute`
-//! never prints the banner.
+//! other commands are scaffolds until later phases implement them. The banner is
+//! printed only when standard output is a terminal, never with `--quiet` before
+//! the command, `--no-banner` or `kizz build --json`, and `kizz execute` never
+//! prints it. `--color` sets the styling of both streams ([`ColorMode`]): under
+//! `auto`, standard error is styled only when standard output is.
+//! `kizz build --json` keeps standard output for its records before anything is
+//! printed. A `--quiet` after `run` is the option of `kizz run`, which prints as a
+//! build does; one before the command only leaves out the banner.
 //!
 //! Before the banner and the command, [`Cli::exec`] installs kizz's handler of
 //! stack overflows through `kizz_threads::overflow`, or prints a warning when it
@@ -69,40 +75,35 @@ impl Cli {
     pub fn exec(self) -> ExitCode {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
+        // `kizz build --json` keeps standard output for its records: no banner, no
+        // status line and no text.
+        let records_only = matches!(self.command, Command::Build { json: true, .. });
+        if records_only {
+            ui::records_only();
+        }
         catch_overflows(execute);
-        if !self.quiet && !self.no_banner && !execute {
+        if !self.quiet && !self.no_banner && !execute && !records_only && ui::stdout_is_terminal() {
             ui::print_banner();
         }
 
         match self.command {
-            Command::Build {
-                execution: Execution::Parallel,
-                ..
-            } => {
-                ui::print_error(PARALLEL_NOT_IMPLEMENTED);
-                ExitCode::from(USAGE_ERROR)
-            },
-            Command::Build {
-                targets,
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                ..
-            } => {
-                crate::build::run(targets.as_deref(), crate::build::Options {
-                    explain,
-                    verbose: self.verbose,
-                    engine: crate::build::EngineOptions {
-                        cache_unknown_syscalls,
-                        fail_unchecked,
-                    },
-                })
-            },
+            command @ Command::Build { .. } => build(command, self.verbose),
             Command::Why { path, cached } => crate::why::run(path.as_deref(), cached, self.verbose),
             Command::List { targets } => crate::list::run(targets.as_deref()),
             Command::Cache(CacheCommand::Clean) => crate::cache::clean(),
-            Command::Cache(CacheCommand::Reset { all, yes, path }) => {
-                crate::cache::reset(path.as_deref(), all, yes)
+            Command::Cache(CacheCommand::Reset {
+                all,
+                yes,
+                remove_mirrors,
+                keep_mirrors,
+                path,
+            }) => {
+                crate::cache::reset(
+                    path.as_deref(),
+                    all,
+                    yes,
+                    crate::cache::MirrorChoice::of(remove_mirrors, keep_mirrors),
+                )
             },
             Command::Execute {
                 output,
@@ -120,9 +121,11 @@ impl Cli {
             Command::Graph => stub("graph", "Show the learned task graph.", None),
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
+                offline,
                 output,
                 compact,
                 json,
@@ -133,6 +136,7 @@ impl Cli {
                     name,
                     args,
                     no_cache,
+                    quiet,
                     output,
                     compact,
                     json,
@@ -142,12 +146,63 @@ impl Cli {
                         engine: crate::build::EngineOptions {
                             cache_unknown_syscalls,
                             fail_unchecked,
+                            offline,
                         },
                     },
                 })
             },
             Command::Image => stub("image", "Build container images.", None),
         }
+    }
+}
+
+/// Run `kizz build` as `command`, a [`Command::Build`], says, with `--verbose` as
+/// `verbose` gives it, and return the exit status; `--parallel` is not implemented
+/// yet, and fails with [`USAGE_ERROR`], as does another command, which
+/// [`Cli::exec`] never gives it.
+fn build(
+    command: Command,
+    verbose: bool,
+) -> ExitCode {
+    match command {
+        Command::Build {
+            execution: Execution::Parallel,
+            ..
+        } => {
+            ui::print_error(PARALLEL_NOT_IMPLEMENTED);
+            ExitCode::from(USAGE_ERROR)
+        },
+        Command::Build {
+            targets,
+            explain,
+            cache_unknown_syscalls,
+            fail_unchecked,
+            offline,
+            json,
+            output,
+            ..
+        } => {
+            crate::build::run(
+                targets.as_deref(),
+                crate::build::Options {
+                    explain,
+                    verbose,
+                    engine: crate::build::EngineOptions {
+                        cache_unknown_syscalls,
+                        fail_unchecked,
+                        offline,
+                    },
+                },
+                &crate::build::Records { json, output },
+            )
+        },
+        Command::Why { .. }
+        | Command::List { .. }
+        | Command::Cache(_)
+        | Command::Execute { .. }
+        | Command::Graph
+        | Command::Run { .. }
+        | Command::Image => ExitCode::from(USAGE_ERROR),
     }
 }
 
@@ -198,14 +253,63 @@ fn stub(
 /// which drops a write that fails, such as one to a closed pipe, where `bpaf`'s
 /// `ParseFailure::print_message` would panic in the `print!` macros.
 pub fn run() -> ExitCode {
+    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
     match cli().run_inner(Args::current_args()) {
-        Ok(parsed) => parsed.exec(),
+        Ok(parsed) => parsed.with_quiet_by_place(&words).exec(),
         Err(failure) => {
             let status = parse_failure_status(&failure);
             ui::print_parse_failure(&failure);
             ExitCode::from(status)
         },
     }
+}
+
+impl Cli {
+    /// This command line, parsed from `words`, the words after the program's name,
+    /// with each `--quiet` given to the option that its place names under `kizz
+    /// run`: one before the command is the global option, which only leaves out the
+    /// banner, and one after `run` and before `--` is the option of `kizz run`.
+    /// `bpaf` gives a global flag the first match anywhere on the command line, so
+    /// it would take a `--quiet` written after `run`.
+    fn with_quiet_by_place(
+        mut self,
+        words: &[OsString],
+    ) -> Self {
+        let (global, own) = quiet_places(words);
+        if let Command::Run { quiet, .. } = &mut self.command {
+            self.quiet = global;
+            *quiet = own;
+        }
+        self
+    }
+}
+
+/// Where `--quiet` is written among `words`, the words after the program's name:
+/// whether before the command, and whether after a `run` command and before `--`.
+/// The command is the first word that is not an option nor the value of a
+/// separate `--color`.
+fn quiet_places(words: &[OsString]) -> (bool, bool) {
+    let mut before = false;
+    let mut rest = words.iter();
+    let mut command = None;
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            break;
+        }
+        if word == "--color" {
+            rest.next();
+        } else if word == "--quiet" {
+            before = true;
+        } else if !word.as_encoded_bytes().starts_with(b"-") {
+            command = Some(word);
+            break;
+        }
+    }
+    let after = command.is_some_and(|command| command == "run")
+        && rest
+            .take_while(|word| *word != "--")
+            .any(|word| word == "--quiet");
+    (before, after)
 }
 
 /// The exit status for a command line that did not parse into a command.
@@ -222,7 +326,8 @@ pub enum Command {
     /// Run the tasks for the targets in the current directory and below.
     #[bpaf(command)]
     Build {
-        /// Print the full reason for every command, cached ones included.
+        /// Print the full reason for every command, cached ones included, and how
+        /// kizz decided every fetch.
         #[bpaf(long)]
         explain: bool,
 
@@ -235,6 +340,24 @@ pub enum Command {
         #[bpaf(long)]
         fail_unchecked: bool,
 
+        /// Never check upstream for kizz's own fetches (`fetch()` and remote
+        /// `load()`): use what the fetch store holds, and ignore `ttl`. It does not
+        /// block the network access of commands.
+        #[bpaf(long)]
+        offline: bool,
+
+        /// Write the build's records as JSON Lines to standard output, in place of
+        /// the text: one JSON object on each line, the `build` record first and the
+        /// `summary` record last.
+        #[bpaf(long)]
+        json: bool,
+
+        /// Also write the build's records as JSON Lines to this file, in an
+        /// existing directory, replaced when the build ends; without --json,
+        /// standard output keeps the text.
+        #[bpaf(long, argument("FILE"))]
+        output: Option<PathBuf>,
+
         /// How tasks are scheduled.
         #[bpaf(external(execution), fallback(Execution::Sequential))]
         execution: Execution,
@@ -244,14 +367,17 @@ pub enum Command {
         targets: Option<String>,
     },
 
-    /// Print why each command ran or was cached in the most recent build.
+    /// Print why each command ran or was cached in the most recent build, how each
+    /// ended, its output, and what each task fetched.
     #[bpaf(command)]
     Why {
         /// Show only fully cached tasks (true) or tasks with a command that ran (false).
         #[bpaf(long, argument("true|false"))]
         cached: Option<bool>,
 
-        /// Show tasks under this path; the current directory by default.
+        /// Show tasks under this path, the current directory by default, or the one
+        /// task whose block opens on a line, given as the path of its kizz.md, a colon
+        /// and the line, such as kizz.md:10, with the whole output of each step.
         #[bpaf(positional("PATH"))]
         path: Option<PathBuf>,
     },
@@ -317,7 +443,15 @@ pub enum Command {
         #[bpaf(long)]
         no_cache: bool,
 
-        /// Print the full reason for every command, cached ones included.
+        /// Print what `kizz build` prints, with no live output: the task line and
+        /// step lines, a failure's block and the warnings when the run ends, and the
+        /// final line, `run succeeded`, `run failed` or `run interrupted`. Unlike
+        /// the global `kizz --quiet`, written after `run`.
+        #[bpaf(long)]
+        quiet: bool,
+
+        /// Print the full reason for every command, cached ones included, and how
+        /// kizz decided every fetch.
         #[bpaf(long)]
         explain: bool,
 
@@ -329,6 +463,12 @@ pub enum Command {
         /// Cache commands that made system calls the tracer does not know.
         #[bpaf(long)]
         cache_unknown_syscalls: bool,
+
+        /// Never check upstream for kizz's own fetches (`fetch()` and remote
+        /// `load()`): use what the fetch store holds, and ignore `ttl`. It does not
+        /// block the network access of commands.
+        #[bpaf(long)]
+        offline: bool,
 
         /// Write an observation report of the run's commands to this file, in an
         /// existing directory, once the run ends: each command that ran with its
@@ -426,6 +566,16 @@ pub enum CacheCommand {
         #[bpaf(long)]
         yes: bool,
 
+        /// Also delete the recorded files of the mirrors whose records the reset
+        /// removes.
+        #[bpaf(long)]
+        remove_mirrors: bool,
+
+        /// Leave the files of the mirrors whose records the reset removes in place,
+        /// untracked.
+        #[bpaf(long)]
+        keep_mirrors: bool,
+
         /// Wipe the entries for tasks under this path; the current directory by
         /// default.
         #[bpaf(positional("PATH"))]
@@ -446,10 +596,13 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// Apply the policy to the terminal styling of standard output and standard
-    /// error.
+    /// error. Under `auto`, both streams follow what the terminal library decides
+    /// for standard output, from whether it is a terminal and from `NO_COLOR`,
+    /// `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, so standard error is styled only
+    /// when standard output is.
     fn apply(self) {
         let enabled = match self {
-            Self::Auto => return,
+            Self::Auto => console::colors_enabled(),
             Self::Always => true,
             Self::Never => false,
         };
@@ -496,9 +649,11 @@ mod tests {
 
     use super::{CacheCommand, Cli, ColorMode, Command, Execution, USAGE_ERROR, cli};
 
-    /// Parse a command line that must be valid.
+    /// Parse a command line that must be valid, as [`super::run`] parses it, each
+    /// `--quiet` given to the option its place names.
     fn parse(args: &[&str]) -> Cli {
-        cli().run_inner(args).unwrap()
+        let words: Vec<OsString> = args.iter().map(OsString::from).collect();
+        cli().run_inner(args).unwrap().with_quiet_by_place(&words)
     }
 
     /// The parser satisfies bpaf's own consistency checks.
@@ -533,10 +688,14 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
-                assert!(!explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert!(!explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("ci+check"));
             },
@@ -547,10 +706,14 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
-                assert!(explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert!(explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Parallel);
                 assert_eq!(targets, None);
             },
@@ -561,10 +724,14 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
-                assert!(!explain && cache_unknown_syscalls && !fail_unchecked);
+                assert!(!explain && cache_unknown_syscalls && !fail_unchecked && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("TARGET"));
             },
@@ -577,6 +744,20 @@ mod tests {
                 ..
             }
         ));
+        match parse(&["build", "--json", "--output=out/report.jsonl", "ci"]).command {
+            Command::Build {
+                explain,
+                json,
+                output,
+                targets,
+                ..
+            } => {
+                assert!(json && !explain);
+                assert_eq!(output, Some(PathBuf::from("out/report.jsonl")));
+                assert_eq!(targets.as_deref(), Some("ci"));
+            },
+            other => panic!("expected build, got {other:?}"),
+        }
     }
 
     /// `kizz build --fail-unchecked TARGET` parses, with the option set and every
@@ -588,14 +769,75 @@ mod tests {
                 explain,
                 cache_unknown_syscalls,
                 fail_unchecked,
+                offline,
+                json,
+                output,
                 execution,
                 targets,
             } => {
-                assert!(fail_unchecked && !explain && !cache_unknown_syscalls);
+                assert!(fail_unchecked && !explain && !cache_unknown_syscalls && !offline);
+                assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
                 assert_eq!(targets.as_deref(), Some("TARGET"));
             },
             other => panic!("expected build, got {other:?}"),
+        }
+    }
+
+    /// `kizz build --offline ci` and `kizz run --offline name` parse with the
+    /// option set and every other option at its default; `kizz execute` has no
+    /// `--offline`, so giving it there is a usage error.
+    #[test]
+    fn parses_offline() {
+        match parse(&["build", "--offline", "ci"]).command {
+            Command::Build {
+                explain,
+                cache_unknown_syscalls,
+                fail_unchecked,
+                offline,
+                json,
+                output,
+                execution,
+                targets,
+            } => {
+                assert!(offline && !explain && !cache_unknown_syscalls && !fail_unchecked);
+                assert!(!json && output.is_none());
+                assert_eq!(execution, Execution::Sequential);
+                assert_eq!(targets.as_deref(), Some("ci"));
+            },
+            other => panic!("expected build, got {other:?}"),
+        }
+        match parse(&["run", "--offline", "name"]).command {
+            Command::Run {
+                no_cache,
+                quiet,
+                explain,
+                fail_unchecked,
+                cache_unknown_syscalls,
+                offline,
+                output,
+                compact,
+                json,
+                name,
+                args,
+            } => {
+                assert!(offline && !no_cache && !quiet && !explain && !fail_unchecked);
+                assert!(!cache_unknown_syscalls && output.is_none() && !compact && !json);
+                assert_eq!(name, "name");
+                assert_eq!(args, Vec::<String>::new());
+            },
+            other => panic!("expected run, got {other:?}"),
+        }
+        for args in [
+            &["execute", "--offline", "--output=out.txt", "--", "make"][..],
+            &["execute", "--output=out.txt", "--offline", "--", "make"][..],
+        ] {
+            let failure = cli().run_inner(args).unwrap_err();
+            assert_eq!(
+                super::parse_failure_status(&failure),
+                USAGE_ERROR,
+                "{args:?}"
+            );
         }
     }
 
@@ -627,9 +869,11 @@ mod tests {
         match parse(&["run", "lint"]).command {
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
+                offline,
                 output,
                 compact,
                 json,
@@ -637,6 +881,7 @@ mod tests {
                 args,
             } => {
                 assert!(!no_cache && !explain && !fail_unchecked && !cache_unknown_syscalls);
+                assert!(!offline && !quiet);
                 assert!(output.is_none() && !compact && !json);
                 assert_eq!(name, "lint");
                 assert_eq!(args, Vec::<String>::new());
@@ -662,9 +907,11 @@ mod tests {
         {
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
+                offline,
                 output,
                 compact,
                 json,
@@ -672,6 +919,7 @@ mod tests {
                 args,
             } => {
                 assert!(no_cache && explain && fail_unchecked && cache_unknown_syscalls);
+                assert!(!offline && !quiet);
                 assert_eq!(output, Some(PathBuf::from("report.json")));
                 assert!(compact && json);
                 assert_eq!(name, "lint");
@@ -690,6 +938,51 @@ mod tests {
                 assert!(!compact && !json);
             },
             other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    /// `kizz run --quiet` sets the option of `kizz run`, the global `kizz --quiet`
+    /// only the global one, and both together set both; after `--`, `--quiet` is
+    /// an argument of the task and sets neither.
+    #[test]
+    fn parses_run_quiet() {
+        for (args, global, own, task) in [
+            (&["run", "--quiet", "lint"][..], false, true, &[][..]),
+            (
+                &["--color", "never", "run", "--quiet", "lint"][..],
+                false,
+                true,
+                &[][..],
+            ),
+            (&["--quiet", "run", "lint"][..], true, false, &[][..]),
+            (
+                &["--quiet", "run", "--quiet", "lint"][..],
+                true,
+                true,
+                &[][..],
+            ),
+            (
+                &["run", "lint", "--", "--quiet"][..],
+                false,
+                false,
+                &["--quiet"][..],
+            ),
+        ] {
+            let parsed = parse(args);
+            assert_eq!(parsed.quiet, global, "{args:?}");
+            match parsed.command {
+                Command::Run {
+                    quiet,
+                    name,
+                    args: task_args,
+                    ..
+                } => {
+                    assert_eq!(quiet, own, "{args:?}");
+                    assert_eq!(name, "lint", "{args:?}");
+                    assert_eq!(task_args, task, "{args:?}");
+                },
+                other => panic!("expected run, got {other:?}"),
+            }
         }
     }
 
@@ -716,7 +1009,9 @@ mod tests {
         assert!(message.contains("is not valid UTF-8"), "{message}");
     }
 
-    /// `kizz cache clean` and `kizz cache reset` parse with their options.
+    /// `kizz cache clean` and `kizz cache reset` parse with their options, the
+    /// mirror options included; both mirror options together parse, and the reset
+    /// refuses them as contradicting each other.
     #[test]
     fn parses_cache_commands() {
         assert!(matches!(
@@ -724,16 +1019,32 @@ mod tests {
             Command::Cache(CacheCommand::Clean)
         ));
         match parse(&["cache", "reset", "--all", "--yes"]).command {
-            Command::Cache(CacheCommand::Reset { all, yes, path }) => {
-                assert!(all && yes);
+            Command::Cache(CacheCommand::Reset {
+                all,
+                yes,
+                remove_mirrors,
+                keep_mirrors,
+                path,
+            }) => {
+                assert!(all && yes && !remove_mirrors && !keep_mirrors);
                 assert_eq!(path, None);
             },
             other => panic!("expected cache reset, got {other:?}"),
         }
         match parse(&["cache", "reset", "project"]).command {
-            Command::Cache(CacheCommand::Reset { all, yes, path }) => {
+            Command::Cache(CacheCommand::Reset { all, yes, path, .. }) => {
                 assert!(!all && !yes);
                 assert_eq!(path, Some(PathBuf::from("project")));
+            },
+            other => panic!("expected cache reset, got {other:?}"),
+        }
+        match parse(&["cache", "reset", "--remove-mirrors", "--keep-mirrors"]).command {
+            Command::Cache(CacheCommand::Reset {
+                remove_mirrors,
+                keep_mirrors,
+                ..
+            }) => {
+                assert!(remove_mirrors && keep_mirrors);
             },
             other => panic!("expected cache reset, got {other:?}"),
         }

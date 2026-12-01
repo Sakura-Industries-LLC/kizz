@@ -38,7 +38,12 @@
 //! * [`explain`](mod@explain): why each step ran, from the cache check, the step-position
 //!   records, and the last-writer records, with the warning for steps that re-run for a
 //!   self-inflicted reason.
-//! * [`render`]: the one-line and full reasons as output shows them.
+//! * [`render`]: the one-line and full reasons as output shows them, and the status of a
+//!   progress line.
+//! * [`progress`]: the progress lines of a build, their times, and the counts and text of
+//!   its final line.
+//! * [`records`]: the machine format of a build, `kizz build --json` and `--output`: JSON
+//!   Lines records built from the same model as the progress lines.
 //! * [`why`](mod@why): the report of `kizz why`, read from the cache.
 //! * [`report`]: observation reports, built from the tracer's process trees and the
 //!   commands' outcomes, and written as text or JSON, hierarchical or compact.
@@ -50,6 +55,12 @@
 //! * [`run`](mod@run): running one task by its name for `kizz run`, once, with its
 //!   arguments, the nearest task of the name winning, and the observation report of `kizz
 //!   run --output`.
+//! * [`fetch`](mod@fetch): the fetch cache of a build, which decides when a fetched
+//!   source is checked upstream, through the fetchers of `kizz_fetch`, and what a failed
+//!   check does, and keeps what it fetched in the fetch store.
+//! * [`mirror`]: mirroring a fetched tree into a destination directory, the plan of every
+//!   call checked in full before anything is written.
+//! * [`vendor`]: the `.kizz.vendor` file of a vendored mirror, which is its record.
 //! * [`cleanup`]: the entries `kizz cache clean` removes because their files are gone,
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
@@ -69,13 +80,17 @@ pub mod dotenv;
 pub mod engine;
 pub mod execute;
 pub mod explain;
+pub mod fetch;
 pub mod files;
 pub mod key;
 pub mod lookup;
+pub mod mirror;
 pub mod observe;
 pub mod patterns;
 pub mod pool;
+pub mod progress;
 pub mod project;
+pub mod records;
 pub mod render;
 pub mod report;
 pub mod run;
@@ -84,6 +99,7 @@ pub mod states;
 pub mod step;
 pub mod targets;
 pub mod tasks;
+pub mod vendor;
 pub mod warning;
 pub mod why;
 
@@ -92,7 +108,10 @@ pub use build::{
     ProgramWrite, TaskResult, UncheckedStep, build, learned_order, pass_limit, task_id, task_label,
 };
 pub use check::{Checked, RACY_WINDOW_NANOS, check};
-pub use cleanup::{Cleaned, ResetPlan, clean, plan_reset};
+pub use cleanup::{
+    Cleaned, MirrorFiles, MirrorRemovalError, RemovedMirrorFiles, ResetPlan, all_mirrors, clean,
+    plan_reset,
+};
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
 pub use dotenv::DotenvError;
 pub use engine::{Engine, NoStepEvents, StepConnections, StepEvents, TaskSteps, UnknownCalls};
@@ -102,9 +121,16 @@ pub use execute::{
 };
 pub use explain::{
     Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-    changed_inputs, spec_reasons,
+    changed_inputs, combine_fetches, spec_reasons,
 };
-pub use files::{AccessOutcomes, ChangedFile, FileChanges, FileError, Files, stable_json};
+pub use fetch::{
+    AtCommit, Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched,
+    FileCounts, LoadNotice, SystemClock, UpdateOutcome, WallClock,
+};
+pub use files::{
+    AccessOutcomes, COPY_BUFFER, ChangedFile, FileChanges, FileError, Files, StoredFile,
+    stable_json,
+};
 pub use key::{KeyError, Occurrences, STEP_KEY_CONTEXT, step_key};
 pub use lookup::{
     NoPathError, PATH_VARIABLE, ProgramLookup, ProgramSearch, check_path, find_program,
@@ -117,15 +143,15 @@ pub use observe::{
 pub use patterns::{PathPatterns, PatternError, REGEX_PREFIX};
 pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
 pub use project::{ConfigError, LoadError, Project, load};
-pub use render::{CACHED, Render, access_kinds};
+pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};
 pub use report::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, JsonField, Report, ReportFormat,
     ReportMode, TaskProgramInput,
 };
 pub use run::{NameError, RunObservations, RunReport, run, select_by_name, task_level};
 pub use runtime::{
-    PrintSink, ProgramHash, ProgramLoad, ProgramParts, TaskFailure, TaskInfo, TaskProgram, TaskRun,
-    UncheckedExit, UnexpectedExit,
+    PrintSink, ProgramHash, ProgramLoad, ProgramParts, RemoteLoads, TaskFailure, TaskInfo,
+    TaskProgram, TaskRun, UncheckedExit, UnexpectedExit,
 };
 pub use states::FileStates;
 pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};
@@ -135,4 +161,4 @@ pub use tasks::{
     parse_tasks,
 };
 pub use warning::Warning;
-pub use why::{WhyReport, WhyStep, WhyTask, why};
+pub use why::{WhyReport, WhyStep, WhyTask, task_lines, why, why_at};

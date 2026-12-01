@@ -19,16 +19,19 @@ keyword-only parameters after `*`, and type annotations.
 
 The block's source plus every module it loads is the *task program*.
 Kizz parses the block with blank lines before it, so the line numbers in Starlark errors are the lines of the `kizz.md`.
-Errors in a module name the module's absolute path and its own lines.
+Errors in a local module name the module's absolute path and its own lines;
+errors in a [remote module](@/reference/starlark.md#remote-modules) name its canonical URL and the revision that was loaded.
 
 Kizz adds these names to Starlark's standard built-in functions:
 
 * [`run()`](@/reference/starlark.md#run) runs a command and returns its result.
 * [`env`](@/reference/starlark.md#env-1) reads the caller environment and builds the task environment.
 * [`fs`](@/reference/starlark.md#fs) reads and writes files and JSON, and inspects the file system.
+* [`fetch()`](@/reference/starlark.md#fetch) writes one file of a remote source into the project.
 * [`task`](@/reference/starlark.md#task) describes the running task.
 * [`json`](@/reference/starlark.md#json) converts between values and JSON text, from the `starlark` crate.
-* [`print()`](@/reference/starlark.md#print) prints a line with the task's prefix, from the `starlark` crate.
+* [`print()`](@/reference/starlark.md#print) prints a line with the task's prefix, held in a build,
+  or at once on standard error with `debug = True`.
 
 [`fail()`](@/reference/starlark.md#fail) and [`load()`](@/reference/starlark.md#load) are part of the standard language,
 and their entries say what they do in a task.
@@ -40,7 +43,7 @@ A program runs in one of two places:
   and once under `kizz run`.
   Every function on this page works there.
 * While a module loads: each `load()` evaluates the module's top-level code once for the task that loads it, outside the task.
-  There, `fs`, `env.read()`, `task`, `json`, `print()` and `fail()` work,
+  There, `fs`, `fetch()`, `env.read()`, `task`, `json`, `print()` and `fail()` work,
   and `run()` and every other `env` function fail the task with an error such
   as `run() cannot be called while the module /path/lib.star is being loaded, outside any task`.
   Functions that a module defines and a task calls act on that task, so their `run()`, `env` and `fs` calls belong to it.
@@ -225,17 +228,19 @@ How the command's output is captured.
 
 ### `stream`
 
-Whether the command's output is also shown as it comes.
+Whether the command's output is also shown as it comes, under `kizz run`.
 
 * Type and default: a bool, `False` by default.
-* What it does: with `True`, kizz echoes the output live while the command runs.
-  Its standard error goes to kizz's standard error, and its standard output or merged stream to kizz's standard output.
-  The output is captured either way.
-  In a build, a cache hit shows nothing, because nothing runs; the program still receives the recorded output.
-  `kizz run` shows every command's output as if each `run()` had `stream = True`, and replays the output of a cache hit.
-* Step key: not part of it, because it changes what kizz shows, not what the command does.
+* What it does: a build never streams: `kizz build` echoes no command's output live, whatever `stream` says,
+  and shows captured output only with `--verbose`, once the step ended, or in the block of a failing task.
+  Live output is for `kizz run` only, which shows every command's output as it comes, as if each `run()` had `stream = True`:
+  its standard error on kizz's standard error, and its standard output or merged stream on kizz's standard output.
+  `kizz run` replays the output of a cache hit.
+  The output is captured either way, and the program receives it.
+* Step key: not part of it, because it changes what kizz shows, not what the command does,
+  so a `stream` argument that you add or remove keeps the step's cache entry, as long as the program hash does not change.
 * Tracks: nothing; the step record notes the value.
-* Side effects: output on kizz's standard output and standard error.
+* Side effects: under `kizz run`, output on kizz's standard output and standard error; none in a build.
 
 ### `always`
 
@@ -290,7 +295,9 @@ Use this explicit exception only when tracing prevents a command from working.
 Acknowledge expected network or Unix socket activity, such as a tool downloading dependencies.
 
 * Type and default: a bool, `False` by default.
-* What it does: with `True`, suppresses the warning for observed socket activity.
+* What it does: with `True`, suppresses the warning for observed socket activity,
+  which a build otherwise counts on the line `network or socket connections` among the
+  [warnings](@/reference/command-line.md#warnings).
 * Step key: not part of it.
 * Tracks: socket destinations still appear in observation reports and `kizz why`.
 * Side effects: the command and its caching behave as usual.
@@ -411,24 +418,29 @@ The exit codes that are acceptable, so that any other exit fails the task.
   With a list, the task fails when the command exits with a code that is not in it, or when a signal killed it.
   An empty list accepts no exit.
   The check applies to a result from the cache too, so such a step fails again on a cache hit.
-* When it fails the task, kizz prints the command, its exit status and its captured output, then the Starlark error:
+* When it fails the task in a build, the task's lines say `FAIL`, and when the build ends its block shows the command,
+  its working directory, its exit status with the codes that `expect` accepts, its captured output, then the Starlark error:
 
 ```text
-error: kizz.md:33 (Expect) failed:
-  command `sh -c echo oops; exit 2`: exit code 2, but `expect` accepts exit code 0 or 1
-  --- stdout ---
+━━ FAIL Expect  kizz.md:33  step 1 ━━
+command: sh -c echo oops; exit 2
+cwd: .
+exit: 2 (expect accepts 0 or 1)
+stdout:
   oops
-  --- stderr ---
-  Traceback (most recent call last):
-    * kizz.md:35, in <module>
-        run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
-  error: run(): command `sh -c echo oops; exit 2`: exit code 2, which `expect` does not accept
+stderr: none
+error: run(): command `sh -c echo oops; exit 2`: exit code 2, which `expect` does not accept
     --> kizz.md:35:1
      |
   35 | run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
      |
+  Traceback (most recent call last):
+    * kizz.md:35, in <module>
+        run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
 ```
+
+  A command killed by a signal shows `signal:` and the signal's name in place of `exit:`.
 
 * A step without `expect` whose command exits with a non-zero code or is killed by a signal is *unchecked*,
   unless the program checks its result, as [Checking a result](@/reference/starlark.md#checking-a-result) describes.
@@ -470,13 +482,13 @@ so the step fails again from the cache until a checked location changes, and it 
 A command that cannot start for another reason, such as one whose `cwd` does not exist, has a result that is not cached.
 Within the build it runs again only when a path that it touched changes, and a later build runs it again.
 A bare program name without `PATH` and an invalid pattern fail the task before kizz starts anything, in every pass of a build.
-Kizz prints no `ran`, `run` or `cached` line for such a call, and counts it neither as a command that ran nor as a cached one.
+Kizz prints no step line and no `run` or `cached` line for such a call, and its task's line shows the failure.
 A tracer failure counts as a command that ran and leaves no record, and no later pass of the same build runs that command again.
 
-A program that is not found names every location checked:
+A program that is not found names every location checked, on the `error:` line of its task's failure block:
 
 ```text
-  error: run(): program `tool` was not found in the task environment's PATH; checked /opt/bin/tool, /opt/other/tool
+error: run(): program `tool` was not found in the task environment's PATH; checked /opt/bin/tool, /opt/other/tool
 ```
 
 Commands that finished before a failure keep their cache entries.
@@ -555,13 +567,31 @@ The program checks a result when it:
 `hasattr`, `dir()`, printing the result, and reading `stdout`, `stderr`, `output` or `cached` do not check it.
 A result from the cache counts like any other.
 
-Once a build settles, kizz warns about each unchecked exit in the results that stand, those of each task's latest run,
-and repeats the warning in the summary.
+Once a build settles, kizz warns about each unchecked exit in the results that stand, those of each task's latest run.
 The warning names the task, the command and how it ended, and says that the program never read `rc` or `signal`.
+A build holds these warnings and counts them on one line among the [warnings](@/reference/command-line.md#warnings),
+before the final line, with the first task that left one:
 
-`kizz run` warns once the run ends.
+```text
+warning: 1 unchecked non-zero exit (--fail-unchecked fails it); first: kizz.md:3; details: kizz why kizz.md:3
+```
+
+With `--verbose`, each whole warning follows that line, indented.
+`kizz run` warns once the run ends, and repeats the warning in the summary.
 [`kizz build --fail-unchecked`](@/reference/command-line.md#fail-unchecked)
 and `kizz run --fail-unchecked` make each one fail its task instead.
+In a build, the task's failure block then lists each unchecked command with its working directory,
+its exit marked `(unchecked)` and its own output, and its `error:` names the option:
+
+```text
+━━ FAIL Ignore  kizz.md:3 ━━
+command: false
+cwd: .
+exit: 1 (unchecked)
+stdout: none
+stderr: none
+error: the task program left a non-zero exit unchecked, and `kizz build --fail-unchecked` makes that fail the task
+```
 
 ## `env`
 
@@ -721,6 +751,8 @@ Reads and writes files, and inspects the file system.
   A write that changes a file is a *change*: the task becomes the file's last writer, which orders the tasks of later builds,
   and the pass did work, so the build checks every selected task in another pass.
   `kizz run` runs no further pass.
+  A write to a device, a character or block device such as `/dev/null` or `/dev/tty` by the file type the system reports,
+  is no change: it is still tracked as a `write`, but it makes no last writer and no further pass.
 * Text is UTF-8: bytes that are not valid UTF-8 are replaced with U+FFFD.
 * Every `fs` function also works while a module loads.
 
@@ -742,7 +774,8 @@ Reads and writes files, and inspects the file system.
 * Returns: `None`.
 * Tracks: a write of the file, whether or not its content changed, and a write of each parent directory that it created.
 * Side effects: creates the missing parent directories, and replaces the file's content when it differs.
-  Such a write is a change, which makes the task the file's last writer and gives the build another pass.
+  Such a write is a change, which makes the task the file's last writer and gives the build another pass,
+  unless the file is a device ([`fs`](@/reference/starlark.md#fs)).
 * Errors: a directory or file that cannot be created or written.
 
 ### `fs.read_json()`
@@ -928,16 +961,20 @@ It works in a task and while a module loads, tracks nothing, and has no side eff
 
 ## `print()`
 
-`print(value, ...)` prints its arguments as one line of the task's output.
+`print(value, ..., debug=False)` prints its arguments as one line of the task's output.
 
-* Parameters: any number of values, given positionally.
-  Each is converted as `str()` converts it, and they are joined with single spaces.
-* Kizz splits the text at each newline, and prints each line to its standard output with a prefix: the task's name,
-  else its heading, else its `kizz.md` and line, then `: `.
+* Parameters: any number of values, given positionally, and `debug`, by keyword only.
+  Each value is converted as `str()` converts it, and they are joined with single spaces.
+* Kizz splits the text at each newline, and gives each line a prefix: the task's name, else its heading,
+  else its `kizz.md` and line, then `: `.
+* A plain `print()` line is held with the task's run.
+  `kizz build` shows it only with [`--verbose`](@/reference/command-line.md#v-verbose), when the run ends, before the task line,
+  and in the block of a failing task; otherwise it is not shown.
+  `kizz run` prints it at once, on standard output.
 * It works in a task and while a module loads, with the prefix of the task that loads the module.
-* The program runs in every pass, so its lines are printed again in every pass, also when every command is cached.
+* The program runs in every pass, so its lines come again in every pass, also when every command is cached.
 * Tracks: nothing; printed lines are not stored.
-* Side effects: output on kizz's standard output.
+* Side effects: a held line, or output on kizz's standard output under `kizz run`.
 
 ```text
 show: run_result(rc=0, signal=None, output="out\nerr\n", cached=False)
@@ -945,25 +982,54 @@ show: run_result(rc=0, signal=None, output="out\nerr\n", cached=False)
 
 See the [Starlark specification][starlark-print] for the standard function.
 
+### `debug`
+
+Whether the line is printed at once, to find out why a script does not do what you expect.
+
+* Type and default: a bool, `False` by default, given by keyword only; a value that is not a bool is a script error,
+  and a positional `True` is one more value to print.
+* What it does: with `True`, each line goes to kizz's standard error as soon as the call is reached, and is never held:
+  in a build and under `kizz run`, in every pass, with or without `--verbose`, on a terminal or piped.
+  It is not shown again under `--verbose` or in a failure block, and it is never part of standard output.
+  Each line reads `<task>  <file>:<line>  pass N: <text>`: the task's name, else its heading, else its `kizz.md` and line;
+  where the `print()` call is, in the `kizz.md` or in the module that holds it, relative to the current directory; and the pass,
+  `pass 1` included, which is the only pass of `kizz run`.
+* Step key: not part of it, and no stored record holds it; like any edit, writing or changing the argument changes the program text,
+  and so the program hash.
+* Tracks: nothing.
+* Side effects: output on kizz's standard error.
+
+```starlark
+files = fs.glob("src/**/*.rs")
+print(len(files), "sources", debug=True)
+```
+
+```text
+lint  kizz.md:42  pass 1: 17 sources
+lint  kizz.md:42  pass 2: 17 sources
+```
+
 ## `fail()`
 
 `fail(value, ...)` fails the task.
 
 * Parameters: any number of values, given positionally, joined with spaces into the message: strings as they are,
   other values as their `repr()`.
-* The task fails at once, and kizz prints the message with the Starlark stack:
+* The task fails at once.
+  In a build, its lines say `FAIL`, and when the build ends its block shows the message, where it is and the Starlark stack,
+  with no `command:` line:
 
 ```text
-error: kizz.md:27 (Fail) failed:
-  Traceback (most recent call last):
-    * kizz.md:28, in <module>
-        fail("the version is", 3, None)
-  error: fail: the version is 3 None
+━━ FAIL Fail  kizz.md:27 ━━
+error: fail: the version is 3 None
     --> kizz.md:28:1
      |
   28 | fail("the version is", 3, None)
      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
      |
+  Traceback (most recent call last):
+    * kizz.md:28, in <module>
+        fail("the version is", 3, None)
 ```
 
 * While a module loads, it fails the task that loads the module.
@@ -977,22 +1043,22 @@ See the [Starlark specification][starlark-fail] for the standard function.
 
 `load("path/to/lib.star", "name", alias = "name")` imports names from a Starlark module file.
 It is a statement of the language, which the [Starlark specification][starlark-load] describes.
+The module is a local file, or a remote module that kizz fetches, when the target starts with a scheme and `://`.
 
-* The path is relative to the directory of the file that holds the `load`: the task directory for the block,
-  and the module's own directory for a module.
-  An absolute path stands for itself.
 * Each module is read and evaluated once per run of a task program, outside the task, with the same globals,
-  and every `load` of the same path in that run shares it.
+  and every `load` of the same module in that run shares it.
+* Every module, local or remote, is read before the first statement of the block runs,
+  so a module that cannot be loaded fails the task before the program does anything.
 * A module may load other modules; a module that loads itself, directly or indirectly, fails the task.
-* Tracks: each module file, as a read of the task, or as a probe when it is missing.
-  The path and the source of every module that the block loads, directly or indirectly, are part of the task program's hash,
-  and so of every step key of the task.
-  Editing a module, or loading it from another path, gives every task that loads it other step keys,
+* Tracks: the identity and the source of every module that the block loads, directly or indirectly,
+  are part of the task program's hash, and so of every step key of the task.
+  Editing a module, or loading it from another path or URL, gives every task that loads it other step keys,
   so each of their commands runs again unless a record under its new key is still valid, as one from an earlier version can be.
   The accesses of a module's top-level code, through `fs` and `env.read()`, are recorded against the task.
 * Side effects: those of the module's top-level code, such as files that `fs.write()` changes and lines that `print()` prints.
-* Errors: a module that cannot be read, a module with a syntax error, a load cycle, a name that the module does not export,
-  and an error of the module's top-level code, such as a call of `run()`, each fail the task.
+* Errors: a module that cannot be read or fetched, a module with a syntax error, a load cycle,
+  a name that the module does not export, and an error of the module's top-level code, such as a call of `run()`,
+  each fail the task.
 
 ```starlark
 load("../build/common.star", "go_build")
@@ -1000,6 +1066,545 @@ load("../build/common.star", "go_build")
 env.inherit("PATH", "HOME")
 go_build("./cmd/server", output="dist/server", version="1.0.0")
 ```
+
+### Local modules
+
+A target that does not start with a scheme and `://` is a local path, and `#` in it is part of the file name, as in `lib#1.star`.
+
+* The path is relative to the directory of the file that holds the `load`: the task directory for the block,
+  and the module's own directory for a local module.
+  An absolute path stands for itself.
+* The module's identity is its absolute path.
+* Tracks: each module file, as a read of the task, or as a probe when it is missing.
+
+### Remote modules
+
+A target that starts with a scheme and `://`, a lower-case letter, then lower-case letters, digits, `+`, `.` or `-`,
+is a remote module, which kizz fetches itself:
+
+```starlark
+load("github://owner/build-lib//rust/common.star?ref=v3#ttl=${LIB_TTL:-0}&on_failure=${LIB_ON_FAILURE:-fail}", "cargo_ignores")
+load("https://example.com/kizz/lint.star", "lint")
+load("git+https://git.example.com/team/build.git//lib/go.star?ref=main", "go_build")
+```
+
+* A remote module is one file.
+  A `git+` or `s3` URL whose path ends in `/` names a tree,
+  and loading it fails the task with a message that says that a module is one file.
+  An `https` or `http` URL is always one file, a trailing `/` included.
+* The module's identity is its *canonical URL*: the URL without its fragment,
+  with the scheme and the host in lower case and `git://` written as `git+https://`.
+  It holds no credential: a `git+ssh` URL keeps its user name, which is part of the address, and no password,
+  and every other URL keeps no user name and no password.
+  The canonical URL is what the cache keys the module by and what the task program's hash takes, with the module's source;
+  the fragment is in neither.
+* Credentials come from the URL as written and from the caller's environment,
+  as the [environment reference](@/reference/environment.md) lists; they are never stored, printed, or part of any hash.
+* Errors and the Starlark stack name a remote module as its canonical URL followed by the revision that was loaded,
+  such as `github://owner/build-lib//rust/common.star?ref=v3 (revision 4f2c...)`, never with its fragment or a password.
+* Tracks: the module is not a file of the project, so it is not recorded as an access of the task.
+  Its content is in the fetch store of the cache, beside the other records.
+
+When to check upstream:
+
+* Once per build: the first load of a module in a build checks upstream, and every later load of it in the build,
+  by any task and in any pass, uses that result.
+  One build sees one snapshot of each module, and every file of one repository and `ref` in a build comes from one commit.
+* With [`ttl`](@/reference/starlark.md#ttl), a module whose last successful check is recent enough is not checked.
+* A `github` or `git+` URL whose `ref` is a full commit ID is immutable: once stored, it is never checked again.
+  A branch or a tag is checked like any other URL.
+* What a check compares, and what it downloads, depends on the scheme:
+    * `https` and `http`: the server is asked with `If-None-Match` and `If-Modified-Since`,
+      from the stored `ETag` and `Last-Modified`.
+      A `304 Not Modified`, or the same `ETag` and `Last-Modified` as stored, counts as unchanged, and nothing is downloaded;
+      anything else downloads the file again.
+      From a server that sends neither header, kizz downloads the whole file on every check to compare its content,
+      and the same content counts as unchanged.
+    * `github`: the GitHub API is asked for the commit of the `ref`, with the stored `ETag`.
+      The same commit counts as unchanged, and nothing is downloaded.
+      Any other commit counts as changed, and the file is downloaded again, even when that commit left the file alone.
+    * `git+`: `git` asks the remote for the commit of the `ref`, and the same commit counts as unchanged.
+      For another commit, `git` fetches its commits and directories without any file content
+      and compares the ID of the file at the path: the same ID counts as unchanged, and the file is not downloaded;
+      another ID downloads the file.
+    * `s3`: the object is asked for with `If-None-Match` and the stored `ETag`.
+      A `304 Not Modified`, or the same `ETag` as stored, counts as unchanged, and nothing is downloaded;
+      anything else downloads the object again.
+* A download whose content is the stored one changes nothing else: no notice is printed, and the task program's hash,
+  and so its commands, stay as they were.
+* Under [`--offline`](@/reference/command-line.md#offline), no module is checked and `ttl` is ignored:
+  a module in the fetch store loads from there,
+  and a remote module that was never fetched on this machine fails the task with a message that names its URL and says
+  that the build is offline.
+
+When a remote module's content differs from what the previous build used, kizz warns, once per build,
+however many tasks load the module.
+A build holds the warning and counts it on one line among the [warnings](@/reference/command-line.md#warnings),
+with the first task that loads the module:
+
+```text
+warning: 1 remote module that changed; first: kizz.md:3; details: kizz why kizz.md:3
+```
+
+With `--verbose`, the whole warning follows that line, and `kizz run` prints it at once:
+
+```text
+warning: the remote module `https://example.com/kizz/lint.star` changed since the previous build, from revision "v1" to revision "v2"
+```
+
+The commands of every task that loads the module run again, with the status `program changed`,
+and the explanation of `kizz build --explain` and `kizz why` names the module:
+
+```text
+Lint  kizz.md:3  program changed  OK  2.1s
+  step 1  go vet ./...  OK  2.1s
+    ran because:
+      the task program changed:
+        module `https://example.com/kizz/lint.star`: from revision "v1" to "v2"
+```
+
+Relative loads inside a remote module resolve against the module's own location:
+
+* For `github` and `git+` modules, inside the same repository, at the same `ref` and the same resolved commit,
+  also when the branch moves in between.
+  A path that leaves the repository's root fails the task.
+  Reading a file at that commit is not a check of the `ref`.
+  So when the loading module is fresh by its `ttl` at an older commit, the file is still read at that commit,
+  and a load in the same build of any file of that repository and `ref` by its own URL, under a `ttl` that does not keep it fresh,
+  checks the `ref` upstream as usual.
+* Every file read at a commit is kept as the file at that full commit ID, which is immutable, so a later read at that commit,
+  in this build or a later one, comes from the store without asking upstream.
+  Two modules of one repository and `ref` that are fresh by their `ttl` at different commits each read the file at their own commit,
+  and once both commits have been read, later builds in which nothing upstream changed and every `ttl` holds ask upstream nothing
+  for it and print no notice.
+* The stored copy of the file's own URL follows the most recent check:
+  a read at the loading module's commit replaces it only when it is missing or was checked before the loading module was,
+  and it then counts as checked when the loading module was,
+  because a check of the file's own URL then would have found that commit; the notice is printed when its content changed.
+  Otherwise, when the file's own URL was checked no earlier than the loading module, the copy is left alone:
+  a load of the file by its own URL keeps the newer content and the time of its check, so its own `ttl` still applies,
+  and no "module changed" notice is printed.
+* For `https`, `http` and `s3` modules, relative to the URL's path; a path that leaves the root of the path fails the task.
+* A module loaded by a relative path always takes the `ttl` and `on_failure` of the module that loads it.
+  A relative path has no fragment: a `#` in it is part of the file name, as in a local path,
+  so `load("b.star#ttl=0", ...)` loads the file `b.star#ttl=0` with the options of the module that holds the `load`.
+* A remote module may load a relative path, or a full URL, which may have a fragment of its own.
+  A local absolute path there fails the task.
+
+### Schemes
+
+| Form | Meaning |
+| --- | --- |
+| `https://host/path/file`, `http://host/path/file` | One file, whatever its path ends with. The URL, query included, is sent as written. |
+| `github://owner/repo//path/in/repo?ref=<ref>` | One file of a GitHub repository, through the GitHub REST API. |
+| `git+https://host/any/depth/repo.git//path/in/repo?ref=<ref>` | A file of a git repository over `https`, with the `git` program. |
+| `git://...` | The same as `git+https://...`; it is not git's own unauthenticated protocol. |
+| `git+ssh://git@host/org/repo.git//path?ref=<ref>` | A file of a git repository over ssh. |
+| `git+file:///abs/path/repo.git//path?ref=<ref>` | A file of a local git repository. |
+| `s3://bucket/key` | One S3 object. |
+
+* `//` separates the repository from the path inside it, because a repository's URL can have any depth and a branch can hold `/`.
+* `?ref=` is required on `github` and `git+` URLs, and is their only query parameter: there is no implicit default branch.
+  It names a tag, a branch, a full `refs/...` name, or a full commit ID; a short name is tried as a tag first, then as a branch,
+  as git does.
+* An `s3` URL takes no query: percent-encode a `?` that is part of the key.
+* An unknown scheme fails the task with the list of the schemes above.
+* A file read through `github://` is never executable, because the GitHub API gives no file mode;
+  `git+https://github.com/owner/repo.git//path?ref=<ref>` keeps the mode.
+* The `git+` schemes need `git` on the caller's `PATH`; kizz runs it with the caller's environment, so ssh keys,
+  credential helpers and git's own settings work, and it never stops to ask for a password or a host key:
+  such a question fails the load instead.
+
+### The URL fragment
+
+The fragment of a remote `load` URL, after `#`, holds options for that load: `name=value` pairs separated by `&`.
+The options are [`ttl`](@/reference/starlark.md#ttl) and [`on_failure`](@/reference/starlark.md#on-failure).
+The fragment is never sent anywhere and is not part of the module's identity.
+
+* A fragment that kizz cannot read fails the task with the file and line of the `load` and says what is expected: an empty fragment,
+  an empty option, a pair without `=`, an unknown option, an option given twice, or a value that its option does not accept,
+  which the message names with where the value came from.
+* A value may use `${VAR}` and `${VAR:-default}`, the shell's forms: the default replaces a variable that is unset or empty.
+  Only the braced forms expand, and a `$` without `{` is literal text.
+* `${VAR}` takes its value from the caller's environment, the environment that kizz was started with, only: not from a `.env` file,
+  and not from the task environment that `env.set()` changes.
+* A variable that is unset or empty, written without `:-default`, gives the option its built-in default,
+  as if the option were not given, and kizz warns, once per `load` statement per build;
+  a build counts the warning on the line of fetch warnings among the [warnings](@/reference/command-line.md#warnings),
+  and `--verbose` prints it whole:
+
+```text
+warning: kizz.md:4: the fragment option `ttl` of the load of `https://example.com/kizz/lint.star` uses `${LINT_TTL}`, which is unset or empty in the caller environment, so `ttl` takes its built-in default, 0; write `${LINT_TTL:-<value>}` to give it a default
+```
+
+This expansion exists only in the fragment of a `load` statement's URL.
+It does not work anywhere else in the URL, where `${` is literal text, and not in functions, in task code, or in any other string;
+there, read the caller's environment with [`env.caller()`](@/reference/starlark.md#env-caller).
+
+Changing the fragment never changes the cache: the options decide when kizz checks upstream, as a command-line option would.
+A literal fragment is still part of the block's text, so editing it runs the task's commands again like any other edit of the block;
+a fragment that a variable changes runs nothing again.
+
+### `ttl`
+
+`ttl=<seconds>`, an integer of 0 or more; the default is 0.
+
+* With 0, the module is checked once per build.
+* With more than 0, a module whose last successful check is at most that many seconds old is not checked; the stored copy is used.
+  A recorded time in the future counts as expired.
+  A check that finds the module unchanged starts its age again.
+* When the loads of one module by different task programs in one build give different values, the stricter one checks,
+  and its result holds for the rest of the build.
+  Within one task program, the module is fetched once: the first load of its URL, in the block or in a module, decides,
+  and a later load of the same URL in that program, whatever its fragment, gets the same module and checks nothing.
+* `ttl` is an option of the `load` only: kizz has no command-line option and no environment variable of its own for it.
+  To set it from outside, write `ttl=${LIB_TTL:-0}` and set `LIB_TTL` in the caller's environment.
+
+### `on_failure`
+
+`on_failure=fail`, `warn` or `reuse`; the default is `fail`.
+It says what a check does when upstream gives no answer.
+
+* It applies only when the cache holds a copy of the module and upstream gave no answer: a connection, DNS, TLS or timeout error,
+  an HTTP 5xx or 429, a rate-limit refusal, or a git transport failure.
+* `fail` fails the task.
+  `warn` uses the stored copy with a warning,
+  such as ``warning: using the stored copy of `https://example.com/kizz/lint.star` because the check failed: ...``: in a build,
+  it is held and counted on the line `fetch warnings` among the [warnings](@/reference/command-line.md#warnings),
+  and `--verbose` prints it whole under that line; `kizz run` prints it at once and repeats it in the summary.
+  `reuse` uses the stored copy and prints nothing.
+* A definite answer fails the task whatever the option: not found, gone, access denied other than a rate limit,
+  a `ref` that does not exist, or a path that is not in the repository.
+* Without a stored copy, every failure fails the task.
+* A failed check is remembered for the rest of the build and is not tried again in every pass.
+  So under `fail`, a later load of the same module in the same build fails too,
+  even one with a `ttl` under which its stored copy would be fresh.
+* Other tasks still run: a task that fails to load a module fails alone.
+
+## `fetch()`
+
+```starlark
+got = fetch(
+    "https://example.com/schemas/v2/api.json",
+    "build/schemas/",
+    ttl=0,
+    on_failure="fail",
+    sha256=None,
+    headers=None,
+)
+```
+
+`fetch(url, to, ttl = 0, on_failure = "fail", sha256 = None, headers = None, match = None, vendor = False)` writes one file of a
+remote source to `to`, or mirrors a tree into the directory `to`, and returns a
+[`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
+Kizz fetches the content itself, keeps it in the fetch store of the cache, and writes the destination from there.
+
+* Parameters: `url` and `to`, strings, given positionally or by name; the others by name only.
+* Where it works: in a task, and at the top level of a module while it loads,
+  where the file belongs to the task that loads the module.
+  While a module loads, `env.caller()` fails, so a `fetch()` there cannot take its `ttl` or `headers` from the caller's environment;
+  call it from a function that the task calls instead.
+  Files are fetched only in a build, under `kizz build` or `kizz run`, through the build's fetch cache.
+* Returns: a `fetch_result`.
+* Tracks: a write of the destination, whether or not its content changed, and a write of each parent directory that it created,
+  as [`fs.write()`](@/reference/starlark.md#fs-write) does.
+  `fetch()` is not a step: it has no step key, it is not traced, and it does not change the positions of the task's `run()` steps.
+  A command that reads the file has it as an input like any other file,
+  so the command runs again when the file changes and stays cached when it does not.
+* Side effects: creates the missing parent directories, and replaces the destination when its content differs.
+  Such a write is a change, which makes the task the file's last writer and gives the build another pass.
+  A destination that already holds the content is not written, so it keeps its timestamps.
+  A destination that is a symbolic link is written through the link to its target, as `fs.write()` writes,
+  and a link whose target cannot be written fails the task, as it does for `fs.write()`.
+* The source is checked upstream as the [rules of remote modules](@/reference/starlark.md#remote-modules) say: once per build,
+  not within [`ttl`](@/reference/starlark.md#ttl-1), never again for an immutable source,
+  and with the same comparison for each scheme.
+  A destination that was deleted or edited in the project is written again from the store,
+  with no request upstream when no check is due.
+* Under [`--offline`](@/reference/command-line.md#offline), the source is never checked and `ttl` is ignored:
+  a source in the store is written from there.
+  A source that the store does not hold falls back to the destination, read-only, and nothing is recorded in the cache:
+  an existing destination is used as it is, with a warning in kizz's warning style that it cannot be verified,
+  and the result has `stale` set; with `sha256`, an existing destination whose hash matches is used with no warning,
+  and one whose hash differs fails the task, naming both hashes; a missing destination fails the task.
+  The next build without `--offline` checks the source and writes the destination as usual.
+* The content is copied from the store in parts, never read whole into memory.
+* Two `fetch()` calls in one build that write one file from different sources fail the later call,
+  with a message that names both sources and both calls; the same source may write one file from any number of calls.
+  A file inside a directory that a `fetch()` of the same build mirrors fails the later of the two calls,
+  with a message that names both calls, as two overlapping mirrors do.
+  Paths are compared with `.` and `..` collapsed, without following symbolic links, so `a/../b` and `b` are one file.
+* A URL with a fragment, after `#`, fails the task with a message that points at the keyword arguments `ttl` and `on_failure`.
+  The `${VAR}` expansion of a `load` URL's fragment does not exist in `fetch()`;
+  read the caller's environment with [`env.caller()`](@/reference/starlark.md#env-caller).
+* A tree, a `git+` or `s3` URL whose path ends in `/`, is mirrored into the directory `to`,
+  as [Mirroring a tree](@/reference/starlark.md#mirroring-a-tree) says.
+  An `https` or `http` URL is always one file, a trailing `/` included.
+  A `git+` or `s3` URL without the trailing `/` whose upstream is a tree, or one with it whose upstream is a file,
+  fails the task with a message that says to add or remove the trailing `/`.
+* Errors: an argument that its parameter does not accept, which the message names with the value and what is accepted;
+  a URL that kizz cannot use; a destination that cannot be named or written; and a check or a download that fails,
+  as [`on_failure`](@/reference/starlark.md#on-failure-1) says.
+  Each fails the task.
+
+### `url`
+
+The source, in one of the [schemes](@/reference/starlark.md#schemes) of remote modules.
+
+* `https` and `http` URLs, their query included, are sent as written.
+* A file read through `github://` is never executable, because the GitHub API gives no file mode;
+  a `git+` file keeps its executable bit, which the destination takes.
+  `https`, `http` and `s3` files are never executable.
+
+### `to`
+
+The destination, relative to the task directory unless absolute.
+
+* A `to` that ends in `/` is a directory, and the file keeps its name: the last segment of the URL's path as written,
+  percent-decoded; for `github` and `git+` URLs, the last segment of the path in the repository; for `s3`, of the key.
+  A redirect target or a name that the server sends never names the file.
+* A URL whose path has no last segment that can name a file, such as `https://example.com/`,
+  `https://example.com` or `https://example.com/download/latest/`, fails with a message that asks for a file name.
+* Any other `to` names the file, which renames it, and with it every `https` or `http` URL works.
+  A `to` that names an existing directory without the trailing `/` fails the task.
+* A `to` that ends in `/` fails the task when the file's path in it is an existing directory, which the message names as in the way.
+* For a tree, `to` is the directory of the mirror, with or without a trailing `/`.
+  Its path is compared with `.` and `..` collapsed, without following symbolic links.
+
+### `ttl`
+
+An integer of 0 or more seconds; the default is 0, which checks the source once per build.
+With more than 0, a source whose last successful check is at most that many seconds old is not checked, and the stored copy is used.
+It works as the [`ttl` of a `load`](@/reference/starlark.md#ttl) does,
+and a value that is not an integer of 0 or more fails the task.
+
+### `on_failure`
+
+`"fail"`, the default, `"warn"` or `"reuse"`: what a check does when upstream gives no answer and the store holds a copy,
+as the [`on_failure` of a `load`](@/reference/starlark.md#on-failure) says.
+`warn` uses the stored copy with a warning, once per build: in a build,
+held and counted on the line of fetch warnings among the [warnings](@/reference/command-line.md#warnings), and in `kizz run`,
+at once and again in the summary; `reuse` prints nothing.
+A failed check is remembered for the rest of the build, so under `"fail"` a later use of the same source in the build fails too,
+even one whose `ttl` would keep the stored copy fresh.
+Any other value fails the task.
+
+### `sha256`
+
+`None`, the default, or the SHA-256 hash of the content as 64 hexadecimal digits.
+
+* Content with another hash fails the task with a message that names both hashes, and the destination is left as it was.
+* A source with `sha256` is immutable: once the store holds content with that hash, it is never checked again, whatever `ttl` says.
+* A value that is not 64 hexadecimal digits fails the task before any request.
+
+### `headers`
+
+`None`, the default, or a dict of strings: extra request headers, such as an authorization header read with `env.caller()`:
+
+```starlark
+fetch(
+    "https://artifacts.example.com/team/tool.tar.gz",
+    "build/tool.tar.gz",
+    headers={"Authorization": "Bearer " + env.caller("ARTIFACTS_TOKEN")},
+)
+```
+
+* Only for `https` and `http` URLs; on any other scheme, `headers` fails the task with a message that says so.
+* The headers go to the URL's own origin only: a redirect to another origin, another scheme, host or port, is followed without them.
+* Their values are never stored, printed, shown in an error or in the result, or part of any hash or of the source's identity.
+* A value that is not a dict of strings fails the task, with a message that names the types and no value.
+
+### `match`
+
+`None`, the default, or a list of patterns that select the files of a tree to mirror.
+
+```starlark
+fetch(
+    "git+https://git.example.com/org/arch.git//docs/?ref=main",
+    "vendor/arch-docs/",
+    match=["**/*.md", "**/*.svg"],
+)
+```
+
+* The patterns have the forms of [`ignore`](@/reference/starlark.md#ignore): a literal path, a glob,
+  or a regular expression after `re:`.
+  They are anchored at the root of the fetched tree and matched against each file's path relative to it,
+  which is also what a `re:` pattern sees, such as `re:^img/.*\.svg$`.
+  `*` and `?` stay within one path component, and `**` crosses components, so `*.md` takes only the files at the root.
+* A file that matches no pattern is skipped, which is not a failure, and its content is never downloaded.
+* `None`, or no `match`, takes every file; an empty list fails the task.
+* A pattern that is absolute or starts with `~/` fails the task, because patterns are relative to the fetched tree;
+  a malformed glob or regular expression fails it with the pattern error of `ignore`.
+* `match` on a single-file source fails the task, and so does a `match` that is not a list of strings.
+
+### `vendor`
+
+`False`, the default, or `True`: keep the record of a tree's mirror in the file `.kizz.vendor` in the mirror's directory,
+for a mirror that the project commits, as [Vendoring](@/reference/starlark.md#vendoring) says.
+
+* `vendor` is for trees only: `vendor=True` on a single-file source fails the task before any request.
+* A value that is not a bool fails the task.
+
+### Mirroring a tree
+
+A tree's files are mirrored into the directory `to`: the directory holds exactly the files of the tree that pass `match`.
+
+* A missing directory is created, and a `to` that exists as a file fails the task.
+* The whole plan is computed and checked before anything is written, on every call, not only when upstream changed.
+  Each file in the directory gets the action of this table, where a recorded file is one that an earlier fetch wrote,
+  as the mirror's record says: the cache's record, or `.kizz.vendor` for a [vendored](@/reference/starlark.md#vendoring) mirror:
+
+| File in the destination | Recorded by an earlier fetch | No record |
+| --- | --- | --- |
+| Same content as upstream | Nothing to do | Adopt it into the record |
+| In upstream, content differs | Overwrite, with a warning if it was edited locally since it was fetched | Overwrite |
+| Not in upstream, or filtered out | Delete | Stop and complain |
+| Recorded file is missing locally | Restore | n/a |
+
+* A recorded file was edited locally when its content differs from what the fetch wrote.
+  Overwriting it prints a warning that names it: in a build,
+  held and counted on the line of fetch warnings among the [warnings](@/reference/command-line.md#warnings), and in `kizz run`,
+  at once and again in the summary.
+* When the mirror would have to delete a file that no fetch wrote, the task fails at that call, nothing is written or deleted,
+  and the message names every such file.
+  Other tasks still run.
+  Move or remove the files, and the next build mirrors the tree.
+* Deletions are recorded as writes and are changes, as written files are,
+  so the task is the last writer of what it wrote and removed, and a pass that changed the mirror does work.
+  The record of the mirror is written before the first change and again after the files,
+  and a call that fails part way stores what it did, so the record names every file and directory that kizz wrote;
+  after a call that was interrupted, with kizz stopped or killed, it may also name files that the call was about to write.
+  The next build neither stops on a file that the failed call wrote nor leaves behind a directory that it created,
+  and a file the interrupted call had not yet overwritten keeps its recorded hash, so it draws no warning of a local edit.
+* The record survives kizz being interrupted or killed.
+  After a power loss or an operating-system crash, the record of the last call may be lost,
+  and the next build then treats that call's files as the "No record" column says:
+  it adopts the files that hold upstream's content and stops on any other file.
+* Each file is written to a temporary file beside it, named `.<name>.kizz-fetch.<pid>.<n>`, which is then renamed over it.
+  Such a temporary file that a killed kizz left, in a mirror's directory or beside the destination of a single-file `fetch()`,
+  is removed by the next call before it looks for files that no fetch wrote, with no warning;
+  one that the running kizz is writing is left alone.
+  A file whose name only resembles that form is a file that no fetch wrote.
+* The paths in the cache's records, of the tree's entries and of the mirror's files and directories,
+  are checked by the same rules as the paths of a new listing before anything is written or deleted,
+  so a damaged cache cannot make a mirror write or delete outside its directory; such a path fails the task and is named.
+* A directory that the fetch created is removed when its last fetched file is gone.
+  A directory that existed before, or that still holds a fetched file, is kept, and so is the mirror's own directory.
+* When upstream turns a directory into a file,
+  a directory that the fetch created and that holds only fetched files and directories the fetch created is removed
+  and the file is written.
+  A directory that existed before the fetch, or that holds anything else, fails the task before anything is written,
+  with a message that names it.
+* A symbolic link, or another file that is not a regular file, at a path that the mirror writes is replaced by the file,
+  never written through, unlike the destination of a single-file `fetch()`.
+  A symbolic link elsewhere in the directory, a link to a directory included, is a file that no fetch wrote,
+  so the mirror stops on it, and nothing is ever written or deleted through it.
+* A changed `match` or `ref` continues the same mirror: files that no longer belong are deleted, new ones written,
+  and the record names the new source.
+* A mirror inside another mirror's directory, or holding one, fails the task with a message that names both:
+  another call of the same build, with its call site, or a mirror that an earlier build recorded.
+  Two calls of one build that mirror different sources into one directory fail the later call;
+  one source may be mirrored into one directory by any number of calls.
+  A single-file `fetch()` into a directory that the same build mirrors fails the later of the two calls, naming both.
+  A single file that `fetch()` writes into a directory that an earlier build mirrored is a file that no fetch of the mirror wrote,
+  so the mirror's next call stops on it.
+* A symbolic link or a git submodule that passes `match` fails the task, with a message that names each and its kind;
+  leave them out with `match`.
+  A `git+` file's executable bit is kept, and a change of that bit alone is applied.
+  An entry path with a `.` or `..` component, an absolute path, an empty segment, a NUL,
+  a newline or a backslash fails the task before anything is written.
+* The tree's check is the git tree ID at the path, or the S3 listing; listing a tree downloads no file content.
+  Content is downloaded only for a file that passes `match` and is not in the store yet, all at once,
+  so after one upstream file changes only that file is downloaded.
+* A file of the mirror that was deleted is written again from the store, with no request upstream when no check is due.
+* Under [`--offline`](@/reference/command-line.md#offline), the tree is never checked: a tree in the store is mirrored from there,
+  by the same table.
+  A tree that the store does not hold leaves an existing directory as it is, with one warning that it cannot be verified,
+  and records nothing, so the next build without `--offline` applies the table with no record:
+  files with upstream's content are adopted, others are overwritten, and a file that upstream does not have stops the task.
+  A missing directory fails the task.
+* `sha256` is for single files only, and fails the task with a tree.
+* Keep mirrors out of Git, unless they are [vendored](@/reference/starlark.md#vendoring),
+  and keep other files out of a mirrored directory.
+  The record of a mirror that is not vendored lives in the cache, so with a new cache every file is in the "No record" column.
+
+### Vendoring
+
+`fetch(..., vendor=True)` keeps a mirror that the project commits.
+Its record is the file `.kizz.vendor` in the mirror's directory, in place of the cache's record:
+"a list of all files which should be in this vendored tree now, synced with the last vendor operation".
+
+* `.kizz.vendor` has one line per file of the mirror: the 64 lowercase hexadecimal digits of the file's SHA-256 hash, two spaces,
+  and the file's path relative to the directory.
+  The lines are sorted by path in byte order, and the file ends with a newline.
+  So `sha256sum --check .kizz.vendor`, run in the directory, verifies the tree.
+* It holds no URL, no revision and no time, so it changes only when the vendored content changes.
+  No path needs the escapes of `sha256sum`, because an entry path with a newline or a backslash fails the task.
+* With `vendor=True` the file is the record and wins over the cache:
+  the cache's record of the directory is neither read nor written.
+  Without the file yet, every file is in the "No record" column: a file that holds upstream's content is adopted,
+  and any other file stops the task; the file is then created.
+* A recorded file is one that `.kizz.vendor` lists, and it was edited locally when its SHA-256 hash differs from the listed one.
+  A directory that holds a listed file counts as created by the fetch, so it is removed when its last file is gone.
+* The file is written after the tree's files, as they are written, and only when its content changes.
+  An unchanged vendored tree keeps its timestamps and the file's, a moved `ref` that changes no selected file leaves the file alone,
+  and a content change rewrites exactly the lines of the files that changed.
+* `.kizz.vendor` in the directory's root is never mirrored, never deleted by the mirror, never matched by `match`,
+  and never in `files`.
+  An upstream file of that name at the root of the tree fails the task, and one deeper in the tree is an ordinary file.
+* A malformed `.kizz.vendor` fails the task with a message that names the line: a hash that is not 64 lowercase hexadecimal digits,
+  a separator other than two spaces, a path that the entry path rules reject, a path given twice, lines out of order,
+  or a last line without a newline.
+  Only the lowercase digits that kizz writes are read, so a hash with an uppercase digit is malformed,
+  although `sha256sum --check` would accept it.
+* A mirror without `vendor=True` that finds a `.kizz.vendor` in its root stops on it, as on any file that no fetch wrote,
+  with a message that suggests `vendor=True`.
+* Under [`--offline`](@/reference/command-line.md#offline), a vendored mirror with its `.kizz.vendor` is verified against the file,
+  with or without the tree in the store, and nothing is written: each file that is missing, unlisted,
+  or whose hash differs from the listed one gets a warning that names it, and a tree that matches gives none.
+  Without `.kizz.vendor`, the rules of an offline mirror apply.
+* Put a vendoring `fetch()` in a task with a name and no targets, run it with `kizz run <name>`, and commit the result,
+  so that `kizz build` in CI never rewrites committed files.
+  The [guide](@/guide/fetching.md#vendoring) shows how.
+
+### The result, `fetch_result`
+
+`fetch()` returns a value of the type `fetch_result`, which prints as
+`fetch_result(path="/work/build/schemas/api.json", files=["api.json"], changed=True, revision="\"v2\"", checked=True, stale=False)`.
+Any other attribute is an error.
+
+#### `path`
+
+The absolute path of the destination file, or of a tree's directory.
+
+#### `files`
+
+The names of the files written, sorted: for one file, a list of its name; for a tree,
+the paths relative to the directory of every file that the mirror now holds, never `.kizz.vendor`.
+
+#### `changed`
+
+Whether this call created or changed the destination, such as the first fetch or a file restored after it was deleted; for a tree,
+whether it created, changed or removed any file.
+
+#### `revision`
+
+The revision of the content: the commit ID for `github` and `git+` sources, the `ETag` for `https`, `http` and `s3`,
+or `None` when the server gave none.
+
+#### `checked`
+
+Whether upstream was checked in this build, by this call or by an earlier use of the same source.
+A source that was fresh by `ttl`, or immutable, was not checked.
+
+#### `stale`
+
+Whether the copy used was not verified upstream: a stored copy used after a check that failed under `"warn"` or `"reuse"`,
+or under [`--offline`](@/reference/command-line.md#offline) a stored copy of a source that is not immutable,
+an existing destination used without a stored copy and without `sha256`,
+or a vendored tree whose `.kizz.vendor` a file does not match.
+A vendored tree that matches its `.kizz.vendor` is checked against that file offline, and is not stale.
+An immutable source in the store, and an offline destination that matches its `sha256`, are not stale.
 
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"
 [starlark-dialect]: https://docs.rs/starlark/0.14.2/starlark/syntax/struct.Dialect.html "Dialect, in the starlark crate"

@@ -2,6 +2,8 @@
 members = [
     "crates/kizz",
     "crates/kizz-core",
+    "crates/kizz-fetch",
+    "crates/kizz-fetch-net",
     "crates/kizz-store",
     "crates/kizz-threads",
     "crates/kizz-trace",
