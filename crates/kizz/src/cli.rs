@@ -266,15 +266,17 @@ pub enum Command {
         targets: Option<String>,
     },
 
-    /// Print why each command ran or was cached in the most recent build, and what
-    /// each task fetched.
+    /// Print why each command ran or was cached in the most recent build, how each
+    /// ended, its output, and what each task fetched.
     #[bpaf(command)]
     Why {
         /// Show only fully cached tasks (true) or tasks with a command that ran (false).
         #[bpaf(long, argument("true|false"))]
         cached: Option<bool>,
 
-        /// Show tasks under this path; the current directory by default.
+        /// Show tasks under this path, the current directory by default, or the one
+        /// task whose block opens on a line, given as the path of its kizz.md, a colon
+        /// and the line, such as kizz.md:10, with the whole output of each step.
         #[bpaf(positional("PATH"))]
         path: Option<PathBuf>,
     },

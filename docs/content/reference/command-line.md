@@ -122,7 +122,8 @@ Prints more detail; it is off by default.
   and the line of each cached step of a task that ran, with status `cached`.
 * `kizz build`, `kizz run` and `kizz why` show the values of environment variables and `stdin` text in their reasons.
   Without `--verbose`, a reason names each variable that changed but not its value, because values can be secrets.
-* `kizz why` also shows the recorded machine state of every part, not only of the parts that each step names.
+* `kizz why` also shows the recorded machine state of every part, not only of the parts that each step names,
+  and the whole stored output of every step, not only its number of lines.
 
 The other commands print the same with or without it.
 
@@ -434,14 +435,15 @@ error: parallel execution is not implemented yet; `kizz build` runs one task at 
 
 ## `kizz why`
 
-Prints the reasons that the most recent build recorded for each command of the tasks under a path,
-and what each of those tasks fetched.
+Prints the reasons that the most recent build recorded for each command of the tasks under a path, how each command ended,
+its output, and what each of those tasks fetched.
 
 ```text
-kizz why [--cached=<true|false>] [<path>]
+kizz why [--cached=<true|false>] [<path> | <kizz.md>:<line>]
 ```
 
 It runs no task, and it reads the cache under the cache lock, so it waits while a build runs, and says what it waits for.
+It reads only what the cache holds.
 
 ### `--cached`
 
@@ -450,12 +452,19 @@ It runs no task, and it reads the cache under the cache lock, so it waits while 
 Each matching task includes all its steps.
 Omit the option to see every task, including tasks with no commands, such as a task that only fetches.
 The option selects by commands only: a task's fetches are shown with it, and do not count as commands.
+It filters a task selected by `<kizz.md>:<line>` the same way.
 
 ### `PATH`
 
 The directory whose tasks to show, relative to the current directory; the default is the current directory.
-The tasks of every `kizz.md` in that directory or below it are shown.
+The tasks of every `kizz.md` in that directory or below it are shown; a path to a `kizz.md` shows the tasks of that file.
 A path that no longer exists still shows the tasks recorded under it.
+
+`<kizz.md>:<line>`, such as `kizz.md:10` or `sub/kizz.md:3`, selects the one task of that file whose block opens on that line,
+the line that the output of `kizz build` names, and shows the whole stored output of each of its steps.
+A path that exists as written, a colon included, is still taken as a path.
+Text after the last colon that is not a line number is a usage error, and so is a line on which no recorded task of the file opens:
+the error lists the lines on which its recorded tasks open.
 
 ### `-h`, `--help`
 
@@ -463,12 +472,21 @@ Prints the help of `kizz why` and exits with 0.
 
 ### Output
 
-* `The most recent build ran`, the number of matching tasks under the path, and the path.
+* `The most recent build ran`, the number of matching tasks under the path, and the path, with `:<line>` for a selected task.
 * Each task with its targets, marked `(failed)` when it failed, or `no commands ran` when it ran none.
-* For each step: its command, why it ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
+* For each step: its command, then how it ended, `exit:` with its exit code, `signal:` with the signal that killed it,
+  such as `signal: SIGKILL`, or `exit: none` with why it never started.
+  The ending and the output come from the stored record, so a cached step shows those of the run that the cache replays.
+* Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
 * How many accesses the step's `ignore` patterns left out.
+* The step's stored output.
+  For a task selected by `<kizz.md>:<line>`, or with `--verbose`, the whole output, each line indented under a heading:
+  `stdout:` and `stderr:` for `capture="split"`, `output:` for `capture="merged"`,
+  and the heading followed by `none` for an empty stream.
+  Otherwise one line with the number of lines of each stream, such as `stdout: 1 line, stderr: 0 lines` or `output: 60 lines`.
+* A step whose record is no longer in the cache says so in place of its command, and has no ending and no output.
 * After the steps, each fetch of the task, remote modules included, in the order its program made them: its kind and canonical URL,
   how kizz decided (checked and changed, checked and unchanged, fresh by `ttl` with its age, reused from this build,
   read at the commit of the module that loads it, immutable, offline, or reused after a failed check with the error),
@@ -484,6 +502,7 @@ When a build exists but the filter matches no tasks, it reports that separately.
 ### Exit statuses
 
 * 0 when it printed the reasons, or that there are none.
+* 2 for a `<kizz.md>:<line>` whose line is not a number, or on which no recorded task of the file opens.
 * 2 for a cache that cannot be located, locked, opened or read.
 
 ### Examples
@@ -499,13 +518,48 @@ The most recent build ran 1 task under `.`.
 
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
+    exit: 0
     ran because:
       1 input changed:
         `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 1 line, stderr: 0 lines
 ```
+
+The task opens on line 5 of `kizz.md`, so `kizz.md:5` shows it alone, with its whole output:
+
+```sh
+kizz --no-banner why kizz.md:5
+```
+
+```text
+The most recent build ran 1 task under `kizz.md:5`.
+
+kizz.md:5 (Count the words) [ci]
+  step 1: `wc -w notes.txt`
+    exit: 0
+    ran because:
+      1 input changed:
+        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+    untracked /proc and /sys accesses: none
+    connections: none
+    ignored accesses: 0
+    stdout:
+      4 notes.txt
+    stderr: none
+```
+
+```sh
+kizz --no-banner why kizz.md:6
+```
+
+```text
+error: no recorded task of `kizz.md` opens on line 6; its recorded tasks open on line 5
+```
+
+It exits with 2.
 
 ```sh
 kizz --no-banner why sub

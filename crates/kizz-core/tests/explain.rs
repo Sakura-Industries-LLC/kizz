@@ -775,12 +775,14 @@ fn why_for_one_changed_input(input: &str) -> String {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool read:mode.txt`
+    exit: 0
     ran because:
       1 input changed:
         {input}
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
     )
 }
@@ -957,11 +959,13 @@ fn timestamp_changes_and_the_timestamps_option_are_explained() -> TestResult {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool read:mode.txt`
+    exit: 0
     ran because:
       {option}
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
         )
     );
@@ -982,12 +986,14 @@ fn why_for_one_changed_listing(input: &str) -> String {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool list:listed`
+    exit: 0
     ran because:
       1 input changed:
         {input}
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
     )
 }
@@ -1392,17 +1398,21 @@ fn why_reports_the_most_recent_build_of_each_step() -> TestResult {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
+    exit: 0
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses: `/proc/cpuinfo` (read), `/sys/kernel` (probe)
     connections: none
     ignored accesses: 1
+    stdout: 0 lines, stderr: 0 lines
   step 2: `tool second`
+    exit: 0
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
     );
 
@@ -1495,11 +1505,13 @@ fn why_for_unknown_system_calls(reasons: &str) -> String {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool unknown:1000000 unknown:400`
+    exit: 0
 {reasons}
     untracked /proc and /sys accesses: none
     connections: none
     system calls that the tracer does not know: 400, 1000000
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
     )
 }
@@ -1556,10 +1568,12 @@ fn why_for_connections(reasons: &str) -> String {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool abstract:kizz unix:run/s.sock tcp:[::1]:443 tcp:127.0.0.1:80 tcp:127.0.0.1:80`
+    exit: 0
 {reasons}
     untracked /proc and /sys accesses: none
     connections: 127.0.0.1:80, [::1]:443, Unix socket `run/s.sock`, abstract Unix socket @kizz
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
     )
 }

@@ -658,6 +658,7 @@ fn machine_state_is_explained_and_shown_by_why() -> TestResult {
 
 kizz.md:3 (Build) [ci]
   step 1: `tool build`
+    exit: 0
     ran because:
       the machine state changed:
         kernel release from 6.12.0 to 6.13.0
@@ -672,6 +673,7 @@ kizz.md:3 (Build) [ci]
             "{head}    machine kernel: kernel release 6.13.0, kernel version #2 SMP
     machine memory: total memory 8000 bytes, available memory 3500 bytes
     ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
 "
         )
     );
@@ -685,6 +687,8 @@ kizz.md:3 (Build) [ci]
     machine filesystem: file system type 0xef53, mount flags 0x1020
     machine disk: unknown
     ignored accesses: 0
+    stdout: none
+    stderr: none
 "
         )
     );

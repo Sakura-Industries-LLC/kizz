@@ -122,7 +122,7 @@ build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 
 ## Asking why
 
-`kizz why` prints the reasons that the most recent build recorded:
+`kizz why` prints the reasons that the most recent build recorded, and how each command ended:
 
 ```sh
 kizz --no-banner why
@@ -133,12 +133,37 @@ The most recent build ran 1 task under `.`.
 
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
+    exit: 0
     ran because:
       1 input changed:
         `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
+    stdout: 1 line, stderr: 0 lines
+```
+
+The build named the task `kizz.md:5`; give that to `kizz why` to see that task alone, with the whole output of each command:
+
+```sh
+kizz --no-banner why kizz.md:5
+```
+
+```text
+The most recent build ran 1 task under `kizz.md:5`.
+
+kizz.md:5 (Count the words) [ci]
+  step 1: `wc -w notes.txt`
+    exit: 0
+    ran because:
+      1 input changed:
+        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+    untracked /proc and /sys accesses: none
+    connections: none
+    ignored accesses: 0
+    stdout:
+      4 notes.txt
+    stderr: none
 ```
 
 `kizz build --explain` prints the full reasons as the build runs, for cached commands too.

@@ -496,7 +496,8 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
         assert_eq!(why.status, Some(0), "{why:?}");
         assert!(
             why.stdout.contains(
-                "  step 1: `cat in.txt`\n    ran because:\n      its task is marked `cache=never`\n"
+                "  step 1: `cat in.txt`\n    exit: 0\n    ran because:\n      its task is marked \
+                 `cache=never`\n"
             ),
             "{why:?}"
         );

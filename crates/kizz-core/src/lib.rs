@@ -158,4 +158,4 @@ pub use tasks::{
     parse_tasks,
 };
 pub use warning::Warning;
-pub use why::{WhyReport, WhyStep, WhyTask, why};
+pub use why::{WhyReport, WhyStep, WhyTask, task_lines, why, why_at};
