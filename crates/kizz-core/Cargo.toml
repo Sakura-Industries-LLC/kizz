@@ -1,6 +1,6 @@
 [package]
 name = "kizz-core"
-version = "0.0.2"
+version = "0.0.3"
 description = "The kizz build engine, independent of how commands are run and traced."
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 kizz-fetch = { path = "../kizz-fetch", version = "0.0.1" }
-kizz-store = { path = "../kizz-store", version = "0.0.2" }
+kizz-store = { path = "../kizz-store", version = "0.0.3" }
 kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
 kizz-trace = { path = "../kizz-trace", version = "0.0.2" }
 allocative = "0.3.6"
