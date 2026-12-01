@@ -115,7 +115,9 @@ run succeeded: kizz.md:13 (Greet); 0 commands ran, 1 cached
   such as a cache that it cannot read.
 * A program that is not found or not executable, a command that cannot start,
   and a tracer failure show their line and are counted as commands that ran.
-* The task's `print` output, its failure and every warning print as in a build, and a one-line summary closes the run.
+* Unlike a build, the task's `print()` lines print at once, its failure prints at once on standard error,
+  and each warning prints on standard error as it comes and, except the network or socket connection warnings, which print once,
+  again in a summary once the run ends; a one-line summary closes the run.
 * The banner comes first on a terminal, unless the global `--quiet` or `--no-banner` is given.
 
 `kizz run --quiet`, with the option after `run`, prints what a build prints instead: no live output and no replay, then,

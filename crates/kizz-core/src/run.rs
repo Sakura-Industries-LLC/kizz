@@ -20,7 +20,7 @@
 //! engine options say whether every command runs (`--no-cache`, see
 //! [`Engine::with_no_cache`]) and echoes its output live
 //! ([`Engine::with_echo_every_step`]), and the [`StepEvents`] follow each step as it
-//! starts or comes from the cache.
+//! starts, comes from the cache or ends.
 //!
 //! With [`Engine::with_report`] (`kizz run --output`), the run also keeps what its
 //! observation report needs ([`RunObservations`]): the command of each step that

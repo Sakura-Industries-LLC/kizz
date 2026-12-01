@@ -23,7 +23,10 @@ The records of a build come in this order:
 5. a `warning` record for each kind of warning that occurred, in the order of the warning lines;
 6. one `summary` record, always the last line.
 
-So every selected task has a `task` record, whatever `--verbose` says.
+So every selected task has a `task` record, whatever `--verbose` says, except in an interrupted build,
+where a task that the build never reached has none.
+A build that ends because kizz cannot use its cache writes no record, so `--json` then leaves standard output empty,
+and kizz's error is on standard error.
 Every record holds every field of its type, in the order this page lists them; a field without a value is `null`.
 Times are in seconds, with three decimals, such as `41.200`.
 A new field or record type may appear without a new `version`; a field that changes its meaning or disappears raises it.
@@ -287,3 +290,5 @@ How long the build took.
 ### `summary.status`
 
 The exit status of the build, such as `0`, `1` or `130`.
+It is decided when the build ends, before the records are written to the `--output` file: when that file cannot be written,
+kizz exits with 2, and the `summary` record on standard output of `--json` still holds `0`.

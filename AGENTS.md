@@ -10,6 +10,9 @@ Kizz has no Justfile: it builds itself with the build tasks that [kizz.md](kizz.
 Run `kizz build fix+ci` from the worktree after your last edit.
 It must pass.
 It is the only gate, and no other command stands in for it.
+With a kizz built from this tree, its last line says how the build ended,
+such as `build failed: 40 tasks, 1 failed, 3 ran, 37 cached  2m05s`; the block of each failing task comes before it,
+with the last 40 lines of its output, and `kizz why <kizz.md>:<line>` shows that task's whole output.
 Use `./bootstrap.sh` to build and install kizz and its pinned tools on a new checkout.
 Kizz builds with itself, so the gate runs the installed kizz.
 When a change to kizz is needed for the gate to pass,

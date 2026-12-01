@@ -43,6 +43,23 @@
 //! With `--verbose`, every warning of the kind follows its line whole, indented by
 //! two spaces. No warning is repeated after the build.
 //!
+//! The kinds, in order: unchecked non-zero exits; network or socket connections;
+//! self-inflicted reruns, steps that re-ran in consecutive builds for the same
+//! self-inflicted reason; commands traced incompletely, such as by a system call
+//! that kizz cannot trace; files changed by something else during a run, after the
+//! command read them; system calls the tracer does not know, once per step and
+//! build, whose whole warning says whether the result was cached and, without
+//! `--cache-unknown-syscalls`, that the command runs again on the next build; fetch
+//! warnings: a stored copy that the `"warn"` failure policy used because upstream
+//! gave no answer, and the other notices of fetches and remote `load()`s (a
+//! destination used unverified offline, a mirror file overwritten, a vendored file
+//! that does not match, a fragment option that took its built-in default); and
+//! remote modules whose content changed since the previous build. A connection
+//! warning, once per step and build, names each address or socket, says that kizz
+//! cannot see what came back and that the result is still cached, and that
+//! `network = True` acknowledges it. A command that rewrote its own input gets no
+//! warning, because its reason says so, and a cache hit warns about none of these.
+//!
 //! A build never streams ("No streaming in a build"): no command's output is echoed
 //! live, whatever `stream` says. The lines that `print()` prints are held with the
 //! task's run, for its failure block. With `--verbose`, a step that starts prints
@@ -72,23 +89,6 @@
 //! is a usage error, checked before the cache lock is taken. A file that cannot be
 //! written is an error, and a build that otherwise succeeded then exits with
 //! [`USAGE_ERROR`].
-//!
-//! The kinds, in order: unchecked non-zero exits; network or socket connections;
-//! self-inflicted reruns, steps that re-ran in consecutive builds for the same
-//! self-inflicted reason; commands traced incompletely, such as by a system call
-//! that kizz cannot trace; files changed by something else during a run, after the
-//! command read them; system calls the tracer does not know, once per step and
-//! build, whose whole warning says whether the result was cached and, without
-//! `--cache-unknown-syscalls`, that the command runs again on the next build; fetch
-//! warnings: a stored copy that the `"warn"` failure policy used because upstream
-//! gave no answer, and the other notices of fetches and remote `load()`s (a
-//! destination used unverified offline, a mirror file overwritten, a vendored file
-//! that does not match, a fragment option that took its built-in default); and
-//! remote modules whose content changed since the previous build. A connection
-//! warning, once per step and build, names each address or socket, says that kizz
-//! cannot see what came back and that the result is still cached, and that
-//! `network = True` acknowledges it. A command that rewrote its own input gets no
-//! warning, because its reason says so, and a cache hit warns about none of these.
 //!
 //! Once the build settles, a step whose non-zero exit or signal its task program
 //! left unchecked, with no `expect` and without reading `rc` or `signal` or
@@ -1064,7 +1064,9 @@ impl<'a> Output<'a> {
         self.record_lines.take()
     }
 
-    /// Every warning printed so far, for the final summary, which this takes.
+    /// The warnings kept so far, for the final summary of `kizz run` without
+    /// `--quiet`, which this takes. A network or socket connection warning is
+    /// printed once and not kept, so it is not here.
     pub(crate) fn take_warnings(&self) -> Vec<String> {
         self.warnings.take()
     }

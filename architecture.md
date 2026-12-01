@@ -304,8 +304,9 @@ build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s
   and a command longer than 72 characters is cut to 72 with `…`.
 * A fetch is a step line only when it changed files or failed:
   `fetch  <kind> <canonical URL>  <what changed or the error>  OK|FAIL  time`.
-  The fetch is named by its kind and canonical URL, and its text is the one-line output of a fetch: how many files it changed,
-  written and removed, as `changed N files (W written, R removed)`, or the error.
+  The fetch is named by its kind and canonical URL, the URL in backticks as in every line that names a fetch,
+  and its text is the one-line output of a fetch: how many files it changed, written and removed,
+  as `changed N files (W written, R removed)`, or the error.
 * A task ran in a pass when a command of it ran, a fetch of it changed files or failed, its program changed a file,
   or it failed in a way not already shown in an earlier pass.
   Its lines are printed when that run of the task ends.
@@ -1939,8 +1940,8 @@ Exit status:
 * Without `--quiet`, kizz prints each command as it starts, then its output as it comes, as if every `run()` had `stream = True`.
   A cache hit prints its command marked as cached, then replays its stored output.
 * `kizz run --quiet`, with `--quiet` written after `run`, prints in the [format of a build](#output-of-a-build): no live output,
-  the task and step lines, the held failure block and warnings,
-  and the final line with the verdicts `run succeeded` and `run failed`.
+  the task and step lines, the held failure block and warnings, and the final line with the verdicts `run succeeded`,
+  `run failed` and, when Ctrl-C interrupts it, `run interrupted`.
   The global option, written before the command, as in `kizz --quiet run <name>`, only leaves out the banner.
 * `--output=<file>` writes an [observation report](#observation-reports) of the commands of the run.
   `--compact` and `--json` shape it as they do for `kizz execute`.
@@ -2213,7 +2214,7 @@ Phases 1, 2 and 3 depend only on phase 0, so separate implementers can build the
 Phase 8 depends only on phase 5, so it can be built alongside phases 6 and 7.
 Phases 11 through 21 build [network assets](#network-assets), each after the phases that its dependencies name.
 Nothing a user can reach changes before phase 15, and each later phase documents what it makes visible.
-Phase 22 changes the [output of a build](#output-of-a-build).
+Phase 22 builds the [output of a build](#output-of-a-build).
 
 ### Phase 0: workspace scaffold
 

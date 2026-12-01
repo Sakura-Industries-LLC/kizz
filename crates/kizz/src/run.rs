@@ -23,9 +23,12 @@
 //! under each of those lines instead of the one-line reason. A `fetch()` that
 //! changed files gets a line that says how many once the run ends, and with
 //! `--explain` every fetch, remote modules included, gets its full decision. The
-//! task's `print` output, its failure and every warning print as in a build, the
-//! warnings about unchecked exits once the run ends, and the summary is one line:
-//! `VERDICT: TASK; N commands ran, M cached`. `--no-cache` runs every command, as
+//! task's `print()` lines print at once on standard output, its failure at once on
+//! standard error, and each warning on standard error as it comes, the warnings
+//! about unchecked exits once the run ends. The summary is one line,
+//! `VERDICT: TASK; N commands ran, M cached`, and every warning except the
+//! network or socket connection ones, which print once, is then repeated in a
+//! summary on standard error. `--no-cache` runs every command, as
 //! if each had `always = True`, and still records each result; nothing forces
 //! caching.
 //!

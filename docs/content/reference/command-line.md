@@ -326,7 +326,8 @@ With `--json`, standard output holds the build's records in their place, and `--
 
 A task line reads `task  file:line  [pass N]  status  OK|FAIL  this-time[ / last-time]`, and a step line, indented by two spaces,
 `step N  command  status  OK|FAIL  time`.
-A fetch that changed files reads `fetch  <kind> <URL>  changed N files (W written, R removed)  OK|FAIL  time`.
+A fetch that changed files reads ``fetch  <kind> `<URL>`  changed N files (W written, R removed)  OK|FAIL  time``,
+with the URL in backticks, as in every line that names a fetch.
 
 * When standard output is not a terminal, fields are separated by exactly two spaces, with no padding.
   On a terminal, the time field of a task line, a step line,
@@ -1219,11 +1220,14 @@ Without it:
   and a tracer failure get their `run` line and are counted as commands that ran.
 * With `split` capture, the default, a command's standard output goes to standard output and its standard error to standard error;
   with `merged` capture, its one stream goes to standard output.
-* What the task program prints, its failure and every warning, as in a build, and the warnings about unchecked exits after the run.
+* Unlike a build, which holds them: each line that the task program prints, at once; its failure, at once, on standard error;
+  each warning, on standard error as it comes; and the warnings about unchecked exits after the run.
 * Once the run ends, `fetched`, the fetch's kind and URL, the task, and how many files it changed,
-  for each `fetch()` that wrote or removed files, as in a build.
+  for each `fetch()` that wrote or removed files.
 * A summary line: `run succeeded`, `run failed` or `run interrupted`, the task,
   and the number of commands that ran and that came from the cache.
+* After it, on standard error, every warning again, in a summary, except the network or socket connection warnings,
+  which print once and are not repeated.
 
 On Ctrl-C, the run stops as a build does: nothing new starts, the running command receives the interrupt once,
 its result is not cached, and kizz exits with 130.

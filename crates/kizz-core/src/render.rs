@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! How explanations read: the one-line reason that `kizz build` prints for each
+//! How explanations read: the one-line reason that `kizz run` prints for each
 //! command it runs, the status of a progress line ("Statuses"), the full reasons
 //! of `--explain` and `kizz why`, and the loud warning for a step that re-runs in
 //! consecutive builds for the same self-inflicted reason.

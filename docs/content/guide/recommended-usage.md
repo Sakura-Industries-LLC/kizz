@@ -48,7 +48,8 @@ and then only the defaults apply.
 
 A non-zero exit fails nothing by itself, so say what is acceptable:
 
-* `expect = [0]` fails the task on any other exit, and kizz prints the command with its output.
+* `expect = [0]` fails the task on any other exit, and kizz prints the command with its output in the task's failure block,
+  once the build ends.
 * Without `expect`, read `rc` and decide, for a command whose failure means something else, such as `grep`:
 
 ```starlark
@@ -59,6 +60,21 @@ if found.rc == 0:
 
 Once a build settles, kizz warns about each non-zero exit or signal that a program left unchecked in the results that stand.
 In CI, `kizz build --fail-unchecked ci` turns those warnings into task failures, so none goes unnoticed.
+
+## Read build output from an agent
+
+A build prints little when it succeeds, so an AI agent or a script that reads it spends little of its context on success.
+
+* Read the last line of standard output first: it is always the final line,
+  such as `build failed: 40 tasks, 1 failed, 3 ran, 37 cached  2m05s`, and the exit status agrees with it.
+* Each failing task has one block before that line, with its command, working directory, exit,
+  the `expect` that rejected it and the last 40 lines of its output.
+* `kizz why <kizz.md>:<line>`, the pointer that a block and a warning line give,
+  shows the task's whole stored output and how each of its commands ended, without building again.
+* `kizz build --json` writes JSON Lines records in place of the text, with a `summary` record last,
+  and `--output=<file>` writes the same records to a file while the text stays on standard output;
+  [the kizz build records](@/reference/build-report.md) lists their fields.
+* `print(..., debug=True)` lines go to standard error, so they never mix with the text or the records.
 
 ## Share common steps in modules
 

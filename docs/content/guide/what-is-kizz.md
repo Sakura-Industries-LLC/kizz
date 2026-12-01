@@ -24,7 +24,10 @@ Some commands run again anyway, such as one marked to run on every build or one 
 These are the commands of `kizz`:
 
 * `kizz build <targets>` runs every task tagged with the targets, in the current directory and below.
-* `kizz run <name>` runs one task by its name, once, showing each command and its output live.
+  It prints one line for each task that ran, counts the fully cached tasks, holds failures and warnings until the end,
+  and ends with one line that says how the build ended.
+* `kizz run <name>` runs one task by its name, once, showing each command and its output live;
+  `kizz run --quiet <name>` prints as a build does instead.
 * `kizz execute` runs any command under the tracer and reports what it touched, without a `kizz.md` and without the cache.
 * `kizz why` explains why each command of the most recent build ran or was cached, and `kizz list` lists the tasks.
 * `kizz cache clean` and `kizz cache reset` clean up the shared cache.

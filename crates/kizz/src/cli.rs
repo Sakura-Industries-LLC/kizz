@@ -9,8 +9,13 @@
 //! module, `kizz list` in the `list` module, `kizz why` in the `why` module, `kizz
 //! cache` in the `cache` module, and `kizz execute` in the `execute` module, and the
 //! other commands are scaffolds until later phases implement them. The banner is
-//! printed only when standard output is a terminal, and `kizz execute` never
-//! prints it.
+//! printed only when standard output is a terminal, never with `--quiet` before
+//! the command, `--no-banner` or `kizz build --json`, and `kizz execute` never
+//! prints it. `--color` sets the styling of both streams ([`ColorMode`]): under
+//! `auto`, standard error is styled only when standard output is.
+//! `kizz build --json` keeps standard output for its records before anything is
+//! printed. A `--quiet` after `run` is the option of `kizz run`, which prints as a
+//! build does; one before the command only leaves out the banner.
 //!
 //! Before the banner and the command, [`Cli::exec`] installs kizz's handler of
 //! stack overflows through `kizz_threads::overflow`, or prints a warning when it

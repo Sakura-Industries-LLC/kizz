@@ -24,6 +24,18 @@
 //! `running <task>: <command>`, is drawn on standard output only when it is a
 //! terminal ([`show_status`]), and every other write, to either stream, erases it
 //! first, so it never stays above a finished line.
+//!
+//! The banner is printed by [`print_banner`] only when the command line asks for
+//! it, and the command line asks only when standard output is a terminal. Under
+//! `kizz build --json`, [`records_only`] keeps standard output for the records:
+//! every later line of text meant for it is dropped, the banner and the live
+//! status line included, and only [`print_record`] writes there; standard error,
+//! with kizz's errors and the lines of `print(..., debug=True)`
+//! ([`print_debug_line`]), is unchanged. The failure and warning helpers that
+//! print at once on standard error, [`print_task_failure`], [`print_failed_task`]
+//! and [`print_warning_summary`], serve `kizz run` without `--quiet` and the errors
+//! that stop a command before a build starts; a build holds its failures and
+//! warnings and prints them on standard output when it ends.
 
 use std::{
     fmt,
@@ -736,8 +748,8 @@ pub(crate) fn print_task_failure(
     }
 }
 
-/// Print to standard error a task that failed in the pass that ended the build,
-/// with the paths it looked for and did not find.
+/// Print to standard error that `task` failed when `kizz run` without `--quiet`
+/// ended, with the paths it looked for and did not find.
 pub(crate) fn print_failed_task(
     task: &str,
     missing: &[String],

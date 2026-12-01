@@ -86,6 +86,11 @@ Read [fetching and vendoring](https://sakura-industries-llc.github.io/kizz/guide
 kizz build ci
 ```
 
+A build prints one line for each task that ran, with its steps under it, and one line that counts the fully cached tasks.
+Failures and warnings are held until the build ends, and the last line says how it ended,
+such as `build succeeded: 12 tasks, 0 failed, 1 ran, 11 cached  41.2s`.
+`kizz build --json` writes the same as JSON records, and `kizz why <kizz.md>:<line>` shows a task's full output.
+
 The design and the version 1 plan are in [architecture.md](architecture.md).
 Read the [published documentation](https://sakura-industries-llc.github.io/kizz/)
 or follow the [documentation build](https://github.com/Sakura-Industries-LLC/kizz/actions/workflows/release.yml).

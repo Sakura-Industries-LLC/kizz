@@ -130,7 +130,8 @@
 //!
 //! Explanations ("Explaining decisions"): before a step runs, the engine turns the
 //! cache check's reason into an [`Explanation`] (see [`explain`](crate::explain)), and
-//! each step's [`StepDecision`] is kept for the line `kizz build` prints. For a task
+//! each step's [`StepDecision`] is kept for the step line and status that `kizz build`
+//! prints. For a task
 //! run made with [`Engine::task_for`], which knows its [`TaskIdentity`], the engine
 //! also stores, with each step record it writes, a last-writer record for every path
 //! the step wrote and the step-position record with the explanation; a cached step's
