@@ -223,4 +223,16 @@ hello, kizz
 run succeeded: kizz.md:13 (Greet); 1 command ran, 0 cached
 ```
 
+With `--quiet` after `run`, it prints what a build prints, without the command's output:
+
+```sh
+kizz --no-banner run --quiet greet -- again
+```
+
+```text
+greet  kizz.md:13  args changed  OK  0.0s
+  step 1  echo hello, again  args changed  OK
+run succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.1s
+```
+
 [Running one task](@/guide/run.md) explains `kizz run` in full.

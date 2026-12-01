@@ -11,7 +11,8 @@
 //! the two spaces before it. A step line without a time keeps its last field,
 //! `OK` or `FAIL`. Unit tests of `kizz_core::progress` pin the time format itself.
 //!
-//! [`final_line`] asserts that the final line of a build is the last line of its
+//! [`final_line`] asserts that the final line of a build, or of `kizz run --quiet`,
+//! which ends with the same line and the verdict of a run, is the last line of its
 //! standard output, and returns it.
 
 #![allow(
@@ -20,12 +21,15 @@
     reason = "test code: the helpers assert, and a test file uses only some of them"
 )]
 
-/// The prefixes of the final line of `kizz build`.
-const VERDICTS: [&str; 4] = [
+/// The prefixes of the final line of `kizz build` and of `kizz run --quiet`.
+const VERDICTS: [&str; 7] = [
     "build succeeded: ",
     "build failed: ",
     "build did not settle: ",
     "build interrupted: ",
+    "run succeeded: ",
+    "run failed: ",
+    "run interrupted: ",
 ];
 
 /// Whether `field` is one time as a line shows it: `0.4s`, `41.2s`, `1m12s` or

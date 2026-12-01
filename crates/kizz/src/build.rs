@@ -131,10 +131,10 @@ use std::{
 };
 
 use kizz_core::{
-    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, LoadError, LoadNotice,
-    PrintSink, ProgramWrite, Project, Render, StepConnections, StepDecision, StepError,
-    StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls,
-    Warning, WorkerPool, build, load,
+    BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, FailedTask, LoadError,
+    LoadNotice, Pass, PrintSink, ProgramWrite, Project, Render, RunReport, StepConnections,
+    StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult,
+    UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load,
     progress::{self, BuildCounts},
     task_id, task_label,
 };
@@ -1513,27 +1513,75 @@ impl Output<'_> {
             );
         }
         self.print_held_warnings();
+        let noun = self.noun();
         let status = match &report.outcome {
             BuildOutcome::Succeeded => 0,
             BuildOutcome::Failed { .. } | BuildOutcome::NotSettled { .. } => TASK_FAILED,
             BuildOutcome::Interrupted => {
-                ui::print_error(
-                    "the build was interrupted: it started nothing new, the running command \
-                     was interrupted, and its result was not cached",
-                );
+                ui::print_error(&format!(
+                    "the {noun} was interrupted: it started nothing new, the running command \
+                     was interrupted, and its result was not cached"
+                ));
                 INTERRUPTED
             },
         };
         let nanos = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        ui::print_final(
-            &progress::final_line(&report.outcome, &counts, nanos),
-            self.screen,
-        );
+        let line = progress::final_line(&report.outcome, &counts, nanos);
+        // `kizz run --quiet` ends with the same line, its verdict that of a run.
+        let line = match line.strip_prefix("build ") {
+            Some(rest) if noun == "run" => format!("run {rest}"),
+            Some(_) | None => line,
+        };
+        ui::print_final(&line, self.screen);
         if self.had_unreadable() {
             worse(status)
         } else {
             status
         }
+    }
+
+    /// What this output reports on, as its verdicts and notices name it: `run`
+    /// for `kizz run`, and `build` otherwise.
+    fn noun(&self) -> &'static str {
+        if self.invoked == "kizz run" {
+            "run"
+        } else {
+            "build"
+        }
+    }
+
+    /// Print the end of the run `report` of `kizz run --quiet` as a build of its
+    /// one task in one pass prints it: its task line and step lines, as
+    /// [`BuildEvents::task_finished`] prints them, then its failure block, the held
+    /// warnings and the final line, whose verdict is `run succeeded`, `run failed`
+    /// or `run interrupted`; return the exit status.
+    pub(crate) fn finish_run(
+        &self,
+        report: &RunReport,
+    ) -> u8 {
+        let result = &report.result;
+        self.task_finished(1, result);
+        let outcome = if report.interrupted {
+            BuildOutcome::Interrupted
+        } else if let Err(failure) = &result.result {
+            BuildOutcome::Failed {
+                failures: vec![FailedTask {
+                    task: result.task.clone(),
+                    failure: failure.clone(),
+                    missing: result.missing.clone(),
+                }],
+            }
+        } else {
+            BuildOutcome::Succeeded
+        };
+        self.finish(&BuildReport {
+            order: vec![task_id(&result.task)],
+            passes: vec![Pass {
+                number: 1,
+                tasks: vec![result.clone()],
+            }],
+            outcome,
+        })
     }
 
     /// Print the block of each task of `report` failing when the build ends, in

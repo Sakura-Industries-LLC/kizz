@@ -134,6 +134,7 @@ impl Cli {
             Command::Graph => stub("graph", "Show the learned task graph.", None),
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
@@ -148,6 +149,7 @@ impl Cli {
                     name,
                     args,
                     no_cache,
+                    quiet,
                     output,
                     compact,
                     json,
@@ -214,14 +216,63 @@ fn stub(
 /// which drops a write that fails, such as one to a closed pipe, where `bpaf`'s
 /// `ParseFailure::print_message` would panic in the `print!` macros.
 pub fn run() -> ExitCode {
+    let words: Vec<OsString> = std::env::args_os().skip(1).collect();
     match cli().run_inner(Args::current_args()) {
-        Ok(parsed) => parsed.exec(),
+        Ok(parsed) => parsed.with_quiet_by_place(&words).exec(),
         Err(failure) => {
             let status = parse_failure_status(&failure);
             ui::print_parse_failure(&failure);
             ExitCode::from(status)
         },
     }
+}
+
+impl Cli {
+    /// This command line, parsed from `words`, the words after the program's name,
+    /// with each `--quiet` given to the option that its place names under `kizz
+    /// run`: one before the command is the global option, which only leaves out the
+    /// banner, and one after `run` and before `--` is the option of `kizz run`.
+    /// `bpaf` gives a global flag the first match anywhere on the command line, so
+    /// it would take a `--quiet` written after `run`.
+    fn with_quiet_by_place(
+        mut self,
+        words: &[OsString],
+    ) -> Self {
+        let (global, own) = quiet_places(words);
+        if let Command::Run { quiet, .. } = &mut self.command {
+            self.quiet = global;
+            *quiet = own;
+        }
+        self
+    }
+}
+
+/// Where `--quiet` is written among `words`, the words after the program's name:
+/// whether before the command, and whether after a `run` command and before `--`.
+/// The command is the first word that is not an option nor the value of a
+/// separate `--color`.
+fn quiet_places(words: &[OsString]) -> (bool, bool) {
+    let mut before = false;
+    let mut rest = words.iter();
+    let mut command = None;
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            break;
+        }
+        if word == "--color" {
+            rest.next();
+        } else if word == "--quiet" {
+            before = true;
+        } else if !word.as_encoded_bytes().starts_with(b"-") {
+            command = Some(word);
+            break;
+        }
+    }
+    let after = command.is_some_and(|command| command == "run")
+        && rest
+            .take_while(|word| *word != "--")
+            .any(|word| word == "--quiet");
+    (before, after)
 }
 
 /// The exit status for a command line that did not parse into a command.
@@ -342,6 +393,13 @@ pub enum Command {
         /// record each result.
         #[bpaf(long)]
         no_cache: bool,
+
+        /// Print what `kizz build` prints, with no live output: the task line and
+        /// step lines, a failure's block and the warnings when the run ends, and the
+        /// final line, `run succeeded`, `run failed` or `run interrupted`. Unlike
+        /// the global `kizz --quiet`, written after `run`.
+        #[bpaf(long)]
+        quiet: bool,
 
         /// Print the full reason for every command, cached ones included, and how
         /// kizz decided every fetch.
@@ -542,9 +600,11 @@ mod tests {
 
     use super::{CacheCommand, Cli, ColorMode, Command, Execution, USAGE_ERROR, cli};
 
-    /// Parse a command line that must be valid.
+    /// Parse a command line that must be valid, as [`super::run`] parses it, each
+    /// `--quiet` given to the option its place names.
     fn parse(args: &[&str]) -> Cli {
-        cli().run_inner(args).unwrap()
+        let words: Vec<OsString> = args.iter().map(OsString::from).collect();
+        cli().run_inner(args).unwrap().with_quiet_by_place(&words)
     }
 
     /// The parser satisfies bpaf's own consistency checks.
@@ -672,6 +732,7 @@ mod tests {
         match parse(&["run", "--offline", "name"]).command {
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
@@ -682,7 +743,7 @@ mod tests {
                 name,
                 args,
             } => {
-                assert!(offline && !no_cache && !explain && !fail_unchecked);
+                assert!(offline && !no_cache && !quiet && !explain && !fail_unchecked);
                 assert!(!cache_unknown_syscalls && output.is_none() && !compact && !json);
                 assert_eq!(name, "name");
                 assert_eq!(args, Vec::<String>::new());
@@ -730,6 +791,7 @@ mod tests {
         match parse(&["run", "lint"]).command {
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
@@ -741,7 +803,7 @@ mod tests {
                 args,
             } => {
                 assert!(!no_cache && !explain && !fail_unchecked && !cache_unknown_syscalls);
-                assert!(!offline);
+                assert!(!offline && !quiet);
                 assert!(output.is_none() && !compact && !json);
                 assert_eq!(name, "lint");
                 assert_eq!(args, Vec::<String>::new());
@@ -767,6 +829,7 @@ mod tests {
         {
             Command::Run {
                 no_cache,
+                quiet,
                 explain,
                 fail_unchecked,
                 cache_unknown_syscalls,
@@ -778,7 +841,7 @@ mod tests {
                 args,
             } => {
                 assert!(no_cache && explain && fail_unchecked && cache_unknown_syscalls);
-                assert!(!offline);
+                assert!(!offline && !quiet);
                 assert_eq!(output, Some(PathBuf::from("report.json")));
                 assert!(compact && json);
                 assert_eq!(name, "lint");
@@ -797,6 +860,51 @@ mod tests {
                 assert!(!compact && !json);
             },
             other => panic!("expected run, got {other:?}"),
+        }
+    }
+
+    /// `kizz run --quiet` sets the option of `kizz run`, the global `kizz --quiet`
+    /// only the global one, and both together set both; after `--`, `--quiet` is
+    /// an argument of the task and sets neither.
+    #[test]
+    fn parses_run_quiet() {
+        for (args, global, own, task) in [
+            (&["run", "--quiet", "lint"][..], false, true, &[][..]),
+            (
+                &["--color", "never", "run", "--quiet", "lint"][..],
+                false,
+                true,
+                &[][..],
+            ),
+            (&["--quiet", "run", "lint"][..], true, false, &[][..]),
+            (
+                &["--quiet", "run", "--quiet", "lint"][..],
+                true,
+                true,
+                &[][..],
+            ),
+            (
+                &["run", "lint", "--", "--quiet"][..],
+                false,
+                false,
+                &["--quiet"][..],
+            ),
+        ] {
+            let parsed = parse(args);
+            assert_eq!(parsed.quiet, global, "{args:?}");
+            match parsed.command {
+                Command::Run {
+                    quiet,
+                    name,
+                    args: task_args,
+                    ..
+                } => {
+                    assert_eq!(quiet, own, "{args:?}");
+                    assert_eq!(name, "lint", "{args:?}");
+                    assert_eq!(task_args, task, "{args:?}");
+                },
+                other => panic!("expected run, got {other:?}"),
+            }
         }
     }
 

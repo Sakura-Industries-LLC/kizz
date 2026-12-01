@@ -101,6 +101,8 @@ The option does not decide the banner or the live status line of `kizz build`, w
 
 Leaves out the banner on a terminal, as `--no-banner` does; output that is not a terminal never has it.
 It is off by default.
+Written before the command, it changes nothing else: `kizz --quiet run <name>` still prints the live output of `kizz run`.
+`kizz run --quiet`, written after `run`, is a different option of [`kizz run`](@/reference/command-line.md#kizz-run).
 
 ### `--no-banner`
 
@@ -1054,10 +1056,11 @@ Error: expected `PROGRAM` to be on the right side of `--`
 
 ## `kizz run`
 
-Runs one task by its name, once, showing each command and its output as it runs.
+Runs one task by its name, once, showing each command and its output as it runs, or, with `--quiet`,
+printing what `kizz build` prints.
 
 ```text
-kizz run [--no-cache] [--explain] [--fail-unchecked] [--cache-unknown-syscalls] [--offline]
+kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-syscalls] [--offline]
          [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
 ```
 
@@ -1097,6 +1100,26 @@ each argument stays one word, and an empty `task.args` adds nothing.
 Runs every command of the task, as if each had `always = True`, and still records each result.
 By default a command whose recorded inputs did not change is replayed from the cache.
 No option forces caching: a command marked `always`, or of a task marked `cache=never`, runs whether or not it is given.
+
+### `--quiet`
+
+Prints what [`kizz build`](@/reference/command-line.md#output-of-a-build) prints, in place of the live output.
+It is off by default.
+
+* No command's output is shown as it runs, and no stored output is replayed from the cache.
+* When the run ends: the task line and the line of each step that ran,
+  or `ok: 1 task unchanged` when every step came from the cache; the block of a failing task; one line for each kind of warning;
+  and the final line, `run succeeded`, `run failed` or `run interrupted`, then `1 task, F failed, R ran, C cached` and the time.
+* With `--no-cache`, the status of the task and its steps is `always`.
+* With `--verbose`, it adds what `--verbose` adds to a build: the `started` line of each step, its captured output,
+  and the task's `print()` lines.
+* A `print(..., debug=True)` line still goes to standard error at once.
+* On a terminal, the live status line of a build is shown while a command runs.
+
+It is written after `run`: the global `kizz --quiet run <name>` only leaves out the banner.
+A `--quiet` after `--` is an argument of the task.
+`--output`, `--compact` and `--json` still shape the observation report, with or without it.
+Exit statuses do not change.
 
 ### `--explain`
 
@@ -1157,6 +1180,9 @@ It needs `--output`, and it is off by default, so the report is text.
 Prints the help of `kizz run` and exits with 0.
 
 ### Output
+
+With [`--quiet`](@/reference/command-line.md#kizz-run), the output is that of a build, as `--quiet` says above.
+Without it:
 
 * `run`, the command in backticks, its step and its one-line reason, as each command starts, then its output as it comes,
   as if every `run()` had `stream = True`.
@@ -1231,6 +1257,25 @@ kizz --no-banner run --no-cache greet -- kizz
 run `echo hello, kizz` (step 1): `kizz run --no-cache` was given
 hello, kizz
 run succeeded: kizz.md:13 (Greet); 1 command ran, 0 cached
+```
+
+With `--quiet`, the run prints what a build prints, and the command's output is not shown:
+
+```sh
+kizz --no-banner run --quiet --no-cache greet -- kizz
+```
+
+```text
+greet  kizz.md:13  always  OK  0.0s
+  step 1  echo hello, kizz  always  OK
+run succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.1s
+```
+
+Run again with `--quiet`, the command comes from the cache, and nothing is replayed:
+
+```text
+ok: 1 task unchanged  0.0s
+run succeeded: 1 task, 0 failed, 0 ran, 1 cached  0.0s
 ```
 
 A report of the task named `count`, whose program writes a file with `fs.write`:
