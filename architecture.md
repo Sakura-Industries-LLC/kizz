@@ -134,6 +134,16 @@ Quoted sentences are the user's own words.
 | Credentials and transport | Ambient, from the caller environment, and never stored, printed or part of an identity: GitHub tokens, static AWS keys, the `git` binary with the caller's ssh agent and credential helpers, the system trust store, and the usual proxy variables. No AWS profiles, SSO, instance roles or assumed roles. |
 | Explanations | Each task's fetches are recorded with the task, with how kizz decided each, and `kizz why` and the report of `kizz run --output` show them. A changed remote module gets a loud notice. |
 
+The output of a build was decided on 2026-12-01, and [Output of a build](#output-of-a-build) describes it.
+
+| Topic | Decision |
+| --- | --- |
+| Build output | Printed success pollutes the context of an AI agent that reads the build, so `kizz build` prints like a normal build tool: one line for each task that ran, with its steps under it, one line that counts the fully cached tasks, failures and warnings held and printed once when the build ends, and one stable final line. A build shows no live command output, and `stream = True` is live under `kizz run` only. This replaces one line per command with a one-line reason, failures printed when they happen, and warnings repeated in the summary. |
+| Statuses | Each line that ran shows a status from one fixed, documented vocabulary; `--explain` and `kizz why` keep the full reasons. |
+| `print()` | Held: shown under `--verbose` and with a failing task's block. `print(..., debug=True)` prints at once, on standard error, with the task, the location and the pass. |
+| Terminal | Color, a live status line and the banner only when standard output is a terminal. |
+| Machine format | `kizz build --json` and `--output=<file>` write documented JSON Lines records. |
+
 ## Purpose and principles
 
 Kizz is a build engine for Linux.
@@ -219,8 +229,11 @@ Version 1 implements these commands:
   which are not cached by default; kizz warns about them either way (see [The Linux tracer](#the-linux-tracer)).
   `--offline` stops kizz's own fetches from checking upstream: remote modules and `fetch()` use what the cache holds.
   It never blocks the network access of commands (see [Working offline](#working-offline)).
-* `kizz why [--cached=<true|false>] [path]` prints why each command ran or was cached in the most recent build,
-  and what each task fetched, for tasks under `path`, which defaults to the current directory.
+  `--json` writes the [machine format](#machine-format) to standard output in place of the text.
+  `--output=<file>` writes the same records to `<file>`, while standard output keeps the text.
+* `kizz why [--cached=<true|false>] [path | <kizz.md>:<line>]` prints why each command ran or was cached in the most recent build,
+  how each ended, and what each task fetched, for tasks under `path`, which defaults to the current directory.
+  `<kizz.md>:<line>` selects the one task whose block opens on that line, and shows the whole stored output of each step.
   `--cached=true` selects tasks whose commands were all cached, and `--cached=false` selects tasks with any command that ran.
   Tasks with no commands are shown when the filter is omitted.
 * `kizz list [targets]` lists discovered tasks with their file, line, heading, targets and options, plus any discovery warnings.
@@ -231,21 +244,255 @@ Version 1 implements these commands:
   `--compact` combines the observations of every process, and `--json` writes JSON instead of text.
   It needs no `kizz.md` and no cache; see [Observing any command](#observing-any-command-with-kizz-execute).
   It has no `--offline`, because it runs no task program and fetches nothing.
-* `kizz run <name> [-- <arguments>...]` runs the task named `<name>` once, showing each command and its output live.
+* `kizz run [--quiet] <name> [-- <arguments>...]` runs the task named `<name>` once, showing each command and its output live.
+  `--quiet` prints in the format of a build instead, with no live output.
   `--no-cache` runs every command, and `--explain`, `--fail-unchecked`,
   `--cache-unknown-syscalls` and `--offline` work as for `kizz build`.
   See [Running one task with kizz run](#running-one-task-with-kizz-run).
 
 Parsed but stubbed, in the same style as the cbork CLI stubs: `kizz graph` and `kizz image` (container images).
 
-Output follows cbork: a banner suppressed by `--quiet` or `--no-banner`, with styling from `console`.
+Every command styles its output with `console`, and [Output of a build](#output-of-a-build) says what a build prints.
 `kizz execute` never prints the banner, writes nothing to standard output, and writes only its fatal errors to standard error.
-Warnings are loud: bold, colored, and repeated in the final summary.
-`kizz build` prints one line for each command it runs, with a one-line reason.
-Cached commands are counted in the summary and listed with `--verbose`.
 
 Exit status: 0 on success, 1 when a task fails, 2 for usage or configuration errors, and 130 when interrupted.
 `kizz execute` exits with its program's status instead, as [Observing any command](#observing-any-command-with-kizz-execute) says.
+
+### Output of a build
+
+`kizz build` prints like a normal build tool.
+Printed success pollutes the context of whoever reads the build, an AI agent included, so a build that works says little:
+one line for each task that ran, with its steps under it, and one line that counts the tasks that were fully cached.
+Failures and warnings are held until the build ends and printed once, after the progress lines, and one stable final line ends it.
+A build shows no live output of its commands.
+
+This is the output of a build, piped, with a task that ran, a failing task, fully cached tasks and an unchecked exit:
+
+```text
+test  kizz.md:258  changed: crates/kizz/src/ui.rs (+3)  OK  41.2s / 1m12s
+  step 1  cargo test --workspace --all-features  changed: crates/kizz/src/ui.rs (+3)  OK  41.2s / 1m12s
+lint  kizz.md:180  pass 2  new  FAIL  3.4s
+  step 1  cargo clippy --workspace -- -D warnings  new  FAIL  3.4s
+ok: 14 tasks unchanged  0.3s
+━━ FAIL lint  kizz.md:180  pass 2  step 1 ━━
+command: cargo clippy --workspace -- -D warnings
+cwd: .
+exit: 101 (expect accepts 0)
+output:
+  error: unused variable: `x`
+   --> src/lib.rs:4:9
+  error: could not compile `demo` (lib) due to 1 previous error
+error: kizz.md:184: exit code 101 rejected by expect = [0]
+  in lint, kizz.md:184
+warning: 1 unchecked non-zero exit (--fail-unchecked fails it); first: kizz.md:258; details: kizz why kizz.md:258
+build failed: 16 tasks, 1 failed, 2 ran, 14 cached  44.9s
+```
+
+#### Progress lines
+
+* A task that ran has one line, `task  file:line  [pass N]  status  OK|FAIL  this-time[ / last-time]`,
+  followed by one line for each of its steps that ran, indented by two spaces: `step N  command  status  OK|FAIL  time`.
+* Fields are separated by exactly two spaces when standard output is not a terminal, with no padding,
+  so piped output is stable and short.
+  On a terminal the time field is right-aligned to the terminal's width,
+  and a line too long for that keeps two spaces before the time.
+* `task` is the task's display name: its `name=`, else its heading, else `file:line`.
+  `file:line` is the path of its `kizz.md` relative to the current directory and the line of its opening fence.
+* The pass field, `pass N`, follows `file:line` only for a run in pass 2 or later.
+  No line narrates the passes; `--explain` does.
+* A step's command is its argument vector joined with spaces, on one line: control characters are escaped,
+  and a command longer than 72 characters is cut to 72 with `…`.
+* A fetch is a step line only when it changed files or failed:
+  `fetch  <kind> <canonical URL>  <what changed or the error>  OK|FAIL  time`.
+  The fetch is named by its kind and canonical URL, and its text is the one-line output of a fetch: how many files it changed,
+  written and removed, as `changed N files (W written, R removed)`, or the error.
+* A task ran in a pass when a command of it ran, a fetch of it changed files or failed, its program changed a file,
+  or it failed in a way not already shown in an earlier pass.
+  Its lines are printed when that run of the task ends.
+  Cached steps of a task that ran have no line.
+* A task that never ran in the build is fully cached.
+  Fully cached tasks have no line of their own: `ok: N tasks unchanged  T` counts them, once,
+  after the last progress line and before the failures, and is left out when N is 0.
+* With `--verbose`, each fully cached task has its single line, with status `unchanged`, in place of being counted only,
+  and each cached step of a task that ran has a step line with status `cached`.
+
+#### Statuses
+
+The status of a line comes from one fixed vocabulary:
+
+| Status | When |
+| --- | --- |
+| `new` | The step has no record: it never ran. |
+| `changed: <first path> (+N)` | Inputs changed: the first changed path, and `(+N)` when N more changed. |
+| `program changed` | The task program changed. |
+| `args changed` | The arguments changed. |
+| `env changed: NAME` | The environment changed: the first changed name, and `(+N)` for more; never a value. |
+| `options changed: <names>` | Run options changed, named among `cwd`, `stdin`, `capture`, `ignore`, `track`, `timestamps`, `machine` and `untraced`. |
+| `machine changed: NAME` | The machine state that the step names changed: the first name, and `(+N)` for more. |
+| `always` | The command is marked `always`, its task `cache=never`, or `kizz run --quiet --no-cache` was given. |
+| `untraced` | The command runs untraced. |
+| `uncacheable: <why>` | The previous run could not be cached, with the short reason. |
+| `failed before` | The task fails again from the cache without running a command. |
+| `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
+
+* A step with several reasons shows the first, in the order of this table, and `(+N)` counts only the paths or names of that reason.
+* A task's status is the status of its first step that ran.
+  A task that ran no command shows `failed before`, `program changed` when its program changed a file or fails outside a command,
+  or the fetch's text when only a fetch changed files.
+* `--explain` and `kizz why` keep the full reasons of [Explaining decisions](#explaining-decisions).
+
+#### Times
+
+* A step's time is how long its command ran, as the store records it;
+  its `last` time is the duration of the record that the cache check compared it with, when there is one.
+* A task's time is the sum of the times of its steps that ran, fetches included;
+  its `last` time is the sum of the `last` times of those steps, shown only when every command among them has one.
+* `/ last` is shown only when the two differ by more than 20% of the larger and by more than 1 s.
+* Times read `0.4s`, `41.2s`, `1m12s` or `1h02m`.
+  A step time under 0.1 s is left out, with its separator.
+* The time of the `ok:` line is the time kizz spent on those tasks, and the time of the final line is the whole build's.
+
+#### Streams
+
+* Everything that reports the build goes to standard output, in this order: progress lines, the `ok:` line, failure blocks,
+  warning lines and the final line.
+* Standard error holds kizz's own errors and notices: usage and configuration errors, a cache that cannot be used,
+  the notice that kizz waits for the cache lock, the interruption notice, and the questions of `kizz cache reset`.
+* The one line of a task program that goes to standard error is a `print(..., debug=True)` line,
+  so it is never part of the report of the build or of its machine format.
+
+#### Failures
+
+Only tasks still failing when the build ends are failures.
+A task that failed in an early pass and passed later is an intermediate failure:
+it appears only in its progress lines and as a count on the final line.
+Failures are held, never printed while the build runs, and printed once when it ends,
+in the order in which the tasks failed in the last pass.
+Each failure is one block:
+
+```text
+━━ FAIL lint  kizz.md:180  pass 2  step 2 ━━
+command: sh -c exit 3
+cwd: .
+exit: 3 (expect accepts 0)
+looked for and did not find: `target/x`, `Cargo.toml.orig`
+print: lint: starting
+output:
+  … last 40 of 212 lines; full output: kizz why kizz.md:180
+  <the last 40 lines>
+error: <the Starlark message and stack>
+```
+
+* The header names the task, its `file:line`, the pass and the step.
+  `cwd:` is the step's working directory, and `exit:` its exit code with the `expect` that rejected it.
+* A command killed by a signal shows `signal: SIGKILL`, with its signal's name, in place of `exit:`.
+* A failure with no command, such as a missing `PATH`, a bad pattern, `fail()` or a script error, has no `command:`, `cwd:`,
+  `exit:` or `output:` line, and its `error:` holds the Starlark location and message.
+* With `--fail-unchecked`, the block lists each unchecked command with its exit and its own output section.
+* The output of split capture is shown as `stdout:` and `stderr:` sections, each with its own 40-line rule.
+  Output of 40 lines or fewer is shown whole, without the `…` line.
+  When no stored record holds the full output, the `…` line ends with `the full output was not stored` in place of the pointer.
+* The missing-path line is left out when the task looked for no path that is missing,
+  and reads `looked for and did not find: N paths` above 5.
+* The `print:` lines are the task's `print()` lines, and are left out when it printed none.
+* A build that does not settle prints, where failures are, a held block with the inputs that keep changing and who writes them.
+
+#### Warnings
+
+Warnings are held and printed after the failure blocks, one line for each kind that occurred, in this order:
+
+```text
+warning: <N> <kind text>[; first: <file:line>]; details: kizz why <file:line>
+```
+
+* unchecked non-zero exits, `(--fail-unchecked fails them)`;
+* network or socket connections;
+* self-inflicted reruns;
+* commands traced incompletely;
+* files changed by something else during a run;
+* system calls the tracer does not know, `(cached only with --cache-unknown-syscalls)`;
+* fetch warnings, from the `"warn"` failure policy;
+* remote modules that changed.
+
+The pointer names the `kizz.md` and line of the first task of that kind, and the kind text is singular when N is 1.
+A warning that belongs to no task, which `kizz why` cannot show, is printed whole, one line each, before the kind lines:
+discovery warnings, and a target expression that selects no task.
+`--verbose` prints every warning whole under its kind line.
+No warning is repeated: each kind has its one line.
+
+#### Final line
+
+The last line of standard output, in every case, is the final line:
+
+```text
+build succeeded: T tasks, F failed, R ran, C cached[; intermediate failures: N]  time
+```
+
+* The verdict is `build succeeded`, `build failed`, `build did not settle` or `build interrupted`.
+* T is the number of selected tasks, F those failing when the build ends, R those that ran in any pass, and C those fully cached;
+  every count is of tasks.
+* `F failed` is always present, `0 failed` included, so the line has one shape; one task reads `1 task`.
+* Exit statuses are those of [Command line](#command-line), unchanged.
+
+#### Verbose output and `print()`
+
+* With `--verbose`, a step that starts prints `task  step N  command  started`.
+  When it ends, its step line follows, then its captured output in one piece, each line prefixed with `task: `.
+* The `print()` lines of a task are printed when its run ends, with the same prefix, before its task line, under `--verbose` only;
+  otherwise they are shown only in a failing task's block.
+* `--verbose` keeps showing environment values in reasons.
+* `print(..., debug=True)` is for working out why a script does not do what is expected.
+  `debug` is a keyword-only bool, by default `False`, and any other value is a script error.
+  The line is written to standard error as soon as the call is reached, and is never held:
+  it appears neither again under `--verbose`, nor in a failure block, nor in the `print` field of a `failure` record.
+  It reads `<task>  <file>:<line>  pass N: <text>`, where `file:line` is the location of the `print()` call,
+  in the `kizz.md` block or in the module that holds it, and `pass N` is always present, `pass 1` included.
+  A value of several lines gives one such line for each.
+* A debug line is the same with and without `--verbose`, `--quiet`, `--explain`, `--json` and `--output`, in `kizz build`,
+  `kizz run` and `kizz run --quiet`, on a terminal or piped.
+  It is printed each time the call is reached, so once in each pass that runs the task's program, and `kizz run` shows `pass 1`.
+* `debug` is in no step key and no stored record, and in the program hash only as part of the source text that holds it.
+
+#### Terminal handling
+
+* Color: under `--color auto`, both streams are styled only when standard output is a terminal and `NO_COLOR` is unset.
+  `TERM`, `CLICOLOR` and `CLICOLOR_FORCE` work as the environment reference says,
+  except that the test is of standard output for both streams.
+  `--color never` turns color off, and `--color always` forces it.
+* `OK` is green, `FAIL` red and warnings yellow; paths and times are dim, and failure headers have bold rules.
+  Statuses are colored by kind: `new` and the `… changed` kinds cyan, `always` and `untraced` magenta,
+  `uncacheable` and `failed before` yellow, and `unchanged` and `cached` dim.
+* Live status line: only when standard output is a terminal, and never with `--json`, one line, `running <task>: <command>`,
+  cut to the terminal's width, is drawn when a step starts and erased before any other line is printed.
+  It is shown with `--color never` too, since it needs a terminal and not color.
+* Banner: printed only when standard output is a terminal, by every command that prints one.
+  `--quiet` and `--no-banner` leave it out, `--color always` does not bring it back, and `--json` never has it.
+* Piped output holds no carriage return and no escape sequence.
+
+#### Machine format
+
+`kizz build --json` writes JSON Lines to standard output in place of the text, and nothing else is written there.
+`kizz build --output=<file>` writes the same records to `<file>`, in a directory that exists,
+as a new file renamed over `<file>` when the build ends, while standard output keeps the text.
+Both options together write the records to both.
+Under `kizz run`, `--output` and `--json` keep their meaning for the [observation report](#observation-reports),
+which is a different document.
+
+Each line is one JSON object with a `type` of `build`, `task`, `step`, `failure`, `warning` or `summary`.
+The first record is the `build` record and the last is the `summary` record.
+The fields of each type, each list held in one constant in the code that the documentation test reads:
+
+* `build`: `format` (`kizz-build`), `version` (1), `targets`.
+* `task`: `task`, `file`, `line`, `pass`, `status`, `ok`, `seconds`, `last_seconds`.
+* `step`: `task`, `file`, `line`, `pass`, `step`, `kind`
+  (`command` or `fetch`), `command`, `status`, `ok`, `seconds`, `last_seconds`.
+* `failure`: `task`, `file`, `line`, `pass`, `step`, `command`, `cwd`, `exit`, `signal`, `expect`, `message`, `missing`,
+  `missing_count`, `print`, `output`, `output_lines`.
+* `warning`: `kind`, `count`, `first_file`, `first_line`, `messages`.
+* `summary`: `verdict`, `tasks`, `failed`, `ran`, `cached`, `intermediate_failures`, `seconds`, `status` (the exit status).
+
+A `task` record is written for every selected task, fully cached ones included, whatever `--verbose` says.
+`failure.output` holds the same last 40 lines as the text, and `messages` holds every warning of the kind, whole.
 
 ## Discovery
 
@@ -303,7 +550,9 @@ A task program runs commands, captures their output, inspects their exit codes, 
 
 * Starlark through starlark-rust, with its extended dialect so programs can use top-level `if` and `for`.
 * `fail(message)` fails the task.
-  Output from `print(...)` is shown, prefixed with the task's name, or its heading when it has none, or its location.
+  Output from `print(...)` is held: it is shown, prefixed with the task's name, or its heading when it has none, or its location,
+  under `--verbose` and in a failing task's block, as [Output of a build](#output-of-a-build) says.
+  `print(..., debug=True)` prints at once instead, with where it is.
 * Starlark's `json.encode` and `json.decode` are available for strings.
 * There is no sandbox: task programs read and write files, read the caller environment, and run any command.
 
@@ -318,7 +567,7 @@ result = run(
     env=None,  # extra variables for this run only; a None value removes a variable
     cwd=None,  # directory relative to the task directory; None means the task directory
     capture="split",  # "split": stdout and stderr separately; "merged": one stream in exact order
-    stream=False,  # also echo output live to the terminal
+    stream=False,  # echo output live under kizz run; never in a build
     always=False,  # run on every build, even when cached
     untraced=False,  # disable dependency tracing; run once per build
     network=False,  # acknowledge expected socket activity
@@ -347,6 +596,9 @@ result = run(
   If the task environment has no `PATH`, a bare program name is an error that says to set or inherit `PATH`.
 * Output is always captured; `capture` decides how.
   `merged` sends both streams through one pipe, so the order is exact.
+* `stream = True` echoes the output live under `kizz run` only, unless `kizz run --quiet` is given.
+  A build never shows live output: a step's captured output is shown with `--verbose` and with a failing task's block.
+  `stream` is not part of the step key.
 * The result has `rc` (the exit code, or `None` when a signal killed the process), `signal`, `stdout` and `stderr`
   (with `split`), `output` (with `merged`), and `cached` (whether the result came from the cache).
 * Output is decoded as UTF-8 for the program, with invalid bytes replaced; the cache stores the raw bytes.
@@ -361,21 +613,22 @@ The task program decides whether an exit code matters, which codes are acceptabl
 
 * With `expect = None`, the default, `run()` always returns and the program inspects `rc`.
 * With `expect = [0, 1]`, the task fails when the exit code is not in the list or a signal killed the process.
-  Kizz then prints the command, its exit status and its captured output.
+  Kizz then shows the command, its exit status and its captured output in the task's [failure block](#failures).
 * `fail()` fails the task explicitly.
 * A command's non-zero exit or signal is unchecked when its `run()` has no `expect` and the program never checks the result.
   The program checks a result by reading its `rc` or `signal`, as an attribute or with `getattr`, or by encoding it.
   Reading only the result's output or `cached` does not check it.
   `json.encode` and `fs.write_json` encode a result as an object of its attributes and their values.
   Encoding a result checks it: its exit status then leaves the program on purpose, for example in a file for a later step.
-* Once the build settles, kizz warns loudly about each unchecked command in the results that stand.
+* Once the build settles, kizz warns about each unchecked command in the results that stand.
   The results that stand are those of each task's latest run or replay in the build.
   A task that runs again in a later pass replaces its earlier results, so a superseded result never warns.
-  Each warning names the task, the command and how it ended, and the summary repeats it.
+  Each warning names the task, the command and how it ended, and is printed once, among the [warnings](#warnings) of the build.
   A result replayed from the cache of an earlier build warns again, and the warning says that it came from the cache.
   A build that does not settle, or that is interrupted, warns about no unchecked command.
 * `kizz build --fail-unchecked` turns that warning into a task failure when the task program ends.
-  Kizz then prints the command, its exit status and its captured output, as for an unexpected exit.
+  Kizz then shows the command, its exit status and its captured output in the task's [failure block](#failures),
+  as for an unexpected exit.
   As for any failed task, a failure that a later pass replaced does not fail the build.
 
 ### Captured output is cached and becomes a dependency
@@ -671,8 +924,8 @@ Any other native number is an unknown system call, which a newer kernel may have
 The filter stops for it, and the tracer reports its number when a process makes it, then lets the call run.
 By default, a run that makes an unknown system call is treated as incompletely traced: its result is not cached.
 `kizz build --cache-unknown-syscalls` caches such a result anyway.
-Either way, kizz warns loudly when the command runs, naming the command and each unknown call by number,
-and repeats the warning in the summary; `kizz why` lists the unknown calls of each step that made any.
+Either way, kizz warns, naming the command and each unknown call by number, among the [warnings](#warnings) of the build;
+`kizz why` lists the unknown calls of each step that made any.
 The option is not part of the step key, so a result cached with it is reused by later builds with or without it,
 until something that the step recorded changes.
 
@@ -1170,7 +1423,7 @@ If it changes, it changes once and then is used everywhere."
 
 * It applies only when the store holds a copy and upstream gave no answer: a connection, name resolution, TLS or timeout error,
   an HTTP 5xx or 429 status, a rate-limit refusal, or a git transport failure.
-* `"warn"` uses the stored copy with a loud warning, in kizz's usual style, which the summary repeats.
+* `"warn"` uses the stored copy with a warning, which is held and printed among the [warnings](#warnings) of the build.
   `"reuse"` uses the stored copy with nothing on the terminal.
   Kizz records both, and `kizz why` shows them.
 * A failed check is remembered for the rest of the build, and is not retried in every pass.
@@ -1211,8 +1464,8 @@ load(
   They inherit the parent's `ttl` and `on_failure`.
 * A remote module may load relative paths and full URLs only; a local absolute path there is an error.
 * Errors and Starlark tracebacks in a remote module name its canonical URL and its resolved revision.
-* When a remote module's content differs from what the previous build used,
-  kizz prints a loud notice once per build that names the URL and the old and new revision, and the summary repeats it.
+* When a remote module's content differs from what the previous build used, kizz warns once per build,
+  naming the URL and the old and new revision, among the [warnings](#warnings) of the build.
   The reason "the task program changed" names the module.
 
 ### Fragment options
@@ -1237,7 +1490,7 @@ changing the URL outside the fragment affects the cache."
   and never from the task environment.
 * A variable that is unset or empty, without a `:-default`, gives its option the built-in default,
   exactly as if the option were not given.
-  Kizz warns about it, once per build for each load site, and the summary repeats the warning, because it may be a mistake.
+  Kizz warns about it, once per build for each load site, because it may be a mistake.
 * Expansion exists only in the URL fragment of a `load` statement.
   Outside the fragment, `${` is literal text and part of the canonical URL.
   It does not work in functions, in task code or in `fetch()`, where the environment functions, such as `env.caller()`, give values.
@@ -1504,8 +1757,13 @@ for example: "re-ran because `~/.cache/go-build/ab/...` changed; this command wr
 A step that re-runs in consecutive builds for the same self-inflicted reason gets a loud warning,
 and the user can decide whether to add an ignore pattern.
 
-`kizz build` prints a one-line reason for each command it runs, and `--explain` prints the full reasons.
+`kizz build` prints a status from the [fixed vocabulary](#statuses) for each task and step that ran,
+and `--explain` prints the full reasons and the narration of each pass.
 `kizz why` prints the reasons stored by the most recent build.
+For each step, it also shows how the command ended, its exit code or signal, and,
+when the task is selected by `<kizz.md>:<line>` or with `--verbose`, its whole stored output;
+otherwise it shows the number of output lines.
+It reads only what the store already holds.
 `kizz why` also lists each step's untracked `/proc` and `/sys` accesses, so the user can decide whether any should be tracked.
 It also lists each step's connections to the network and to Unix sockets.
 It also lists the system calls that a step made and that the tracer does not know, when there are any.
@@ -1530,11 +1788,12 @@ and how kizz decided:
 * offline
 * reused after a failure, with the error
 
-`--explain` prints the full decision for every fetch, and the one-line output of `kizz build` says when a fetch changed files,
-with the count.
+`--explain` prints the full decision for every fetch.
+In the output of `kizz build`, a fetch that changed files or failed is a step line of its task, with the count of files;
+an unchanged fetch prints nothing.
 A fetch reused under `on_failure="reuse"` prints nothing during the build, but `kizz why` shows it with its error,
 as it shows one reused under `"warn"`.
-When a remote module changed since the previous build, kizz prints the notice that [Remote modules](#remote-modules) describes.
+When a remote module changed since the previous build, kizz prints the warning that [Remote modules](#remote-modules) describes.
 
 ## Order of execution
 
@@ -1572,7 +1831,9 @@ This is the first version of the rule, to be refined later.
   or runs a command whose program cannot be found or started.
   It also fails when a remote module or a `fetch()` fails, as [Failure policy](#failure-policy) says.
   With `--fail-unchecked`, a task also fails when it leaves a non-zero exit unchecked.
-  Kizz prints the error, the Starlark stack and the captured output of the failing command.
+  When the build ends, kizz prints the error,
+  the Starlark stack and the captured output of the failing command in the task's [failure block](#failures),
+  never while the build runs.
 * A failed task does not stop the build: the pass continues with every other task, including tasks that may consume its outputs.
 * Kizz cannot tell why a task failed.
   If any of its commands looked for a path and did not find it (`ENOENT`), the task may have failed because that path was missing,
@@ -1584,7 +1845,8 @@ This is the first version of the rule, to be refined later.
 * A bare program name without `PATH` and an invalid `ignore` or `track` pattern fail their task before kizz starts anything.
   Kizz checks both before the cache check, so every pass of a build fails such a call the same way.
 * When a pass runs nothing and failures remain, nothing those tasks looked for has appeared, so kizz stops.
-  The build fails with exit status 1 and lists each failed task with the paths it looked for and did not find,
+  The build fails with exit status 1.
+  Each failed task has its [failure block](#failures) when the build ends, with the paths it looked for and did not find,
   since any of them may be the cause.
 * Steps that finished before a failure keep their cache entries.
 * On Ctrl-C, kizz starts nothing new, the running command receives the interrupt, and its result is not cached.
@@ -1674,8 +1936,12 @@ Exit status:
 * No option forces caching: a command marked `always`, or of a task marked `cache=never`, always runs.
 * `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls` and `--offline` work as they do for `kizz build`.
 * A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build.
-* Kizz prints each command as it starts, then its output as it comes, as if every `run()` had `stream = True`.
-* A cache hit prints its command marked as cached, then replays its stored output.
+* Without `--quiet`, kizz prints each command as it starts, then its output as it comes, as if every `run()` had `stream = True`.
+  A cache hit prints its command marked as cached, then replays its stored output.
+* `kizz run --quiet`, with `--quiet` written after `run`, prints in the [format of a build](#output-of-a-build): no live output,
+  the task and step lines, the held failure block and warnings,
+  and the final line with the verdicts `run succeeded` and `run failed`.
+  The global option, written before the command, as in `kizz --quiet run <name>`, only leaves out the banner.
 * `--output=<file>` writes an [observation report](#observation-reports) of the commands of the run.
   `--compact` and `--json` shape it as they do for `kizz execute`.
   Each command that ran is the root of its own process tree, and the task program's own accesses are an entry of their own.
@@ -1947,6 +2213,7 @@ Phases 1, 2 and 3 depend only on phase 0, so separate implementers can build the
 Phase 8 depends only on phase 5, so it can be built alongside phases 6 and 7.
 Phases 11 through 21 build [network assets](#network-assets), each after the phases that its dependencies name.
 Nothing a user can reach changes before phase 15, and each later phase documents what it makes visible.
+Phase 22 changes the [output of a build](#output-of-a-build).
 
 ### Phase 0: workspace scaffold
 
@@ -2430,6 +2697,34 @@ Acceptance:
 * No output, record or report holds a credential, a header value or a password.
 * `kizz cache reset <path>` removes the fetch explanations of the tasks under the path.
 
+### Phase 22: build output
+
+Depends on phase 21.
+
+* The core gives the time of each step, its `last` time, step events,
+  the working directory of an unexpected exit and the fields of each failure,
+  with no visible change and no change to a stored encoding.
+* The line model: statuses, times and the layout of [Output of a build](#output-of-a-build), with golden tests, not yet used.
+* `kizz build` prints the progress lines, the `ok:` line and the final line.
+* `kizz why <kizz.md>:<line>`, with how each step ended and its stored output.
+* Failures are held and printed once, as blocks, when the build ends.
+* Warnings are held and printed after the failures, one line per kind.
+* No streaming in a build; `--verbose` shows steps and their output; `print()` is held, and `print(..., debug=True)` is not.
+* Terminal handling: color, the live status line and the banner.
+* `kizz run --quiet` uses the format of a build.
+* The machine format: `kizz build --json` and `--output=<file>`, with every field in the reference.
+* The guides and the measurements page describe the new output, and every page agrees with this section.
+
+Acceptance:
+
+* Golden-output tests for each kind of line, the failure block, each warning kind and the final line, piped and on a terminal,
+  with the example of [Output of a build](#output-of-a-build) as their reference.
+* A build that succeeds prints no command output, no `print()` line and no line for a fully cached task without `--verbose`.
+* A failure and a warning are printed once, after the progress lines, and the final line is the last line of standard output.
+* Piped output holds no escape sequence, no carriage return and no banner.
+* Every record type and field of the machine format has a reference entry, which the documentation test checks.
+* Exit statuses and stored encodings are unchanged.
+
 ## Testing
 
 * Each crate has unit tests.
@@ -2446,6 +2741,14 @@ Acceptance:
   It then checks that the next build succeeds.
 * A test switch that release builds lack makes kizz fault outside every stack guard, so the test sees kizz die of `SIGSEGV`.
 * Explanations have golden-output tests.
+* The output of a build has golden-output tests that compare whole output,
+  with the example of [Output of a build](#output-of-a-build) as their reference.
+  Times are not deterministic: unit tests pin the time format with durations that the test gives,
+  and end-to-end tests compare output with the time fields removed by one shared, documented test helper.
+* The lines of a build are made by code that takes whether standard output is a terminal, its width and the color policy as values,
+  so unit tests pin terminal output without a terminal.
+  One end-to-end test runs the binary on a pseudo-terminal that the test opens with `libc`, which the `kizz` crate already uses,
+  and no other dependency is added for it.
 * A documentation test requires a reference entry for every Starlark global and every member of `env`, `fs` and `task`.
   It also requires one for every `run()` and `fetch()` parameter and result attribute, task option,
   and environment variable that kizz reads.
