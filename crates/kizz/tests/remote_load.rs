@@ -16,6 +16,8 @@
     reason = "test code: the tests assert, lock and start the server's thread"
 )]
 
+mod support;
+
 use std::{
     error::Error,
     fs,
@@ -214,7 +216,9 @@ impl Project {
         ]
     }
 
-    /// Run `kizz build ci` in the project.
+    /// Run `kizz build ci` in the project, a build that reaches its end, and assert
+    /// that its final line is the last line of its standard output
+    /// ([`support::final_line`]).
     fn build(&self) -> TestResult<Run> {
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(PLAIN)
@@ -224,11 +228,13 @@ impl Project {
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()?;
-        Ok(Run {
+        let run = Run {
             status: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        };
+        let _final = support::final_line(&run.stdout);
+        Ok(run)
     }
 
     /// Run `git` with `arguments` in `directory`, with the project's environment
@@ -277,14 +283,19 @@ fn a_module_over_http_is_loaded_checked_and_noticed_when_it_changes() -> TestRes
 
     let first = project.build()?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    assert!(first.stdout.contains("ran `echo one`"), "{first:?}");
+    assert!(
+        first.stdout.contains("\n  step 1  echo one  new  OK"),
+        "{first:?}"
+    );
     // The check and the download of the content, neither conditional.
     assert_eq!(server.requests(), [None, None]);
 
     let second = project.build()?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert!(
-        second.stdout.contains("0 commands ran, 1 cached"),
+        second
+            .stdout
+            .contains("\nbuild succeeded: 1 task, 0 failed, 0 ran, 1 cached  "),
         "{second:?}"
     );
     // One conditional request, which the server answers with 304.
@@ -294,9 +305,10 @@ fn a_module_over_http_is_loaded_checked_and_noticed_when_it_changes() -> TestRes
     server.change("greeting = \"two\"\n", "\"v2\"");
     let third = project.build()?;
     assert_eq!(third.status, Some(0), "{third:?}");
-    assert!(third.stdout.contains("ran `echo two`"), "{third:?}");
     assert!(
-        third.stdout.contains("the task program changed"),
+        third
+            .stdout
+            .contains("\n  step 1  echo two  program changed  OK"),
         "{third:?}"
     );
     let notice = format!(
@@ -336,6 +348,9 @@ fn a_module_in_a_local_repository_loads_its_sibling() -> TestResult {
 
     let run = project.build()?;
     assert_eq!(run.status, Some(0), "{run:?}");
-    assert!(run.stdout.contains("ran `echo from-git`"), "{run:?}");
+    assert!(
+        run.stdout.contains("\n  step 1  echo from-git  new  OK"),
+        "{run:?}"
+    );
     Ok(())
 }

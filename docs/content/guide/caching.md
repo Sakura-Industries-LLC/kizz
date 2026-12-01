@@ -100,6 +100,10 @@ Each of these runs a command, and its explanation says which one did:
 * `kizz run --no-cache` was given;
 * the previous run could not be cached, and why.
 
+`kizz build` shows the first of these on each line of a task or a step that ran, as one short status, such as `new`,
+`changed: notes.txt` or `always`; [the command-line reference](@/reference/command-line.md#output-of-a-build) lists every status.
+`kizz build --explain` and `kizz why` give the full explanation.
+
 ## Results that are not cached
 
 Some results are never a cache hit in a later build: their commands run again in the next build that reaches them.
@@ -136,7 +140,8 @@ It runs at most once per build, when a pass first reaches it, and later passes o
 Its dependencies are still recorded, and if it rewrites files with the same content, the steps that read them stay cached.
 
 ```text
-ran `sh -c echo uploading` in kizz.md:5 (Upload) step 1: marked `always`
+Upload  kizz.md:5  always  OK  0.4s
+  step 1  sh -c echo uploading  always  OK  0.4s
 ```
 
 ### timestamps

@@ -829,9 +829,14 @@ fn with_files<R>(
     };
     let result = cells::update(accesses, |accesses| {
         cells::update(changes, |changes| {
-            cells::update(outcomes, |outcomes| {
+            let start = changes.len();
+            let result = cells::update(outcomes, |outcomes| {
                 f(&mut Files::new(dir, accesses, changes).noting(outcomes.as_mut()))
-            })
+            });
+            if call == "fetch()" {
+                changes.fetched_after(start);
+            }
+            result
         })
     });
     result.map_err(starlark::Error::new_other)

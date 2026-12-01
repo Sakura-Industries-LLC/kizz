@@ -3068,3 +3068,32 @@ fn built_headings_parse() {
         Err("/x/: no heading with an anchor for the thing".to_owned())
     );
 }
+
+/// The rows of the status table in `text`: the table lines from the one of `new`
+/// to the one of `unchanged`, each trimmed.
+fn status_rows(text: &str) -> Vec<&str> {
+    let mut rows = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if rows.is_empty() && !line.starts_with("| `new` |") {
+            continue;
+        }
+        rows.push(line);
+        if line.starts_with("| `unchanged` (task)") {
+            break;
+        }
+    }
+    rows
+}
+
+/// The command-line reference lists the statuses of the build output exactly as
+/// the spec, `architecture.md`, does.
+#[test]
+fn the_reference_lists_the_statuses_of_the_spec() -> io::Result<()> {
+    let spec =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../architecture.md"))?;
+    let reference = read_page(COMMAND_LINE)?;
+    let expected = status_rows(&spec);
+    assert_eq!(expected.len(), 12, "{expected:?}");
+    assert_eq!(status_rows(&reference), expected);
+    Ok(())
+}

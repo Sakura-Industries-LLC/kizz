@@ -230,8 +230,8 @@ Planned: `kizz build --parallel`, to run independent tasks at once; today it is 
 * Every pass tries every selected task, and a failed task does not stop the pass.
 * When a command ran in a pass, or a task program changed a file, kizz checks every selected task again in another pass.
   A task whose recorded inputs changed runs again; one whose inputs did not change is a cache hit.
-* The build ends with a pass that runs nothing.
-  The summary counts the passes that the build needed to settle, and not that final pass, which only confirms it.
+* The build ends with a pass that runs nothing, and prints nothing for it.
+  Without `--explain`, no line narrates the passes: a task that runs again in a later pass shows `pass N` on its line.
 * A build that has not settled after one more pass than it has tasks stops with an error that names the paths that keep changing
   and who writes them.
 
@@ -257,10 +257,12 @@ run("sh", "-c", "mkdir -p gen; echo hi > gen/notes.txt", expect = [0])
 ```
 ````
 
-The first build fails "Package", runs "Generate", and then runs "Package" again, because the file it looked for appeared:
+The first build fails "Package", runs "Generate", and then runs "Package" again, in pass 2, because the file it looked for appeared.
+Standard output and standard error are shown together:
 
 ```text
-ran `cat gen/notes.txt` in kizz.md:5 (Package) step 1: never run: there is no record for this step
+Package  kizz.md:5  new  FAIL  0.0s
+  step 1  cat gen/notes.txt  new  FAIL
 error: kizz.md:5 (Package) failed:
   command `cat gen/notes.txt`: exit code 1, but `expect` accepts exit code 0
   --- stdout ---
@@ -275,18 +277,20 @@ error: kizz.md:5 (Package) failed:
   7 | copy = run("cat", "gen/notes.txt", expect = [0])
     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     |
-ran `sh -c mkdir -p gen; echo hi > gen/notes.txt` in kizz.md:13 (Generate) step 1: never run: there is no record for this step
-pass 2: a command ran in pass 1, so every selected task is checked again
-ran `cat gen/notes.txt` in kizz.md:5 (Package) step 1: `gen/notes.txt` changed (appeared)
-pass 3: a command ran and a task program changed a file in pass 2, so every selected task is checked again
-build succeeded: 2 tasks, settled in 2 passes; 3 commands ran, 0 cached
+Generate  kizz.md:13  new  OK  0.0s
+  step 1  sh -c mkdir -p gen; echo hi > gen/notes.txt  new  OK
+Package  kizz.md:5  pass 2  changed: gen/notes.txt  OK  0.0s
+  step 1  cat gen/notes.txt  changed: gen/notes.txt  OK
+build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1  0.1s
 ```
 
-The build succeeded, because no task failed in the pass that ended it.
+The build succeeded, because no task failed in the pass that ended it;
+the final line counts "Package" among the intermediate failures, the tasks that failed in an earlier pass only.
 The next build finds everything cached:
 
 ```text
-build succeeded: 2 tasks, settled in 1 pass; 0 commands ran, 2 cached
+ok: 2 tasks unchanged  0.0s
+build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached  0.0s
 ```
 
 ## Failure handling

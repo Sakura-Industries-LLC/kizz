@@ -188,6 +188,9 @@ pub struct TaskResult {
     /// in the run, its modules' top-level code included, in the order it first
     /// changed each, without repeats.
     pub changed: Vec<AbsolutePath>,
+    /// Whether the task program changed a file of `changed` other than through a
+    /// `fetch()`: `false` when only fetches changed files.
+    pub program_changed: bool,
     /// The steps the run left unchecked, in the order they ran: each exited with a
     /// non-zero code or was killed by a signal, had no `expect`, and the program
     /// never read its result's `rc` or `signal` and never encoded the result.
@@ -624,6 +627,7 @@ impl Builder<'_> {
                 result,
                 missing,
                 changed: changes.paths(),
+                program_changed: changes.changed_by_program(),
                 unchecked,
                 fetches,
                 fetch_nanos,

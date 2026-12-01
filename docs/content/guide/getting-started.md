@@ -91,19 +91,23 @@ kizz --no-banner build ci
 ```
 
 ```text
-ran `wc -w notes.txt` in kizz.md:5 (Count the words) step 1: never run: there is no record for this step
-pass 2: a command ran and a task program changed a file in pass 1, so every selected task is checked again
-build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached
+Count the words  kizz.md:5  new  OK  0.1s
+  step 1  wc -w notes.txt  new  OK  0.1s
+build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
-Kizz printed each command it ran, with the reason it ran.
-Because a command ran, kizz checked the task again in a second pass, in which nothing ran, so the build was finished.
-[The kizz.md page](@/guide/kizz-md.md) explains passes.
+Kizz printed one line for the task that ran, with its status, `new`, and its time, and one line under it for each command that ran.
+Because a command ran, kizz checked the task again in a second pass, in which nothing ran, so the build was finished;
+the second pass prints nothing.
+The last line says how the build ended: 1 task, none failed, 1 ran, none fully cached, and how long the build took.
+[The kizz.md page](@/guide/kizz-md.md) explains passes,
+and [the command-line reference](@/reference/command-line.md#output-of-a-build) every status.
 
-Build again, and the command is cached:
+Build again, and the task is fully cached, so kizz only counts it:
 
 ```text
-build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached
+ok: 1 task unchanged  0.0s
+build succeeded: 1 task, 0 failed, 0 ran, 1 cached  0.0s
 ```
 
 The task program itself ran again, as it does in every build, but `run()` gave it the recorded result of `wc`.
@@ -111,9 +115,9 @@ The task program itself ran again, as it does in every build, but `run()` gave i
 Now change `notes.txt` to `one two three four` and build again:
 
 ```text
-ran `wc -w notes.txt` in kizz.md:5 (Count the words) step 1: `notes.txt` changed (size changed from 14 to 19 bytes)
-pass 2: a command ran and a task program changed a file in pass 1, so every selected task is checked again
-build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached
+Count the words  kizz.md:5  changed: notes.txt  OK  0.1s
+  step 1  wc -w notes.txt  changed: notes.txt  OK  0.1s
+build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
 ## Asking why

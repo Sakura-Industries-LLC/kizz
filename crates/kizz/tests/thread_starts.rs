@@ -19,6 +19,8 @@
     reason = "test code: the tests assert, lock and print"
 )]
 
+mod support;
+
 use std::{
     error::Error,
     fs,
@@ -111,6 +113,8 @@ fn a_build_whose_first_thread_starts_fail_succeeds_as_without_them() -> TestResu
     let plain = build(&plain_root, plain_cache.path(), None)?;
     assert_eq!(plain.status, Some(0), "{plain:?}");
     let retried = build(&retried_root, retried_cache.path(), Some("3"))?;
+    let _final = support::final_line(&plain.stdout);
+    let _final = support::final_line(&retried.stdout);
     assert_eq!(retried, plain);
     assert_ne!(retried.status, Some(101));
     assert!(!retried.stderr.contains("panicked"), "{retried:?}");

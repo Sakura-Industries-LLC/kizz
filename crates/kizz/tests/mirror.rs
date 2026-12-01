@@ -16,6 +16,8 @@
     reason = "test code: the tests assert"
 )]
 
+mod support;
+
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -179,10 +181,26 @@ impl Fixture {
             .collect())
     }
 
-    /// Run `kizz build ci` in the project, and return its exit code and both
-    /// output streams together.
+    /// Run `kizz build ci` in the project, a build that reaches its end; assert
+    /// that its final line is the last line of its standard output
+    /// ([`support::final_line`]), and return its exit code and both output streams
+    /// together.
     fn build(&self) -> TestResult<(Option<i32>, String)> {
-        self.kizz(&["build", "ci"])
+        let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+            .args(PLAIN)
+            .args(["build", "ci"])
+            .env_clear()
+            .envs(environment(&self.home))
+            .env("KIZZ_CACHE_DIR", &self.cache)
+            .current_dir(&self.project)
+            .stdin(Stdio::null())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let _final = support::final_line(&stdout);
+        Ok((
+            output.status.code(),
+            format!("{stdout}{}", String::from_utf8_lossy(&output.stderr)),
+        ))
     }
 
     /// Run `kizz` with `arguments` in the project, and return its exit code and

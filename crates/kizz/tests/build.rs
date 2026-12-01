@@ -44,6 +44,8 @@ use kizz_store::{
 };
 use tempfile::TempDir;
 
+mod support;
+
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -56,7 +58,10 @@ const PATH: &str = "/usr/bin:/bin";
 /// The start of every terminal escape sequence.
 const ESCAPE: &str = "\u{1b}[";
 
-/// The one-line reason of a command that never ran.
+/// The status of a step or a task that never ran before.
+const NEW: &str = "new";
+
+/// The full reason of a command that never ran, as `--explain` gives it.
 const NEVER_RUN: &str = "never run: there is no record for this step";
 
 /// The variable that makes [`helper_process`] act as a helper program, which a
@@ -95,16 +100,53 @@ fn text(lines: &[&str]) -> String {
     out
 }
 
-/// The line `kizz build` prints for a command that ran.
-fn ran(
-    command: &str,
-    task: &str,
-    reason: &str,
+/// The line `kizz build` prints for a run of a task, without its time field:
+/// `name  file:line  [pass N]  status  OK|FAIL`, with the pass field from pass 2 on.
+fn task(
+    name: &str,
+    file_line: &str,
+    pass: usize,
+    status: &str,
+    ok: &str,
 ) -> String {
-    format!("ran `{command}` in {task} step 1: {reason}")
+    if pass >= 2 {
+        format!("{name}  {file_line}  pass {pass}  {status}  {ok}")
+    } else {
+        format!("{name}  {file_line}  {status}  {ok}")
+    }
 }
 
-/// The line `kizz build` prints when pass `pass` begins.
+/// The line `kizz build` prints for step `number` of a task, without its time
+/// field: `  step N  command  status  OK|FAIL`.
+fn step(
+    number: usize,
+    command: &str,
+    status: &str,
+    ok: &str,
+) -> String {
+    format!("  step {number}  {command}  {status}  {ok}")
+}
+
+/// `command` as a step line shows it: as it is up to 72 characters, and cut to its
+/// first 71 and `…` when it is longer.
+fn cut(command: &str) -> String {
+    if command.chars().count() <= 72 {
+        return command.to_owned();
+    }
+    let mut cut: String = command.chars().take(71).collect();
+    cut.push('…');
+    cut
+}
+
+/// The standard output of the build `run`, which reached its end, with its time
+/// fields removed ([`support::untimed`]), after asserting that its final line is
+/// its last line ([`support::final_line`]).
+fn untimed(run: &Run) -> String {
+    let _final = support::final_line(&run.stdout);
+    support::untimed(&run.stdout)
+}
+
+/// The line `kizz build --explain` prints when pass `pass` begins.
 fn pass(pass: usize) -> String {
     format!(
         "pass {pass}: a command ran in pass {}, so every selected task is checked again",
@@ -260,10 +302,11 @@ impl Project {
     }
 }
 
-/// Two tasks in the wrong order settle in two passes on the first build and in one
-/// pass on the second, as the summaries report; the final pass, which runs nothing,
-/// is not counted. With `--verbose`, the cached commands are listed in the learned
-/// order.
+/// Two tasks in the wrong order: the first build prints the line of each task that
+/// ran, with its step, and `Use` again in pass 2, whose input `Make` created; the
+/// final pass, which runs nothing, prints nothing. The second build runs nothing,
+/// so it counts the fully cached tasks; with `--verbose`, it prints the line of
+/// each, in the learned order, in place of the count.
 #[test]
 fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
     let project = Project::new()?;
@@ -275,46 +318,48 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            &ran("cat out.txt", "kizz.md:3 (Use)", NEVER_RUN),
-            &ran("sh -c echo made > out.txt", "kizz.md:10 (Make)", NEVER_RUN),
-            &pass(2),
-            &ran(
-                "cat out.txt",
-                "kizz.md:3 (Use)",
-                "`out.txt` changed (appeared)"
-            ),
-            &pass(3),
-            "build succeeded: 2 tasks, settled in 2 passes; 3 commands ran, 0 cached",
+            &task("Use", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "cat out.txt", NEW, "OK"),
+            &task("Make", "kizz.md:10", 1, NEW, "OK"),
+            &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+            &task("Use", "kizz.md:3", 2, "changed: out.txt", "OK"),
+            &step(1, "cat out.txt", "changed: out.txt", "OK"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
     );
     assert_eq!(first.stderr, "", "{first:?}");
 
-    let second = project.run("", &["--verbose", "build", "ci"])?;
+    let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        second.stdout,
+        untimed(&second),
         text(&[
-            "cached `sh -c echo made > out.txt` in kizz.md:10 (Make) step 1",
-            "cached `cat out.txt` in kizz.md:3 (Use) step 1",
-            "build succeeded: 2 tasks, settled in 1 pass; 0 commands ran, 2 cached",
+            "ok: 2 tasks unchanged",
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached",
         ])
     );
     assert_eq!(second.stderr, "", "{second:?}");
 
-    // Without `--verbose`, cached commands are only counted.
-    let third = project.run("", &["build", "ci"])?;
-    assert_eq!(third.status, Some(0), "{third:?}");
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
     assert_eq!(
-        third.stdout,
-        text(&["build succeeded: 2 tasks, settled in 1 pass; 0 commands ran, 2 cached"])
+        untimed(&verbose),
+        text(&[
+            "Make  kizz.md:10  unchanged  OK",
+            "Use  kizz.md:3  unchanged  OK",
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached",
+        ])
     );
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
     assert!(!project.has_lock_file());
     Ok(())
 }
 
-/// `--explain` prints the full reason for every command, cached ones included.
+/// `--explain` narrates the passes and prints the full reasons under the line of
+/// every step that ran and of every cached step the first time the build reaches
+/// it; the same build without it prints no line that starts with `pass`.
 #[test]
 fn explain_prints_the_full_reason_for_every_command() -> TestResult {
     let project = Project::new()?;
@@ -326,36 +371,62 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
     let first = project.run("", &["build", "--explain", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            "ran `cat out.txt` in kizz.md:3 (Use) step 1",
-            "  ran because:",
-            &format!("    {NEVER_RUN}"),
-            "ran `sh -c echo made > out.txt` in kizz.md:10 (Make) step 1",
-            "  ran because:",
-            &format!("    {NEVER_RUN}"),
+            &task("Use", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "cat out.txt", NEW, "OK"),
+            "    ran because:",
+            &format!("      {NEVER_RUN}"),
+            &task("Make", "kizz.md:10", 1, NEW, "OK"),
+            &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+            "    ran because:",
+            &format!("      {NEVER_RUN}"),
             &pass(2),
-            "ran `cat out.txt` in kizz.md:3 (Use) step 1",
-            "  ran because:",
-            "    1 input changed:",
-            "      `out.txt`: appeared; last written by step 1 of kizz.md:10 (Make) in this build",
+            &task("Use", "kizz.md:3", 2, "changed: out.txt", "OK"),
+            &step(1, "cat out.txt", "changed: out.txt", "OK"),
+            "    ran because:",
+            "      1 input changed:",
+            "        `out.txt`: appeared; last written by step 1 of kizz.md:10 (Make) in this \
+             build",
             &pass(3),
-            "build succeeded: 2 tasks, settled in 2 passes; 3 commands ran, 0 cached",
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
     );
 
     let second = project.run("", &["build", "--explain", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        second.stdout,
+        untimed(&second),
         text(&[
-            "cached `sh -c echo made > out.txt` in kizz.md:10 (Make) step 1",
-            "  cached: no recorded input changed",
-            "cached `cat out.txt` in kizz.md:3 (Use) step 1",
-            "  cached: no recorded input changed",
-            "build succeeded: 2 tasks, settled in 1 pass; 0 commands ran, 2 cached",
+            "Make  kizz.md:10  unchanged  OK",
+            &step(1, "sh -c echo made > out.txt", "cached", "OK"),
+            "    cached: no recorded input changed",
+            "Use  kizz.md:3  unchanged  OK",
+            &step(1, "cat out.txt", "cached", "OK"),
+            "    cached: no recorded input changed",
+            "ok: 2 tasks unchanged",
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached",
         ])
     );
+    assert_eq!(second.stderr, "", "{second:?}");
+
+    // The same project in a fresh cache takes two passes again, without `--explain`.
+    let fresh = Project::new()?;
+    fresh.kizz_md("", &[
+        ("Use", "run(\"cat\", \"out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+    ])?;
+    let plain = fresh.run("", &["build", "ci"])?;
+    assert_eq!(plain.status, Some(0), "{plain:?}");
+    assert!(
+        plain.stdout.contains("  pass 2  "),
+        "the build did not take two passes: {plain:?}"
+    );
+    assert!(
+        !plain.stdout.lines().any(|line| line.starts_with("pass")),
+        "{plain:?}"
+    );
+    let _final = support::final_line(&plain.stdout);
     assert_eq!(second.stderr, "", "{second:?}");
     Ok(())
 }
@@ -387,29 +458,35 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
     let project = Project::new()?;
     project.write("in.txt", "input\n")?;
     project.write("kizz.md", CACHE_NEVER_AND_NAMED)?;
-    let ran_line = "ran `cat in.txt` in kizz.md:3 (Fresh) step 1\n";
-
     let first = project.run("", &["build", "--explain", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first
-            .stdout
-            .starts_with(&format!("{ran_line}  ran because:\n    {NEVER_RUN}\n")),
+        untimed(&first).starts_with(&text(&[
+            &task("Fresh", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "cat in.txt", NEW, "OK"),
+            "    ran because:",
+            &format!("      {NEVER_RUN}"),
+        ])),
         "{first:?}"
     );
     assert_eq!(first.stderr, "", "{first:?}");
 
+    let always = text(&[
+        &task("Fresh", "kizz.md:3", 1, "always", "OK"),
+        &step(1, "cat in.txt", "always", "OK"),
+    ]);
     for build in 2..=3 {
         let again = project.run("", &["build", "--explain", "ci"])?;
         assert_eq!(again.status, Some(0), "{build}: {again:?}");
+        let again_text = untimed(&again);
         assert!(
-            again.stdout.starts_with(&format!(
-                "{ran_line}  ran because:\n    its task is marked `cache=never`\n"
+            again_text.starts_with(&format!(
+                "{always}    ran because:\n      its task is marked `cache=never`\n"
             )),
             "{build}: {again:?}"
         );
         assert_eq!(
-            again.stdout.matches(ran_line).count(),
+            again_text.matches("  step 1  cat in.txt  ").count(),
             1,
             "{build}: {again:?}"
         );
@@ -424,6 +501,12 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
             "{why:?}"
         );
     }
+    let plain = project.run("", &["build", "ci"])?;
+    assert_eq!(plain.status, Some(0), "{plain:?}");
+    assert_eq!(
+        untimed(&plain),
+        format!("{always}build succeeded: 1 task, 0 failed, 1 ran, 0 cached\n")
+    );
     let records = project.step_records()?;
     assert_eq!(records.len(), 1, "{records:?}");
     let commands: Vec<&[String]> = records
@@ -453,11 +536,11 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            &ran("cat in.txt", "kizz.md:3 (Use)", NEVER_RUN),
-            &pass(2),
-            "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Use", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "cat in.txt", NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
 
@@ -468,19 +551,22 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
     let second = project.run("", &["build", "--explain", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        second.stdout,
+        untimed(&second),
         text(&[
-            "cached `cat in.txt` in kizz.md:3 (Use) step 1",
-            "  cached: no recorded input changed",
+            "Use  kizz.md:3  unchanged  OK",
+            &step(1, "cat in.txt", "cached", "OK"),
+            "    cached: no recorded input changed",
+            &task("Update", "kizz.md:10", 1, "program changed", "OK"),
             "pass 2: a task program changed a file in pass 1, so every selected task is checked \
              again",
-            "ran `cat in.txt` in kizz.md:3 (Use) step 1",
-            "  ran because:",
-            "    1 input changed:",
-            "      `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
+            &task("Use", "kizz.md:3", 2, "changed: in.txt", "OK"),
+            &step(1, "cat in.txt", "changed: in.txt", "OK"),
+            "    ran because:",
+            "      1 input changed:",
+            "        `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
              kizz.md:10 (Update) in this build",
             &pass(3),
-            "build succeeded: 2 tasks, settled in 2 passes; 1 command ran, 0 cached",
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
     );
     assert_eq!(second.stderr, "", "{second:?}");
@@ -488,8 +574,11 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(0), "{third:?}");
     assert_eq!(
-        third.stdout,
-        text(&["build succeeded: 2 tasks, settled in 1 pass; 0 commands ran, 1 cached"])
+        untimed(&third),
+        text(&[
+            "ok: 2 tasks unchanged",
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached",
+        ])
     );
     assert_eq!(third.stderr, "", "{third:?}");
     assert!(!project.has_lock_file());
@@ -510,23 +599,23 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
     let sub = project.run("sub", &["build", "ci"])?;
     assert_eq!(sub.status, Some(0), "{sub:?}");
     assert_eq!(
-        sub.stdout,
+        untimed(&sub),
         text(&[
-            &ran("sh -c echo sub > sub.txt", "kizz.md:3 (Sub)", NEVER_RUN),
-            &pass(2),
-            "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Sub", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "sh -c echo sub > sub.txt", NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
 
     let parent = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(parent.status, Some(0), "{parent:?}");
     assert_eq!(
-        parent.stdout,
+        untimed(&parent),
         text(&[
-            &ran("cat sub/sub.txt", "kizz.md:3 (Top)", NEVER_RUN),
-            "cached `sh -c echo sub > sub.txt` in sub/kizz.md:3 (Sub) step 1",
-            &pass(2),
-            "build succeeded: 2 tasks, settled in 1 pass; 1 command ran, 1 cached",
+            &task("Top", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "cat sub/sub.txt", NEW, "OK"),
+            "Sub  sub/kizz.md:3  unchanged  OK",
+            "build succeeded: 2 tasks, 0 failed, 1 ran, 1 cached",
         ])
     );
     assert_eq!(parent.stderr, "", "{parent:?}");
@@ -572,8 +661,8 @@ fn a_second_build_waits_for_the_first_and_says_what_it_waits_for() -> TestResult
     let first = first.wait_with_output()?;
     assert_eq!(first.status.code(), Some(0), "{first:?} {first_rest:?}");
     assert_eq!(
-        first_rest.last().map(String::as_str),
-        Some("build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached"),
+        first_rest.last().map(|line| support::untimed_line(line)),
+        Some("build succeeded: 1 task, 0 failed, 1 ran, 0 cached"),
         "{first_rest:?}"
     );
     let second = second.wait_with_output()?;
@@ -581,8 +670,11 @@ fn a_second_build_waits_for_the_first_and_says_what_it_waits_for() -> TestResult
     assert_eq!(second.status.code(), Some(0), "{second:?} {rest:?}");
     assert_eq!(rest, Vec::<String>::new());
     assert_eq!(
-        String::from_utf8_lossy(&second.stdout),
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        support::untimed(&String::from_utf8_lossy(&second.stdout)),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     assert!(!project.has_lock_file());
     Ok(())
@@ -609,13 +701,14 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
     let output = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(130), "{rest:?} {stderr}");
+    let rest: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
     assert_eq!(rest, [
-        ran(
-            "sh -c echo started; sleep 30",
-            "kizz.md:3 (Wait)",
-            NEVER_RUN
-        ),
-        "build interrupted: 1 task, stopped after 1 pass; 1 command ran, 0 cached".to_owned(),
+        task("Wait", "kizz.md:3", 1, NEW, "OK").as_str(),
+        step(1, "sh -c echo started; sleep 30", NEW, "OK").as_str(),
+        "build interrupted: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
     assert!(
         stderr.contains("error: the build was interrupted"),
@@ -681,13 +774,14 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     let output = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(130), "{rest:?} {stderr}");
+    let rest: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
     assert_eq!(rest, [
-        ran(
-            &format!("sh -c {HANDLES_INTERRUPTS}"),
-            "kizz.md:3 (Trap)",
-            NEVER_RUN
-        ),
-        "build interrupted: 1 task, stopped after 1 pass; 1 command ran, 0 cached".to_owned(),
+        task("Trap", "kizz.md:3", 1, NEW, "OK").as_str(),
+        step(1, &cut(&format!("sh -c {HANDLES_INTERRUPTS}")), NEW, "OK").as_str(),
+        "build interrupted: 1 task, 0 failed, 1 ran, 0 cached",
     ]);
     assert_eq!(
         fs::read_to_string(project.root.join("interrupts"))?,
@@ -709,13 +803,21 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     project.write("stop", "")?;
     let next = project.run("", &["build", "ci"])?;
     assert_eq!(next.status, Some(0), "{next:?}");
-    let reason = "the previous run could not be cached: interrupted, and exited with code 3";
-    assert!(
-        next.stdout.contains(&ran(
-            &format!("sh -c {HANDLES_INTERRUPTS}"),
-            "kizz.md:3 (Trap)",
-            reason
-        )),
+    let status = "uncacheable: interrupted, and exited with code 3";
+    assert_eq!(
+        untimed(&next),
+        text(&[
+            // The command streams its output live until Step 9 ends streaming in a build.
+            "started",
+            &task("Trap", "kizz.md:3", 1, status, "OK"),
+            &step(
+                1,
+                &cut(&format!("sh -c {HANDLES_INTERRUPTS}")),
+                status,
+                "OK"
+            ),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ]),
         "{next:?}"
     );
     assert_eq!(
@@ -752,18 +854,15 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
-        run.stdout,
+        untimed(&run),
         text(&[
-            &ran("cat gen.txt", "kizz.md:3 (Check)", NEVER_RUN),
-            &ran("sh -c echo gen > gen.txt", "kizz.md:10 (Gen)", NEVER_RUN),
-            &pass(2),
-            &ran(
-                "cat gen.txt",
-                "kizz.md:3 (Check)",
-                "`gen.txt` changed (appeared)"
-            ),
-            &pass(3),
-            "build succeeded: 2 tasks, settled in 2 passes; 3 commands ran, 0 cached",
+            &task("Check", "kizz.md:3", 1, NEW, "FAIL"),
+            &step(1, "cat gen.txt", NEW, "FAIL"),
+            &task("Gen", "kizz.md:10", 1, NEW, "OK"),
+            &step(1, "sh -c echo gen > gen.txt", NEW, "OK"),
+            &task("Check", "kizz.md:3", 2, "changed: gen.txt", "OK"),
+            &step(1, "cat gen.txt", "changed: gen.txt", "OK"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
     );
     for expected in [
@@ -799,14 +898,15 @@ fn a_task_whose_program_a_later_task_builds_runs_again_once_it_exists() -> TestR
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
-        run.stdout,
+        untimed(&run),
         text(&[
-            &ran("gen", "kizz.md:3 (Use)", NEVER_RUN),
-            &ran("cp gen.sh bin/gen", "kizz.md:11 (Compile)", NEVER_RUN),
-            &pass(2),
-            &ran("gen", "kizz.md:3 (Use)", "`bin/gen` changed (appeared)"),
-            &pass(3),
-            "build succeeded: 2 tasks, settled in 2 passes; 3 commands ran, 0 cached",
+            &task("Use", "kizz.md:3", 1, NEW, "FAIL"),
+            &step(1, "gen", NEW, "FAIL"),
+            &task("Compile", "kizz.md:11", 1, NEW, "OK"),
+            &step(1, "cp gen.sh bin/gen", NEW, "OK"),
+            &task("Use", "kizz.md:3", 2, "changed: bin/gen", "OK"),
+            &step(1, "gen", "changed: bin/gen", "OK"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
     );
     assert!(
@@ -831,12 +931,13 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(1), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            &ran("cat never.txt", "kizz.md:3 (Check)", NEVER_RUN),
-            &ran("true", "kizz.md:10 (Fine)", NEVER_RUN),
-            &pass(2),
-            "build failed: 2 tasks, 1 failed, settled in 1 pass; 2 commands ran, 0 cached",
+            &task("Check", "kizz.md:3", 1, NEW, "FAIL"),
+            &step(1, "cat never.txt", NEW, "FAIL"),
+            &task("Fine", "kizz.md:10", 1, NEW, "OK"),
+            &step(1, "true", NEW, "OK"),
+            "build failed: 2 tasks, 1 failed, 2 ran, 0 cached",
         ])
     );
     // The error is printed once, when the task ran, and the summary lists the task
@@ -861,8 +962,12 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(1), "{second:?}");
     assert_eq!(
-        second.stdout,
-        text(&["build failed: 2 tasks, 1 failed, settled in 1 pass; 0 commands ran, 2 cached"])
+        untimed(&second),
+        text(&[
+            &task("Check", "kizz.md:3", 1, "failed before", "FAIL"),
+            "ok: 1 task unchanged",
+            "build failed: 2 tasks, 1 failed, 1 ran, 1 cached",
+        ])
     );
     assert!(
         second.stderr.contains("error: kizz.md:3 (Check) failed:\n"),
@@ -886,18 +991,21 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            &ran("./tool.sh", "kizz.md:3 (Tool)", NEVER_RUN),
-            &pass(2),
-            "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Tool", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "./tool.sh", NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        second.stdout,
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        untimed(&second),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
 
     // `chmod a-x`: the mode loses every execute bit, and the bytes stay the same.
@@ -906,15 +1014,11 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(1), "{third:?}");
     assert_eq!(
-        third.stdout,
+        untimed(&third),
         text(&[
-            &ran(
-                "./tool.sh",
-                "kizz.md:3 (Tool)",
-                "`tool.sh` changed (permissions changed from 0755 to 0644)"
-            ),
-            &pass(2),
-            "build failed: 1 task, 1 failed, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Tool", "kizz.md:3", 1, "changed: tool.sh", "FAIL"),
+            &step(1, "./tool.sh", "changed: tool.sh", "FAIL"),
+            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
         ])
     );
     for expected in ["error: kizz.md:3 (Tool) failed:\n", "is not executable"] {
@@ -934,16 +1038,10 @@ const NO_PATH: &str = "cannot run `true`: a program name without `/` is looked u
 /// program inherits nothing; its block opens on line 3.
 const BARE: &str = "# Bare\n\n```starlark ci name=bare\nrun(\"true\")\n```\n";
 
-/// Whether `line` is a line that `kizz build` prints for a command that ran:
-/// "ran `COMMAND` in TASK step N: REASON".
-fn is_ran_line(line: &str) -> bool {
-    line.starts_with("ran `") && line.contains(" step ") && line.contains(": ")
-}
-
 /// `kizz build` of a task whose `run("true")` has no `PATH` fails before kizz
 /// starts anything: it exits with 1, prints the task's error with the message of
-/// `NoPathError` once, prints no `ran` line and no "did not settle", and its summary
-/// counts no command and one pass.
+/// `NoPathError` once, prints the task's line with no step line and no "did not
+/// settle".
 #[test]
 fn a_build_whose_run_has_no_path_fails_after_one_pass() -> TestResult {
     let project = Project::new()?;
@@ -952,10 +1050,16 @@ fn a_build_whose_run_has_no_path_fails_after_one_pass() -> TestResult {
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
     assert_eq!(
-        run.stdout,
-        text(&["build failed: 1 task, 1 failed, settled in 1 pass; 0 commands ran, 0 cached"])
+        untimed(&run),
+        text(&[
+            &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
+            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
+        ])
     );
-    assert!(!run.stdout.lines().any(is_ran_line), "{run:?}");
+    assert!(
+        !run.stdout.lines().any(|line| line.starts_with("  step ")),
+        "{run:?}"
+    );
     assert_eq!(run.stderr.matches(NO_PATH).count(), 1, "{run:?}");
     assert_eq!(
         run.stderr
@@ -980,8 +1084,8 @@ fn a_build_whose_run_has_no_path_fails_after_one_pass() -> TestResult {
 
 /// With a second task whose command writes a file, the build of a task whose
 /// `run("true")` has no `PATH` ends after a second pass that runs nothing: it exits
-/// with 1, prints the error once, the line of pass 2 and the `ran` line of the
-/// second task's command only, and no "did not settle".
+/// with 1, prints the error once, the task's line once and the lines of the second
+/// task, and no "did not settle".
 #[test]
 fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
     let project = Project::new()?;
@@ -998,11 +1102,12 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
     assert_eq!(
-        run.stdout,
+        untimed(&run),
         text(&[
-            &ran("sh -c echo made > out.txt", "kizz.md:9 (Make)", NEVER_RUN),
-            &pass(2),
-            "build failed: 2 tasks, 1 failed, settled in 1 pass; 1 command ran, 0 cached",
+            &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
+            &task("Make", "kizz.md:9", 1, NEW, "OK"),
+            &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+            "build failed: 2 tasks, 1 failed, 2 ran, 0 cached",
         ])
     );
     assert_eq!(run.stderr.matches(NO_PATH).count(), 1, "{run:?}");
@@ -1042,8 +1147,11 @@ fn a_pattern_error_has_one_run_prefix() -> TestResult {
         "{run:?}"
     );
     assert_eq!(
-        run.stdout,
-        text(&["build failed: 1 task, 1 failed, settled in 1 pass; 0 commands ran, 0 cached"])
+        untimed(&run),
+        text(&[
+            &task("Home", "kizz.md:3", 1, "program changed", "FAIL"),
+            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
+        ])
     );
     for output in [&run.stdout, &run.stderr] {
         assert!(!output.contains("run(): run():"), "{run:?}");
@@ -1093,19 +1201,21 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
         let first = project.run("", &["build", "ci"])?;
         assert_eq!(first.status, Some(0), "{first:?}");
         assert_eq!(
-            first.stdout,
+            untimed(&first),
             text(&[
-                &ran(copy, "kizz.md:3 (Copy)", NEVER_RUN),
-                &pass(2),
-                "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+                &task("Copy", "kizz.md:3", 1, NEW, "OK"),
+                &step(1, copy, NEW, "OK"),
+                "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
             ])
         );
-        let cached =
-            text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"]);
+        let cached = text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ]);
         let second = project.run("", &["build", "ci"])?;
         assert_eq!(
-            (second.status, &second.stdout),
-            (Some(0), &cached),
+            (second.status, untimed(&second)),
+            (Some(0), cached.clone()),
             "{second:?}"
         );
 
@@ -1119,26 +1229,22 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
         if timestamps {
             let change = Change::Timestamps { old, new };
             assert_eq!(
-                third.stdout,
+                untimed(&third),
                 text(&[
-                    &ran(
-                        copy,
-                        "kizz.md:3 (Copy)",
-                        &format!("`in.txt` changed ({change})")
-                    ),
-                    &pass(2),
-                    "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+                    &task("Copy", "kizz.md:3", 1, "changed: in.txt", "OK"),
+                    &step(1, copy, "changed: in.txt", "OK"),
+                    "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
                 ])
             );
             assert!(change.to_string().starts_with("timestamps changed: "));
         } else {
-            assert_eq!(third.stdout, cached, "{third:?}");
+            assert_eq!(untimed(&third), cached, "{third:?}");
         }
         assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "input\n");
         let fourth = project.run("", &["build", "ci"])?;
         assert_eq!(
-            (fourth.status, &fourth.stdout),
-            (Some(0), &cached),
+            (fourth.status, untimed(&fourth)),
+            (Some(0), cached),
             "{fourth:?}"
         );
         assert!(!project.has_lock_file());
@@ -1201,8 +1307,11 @@ fn warnings_are_loud_and_repeated_in_the_summary() -> TestResult {
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
-        run.stdout,
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 0 cached"])
+        untimed(&run),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     let first = run.stderr.lines().next().unwrap_or_default();
     let message = first
@@ -1239,14 +1348,80 @@ fn a_target_that_selects_no_task_warns() -> TestResult {
     let run = project.run("", &["build", "nothing"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
-        run.stdout,
-        text(&["build succeeded: 0 tasks, settled in 1 pass; 0 commands ran, 0 cached"])
+        untimed(&run),
+        text(&["build succeeded: 0 tasks, 0 failed, 0 ran, 0 cached"])
     );
     let message = "`nothing` selects no task under `.`; the available targets are: ci";
     assert_eq!(
         run.stderr,
         format!("warning: {message}\n1 warning:\n  {message}\n")
     );
+    Ok(())
+}
+
+/// A command whose argument vector changed shows `args changed`: the program
+/// reads its argument from `word.txt`, so its text stays the same.
+#[test]
+fn a_changed_argument_shows_args_changed() -> TestResult {
+    let project = Project::new()?;
+    project.write("word.txt", "one")?;
+    project.kizz_md("", &[("Say", "run(\"echo\", fs.read(\"word.txt\"))")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(
+        untimed(&first),
+        text(&[
+            &task("Say", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, "echo one", NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    project.write("word.txt", "two")?;
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert_eq!(
+        untimed(&second),
+        text(&[
+            &task("Say", "kizz.md:3", 1, "args changed", "OK"),
+            &step(1, "echo two", "args changed", "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    Ok(())
+}
+
+/// A command whose environment changed shows `env changed: NAME`, with the name
+/// of the variable and never its value, with and without `--verbose`.
+#[test]
+fn a_changed_environment_shows_its_name_without_the_value() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Token", "env.inherit(\"TOKEN\")\nrun(\"true\")")])?;
+    let build = |token: &str, verbose: bool| -> TestResult<Run> {
+        let mut args = Vec::new();
+        if verbose {
+            args.push("--verbose");
+        }
+        args.extend(["build", "ci"]);
+        let output = project.command("", &args).env("TOKEN", token).output()?;
+        Ok(Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    };
+    let first = build("secret-one", false)?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    let changed = text(&[
+        &task("Token", "kizz.md:3", 1, "env changed: TOKEN", "OK"),
+        &step(1, "true", "env changed: TOKEN", "OK"),
+        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+    ]);
+    for (token, verbose) in [("secret-two", false), ("secret-three", true)] {
+        let run = build(token, verbose)?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert_eq!(untimed(&run), changed, "{run:?}");
+        assert!(!run.stdout.contains("secret"), "{run:?}");
+    }
     Ok(())
 }
 
@@ -1335,36 +1510,36 @@ fn a_command_that_read_an_extended_attribute_runs_again_when_it_changes() -> Tes
         ),
     )])?;
     let command = format!("{helper} helper_process --exact --test-threads=1");
-    let cached = text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"]);
+    let cached = text(&[
+        "ok: 1 task unchanged",
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+    ]);
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first.stdout.starts_with(&format!(
-            "{}\n",
-            ran(&command, "kizz.md:3 (Attr)", NEVER_RUN)
-        )),
+        untimed(&first).starts_with(&text(&[
+            &task("Attr", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, &cut(&command), NEW, "OK"),
+        ])),
         "{first:?}"
     );
     let second = project.run("", &["build", "ci"])?;
-    assert_eq!(second.stdout, cached, "{second:?}");
+    assert_eq!(untimed(&second), cached, "{second:?}");
 
     set_attribute(&input, "user.kizz", b"two")?;
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(0), "{third:?}");
+    let changed = "changed: input.txt";
     assert!(
-        third.stdout.starts_with(&format!(
-            "{}\n",
-            ran(
-                &command,
-                "kizz.md:3 (Attr)",
-                "`input.txt` changed (extended attributes changed: `user.kizz` changed)"
-            )
-        )),
+        untimed(&third).starts_with(&text(&[
+            &task("Attr", "kizz.md:3", 1, changed, "OK"),
+            &step(1, &cut(&command), changed, "OK"),
+        ])),
         "{third:?}"
     );
     let fourth = project.run("", &["build", "ci"])?;
-    assert_eq!(fourth.stdout, cached, "{fourth:?}");
+    assert_eq!(untimed(&fourth), cached, "{fourth:?}");
     Ok(())
 }
 
@@ -1390,10 +1565,10 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first.stdout.starts_with(&format!(
-            "{}\n",
-            ran(&command, "kizz.md:3 (Odd)", NEVER_RUN)
-        )),
+        untimed(&first).starts_with(&text(&[
+            &task("Odd", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, &cut(&command), NEW, "OK"),
+        ])),
         "{first:?}"
     );
     let line = first.stderr.lines().next().unwrap_or_default();
@@ -1416,10 +1591,7 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert!(
-        second.stdout.starts_with(&format!(
-            "ran `{command}` in kizz.md:3 (Odd) step 1: the previous run could not be cached: \
-             incompletely traced: "
-        )),
+        untimed(&second).starts_with("Odd  kizz.md:3  uncacheable: incompletely traced: "),
         "{second:?}"
     );
     assert!(second.stderr.contains("1 warning:\n"), "{second:?}");
@@ -1447,29 +1619,21 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     let ping = "sh -c cat b.txt; date +%s%N > a.txt";
     let reply = "sh -c cat a.txt; date +%s%N > b.txt";
     assert_eq!(
-        run.stdout,
+        untimed(&run),
         text(&[
-            &ran(ping, "kizz.md:3 (Ping)", NEVER_RUN),
-            &ran(reply, "kizz.md:10 (Pong)", NEVER_RUN),
-            &pass(2),
-            &ran(ping, "kizz.md:3 (Ping)", "`b.txt` changed (appeared)"),
-            &ran(
-                reply,
-                "kizz.md:10 (Pong)",
-                "`a.txt` changed (content changed)"
-            ),
-            &pass(3),
-            &ran(
-                ping,
-                "kizz.md:3 (Ping)",
-                "`b.txt` changed (content changed)"
-            ),
-            &ran(
-                reply,
-                "kizz.md:10 (Pong)",
-                "`a.txt` changed (content changed)"
-            ),
-            "build did not settle: 2 tasks, stopped after 3 passes; 6 commands ran, 0 cached",
+            &task("Ping", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, ping, NEW, "OK"),
+            &task("Pong", "kizz.md:10", 1, NEW, "OK"),
+            &step(1, reply, NEW, "OK"),
+            &task("Ping", "kizz.md:3", 2, "changed: b.txt", "OK"),
+            &step(1, ping, "changed: b.txt", "OK"),
+            &task("Pong", "kizz.md:10", 2, "changed: a.txt", "OK"),
+            &step(1, reply, "changed: a.txt", "OK"),
+            &task("Ping", "kizz.md:3", 3, "changed: b.txt", "OK"),
+            &step(1, ping, "changed: b.txt", "OK"),
+            &task("Pong", "kizz.md:10", 3, "changed: a.txt", "OK"),
+            &step(1, reply, "changed: a.txt", "OK"),
+            "build did not settle: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
     );
     assert_eq!(
@@ -1503,11 +1667,11 @@ fn a_command_that_reads_dev_fd_paths_is_cached_on_the_next_build() -> TestResult
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            &ran(command, "kizz.md:3 (Descriptors)", NEVER_RUN),
-            &pass(2),
-            "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Descriptors", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, command, NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     let records = project.step_records()?;
@@ -1535,35 +1699,42 @@ fn a_command_that_reads_dev_fd_paths_is_cached_on_the_next_build() -> TestResult
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        second.stdout,
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        untimed(&second),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     assert!(!project.has_lock_file());
     Ok(())
 }
 
 /// Run `kizz build ci` twice in `project`, whose one task runs `command`: the first
-/// build must run it again for `reason`, and the second must be a cache hit.
+/// build must run it again, with the status `status`, and the second must be a
+/// cache hit.
 fn reruns_then_hits(
     project: &Project,
     command: &str,
-    reason: &str,
+    status: &str,
 ) -> TestResult {
     let rerun = project.run("", &["build", "ci"])?;
     assert_eq!(rerun.status, Some(0), "{rerun:?}");
     assert_eq!(
-        rerun.stdout,
+        untimed(&rerun),
         text(&[
-            &ran(command, "kizz.md:3 (Links)", reason),
-            &pass(2),
-            "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Links", "kizz.md:3", 1, status, "OK"),
+            &step(1, &cut(command), status, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     let hit = project.run("", &["build", "ci"])?;
     assert_eq!(hit.status, Some(0), "{hit:?}");
     assert_eq!(
-        hit.stdout,
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        untimed(&hit),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     Ok(())
 }
@@ -1608,47 +1779,36 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        first.stdout,
+        untimed(&first),
         text(&[
-            &ran(&command, "kizz.md:3 (Links)", NEVER_RUN),
-            &pass(2),
-            "build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached",
+            &task("Links", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, &cut(&command), NEW, "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     let unchanged = project.run("", &["build", "ci"])?;
     assert_eq!(unchanged.status, Some(0), "{unchanged:?}");
     assert_eq!(
-        unchanged.stdout,
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        untimed(&unchanged),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
 
+    let file_changed = format!("changed: {read_file}");
     relink("input.txt", &file_link)?;
-    reruns_then_hits(
-        &project,
-        &command,
-        &format!("`{read_file}` changed (link target changed from /proc/version to input.txt)"),
-    )?;
+    reruns_then_hits(&project, &command, &file_changed)?;
     relink("/proc/version", &file_link)?;
-    reruns_then_hits(
-        &project,
-        &command,
-        &format!("`{read_file}` changed (link target changed from input.txt to /proc/version)"),
-    )?;
+    reruns_then_hits(&project, &command, &file_changed)?;
     fs::remove_file(&file_link)?;
     fs::write(file_link, "replaced\n")?;
-    reruns_then_hits(
-        &project,
-        &command,
-        &format!("`{read_file}` changed (type changed)"),
-    )?;
+    reruns_then_hits(&project, &command, &file_changed)?;
     relink("inputs", &dir_link)?;
     reruns_then_hits(
         &project,
         &command,
-        &format!(
-            "`{}` changed (link target changed from /proc to inputs)",
-            dir_link.display()
-        ),
+        &format!("changed: {}", dir_link.display()),
     )?;
     assert!(!project.has_lock_file());
     Ok(())
@@ -1671,10 +1831,10 @@ fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> Test
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first.stdout.starts_with(&format!(
-            "{}\n",
-            ran(command, "kizz.md:3 (Rewrite)", NEVER_RUN)
-        )),
+        untimed(&first).starts_with(&text(&[
+            &task("Rewrite", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, command, NEW, "OK"),
+        ])),
         "{first:?}"
     );
     assert_eq!(first.stderr, "", "{first:?}");
@@ -1697,16 +1857,13 @@ fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> Test
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
+    let status = "uncacheable: a file changed after the command read it: `input` (the command \
+                  wrote it)";
     assert!(
-        second.stdout.starts_with(&format!(
-            "{}\n",
-            ran(
-                command,
-                "kizz.md:3 (Rewrite)",
-                "the previous run could not be cached: a file changed after the command read \
-                 it: `input` (the command wrote it)"
-            )
-        )),
+        untimed(&second).starts_with(&text(&[
+            &task("Rewrite", "kizz.md:3", 1, status, "OK"),
+            &step(1, command, status, "OK"),
+        ])),
         "{second:?}"
     );
     assert_eq!(second.stderr, "", "{second:?}");
@@ -1797,10 +1954,10 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first.stdout.starts_with(&format!(
-            "{}\n",
-            ran(&command, "kizz.md:3 (Connect)", NEVER_RUN)
-        )),
+        untimed(&first).starts_with(&text(&[
+            &task("Connect", "kizz.md:3", 1, NEW, "OK"),
+            &step(1, &command, NEW, "OK"),
+        ])),
         "{first:?}"
     );
     let message = format!(
@@ -1821,8 +1978,11 @@ fn a_command_that_connects_warns_and_is_still_cached() -> TestResult {
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(second.stderr, "", "{second:?}");
-    assert!(!second.stdout.contains("ran `"), "{second:?}");
-    assert!(second.stdout.contains(", 1 cached"), "{second:?}");
+    assert_eq!(
+        support::final_line(&second.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        "{second:?}"
+    );
 
     let why = project.run("", &["why"])?;
     assert_eq!(why.status, Some(0), "{why:?}");
@@ -1862,7 +2022,11 @@ fn expected_network_activity_is_recorded_without_a_warning() -> TestResult {
     }]);
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    assert!(second.stdout.contains(", 1 cached"), "{second:?}");
+    assert_eq!(
+        support::final_line(&second.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        "{second:?}"
+    );
     Ok(())
 }
 
@@ -1913,8 +2077,11 @@ fn the_machine_state_is_recorded_and_shown_by_why() -> TestResult {
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    assert!(!second.stdout.contains("ran `"), "{second:?}");
-    assert!(second.stdout.contains(", 1 cached"), "{second:?}");
+    assert_eq!(
+        support::final_line(&second.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        "{second:?}"
+    );
 
     let machine_lines = |stdout: &str| -> Vec<String> {
         stdout
@@ -2007,10 +2174,9 @@ fn only_the_unchecked_exits_that_stand_warn() -> TestResult {
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    assert!(
-        first
-            .stdout
-            .ends_with("build succeeded: 3 tasks, settled in 2 passes; 4 commands ran, 0 cached\n"),
+    assert_eq!(
+        support::final_line(&first.stdout),
+        "build succeeded: 3 tasks, 0 failed, 3 ran, 0 cached",
         "{first:?}"
     );
     let message = unchecked_false("kizz.md:17 (Ignore)", false, false);
@@ -2044,6 +2210,11 @@ fn the_unchecked_warning_comes_after_the_last_pass() -> TestResult {
     ])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
+    assert_eq!(
+        support::final_line(&run.stdout),
+        "build failed: 2 tasks, 1 failed, 2 ran, 0 cached",
+        "{run:?}"
+    );
     let message = false_unchecked(false, false);
     let warning = format!("warning: {message}\n");
     let summary = format!("1 warning:\n  {message}\n");
@@ -2089,10 +2260,9 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
         format!("warning: {message}\n1 warning:\n  {message}\n"),
         "{first:?}"
     );
-    assert!(
-        first
-            .stdout
-            .ends_with("build succeeded: 1 task, settled in 1 pass; 1 command ran, 0 cached\n"),
+    assert_eq!(
+        support::final_line(&first.stdout),
+        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         "{first:?}"
     );
 
@@ -2102,6 +2272,11 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
     assert_eq!(
         second.stderr,
         format!("warning: {message}\n1 warning:\n  {message}\n"),
+        "{second:?}"
+    );
+    assert_eq!(
+        support::final_line(&second.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
         "{second:?}"
     );
 
@@ -2127,8 +2302,7 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
             assert!(run.stderr.contains(&part), "{part:?} in {run:?}");
         }
         assert!(
-            run.stdout
-                .contains("build failed: 1 task, 1 failed, settled in 1 pass; "),
+            support::final_line(&run.stdout).starts_with("build failed: 1 task, 1 failed, 1 ran, "),
             "{run:?}"
         );
     }
@@ -2146,6 +2320,10 @@ fn fail_unchecked_prints_the_captured_output() -> TestResult {
     )])?;
     let run = project.run("", &["build", "--fail-unchecked", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
+    assert!(
+        support::final_line(&run.stdout).starts_with("build failed: 1 task, 1 failed, 1 ran, "),
+        "{run:?}"
+    );
     assert!(
         run.stderr.contains(
             "  command `sh -c echo printed; echo complained >&2; exit 3`: exit code 3, which the \
@@ -2190,6 +2368,7 @@ fn checked_exits_warn_about_nothing() -> TestResult {
         let run = project.run("", args)?;
         assert_eq!(run.status, Some(0), "{args:?}: {run:?}");
         assert_eq!(run.stderr, "", "{args:?}: {run:?}");
+        let _final = support::final_line(&run.stdout);
     }
     assert_eq!(
         fs::read_to_string(project.root.join("encoded.json"))?,

@@ -12,18 +12,22 @@
 //! runs the build of `kizz_core` with the Linux tracer, which only this binary wires
 //! in. At the end it closes the database, then releases and deletes the lock file.
 //!
-//! Output: one line for each command that runs, with its one-line reason; with
-//! `--verbose` or `--explain`, one line for each command that came from the cache,
-//! the first time the build reaches it; with `--explain`, the full reasons under each
-//! of those lines. A `fetch()` that changed files gets a line that says how many;
-//! with `--explain`, every fetch, remote modules included, gets its full decision
-//! the first time the build reaches it, unchanged ones included. Each pass after
-//! the first starts with a line that says what the pass before did: a command
-//! ran, a task program changed a file, or both. A failing
-//! task prints its error, the Starlark stack, and the failing command's captured
-//! output. Warnings are loud and repeated in the final summary, which counts the
-//! commands that ran and those that came from the cache, and gives the number of
-//! passes the build settled in. Among them: a command traced incompletely, which
+//! Output ("Output of a build", [`kizz_core::progress`]): when a run of a task that
+//! ran ends, its task line, `task  file:line  [pass N]  status  OK|FAIL  time`,
+//! then one line for each fetch that changed files and each step that ran; a task
+//! that never ran is fully cached, and one line after the last progress line counts
+//! those, `ok: N tasks unchanged  T`; with `--verbose`, each fully cached task has
+//! its `unchanged` line in its place, and each cached step of a task that ran has
+//! its line. With `--explain`, each pass after the first starts with a line that
+//! says what the pass before did, each step that ran and each cached step the first
+//! time the build reaches it has its line with its full reasons under it, and every
+//! fetch, remote modules included, gets its full decision the first time the build
+//! reaches it, unchanged ones included. A failing task prints its error, the
+//! Starlark stack, and the failing command's captured output. The final line,
+//! `VERDICT: T tasks, F failed, R ran, C cached[; intermediate failures: N]  time`,
+//! is the last line of standard output. Warnings are loud, on standard error, and
+//! repeated in a summary on standard error after the build. Among them: a command
+//! traced incompletely, which
 //! names the reason, such as a system call that kizz cannot trace; a command during
 //! whose run something else changed a file after the command read it; a command
 //! that made system calls that the tracer does not know, once per step and build,
@@ -89,13 +93,15 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, LoadError, PrintSink,
-    ProgramWrite, Project, Render, StepConnections, StepDecision, TargetExpr, TaskInfo, TaskResult,
-    UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load, task_id, task_label,
+    ProgramWrite, Project, Render, StepConnections, StepDecision, TargetExpr, TaskFailure,
+    TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build, load,
+    progress::{self, BuildCounts},
+    task_id, task_label,
 };
 use kizz_store::{
     CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
@@ -114,12 +120,13 @@ use crate::{
     fetchers, ui,
 };
 
-/// What `kizz build` prints beyond one line for each command that runs.
+/// What `kizz build` prints beyond the lines of the tasks that ran.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
     /// Print the full reason for every command, cached ones included.
     pub explain: bool,
-    /// List the cached commands, and show environment values in reasons.
+    /// List the fully cached tasks and the cached steps of tasks that ran, and show
+    /// environment values in reasons.
     pub verbose: bool,
     /// What the engine does beyond the defaults.
     pub engine: EngineOptions,
@@ -585,6 +592,11 @@ pub(crate) struct Output<'a> {
     unreadable: Cell<Option<LockError>>,
     /// The fetches the build reached so far, by task and position in the run.
     fetches_seen: Cell<BTreeSet<(TaskId, usize)>>,
+    /// The failures of each task's runs so far, so a run that fails again as before
+    /// has no new line.
+    failures: Cell<BTreeMap<TaskId, Vec<TaskFailure>>>,
+    /// When the build started, for the time of its final line.
+    started: Instant,
 }
 
 impl<'a> Output<'a> {
@@ -618,6 +630,8 @@ impl<'a> Output<'a> {
             warnings: Cell::new(warnings),
             unreadable: Cell::new(None),
             fetches_seen: Cell::new(BTreeSet::new()),
+            failures: Cell::new(BTreeMap::new()),
+            started: Instant::now(),
         }
     }
 
@@ -641,7 +655,7 @@ impl BuildEvents for Output<'_> {
         &self,
         pass: usize,
     ) {
-        if pass > 1 {
+        if pass > 1 && self.options.explain {
             ui::print_summary(&pass_line(
                 pass,
                 self.pass_ran.get(),
@@ -661,11 +675,14 @@ impl BuildEvents for Output<'_> {
         self.pass_ran.set(self.pass_ran.get() || result.ran());
         self.pass_changed
             .set(self.pass_changed.get() || result.changed_files());
-        for decision in &result.decisions {
-            let first = first_time(&self.seen, step_id(&result.task, decision));
-            self.print_step(&task, decision, first);
+        let has_line = self.run_has_line(result);
+        if self.options.explain {
+            self.print_explained(&task, pass, result, has_line);
+        } else if has_line {
+            for line in progress::task_lines(&self.render, pass, result, self.options.verbose) {
+                ui::print_line(&line);
+            }
         }
-        self.print_fetches(&task, result);
         // A failure is shown when it is new: in the first pass, or when the task ran
         // a command; a task that fails again from the cache in a later pass is not
         // shown again.
@@ -708,40 +725,61 @@ impl Output<'_> {
         }
     }
 
-    /// Print the step `decision` of the task `task`, which the build reached for the
-    /// first time when `first` is set.
-    fn print_step(
+    /// Print the run `result` of a task in pass `pass` under `--explain`: its
+    /// task line, when `has_line` says the run has one, or else its `unchanged`
+    /// line when it has a step that the build reached for the first time; then
+    /// the line of each step that ran and of each step that came from the cache
+    /// the first time the build reaches it, each with its full reasons under it;
+    /// then its fetches, as [`Output::print_fetches`] prints them.
+    fn print_explained(
         &self,
         task: &str,
-        decision: &StepDecision,
-        first: bool,
+        pass: usize,
+        result: &TaskResult,
+        has_line: bool,
     ) {
-        let named = format!(
-            "`{}` in {task} step {}",
-            decision.command,
-            decision.position.saturating_add(1)
-        );
-        let cached = matches!(decision.verdict, Verdict::Cached);
-        if cached && !(first && (self.options.verbose || self.options.explain)) {
-            return;
+        let steps: Vec<&StepDecision> = result
+            .decisions
+            .iter()
+            .filter(|decision| {
+                let first = first_time(&self.seen, step_id(&result.task, decision));
+                first || !matches!(decision.verdict, Verdict::Cached)
+            })
+            .collect();
+        if has_line {
+            ui::print_line(&progress::task_line(&self.render, pass, result));
+        } else if !steps.is_empty() {
+            ui::print_line(&progress::unchanged_task_line(&self.render, result));
         }
-        if self.options.explain {
-            if cached {
-                ui::print_cached(&named);
-            } else {
-                ui::print_ran(&named);
-            }
-            for line in self.render.full(&decision.verdict) {
-                ui::print_detail(&line);
-            }
-        } else if cached {
-            ui::print_cached(&named);
-        } else {
-            ui::print_ran(&format!(
-                "{named}: {}",
-                self.render.one_line(&decision.verdict)
+        for decision in steps {
+            ui::print_line(&progress::step_line(
+                &self.render,
+                decision,
+                result.failed_step,
             ));
+            for line in self.render.full(&decision.verdict) {
+                ui::print_detail(&format!("  {line}"));
+            }
         }
+        self.print_fetches(task, result);
+    }
+
+    /// Whether the run `result` of a task has a progress line, given the failures
+    /// of the task's earlier runs in the build ([`progress::run_has_line`]); the
+    /// run's own failure is kept for its later runs.
+    fn run_has_line(
+        &self,
+        result: &TaskResult,
+    ) -> bool {
+        update(&self.failures, |failures| {
+            let earlier = failures.entry(task_id(&result.task)).or_default();
+            let shown: Vec<&TaskFailure> = earlier.iter().collect();
+            let has_line = progress::run_has_line(result, &shown);
+            if let Err(failure) = &result.result {
+                earlier.push(failure.clone());
+            }
+            has_line
+        })
     }
 
     /// Print, loudly, each warning the engine added since the last check: steps
@@ -983,17 +1021,19 @@ impl Output<'_> {
         update(&self.unreadable, |unreadable| unreadable.is_some())
     }
 
-    /// Print the unchecked exits that stand, then how the build ended and its
-    /// summary; return the exit status.
+    /// Print the fully cached tasks, then the unchecked exits that stand, then how
+    /// the build ended and its final line; return the exit status.
     fn finish(
         &self,
         report: &BuildReport,
     ) -> u8 {
+        let counts = BuildCounts::of(report);
+        self.print_unchanged(report, &counts);
         for step in report.unchecked() {
             self.warn(self.unchecked(&step));
         }
-        let (verdict, failed, status) = match &report.outcome {
-            BuildOutcome::Succeeded => ("build succeeded", 0, 0),
+        let status = match &report.outcome {
+            BuildOutcome::Succeeded => 0,
             BuildOutcome::Failed { failures } => {
                 for failed in failures {
                     let missing: Vec<String> = failed
@@ -1003,7 +1043,7 @@ impl Output<'_> {
                         .collect();
                     ui::print_failed_task(&self.render.task(&task_label(&failed.task)), &missing);
                 }
-                ("build failed", failures.len(), TASK_FAILED)
+                TASK_FAILED
             },
             BuildOutcome::NotSettled {
                 limit,
@@ -1012,38 +1052,52 @@ impl Output<'_> {
                 worked,
             } => {
                 self.not_settled(*limit, changing, written, worked);
-                ("build did not settle", 0, TASK_FAILED)
+                TASK_FAILED
             },
             BuildOutcome::Interrupted => {
                 ui::print_error(
                     "the build was interrupted: it started nothing new, the running command \
                      was interrupted, and its result was not cached",
                 );
-                ("build interrupted", 0, INTERRUPTED)
+                INTERRUPTED
             },
         };
-        let tasks = ui::count(report.order.len(), "task");
-        let failed = if failed == 0 {
-            String::new()
-        } else {
-            format!(", {failed} failed")
-        };
-        let passes = ui::count_as(report.settled_in(), "pass", "passes");
-        let passes = match report.outcome {
-            BuildOutcome::Succeeded | BuildOutcome::Failed { .. } => format!("settled in {passes}"),
-            BuildOutcome::NotSettled { .. } | BuildOutcome::Interrupted => {
-                format!("stopped after {passes}")
-            },
-        };
-        let (ran, cached) = command_counts(report);
-        ui::print_summary(&format!(
-            "{verdict}: {tasks}{failed}, {passes}; {} ran, {cached} cached",
-            ui::count(ran, "command")
-        ));
+        let nanos = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        ui::print_summary(&progress::final_line(&report.outcome, &counts, nanos));
         if self.had_unreadable() {
             worse(status)
         } else {
             status
+        }
+    }
+
+    /// Print the fully cached tasks of `report`, whose counts are `counts`, after
+    /// the last progress line: with `--verbose` and without `--explain`, the
+    /// `unchanged` line of each, in the build's order; otherwise one line that counts
+    /// them, left out when there are none. `--explain` showed their steps already.
+    fn print_unchanged(
+        &self,
+        report: &BuildReport,
+        counts: &BuildCounts,
+    ) {
+        if !self.options.verbose || self.options.explain {
+            if let Some(line) = progress::ok_line(counts.cached, counts.cached_nanos) {
+                ui::print_line(&line);
+            }
+            return;
+        }
+        let ran: BTreeSet<TaskId> = progress::progress_runs(report)
+            .into_iter()
+            .map(|(_, result)| task_id(&result.task))
+            .collect();
+        let mut latest: BTreeMap<TaskId, &TaskResult> = BTreeMap::new();
+        for result in report.passes.iter().flat_map(|pass| &pass.tasks) {
+            latest.insert(task_id(&result.task), result);
+        }
+        for id in report.order.iter().filter(|id| !ran.contains(*id)) {
+            if let Some(result) = latest.get(id) {
+                ui::print_line(&progress::unchanged_task_line(&self.render, result));
+            }
         }
     }
 
@@ -1100,27 +1154,9 @@ impl Output<'_> {
     }
 }
 
-/// The number of commands that ran in the build, every run counted, and the number
-/// of steps that came from the cache every time the build reached them.
-fn command_counts(report: &BuildReport) -> (usize, usize) {
-    let mut ran = 0_usize;
-    let mut reached = BTreeSet::new();
-    let mut ran_steps = BTreeSet::new();
-    for result in report.passes.iter().flat_map(|pass| &pass.tasks) {
-        for decision in &result.decisions {
-            let step = step_id(&result.task, decision);
-            if matches!(decision.verdict, Verdict::Ran(_)) {
-                ran = ran.saturating_add(1);
-                ran_steps.insert(step.clone());
-            }
-            reached.insert(step);
-        }
-    }
-    (ran, reached.difference(&ran_steps).count())
-}
-
-/// Unit tests for counting the commands of a build, for the line at the start of a
-/// pass, for the thread that handles Ctrl-C, and for the cells of the output.
+/// Unit tests for the counts of the final line, for the line at the start of a
+/// pass under `--explain`, for the thread that handles Ctrl-C, and for the cells
+/// of the output.
 #[cfg(test)]
 #[allow(
     clippy::disallowed_macros,
@@ -1142,6 +1178,8 @@ mod tests {
     use kizz_core::{
         BuildEvents as _, BuildOutcome, BuildReport, Engine, Pass, Render, StepDecision, TaskInfo,
         TaskResult, WorkerPool,
+        progress::{self, BuildCounts},
+        task_id,
     };
     use kizz_store::{Explanation, Reason, Store, Verdict};
     use kizz_threads::{
@@ -1157,8 +1195,8 @@ mod tests {
     };
 
     use super::{
-        EngineOptions, Options, Output, SIGNAL_LIMIT, USAGE_ERROR, command_counts, first_time,
-        interrupt_signals, pass_line, update, with_interrupts,
+        EngineOptions, Options, Output, SIGNAL_LIMIT, USAGE_ERROR, first_time, interrupt_signals,
+        pass_line, update, with_interrupts,
     };
 
     /// A signal that `signal_hook` would panic on is an error before any
@@ -1251,6 +1289,7 @@ mod tests {
             result: Ok(()),
             missing: Vec::new(),
             changed: Vec::new(),
+            program_changed: false,
             unchecked: Vec::new(),
             fetches: Vec::new(),
             fetch_nanos: Vec::new(),
@@ -1278,12 +1317,12 @@ mod tests {
         );
     }
 
-    /// Every run counts as a command that ran, and a step counts as cached only
-    /// when it came from the cache every time the build reached it.
+    /// The final line counts tasks, not commands: a task that ran commands in two
+    /// passes and none in a third counts once, as ran, and not as cached.
     #[test]
-    fn counts_every_run_and_the_steps_that_never_ran() {
+    fn the_final_line_counts_tasks_that_ran() {
         let report = BuildReport {
-            order: Vec::new(),
+            order: vec![task_id(&result(&[]).task)],
             passes: vec![
                 Pass {
                     number: 1,
@@ -1300,7 +1339,15 @@ mod tests {
             ],
             outcome: BuildOutcome::Succeeded,
         };
-        assert_eq!(command_counts(&report), (3, 1));
+        let counts = BuildCounts::of(&report);
+        assert_eq!(
+            (counts.tasks, counts.failed, counts.ran, counts.cached),
+            (1, 0, 1, 0)
+        );
+        assert_eq!(
+            progress::final_line(&report.outcome, &counts, 0),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.0s"
+        );
     }
 
     /// How long the test waits for a build that panicked to end.

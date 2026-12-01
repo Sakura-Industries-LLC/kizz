@@ -353,13 +353,19 @@ pub struct ChangedFile {
 pub struct FileChanges {
     /// The changed files.
     files: Vec<ChangedFile>,
+    /// The changed files that a `fetch()` changed first, so a run can tell a
+    /// fetch's writes apart from the program's own.
+    fetched: Vec<AbsolutePath>,
 }
 
 impl FileChanges {
     /// No changes.
     #[must_use]
     pub const fn new() -> Self {
-        Self { files: Vec::new() }
+        Self {
+            files: Vec::new(),
+            fetched: Vec::new(),
+        }
     }
 
     /// Note that the file at `path` changed at `at_nanos`; a file already noted
@@ -376,14 +382,46 @@ impl FileChanges {
         }
     }
 
-    /// Add the changes of `other`, which came after these.
+    /// Add the changes of `other`, which came after these; a file that `other`
+    /// notes as changed first by a fetch stays so when it is new here.
     pub fn merge(
         &mut self,
         other: Self,
     ) {
         for file in other.files {
+            let new = !self.files.iter().any(|noted| noted.path == file.path);
+            if new && other.fetched.contains(&file.path) {
+                self.fetched.push(file.path.clone());
+            }
             self.record(file.path, file.at_nanos);
         }
+    }
+
+    /// How many files changed.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Note that the files changed first after the first `start` were changed by
+    /// a fetch.
+    pub fn fetched_after(
+        &mut self,
+        start: usize,
+    ) {
+        for file in self.files.iter().skip(start) {
+            if !self.fetched.contains(&file.path) {
+                self.fetched.push(file.path.clone());
+            }
+        }
+    }
+
+    /// Whether the program changed a file other than through a fetch.
+    #[must_use]
+    pub fn changed_by_program(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| !self.fetched.contains(&file.path))
     }
 
     /// Whether no file changed.

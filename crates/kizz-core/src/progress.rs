@@ -218,9 +218,11 @@ fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u64)> {
 
 /// The status of a run of a task ("Statuses"): the status of its first step that
 /// ran; for a run that ran no command, `program changed` when its program changed
-/// a file, else the text of its first fetch that changed files, else `program
-/// changed` when it failed outside a command, else `failed before` when it failed
-/// from the cache, and `unchanged` when nothing ran and nothing failed.
+/// a file other than through a fetch, else the text of its first fetch that
+/// changed files, else `failed before` when it failed again from the cache (the
+/// step it failed at was cached), else `program changed` when it failed outside a
+/// command, a `run()` that failed before starting its command included, and
+/// `unchanged` when nothing ran and nothing failed.
 #[must_use]
 pub fn task_status(
     render: &Render,
@@ -229,22 +231,24 @@ pub fn task_status(
     if let Some(decision) = result.decisions.iter().find(|decision| step_ran(decision)) {
         return render.status(&decision.verdict);
     }
-    if result.changed_files() {
+    if result.program_changed {
         return "program changed".to_owned();
     }
     if let Some(text) = result.fetches.iter().find_map(Render::fetch_line) {
         return text;
     }
-    match &result.result {
-        Ok(()) => "unchanged".to_owned(),
-        Err(TaskFailure::Program { .. }) if result.failed_step.is_none() => {
-            "program changed".to_owned()
-        },
-        Err(
-            TaskFailure::Program { .. }
-            | TaskFailure::UnexpectedExit { .. }
-            | TaskFailure::Unchecked { .. },
-        ) => "failed before".to_owned(),
+    if result.result.is_ok() {
+        return "unchanged".to_owned();
+    }
+    let replayed = result.failed_step.is_some_and(|position| {
+        result.decisions.iter().any(|decision| {
+            decision.position == position && matches!(decision.verdict, Verdict::Cached)
+        })
+    });
+    if replayed {
+        "failed before".to_owned()
+    } else {
+        "program changed".to_owned()
     }
 }
 

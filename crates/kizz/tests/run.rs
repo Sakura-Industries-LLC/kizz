@@ -36,6 +36,8 @@ use kizz_store::{
 use serde_json::Value;
 use tempfile::TempDir;
 
+mod support;
+
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -633,9 +635,17 @@ fn a_build_waits_for_a_run_and_says_what_it_waits_for() -> TestResult {
     let second = second.wait_with_output()?;
     let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
     assert_eq!(second.status.code(), Some(0), "{second:?} {rest:?}");
+    let stdout = String::from_utf8_lossy(&second.stdout);
     assert_eq!(
-        String::from_utf8_lossy(&second.stdout),
-        text(&["build succeeded: 1 task, settled in 1 pass; 0 commands ran, 1 cached"])
+        support::final_line(&stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached"
+    );
+    assert_eq!(
+        support::untimed(&stdout),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     assert!(!project.has_lock_file());
     Ok(())

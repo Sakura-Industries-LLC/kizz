@@ -107,6 +107,7 @@ fn run(
         result: Ok(()),
         missing: Vec::new(),
         changed: Vec::new(),
+        program_changed: false,
         unchecked: Vec::new(),
         fetches: Vec::new(),
         fetch_nanos: Vec::new(),
@@ -496,6 +497,7 @@ fn a_task_that_fails_again_from_the_cache_is_failed_before() {
 fn a_program_that_changes_a_file_or_fails_outside_a_command_is_program_changed() {
     let wrote = TaskResult {
         changed: vec![AbsolutePath::new("/w/out.txt").unwrap()],
+        program_changed: true,
         ..run(info(Some("gen"), None, 9, 0), Vec::new(), 0)
     };
     assert_eq!(
@@ -509,6 +511,15 @@ fn a_program_that_changes_a_file_or_fails_outside_a_command_is_program_changed()
     assert_eq!(
         progress::task_line(&render(), 2, &failed),
         "gen  kizz.md:9  pass 2  program changed  FAIL  0.0s"
+    );
+    let failed_before_start = TaskResult {
+        result: Err(program_failure("run: no PATH")),
+        failed_step: Some(0),
+        ..run(info(Some("gen"), None, 9, 0), Vec::new(), 0)
+    };
+    assert_eq!(
+        progress::task_line(&render(), 1, &failed_before_start),
+        "gen  kizz.md:9  program changed  FAIL  0.0s"
     );
 }
 
@@ -526,6 +537,25 @@ fn a_task_whose_fetch_alone_changed_files_shows_the_fetch() {
         "vendor  kizz.md:12  changed 3 files (2 written, 1 removed)  OK  1.5s",
         "  fetch  file `https://h/a.txt`  changed 3 files (2 written, 1 removed)  OK  1.5s",
     ]);
+    let written = TaskResult {
+        changed: vec![
+            AbsolutePath::new("/w/a.txt").unwrap(),
+            AbsolutePath::new("/w/b.txt").unwrap(),
+        ],
+        ..result.clone()
+    };
+    assert_eq!(
+        progress::task_line(&render(), 1, &written),
+        "vendor  kizz.md:12  changed 3 files (2 written, 1 removed)  OK  1.5s"
+    );
+    let both = TaskResult {
+        program_changed: true,
+        ..written
+    };
+    assert_eq!(
+        progress::task_line(&render(), 1, &both),
+        "vendor  kizz.md:12  program changed  OK  1.5s"
+    );
 }
 
 #[test]

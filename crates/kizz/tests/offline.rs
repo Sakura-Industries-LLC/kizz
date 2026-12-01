@@ -19,6 +19,8 @@
     reason = "test code: the tests assert, lock and start the server's thread"
 )]
 
+mod support;
+
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -346,6 +348,31 @@ impl Fixture {
             ),
         ))
     }
+
+    /// Run `kizz` with `arguments`, a build that reaches its end, in the project;
+    /// assert that its final line is the last line of its standard output
+    /// ([`support::final_line`]), and return its exit code and both output streams
+    /// together, as [`Self::kizz`] does.
+    fn build(
+        &self,
+        arguments: &[&str],
+    ) -> TestResult<(Option<i32>, String)> {
+        let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+            .args(PLAIN)
+            .args(arguments)
+            .env_clear()
+            .envs(self.environment())
+            .env("KIZZ_CACHE_DIR", &self.cache)
+            .current_dir(&self.project)
+            .stdin(Stdio::null())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let _final = support::final_line(&stdout);
+        Ok((
+            output.status.code(),
+            format!("{stdout}{}", String::from_utf8_lossy(&output.stderr)),
+        ))
+    }
 }
 
 /// The `kizz.md` of one task, `Use`, of target `ci` and name `use`, whose body
@@ -371,14 +398,17 @@ fn offline_uses_the_store_and_sends_no_request() -> TestResult {
          greeting)\nrun(\"cat\", \"in/data.txt\")"
     )))?;
 
-    let (status, output) = fixture.kizz(&["build", "ci"])?;
+    let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
-    assert!(output.contains("ran `echo stored`"), "{output}");
+    assert!(
+        output.contains("\n  step 1  echo stored  new  OK"),
+        "{output}"
+    );
     let online = server.requests().len();
     assert!(online > 0);
 
     fs::remove_file(fixture.project.join("in/data.txt"))?;
-    let (status, output) = fixture.kizz(&["build", "--offline", "ci"])?;
+    let (status, output) = fixture.build(&["build", "--offline", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     assert_eq!(fixture.read("in/data.txt")?, "data\n");
     assert_eq!(server.requests().len(), online, "{output}");
@@ -389,7 +419,7 @@ fn offline_uses_the_store_and_sends_no_request() -> TestResult {
     assert!(output.contains("echo stored"), "{output}");
     assert_eq!(server.requests().len(), online, "{output}");
 
-    let (status, output) = fixture.kizz(&["build", "ci"])?;
+    let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     assert!(server.requests().len() > online, "{output}");
     Ok(())
@@ -414,7 +444,7 @@ fn offline_with_an_empty_store_falls_back_to_the_destination() -> TestResult {
     )))?;
     fixture.write("in/data.txt", "local\n")?;
 
-    let (status, output) = fixture.kizz(&["build", "--offline", "ci"])?;
+    let (status, output) = fixture.build(&["build", "--offline", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     let path = fixture.project.join("in/data.txt");
     assert!(
@@ -434,7 +464,11 @@ fn offline_with_an_empty_store_falls_back_to_the_destination() -> TestResult {
         &["build", "--offline", "ci"][..],
         &["run", "--offline", "use"][..],
     ] {
-        let (status, output) = fixture.kizz(command)?;
+        let (status, output) = if command.first() == Some(&"build") {
+            fixture.build(command)?
+        } else {
+            fixture.kizz(command)?
+        };
         assert_eq!(status, Some(1), "{command:?}: {output}");
         assert!(
             output.contains(&format!(
@@ -447,7 +481,7 @@ fn offline_with_an_empty_store_falls_back_to_the_destination() -> TestResult {
     }
     assert_eq!(server.requests(), []);
 
-    let (status, output) = fixture.kizz(&["build", "ci"])?;
+    let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     assert_eq!(fixture.read("in/data.txt")?, "upstream\n");
     assert!(
@@ -468,7 +502,11 @@ fn offline_with_an_empty_store_falls_back_to_the_destination() -> TestResult {
         &["build", "--offline", "ci"][..],
         &["run", "--offline", "use"][..],
     ] {
-        let (status, output) = fixture.kizz(command)?;
+        let (status, output) = if command.first() == Some(&"build") {
+            fixture.build(command)?
+        } else {
+            fixture.kizz(command)?
+        };
         assert_eq!(status, Some(1), "{command:?}: {output}");
         assert!(
             output.contains(&format!(
@@ -499,7 +537,7 @@ fn offline_uses_an_existing_mirror_and_the_next_build_applies_the_table() -> Tes
     fixture.write("mirror/stray.md", "mine\n")?;
 
     fixture.hide_upstream()?;
-    let (status, output) = fixture.kizz(&["build", "--offline", "ci"])?;
+    let (status, output) = fixture.build(&["build", "--offline", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     assert!(output.contains("cannot be verified"), "{output}");
     assert!(output.contains("holds no copy of `git+file://"), "{output}");
@@ -518,7 +556,7 @@ fn offline_uses_an_existing_mirror_and_the_next_build_applies_the_table() -> Tes
     fixture.restore_upstream()?;
 
     fixture.kizz_md(&one_task(&format!("fetch(\"{url}\", \"mirror/\")")))?;
-    let (status, output) = fixture.kizz(&["build", "ci"])?;
+    let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(1), "{output}");
     assert!(
         output.contains("would delete files that no fetch wrote there: stray.md"),
@@ -527,7 +565,7 @@ fn offline_uses_an_existing_mirror_and_the_next_build_applies_the_table() -> Tes
     assert_eq!(fixture.read("mirror/sub/b.md")?, "b local\n");
 
     fs::remove_file(fixture.project.join("mirror/stray.md"))?;
-    let (status, output) = fixture.kizz(&["build", "ci"])?;
+    let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     assert_eq!(fixture.read("mirror/a.md")?, "a\n");
     assert_eq!(fixture.read("mirror/sub/b.md")?, "b upstream\n");
@@ -583,11 +621,11 @@ fn offline_does_not_block_the_network_of_commands() -> TestResult {
         r#"fetch("{file}", "in/", ttl=0)
 run("bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET /command HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3", network = True, always = True, expect = [0])"#
     )))?;
-    let (status, output) = fixture.kizz(&["build", "ci"])?;
+    let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     let online = server.requests();
 
-    let (status, output) = fixture.kizz(&["build", "--offline", "ci"])?;
+    let (status, output) = fixture.build(&["build", "--offline", "ci"])?;
     assert_eq!(status, Some(0), "{output}");
     let offline = server.requests();
     let new: Vec<&str> = offline

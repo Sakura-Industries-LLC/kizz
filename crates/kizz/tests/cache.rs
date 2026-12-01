@@ -25,6 +25,8 @@
               lock and print"
 )]
 
+mod support;
+
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -446,13 +448,15 @@ impl Project {
         })
     }
 
-    /// Run `kizz build ci` in the directory `dir`, which must succeed.
+    /// Run `kizz build ci` in the directory `dir`, which must succeed and end with
+    /// its final line ([`support::final_line`]).
     fn build(
         &self,
         dir: &str,
     ) -> TestResult {
         let run = self.run(dir, &["build", "ci"])?;
         assert_eq!(run.status, Some(0), "{run:?}");
+        let _final = support::final_line(&run.stdout);
         Ok(())
     }
 
@@ -751,16 +755,21 @@ fn clean_removes_steps_on_deleted_files_and_keeps_steps_on_files_that_never_exis
     // The step on the deleted file runs again, and the other one stays cached.
     let rebuild = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(rebuild.status, Some(0), "{rebuild:?}");
+    let _final = support::final_line(&rebuild.stdout);
     assert!(
-        rebuild
-            .stdout
-            .starts_with("ran `cat input.txt` in kizz.md:3 (Read) step 1: never run"),
+        rebuild.stdout.starts_with("Read  kizz.md:3  new  OK  "),
         "{rebuild:?}"
     );
     assert!(
         rebuild
             .stdout
-            .contains("cached `test -e never.txt` in kizz.md:10 (Probe) step 1\n"),
+            .contains("\n  step 1  cat input.txt  new  OK"),
+        "{rebuild:?}"
+    );
+    assert!(
+        rebuild
+            .stdout
+            .contains("\nProbe  kizz.md:10  unchanged  OK  "),
         "{rebuild:?}"
     );
     Ok(())
@@ -1492,9 +1501,9 @@ const FIRST: &str = "cat in.txt && echo v1";
 /// The last argument of the second configuration of the steps in [`Owned`].
 const SECOND: &str = "cat in.txt && echo v2";
 
-/// The line of a verbose build that says the first configuration of `Mine` was
-/// cached.
-const MINE_CACHED: &str = "cached `sh -c cat in.txt && echo v1` in inside/kizz.md:3 (Mine) step 1";
+/// The start of the line of a verbose build that says that `Mine`, in its first
+/// configuration, was fully cached.
+const MINE_CACHED: &str = "Mine  inside/kizz.md:3  unchanged  OK  ";
 
 /// The projects of the end-to-end reset regressions: `inside/kizz.md` has the task
 /// `Mine`, whose step runs with an absolute `cwd` outside `inside`, and
@@ -1573,11 +1582,13 @@ impl<'p> Owned<'p> {
         ])
     }
 
-    /// Run `kizz --verbose build ci` in the projects' directory, which must succeed,
-    /// and return its standard output.
+    /// Run `kizz --verbose build ci` in the projects' directory, which must succeed
+    /// and end with its final line ([`support::final_line`]), and return its
+    /// standard output.
     fn build(&self) -> TestResult<String> {
         let run = self.project.run("", &["--verbose", "build", "ci"])?;
         assert_eq!(run.status, Some(0), "{run:?}");
+        let _final = support::final_line(&run.stdout);
         Ok(run.stdout)
     }
 
@@ -1732,9 +1743,10 @@ fn a_reset_follows_the_owners_of_step_records_not_their_working_directories() ->
     owned.configure("v1", "v1")?;
     let rebuilt = owned.build()?;
     for line in [
-        "ran `sh -c cat in.txt && echo v1` in inside/kizz.md:3 (Mine) step 1",
-        "cached `sh -c cat in.txt && echo v1` in outside/kizz.md:3 (Theirs) step 1",
-        "cached `cat shared.txt` in inside/kizz.md:10 (Shared) step 1",
+        "Mine  inside/kizz.md:3  new  OK  ",
+        "\n  step 1  sh -c cat in.txt && echo v1  new  OK",
+        "\nTheirs  outside/kizz.md:3  unchanged  OK  ",
+        "\nShared  inside/kizz.md:10  unchanged  OK  ",
     ] {
         assert!(rebuilt.contains(line), "{line}: {rebuilt}");
     }
@@ -2359,6 +2371,7 @@ fn a_path_reset_keeping_mirrors_leaves_files_the_next_build_adopts() -> TestResu
     for dir in ["inside", "outside"] {
         let run = kizz(dir, &["build", "ci"])?;
         assert_eq!(run.status, Some(0), "{dir}: {run:?}");
+        let _final = support::final_line(&run.stdout);
     }
     let inside = project.path("inside/mirror");
     let outside = project.path("outside/mirror");
@@ -2397,6 +2410,7 @@ fn a_path_reset_keeping_mirrors_leaves_files_the_next_build_adopts() -> TestResu
 
     let run = kizz("inside", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
+    let _final = support::final_line(&run.stdout);
     assert_eq!(destinations(&project)?, [inside.clone(), outside]);
     let store = Store::open(project.cache.path())?;
     let adopted = store

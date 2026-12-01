@@ -472,7 +472,7 @@ so the step fails again from the cache until a checked location changes, and it 
 A command that cannot start for another reason, such as one whose `cwd` does not exist, has a result that is not cached.
 Within the build it runs again only when a path that it touched changes, and a later build runs it again.
 A bare program name without `PATH` and an invalid pattern fail the task before kizz starts anything, in every pass of a build.
-Kizz prints no `ran`, `run` or `cached` line for such a call, and counts it neither as a command that ran nor as a cached one.
+Kizz prints no step line and no `run` or `cached` line for such a call, and its task's line shows the failure.
 A tracer failure counts as a command that ran and leaves no record, and no later pass of the same build runs that command again.
 
 A program that is not found names every location checked:
@@ -1080,10 +1080,14 @@ however many tasks load the module, and repeats it in the summary:
 warning: the remote module `https://example.com/kizz/lint.star` changed since the previous build, from revision "v1" to revision "v2"
 ```
 
-The commands of every task that loads the module run again, and their explanation names the module:
+The commands of every task that loads the module run again, with the status `program changed`,
+and the explanation of `kizz build --explain` and `kizz why` names the module:
 
 ```text
-ran `go vet ./...` in kizz.md:3 (Lint) step 1: the task program changed: module `https://example.com/kizz/lint.star`, from revision "v1" to "v2"
+Lint  kizz.md:3  program changed  OK  2.1s
+  step 1  go vet ./...  program changed  OK  2.1s
+    ran because:
+      the task program changed: module `https://example.com/kizz/lint.star`, from revision "v1" to "v2"
 ```
 
 Relative loads inside a remote module resolve against the module's own location:

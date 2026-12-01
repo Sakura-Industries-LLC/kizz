@@ -220,12 +220,7 @@ pub(crate) fn print_summary(message: &str) {
     out(format_args!("{}\n", style(message).dim()));
 }
 
-/// Print a command that ran: `text` names it and gives its one-line reason.
-pub(crate) fn print_ran(text: &str) {
-    out(format_args!("{} {text}\n", style("ran").green().bold()));
-}
-
-/// Print a command that came from the cache: `text` names it.
+/// Print a command that came from the cache under `kizz run`: `text` names it.
 pub(crate) fn print_cached(text: &str) {
     out(format_args!(
         "{} {}\n",

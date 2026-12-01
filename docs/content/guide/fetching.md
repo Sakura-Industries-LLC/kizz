@@ -233,10 +233,12 @@ proxies and git's own configuration work as they do outside kizz.
 ## Seeing what was fetched
 
 Kizz records each task's fetches with the task: every `fetch()` and every remote module of its last build.
-A fetch that changed files gets a line in the build's output, with how many:
+A fetch that changed files gets a step line in the build's output, under the line of its task, with how many.
+A task whose only change is that fetch shows the fetch's text as its status:
 
 ```text
-fetched file `https://example.com/schemas/v2/api.json` in kizz.md:5 (Validate): changed 1 file (1 written, 0 removed)
+Validate  kizz.md:5  changed 1 file (1 written, 0 removed)  OK  0.3s
+  fetch  file `https://example.com/schemas/v2/api.json`  changed 1 file (1 written, 0 removed)  OK  0.3s
 ```
 
 An unchanged fetch prints nothing.

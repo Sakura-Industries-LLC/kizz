@@ -126,6 +126,8 @@
     reason = "test code: the tests assert, lock and print"
 )]
 
+mod support;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -1511,7 +1513,8 @@ impl fmt::Display for Run {
 }
 
 /// Run `kizz` with `args` in `dir`, with the cache `cache`, `PATH`, and no other
-/// environment, and with no standard input.
+/// environment, and with no standard input. A build reaches its end, so its final
+/// line must be the last line of its standard output ([`support::final_line`]).
 fn run_kizz(
     dir: &Path,
     cache: &Path,
@@ -1526,12 +1529,16 @@ fn run_kizz(
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()?;
-    Ok(Run {
+    let run = Run {
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         status: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    };
+    if args.first() == Some(&"build") {
+        let _final = support::final_line(&run.stdout);
+    }
+    Ok(run)
 }
 
 /// Every step record of the cache `cache`, with the database closed again.

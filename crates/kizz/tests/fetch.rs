@@ -27,6 +27,8 @@ use std::{
 
 use tempfile::TempDir;
 
+mod support;
+
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -252,6 +254,14 @@ impl Project {
     }
 }
 
+/// The standard output of the build `run`, which reached its end, with its time
+/// fields removed ([`support::untimed`]), after asserting that its final line is
+/// its last line ([`support::final_line`]).
+fn untimed(run: &Run) -> String {
+    let _final = support::final_line(&run.stdout);
+    support::untimed(&run.stdout)
+}
+
 /// A task that fetches a file over `http` from a loopback server and runs a command
 /// that reads it builds; the second build makes one conditional request and runs
 /// nothing; after the server's content changes, the next build writes the new
@@ -268,7 +278,7 @@ fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
     let first = project.build()?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert!(
-        first.stdout.contains("ran `cat build/input.txt`"),
+        untimed(&first).contains("\n  step 1  cat build/input.txt  new  OK\n"),
         "{first:?}"
     );
     assert_eq!(project.read("build/input.txt")?, "one\n");
@@ -276,8 +286,9 @@ fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
 
     let second = project.build()?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    assert!(
-        second.stdout.contains("0 commands ran, 1 cached"),
+    assert_eq!(
+        support::final_line(&second.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
         "{second:?}"
     );
     let conditional: Vec<(String, Option<String>)> = server
@@ -294,7 +305,7 @@ fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
     let third = project.build()?;
     assert_eq!(third.status, Some(0), "{third:?}");
     assert!(
-        third.stdout.contains("ran `cat build/input.txt`"),
+        untimed(&third).contains("\n  step 1  cat build/input.txt  changed: build/input.txt  OK\n"),
         "{third:?}"
     );
     assert_eq!(project.read("build/input.txt")?, "two\n");
@@ -311,6 +322,11 @@ fn the_file_name_comes_from_the_url_as_written() -> TestResult {
     project.kizz_md(&format!("fetch(\"{url}\", \"got/\")"))?;
     let run = project.build()?;
     assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        support::final_line(&run.stdout),
+        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        "{run:?}"
+    );
     assert_eq!(project.read("got/asked.txt")?, "body\n");
     let names: Vec<String> = fs::read_dir(project.root.join("got"))?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
@@ -327,9 +343,9 @@ fn the_file_name_comes_from_the_url_as_written() -> TestResult {
     Ok(())
 }
 
-/// D14.2: the one-line output of `kizz build` says that a fetch changed files,
-/// with the count, and says nothing for an unchanged fetch; `--explain` prints the
-/// full decision of the unchanged fetch.
+/// D14.2: the build prints a fetch that changed files as a step line of its task,
+/// with the count, and prints nothing for an unchanged fetch, whose task is fully
+/// cached; `--explain` prints the full decision of the unchanged fetch.
 #[test]
 fn the_build_output_says_when_a_fetch_changed_files() -> TestResult {
     let server = Server::start("one\n", "\"v1\"")?;
@@ -337,23 +353,32 @@ fn the_build_output_says_when_a_fetch_changed_files() -> TestResult {
     let url = server.url("/data/input.txt");
     project.kizz_md(&format!("fetch(\"{url}\", \"build/\")"))?;
     let changed = format!("fetched file `{url}` in ");
-    let count = ": changed 1 file (1 written, 0 removed)";
+    let count = "changed 1 file (1 written, 0 removed)";
+    // Only the fetch changed files, so the task line shows the fetch's text.
+    let fetched = format!(
+        "Use  kizz.md:3  {count}  OK\n  fetch  file `{url}`  {count}  OK\nbuild \
+         succeeded: 1 task, 0 failed, 1 ran, 0 cached\n"
+    );
 
     let first = project.build()?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    let line = first
-        .stdout
-        .lines()
-        .find(|line| line.starts_with(&changed))
-        .ok_or_else(|| format!("no fetch line in {first:?}"))?;
-    assert!(line.ends_with(count), "{first:?}");
+    assert_eq!(untimed(&first), fetched, "{first:?}");
 
     let second = project.build()?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    assert!(!second.stdout.contains("fetched"), "{second:?}");
+    assert_eq!(
+        untimed(&second),
+        "ok: 1 task unchanged\nbuild succeeded: 1 task, 0 failed, 0 ran, 1 cached\n",
+        "{second:?}"
+    );
 
     let explained = project.kizz(&["build", "--explain", "ci"])?;
     assert_eq!(explained.status, Some(0), "{explained:?}");
+    assert_eq!(
+        support::final_line(&explained.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        "{explained:?}"
+    );
     assert!(explained.stdout.contains(&changed), "{explained:?}");
     assert!(
         explained.stdout.contains("checked upstream: unchanged"),
@@ -364,13 +389,60 @@ fn the_build_output_says_when_a_fetch_changed_files() -> TestResult {
     server.change("two\n", "\"v2\"");
     let third = project.build()?;
     assert_eq!(third.status, Some(0), "{third:?}");
-    assert!(
-        third
-            .stdout
-            .lines()
-            .any(|line| line.starts_with(&changed) && line.ends_with(count)),
-        "{third:?}"
+    assert_eq!(untimed(&third), fetched, "{third:?}");
+    Ok(())
+}
+
+/// Without `--explain`, no line of a build's standard output starts with `ran `,
+/// `cached `, `fetched ` or `pass `, in a build with a command that ran, a cache
+/// hit, a fetch that changed a file, and two passes.
+#[test]
+fn the_build_output_has_no_tagged_lines() -> TestResult {
+    let server = Server::start("one\n", "\"v1\"")?;
+    let project = Project::new()?;
+    let url = server.url("/data/input.txt");
+    let block = |heading: &str, body: &str| {
+        format!("# {heading}\n\n```starlark ci\nenv.inherit(\"PATH\")\n{body}\n```\n\n")
+    };
+    let fixed = block("Fixed", "run(\"true\")");
+    fs::write(project.root.join("kizz.md"), &fixed)?;
+    let cached = project.build()?;
+    assert_eq!(cached.status, Some(0), "{cached:?}");
+    assert_eq!(
+        support::final_line(&cached.stdout),
+        "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        "{cached:?}"
     );
+    fs::write(
+        project.root.join("kizz.md"),
+        format!(
+            "{fixed}{}{}",
+            block("Use", "run(\"cat\", \"made.txt\")"),
+            block(
+                "Make",
+                &format!(
+                    "fetch(\"{url}\", \"build/\")\nrun(\"sh\", \"-c\", \"cat build/input.txt > \
+                     made.txt\")"
+                )
+            )
+        ),
+    )?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let output = untimed(&run);
+    for expected in [
+        "ok: 1 task unchanged\n",
+        format!("  fetch  file `{url}`  changed 1 file (1 written, 0 removed)  OK\n").as_str(),
+        "Use  kizz.md:10  pass 2  changed: made.txt  OK\n",
+        "build succeeded: 3 tasks, 0 failed, 2 ran, 1 cached\n",
+    ] {
+        assert!(output.contains(expected), "{expected:?} in {run:?}");
+    }
+    for line in run.stdout.lines() {
+        for tag in ["ran ", "cached ", "fetched ", "pass "] {
+            assert!(!line.starts_with(tag), "{line:?} in {run:?}");
+        }
+    }
     Ok(())
 }
 
