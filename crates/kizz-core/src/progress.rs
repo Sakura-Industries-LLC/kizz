@@ -1,0 +1,508 @@
+// Copyright (c) 2026 Sakura Industries LLC.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The progress lines of a build ("Output of a build"): the line of a task that
+//! ran and the lines of its steps, the line that counts the fully cached tasks,
+//! the times they show, and the final line with its counts.
+//!
+//! Lines are plain text for output that is not a terminal: fields separated by
+//! exactly two spaces, with no padding. The status of a line comes from
+//! [`Render::status`]; times read `0.4s`, `41.2s`, `1m12s` or `1h02m` ([`time`]).
+//!
+//! * [`task_line`] and [`task_lines`]: `task  file:line  [pass N]  status  OK|FAIL
+//!   this-time[ / last-time]`, then one line for each fetch that changed files and each
+//!   step that ran, indented by two spaces.
+//! * [`step_line`]: `step N  command  status  OK|FAIL  time`, the command on one line,
+//!   escaped and cut ([`command_text`]); [`fetch_step_line`]: `fetch  <kind> <canonical
+//!   URL>  <what changed or the error>  OK|FAIL  time`.
+//! * [`ok_line`]: `ok: N tasks unchanged  T`, left out when N is 0.
+//! * [`progress_runs`]: the runs of a [`BuildReport`] that have a line, and
+//!   [`BuildCounts`]: the counts of the final line, which [`final_line`] writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kizz_store::{FetchExplanation, TaskId, Verdict};
+
+use crate::{
+    build::{BuildOutcome, BuildReport, TaskResult, task_id},
+    explain::StepDecision,
+    render::Render,
+    runtime::{TaskFailure, TaskInfo},
+};
+
+/// The separator between the fields of a line when standard output is not a
+/// terminal.
+pub const SEPARATOR: &str = "  ";
+
+/// The most characters a step's command shows: a longer command is cut to this
+/// many, its last one `…`.
+pub const COMMAND_WIDTH: usize = 72;
+
+/// The characters of a longer command kept before the `…`.
+const COMMAND_KEPT: usize = 71;
+
+/// A step time under this many nanoseconds, 0.1 s, is left out of its line.
+pub const STEP_TIME_FLOOR_NANOS: u64 = 100_000_000;
+
+/// Nanoseconds in a tenth of a second.
+const NANOS_PER_TENTH: u64 = 100_000_000;
+
+/// Half of [`NANOS_PER_TENTH`], to round to the nearest tenth.
+const HALF_TENTH: u64 = 50_000_000;
+
+/// Nanoseconds in a second.
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+/// Half of [`NANOS_PER_SECOND`], to round to the nearest second.
+const HALF_SECOND: u64 = 500_000_000;
+
+/// A time as lines show it: tenths of a second under a minute, such as `0.4s` and
+/// `41.2s`; minutes and seconds under an hour, such as `1m12s`; and hours and
+/// minutes above, such as `1h02m`.
+#[must_use]
+pub fn time(nanos: u64) -> String {
+    let tenths = nanos.saturating_add(HALF_TENTH) / NANOS_PER_TENTH;
+    if tenths < 600 {
+        return format!("{}.{}s", tenths / 10, tenths % 10);
+    }
+    let seconds = nanos.saturating_add(HALF_SECOND) / NANOS_PER_SECOND;
+    if seconds < 3600 {
+        return format!("{}m{:02}s", seconds / 60, seconds % 60);
+    }
+    let minutes = seconds / 60;
+    format!("{}h{:02}m", minutes / 60, minutes % 60)
+}
+
+/// Whether two times differ enough for a line to show both: by more than 20% of
+/// the larger and by more than 1 s.
+#[must_use]
+pub const fn times_differ(
+    this: u64,
+    last: u64,
+) -> bool {
+    let difference = this.abs_diff(last);
+    let larger = if this > last { this } else { last };
+    difference > NANOS_PER_SECOND && difference.saturating_mul(5) > larger
+}
+
+/// The time field of a line: `this`, then ` / last` when there is a last time and
+/// [`times_differ`] says the two differ enough.
+#[must_use]
+pub fn time_field(
+    this: u64,
+    last: Option<u64>,
+) -> String {
+    match last {
+        Some(last) if times_differ(this, last) => format!("{} / {}", time(this), time(last)),
+        Some(_) | None => time(this),
+    }
+}
+
+/// The time field of a step line, or `None` when the step has no time or its time
+/// is under 0.1 s, so the line leaves out the field and its separator.
+#[must_use]
+pub fn step_time_field(
+    this: Option<u64>,
+    last: Option<u64>,
+) -> Option<String> {
+    this.filter(|nanos| *nanos >= STEP_TIME_FLOOR_NANOS)
+        .map(|nanos| time_field(nanos, last))
+}
+
+/// A command as a step line shows it, on one line: every control character
+/// escaped, such as a newline as `\n` and a tab as `\t`, and a command longer than
+/// [`COMMAND_WIDTH`] characters cut to that many, the last one `…`.
+#[must_use]
+pub fn command_text(command: &str) -> String {
+    let mut escaped = String::new();
+    for character in command.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    if escaped.chars().count() <= COMMAND_WIDTH {
+        return escaped;
+    }
+    let mut cut: String = escaped.chars().take(COMMAND_KEPT).collect();
+    cut.push('…');
+    cut
+}
+
+/// `OK`, or `FAIL` when `failed`.
+const fn ok_text(failed: bool) -> &'static str {
+    if failed { "FAIL" } else { "OK" }
+}
+
+/// The `file:line` of a task: the path of its `kizz.md` as `render` shows paths,
+/// and the line of its opening fence.
+#[must_use]
+pub fn file_line(
+    render: &Render,
+    task: &TaskInfo,
+) -> String {
+    format!("{}:{}", render.path(task.file.as_path()), task.line)
+}
+
+/// The pass field of a run in pass `pass`: `pass N` from pass 2 on, and `None` in
+/// pass 1.
+#[must_use]
+pub fn pass_field(pass: usize) -> Option<String> {
+    (pass >= 2).then(|| format!("pass {pass}"))
+}
+
+/// The line of the step `decision` of a run whose failing step, if any, is
+/// `failed_step`: `  step N  command  status  OK|FAIL  time`, indented by two
+/// spaces, without the time field when [`step_time_field`] gives none.
+#[must_use]
+pub fn step_line(
+    render: &Render,
+    decision: &StepDecision,
+    failed_step: Option<u32>,
+) -> String {
+    let mut fields = vec![
+        format!("step {}", decision.position.saturating_add(1)),
+        command_text(&decision.command),
+        render.status(&decision.verdict),
+        ok_text(failed_step == Some(decision.position)).to_owned(),
+    ];
+    fields.extend(step_time_field(
+        decision.duration_nanos,
+        decision.previous_duration_nanos,
+    ));
+    format!("{SEPARATOR}{}", fields.join(SEPARATOR))
+}
+
+/// The line of the fetch `fetch`, which took `nanos`, as a step of its task:
+/// `  fetch  <kind> <canonical URL>  <text>  OK|FAIL  time`. The text is the
+/// fetch's one-line output ([`Render::fetch_line`]), or `error` for a fetch that
+/// failed. A fetch that succeeded and changed no file has no line.
+#[must_use]
+pub fn fetch_step_line(
+    fetch: &FetchExplanation,
+    error: Option<&str>,
+    nanos: u64,
+) -> Option<String> {
+    let (text, failed) = match error {
+        Some(error) => (error.to_owned(), true),
+        None => (Render::fetch_line(fetch)?, false),
+    };
+    let mut fields = vec![
+        "fetch".to_owned(),
+        Render::fetch_named(fetch),
+        text,
+        ok_text(failed).to_owned(),
+    ];
+    fields.extend(step_time_field(Some(nanos), None));
+    Some(format!("{SEPARATOR}{}", fields.join(SEPARATOR)))
+}
+
+/// Whether the decision `decision` ran its command, instead of coming from the
+/// cache.
+const fn step_ran(decision: &StepDecision) -> bool {
+    matches!(decision.verdict, Verdict::Ran(_))
+}
+
+/// The fetches of `result` that changed files, each with how long it took.
+fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u64)> {
+    result
+        .fetches
+        .iter()
+        .enumerate()
+        .filter(|(_, fetch)| fetch.changed_files() > 0)
+        .map(|(index, fetch)| (fetch, result.fetch_nanos.get(index).copied().unwrap_or(0)))
+        .collect()
+}
+
+/// The status of a run of a task ("Statuses"): the status of its first step that
+/// ran; for a run that ran no command, `program changed` when its program changed
+/// a file, else the text of its first fetch that changed files, else `program
+/// changed` when it failed outside a command, else `failed before` when it failed
+/// from the cache, and `unchanged` when nothing ran and nothing failed.
+#[must_use]
+pub fn task_status(
+    render: &Render,
+    result: &TaskResult,
+) -> String {
+    if let Some(decision) = result.decisions.iter().find(|decision| step_ran(decision)) {
+        return render.status(&decision.verdict);
+    }
+    if result.changed_files() {
+        return "program changed".to_owned();
+    }
+    if let Some(text) = result.fetches.iter().find_map(Render::fetch_line) {
+        return text;
+    }
+    match &result.result {
+        Ok(()) => "unchanged".to_owned(),
+        Err(TaskFailure::Program { .. }) if result.failed_step.is_none() => {
+            "program changed".to_owned()
+        },
+        Err(
+            TaskFailure::Program { .. }
+            | TaskFailure::UnexpectedExit { .. }
+            | TaskFailure::Unchecked { .. },
+        ) => "failed before".to_owned(),
+    }
+}
+
+/// The time of a run of a task, in nanoseconds: the sum of the times of its steps
+/// that ran, and of its fetches that changed files; and its last time: the sum of
+/// the last times of those steps, only when every command among them has one.
+#[must_use]
+pub fn task_times(result: &TaskResult) -> (u64, Option<u64>) {
+    let steps: Vec<&StepDecision> = result
+        .decisions
+        .iter()
+        .filter(|decision| decision.duration_nanos.is_some())
+        .collect();
+    let fetches = changed_fetches(result)
+        .into_iter()
+        .fold(0_u64, |total, (_, nanos)| total.saturating_add(nanos));
+    let this = steps.iter().fold(fetches, |total, decision| {
+        total.saturating_add(decision.duration_nanos.unwrap_or(0))
+    });
+    let last = if steps.is_empty() {
+        None
+    } else {
+        steps.iter().try_fold(0_u64, |total, decision| {
+            decision
+                .previous_duration_nanos
+                .map(|nanos| total.saturating_add(nanos))
+        })
+    };
+    (this, last)
+}
+
+/// The line of the run `result` of a task in pass `pass`:
+/// `task  file:line  [pass N]  status  OK|FAIL  this-time[ / last-time]`.
+#[must_use]
+pub fn task_line(
+    render: &Render,
+    pass: usize,
+    result: &TaskResult,
+) -> String {
+    let (this, last) = task_times(result);
+    let mut fields = vec![result.task.display_name(), file_line(render, &result.task)];
+    fields.extend(pass_field(pass));
+    fields.push(task_status(render, result));
+    fields.push(ok_text(result.failed()).to_owned());
+    fields.push(time_field(this, last));
+    fields.join(SEPARATOR)
+}
+
+/// The lines of the run `result` of a task in pass `pass`, which ran: its task
+/// line, a line for each fetch that changed files, then a line for each step that
+/// ran, in order. With `verbose`, each step from the cache has its line too, with
+/// status `cached`.
+#[must_use]
+pub fn task_lines(
+    render: &Render,
+    pass: usize,
+    result: &TaskResult,
+    verbose: bool,
+) -> Vec<String> {
+    let mut lines = vec![task_line(render, pass, result)];
+    lines.extend(
+        changed_fetches(result)
+            .into_iter()
+            .filter_map(|(fetch, nanos)| fetch_step_line(fetch, None, nanos)),
+    );
+    lines.extend(
+        result
+            .decisions
+            .iter()
+            .filter(|decision| verbose || step_ran(decision))
+            .map(|decision| step_line(render, decision, result.failed_step)),
+    );
+    lines
+}
+
+/// The single line that `--verbose` prints for a fully cached task, from its run
+/// `result`: `task  file:line  unchanged  OK  time`, with the time kizz spent on
+/// the run.
+#[must_use]
+pub fn unchanged_task_line(
+    render: &Render,
+    result: &TaskResult,
+) -> String {
+    [
+        result.task.display_name(),
+        file_line(render, &result.task),
+        "unchanged".to_owned(),
+        ok_text(result.failed()).to_owned(),
+        time(result.duration_nanos),
+    ]
+    .join(SEPARATOR)
+}
+
+/// The line that counts the fully cached tasks, `ok: N tasks unchanged  T`, where
+/// `T` is the time kizz spent on them, or `None` when there are none.
+#[must_use]
+pub fn ok_line(
+    count: usize,
+    nanos: u64,
+) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "ok: {}{SEPARATOR}{}",
+            tasks(count, "unchanged"),
+            time(nanos)
+        )
+    })
+}
+
+/// `1 task WORD` or `N tasks WORD`.
+fn tasks(
+    count: usize,
+    word: &str,
+) -> String {
+    if count == 1 {
+        format!("1 task {word}")
+    } else {
+        format!("{count} tasks {word}")
+    }
+}
+
+/// Whether the run `result` of a task has a line: a command of it ran, a fetch of
+/// it changed files, its program changed a file, or it failed in a way that none
+/// of `earlier`, the failures of the task's runs in earlier passes, already shows.
+#[must_use]
+pub fn run_has_line(
+    result: &TaskResult,
+    earlier: &[&TaskFailure],
+) -> bool {
+    result.ran()
+        || result.changed_files()
+        || result.fetches.iter().any(|fetch| fetch.changed_files() > 0)
+        || result
+            .result
+            .as_ref()
+            .err()
+            .is_some_and(|failure| !earlier.contains(&failure))
+}
+
+/// The runs of `report` that have a line, each with its pass, in the order they
+/// ran ([`run_has_line`]).
+#[must_use]
+pub fn progress_runs(report: &BuildReport) -> Vec<(usize, &TaskResult)> {
+    let mut failures: BTreeMap<TaskId, Vec<&TaskFailure>> = BTreeMap::new();
+    let mut runs = Vec::new();
+    for pass in &report.passes {
+        for result in &pass.tasks {
+            let earlier = failures.entry(task_id(&result.task)).or_default();
+            if run_has_line(result, earlier) {
+                runs.push((pass.number, result));
+            }
+            if let Err(failure) = &result.result {
+                earlier.push(failure);
+            }
+        }
+    }
+    runs
+}
+
+/// The counts of the final line of a build, and the time of its `ok:` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BuildCounts {
+    /// T: the selected tasks.
+    pub tasks: usize,
+    /// F: the tasks failing when the build ends, by their latest run.
+    pub failed: usize,
+    /// R: the tasks that ran in any pass, by [`run_has_line`].
+    pub ran: usize,
+    /// C: the tasks that never ran in the build, the fully cached ones.
+    pub cached: usize,
+    /// The tasks that failed in a run of the build and whose latest run
+    /// succeeded.
+    pub intermediate_failures: usize,
+    /// The time kizz spent on the fully cached tasks, over every pass, in
+    /// nanoseconds.
+    pub cached_nanos: u64,
+}
+
+impl BuildCounts {
+    /// The counts of the build `report`. Every count is of tasks, and
+    /// `tasks == ran + cached`.
+    #[must_use]
+    pub fn of(report: &BuildReport) -> Self {
+        let ran: BTreeSet<TaskId> = progress_runs(report)
+            .into_iter()
+            .map(|(_, result)| task_id(&result.task))
+            .collect();
+        let mut latest_failed: BTreeMap<TaskId, bool> = BTreeMap::new();
+        let mut ever_failed: BTreeSet<TaskId> = BTreeSet::new();
+        let mut nanos: BTreeMap<TaskId, u64> = BTreeMap::new();
+        for result in report.passes.iter().flat_map(|pass| &pass.tasks) {
+            let id = task_id(&result.task);
+            if result.failed() {
+                ever_failed.insert(id.clone());
+            }
+            let spent = nanos.entry(id.clone()).or_default();
+            *spent = spent.saturating_add(result.duration_nanos);
+            latest_failed.insert(id, result.failed());
+        }
+        let mut counts = Self {
+            tasks: report.order.len(),
+            ..Self::default()
+        };
+        for id in &report.order {
+            if ran.contains(id) {
+                counts.ran = counts.ran.saturating_add(1);
+            } else {
+                counts.cached = counts.cached.saturating_add(1);
+                counts.cached_nanos = counts
+                    .cached_nanos
+                    .saturating_add(nanos.get(id).copied().unwrap_or(0));
+            }
+            if latest_failed.get(id).copied().unwrap_or(false) {
+                counts.failed = counts.failed.saturating_add(1);
+            } else if ever_failed.contains(id) {
+                counts.intermediate_failures = counts.intermediate_failures.saturating_add(1);
+            }
+        }
+        counts
+    }
+}
+
+/// The verdict of the final line of a build that ended as `outcome`.
+#[must_use]
+pub const fn verdict(outcome: &BuildOutcome) -> &'static str {
+    match outcome {
+        BuildOutcome::Succeeded => "build succeeded",
+        BuildOutcome::Failed { .. } => "build failed",
+        BuildOutcome::NotSettled { .. } => "build did not settle",
+        BuildOutcome::Interrupted => "build interrupted",
+    }
+}
+
+/// The final line of a build that ended as `outcome`, with the counts `counts`,
+/// which took `nanos`: `VERDICT: T tasks, F failed, R ran, C cached[;
+/// intermediate failures: N]  time`.
+#[must_use]
+pub fn final_line(
+    outcome: &BuildOutcome,
+    counts: &BuildCounts,
+    nanos: u64,
+) -> String {
+    let total = if counts.tasks == 1 {
+        "1 task".to_owned()
+    } else {
+        format!("{} tasks", counts.tasks)
+    };
+    let intermediate = if counts.intermediate_failures > 0 {
+        format!("; intermediate failures: {}", counts.intermediate_failures)
+    } else {
+        String::new()
+    };
+    format!(
+        "{}: {total}, {} failed, {} ran, {} cached{intermediate}{SEPARATOR}{}",
+        verdict(outcome),
+        counts.failed,
+        counts.ran,
+        counts.cached,
+        time(nanos)
+    )
+}

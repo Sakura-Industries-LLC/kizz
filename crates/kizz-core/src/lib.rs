@@ -38,7 +38,10 @@
 //! * [`explain`](mod@explain): why each step ran, from the cache check, the step-position
 //!   records, and the last-writer records, with the warning for steps that re-run for a
 //!   self-inflicted reason.
-//! * [`render`]: the one-line and full reasons as output shows them.
+//! * [`render`]: the one-line and full reasons as output shows them, and the status of a
+//!   progress line.
+//! * [`progress`]: the progress lines of a build, their times, and the counts and text of
+//!   its final line.
 //! * [`why`](mod@why): the report of `kizz why`, read from the cache.
 //! * [`report`]: observation reports, built from the tracer's process trees and the
 //!   commands' outcomes, and written as text or JSON, hierarchical or compact.
@@ -83,6 +86,7 @@ pub mod mirror;
 pub mod observe;
 pub mod patterns;
 pub mod pool;
+pub mod progress;
 pub mod project;
 pub mod render;
 pub mod report;

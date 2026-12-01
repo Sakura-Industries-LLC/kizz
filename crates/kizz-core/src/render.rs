@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! How explanations read: the one-line reason that `kizz build` prints for each
-//! command it runs, the full reasons of `--explain` and `kizz why`, and the loud
-//! warning for a step that re-runs in consecutive builds for the same
-//! self-inflicted reason.
+//! command it runs, the status of a progress line ("Statuses"), the full reasons
+//! of `--explain` and `kizz why`, and the loud warning for a step that re-runs in
+//! consecutive builds for the same self-inflicted reason.
 //!
 //! Output is plain text; the command line adds styling. Paths under the base
 //! directory are shown relative to it, paths under the home directory start with
@@ -80,6 +80,70 @@ fn count(
         format!("1 {singular}")
     } else {
         format!("{number} {singular}s")
+    }
+}
+
+/// The place of a reason in the order of the status table ("Statuses"): a step
+/// with several reasons shows the one that comes first.
+const fn status_rank(reason: &Reason) -> u8 {
+    match reason {
+        Reason::NeverRun => 0,
+        Reason::InputsChanged { .. } => 1,
+        Reason::ProgramChanged { .. } => 2,
+        Reason::ArgumentsChanged { .. } => 3,
+        Reason::EnvironmentChanged { .. } => 4,
+        Reason::WorkingDirectoryChanged { .. }
+        | Reason::StdinChanged { .. }
+        | Reason::CaptureChanged { .. }
+        | Reason::IgnoreChanged { .. }
+        | Reason::TrackChanged { .. }
+        | Reason::TimestampsChanged { .. }
+        | Reason::MachineNamesChanged { .. }
+        | Reason::TracingChanged { .. } => 5,
+        Reason::MachineChanged { .. } => 6,
+        Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => 7,
+        Reason::Untraced => 8,
+        Reason::NotCached { .. } => 9,
+    }
+}
+
+/// The name of the run option that `reason` says changed, as the status
+/// `options changed: <names>` names it, or `None` for a reason that is not a
+/// change of a run option.
+const fn option_name(reason: &Reason) -> Option<&'static str> {
+    match reason {
+        Reason::WorkingDirectoryChanged { .. } => Some("cwd"),
+        Reason::StdinChanged { .. } => Some("stdin"),
+        Reason::CaptureChanged { .. } => Some("capture"),
+        Reason::IgnoreChanged { .. } => Some("ignore"),
+        Reason::TrackChanged { .. } => Some("track"),
+        Reason::TimestampsChanged { .. } => Some("timestamps"),
+        Reason::MachineNamesChanged { .. } => Some("machine"),
+        Reason::TracingChanged { .. } => Some("untraced"),
+        Reason::NeverRun
+        | Reason::ProgramChanged { .. }
+        | Reason::ArgumentsChanged { .. }
+        | Reason::EnvironmentChanged { .. }
+        | Reason::InputsChanged { .. }
+        | Reason::MachineChanged { .. }
+        | Reason::Always
+        | Reason::NotCached { .. }
+        | Reason::TaskCacheNever
+        | Reason::RunNoCache
+        | Reason::Untraced => None,
+    }
+}
+
+/// `label: FIRST`, then ` (+N)` when N more names follow it, or `label` alone when
+/// there is no name.
+fn first_and_more(
+    label: &str,
+    names: &[String],
+) -> String {
+    match names.split_first() {
+        None => label.to_owned(),
+        Some((first, [])) => format!("{label}: {first}"),
+        Some((first, rest)) => format!("{label}: {first} (+{})", rest.len()),
     }
 }
 
@@ -592,6 +656,77 @@ impl Render {
                     .collect();
                 reasons.join("; ")
             },
+        }
+    }
+
+    /// The status of a step whose build decided `verdict`, as its progress line
+    /// shows it ("Statuses"): `cached` for a step from the cache, and otherwise the
+    /// status of its explanation.
+    #[must_use]
+    pub fn status(
+        &self,
+        verdict: &Verdict,
+    ) -> String {
+        match verdict {
+            Verdict::Cached => "cached".to_owned(),
+            Verdict::Ran(explanation) => self.explanation_status(explanation),
+        }
+    }
+
+    /// The status of a step that ran for the reasons of `explanation`: the status
+    /// of its reason that comes first in the order of the status table, where
+    /// `(+N)` counts only the paths or names of that reason, and every changed run
+    /// option is a name of `options changed`. Environment values are never shown.
+    /// An explanation without a reason reads `new`.
+    #[must_use]
+    pub fn explanation_status(
+        &self,
+        explanation: &Explanation,
+    ) -> String {
+        let Some(first) = explanation
+            .reasons
+            .iter()
+            .min_by_key(|reason| status_rank(reason))
+        else {
+            return "new".to_owned();
+        };
+        match first {
+            Reason::NeverRun => "new".to_owned(),
+            Reason::InputsChanged { inputs } => {
+                let paths: Vec<String> =
+                    inputs.iter().map(|input| self.path(&input.path)).collect();
+                first_and_more("changed", &paths)
+            },
+            Reason::ProgramChanged { .. } => "program changed".to_owned(),
+            Reason::ArgumentsChanged { .. } => "args changed".to_owned(),
+            Reason::EnvironmentChanged { changes } => {
+                let names: Vec<String> = changes.iter().map(|change| change.name.clone()).collect();
+                first_and_more("env changed", &names)
+            },
+            Reason::WorkingDirectoryChanged { .. }
+            | Reason::StdinChanged { .. }
+            | Reason::CaptureChanged { .. }
+            | Reason::IgnoreChanged { .. }
+            | Reason::TrackChanged { .. }
+            | Reason::TimestampsChanged { .. }
+            | Reason::MachineNamesChanged { .. }
+            | Reason::TracingChanged { .. } => {
+                let names: Vec<String> = explanation
+                    .reasons
+                    .iter()
+                    .filter_map(option_name)
+                    .map(str::to_owned)
+                    .collect();
+                first_and_more("options changed", &names)
+            },
+            Reason::MachineChanged { changes } => {
+                let names: Vec<String> =
+                    changes.iter().map(|change| change.value.clone()).collect();
+                first_and_more("machine changed", &names)
+            },
+            Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => "always".to_owned(),
+            Reason::Untraced => "untraced".to_owned(),
+            Reason::NotCached { why, .. } => format!("uncacheable: {}", self.not_cached(why)),
         }
     }
 
