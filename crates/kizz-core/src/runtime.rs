@@ -361,19 +361,29 @@ fn unchecked_message(
     exits: &[UncheckedExit],
     invoked: &str,
 ) -> String {
-    let mut message = format!(
-        "the task program left {} unchecked, and `{invoked} --fail-unchecked` makes that fail \
-         the task\n",
-        if exits.len() == 1 {
-            "a non-zero exit".to_owned()
-        } else {
-            format!("{} non-zero exits", exits.len())
-        }
-    );
+    let mut message = unchecked_headline(exits.len(), invoked);
+    message.push('\n');
     for exit in exits {
         message.push_str(&exit.to_string());
     }
     message
+}
+
+/// The line that says that the task program left `count` non-zero exits
+/// unchecked, and that `invoked --fail-unchecked` makes that fail the task.
+pub(crate) fn unchecked_headline(
+    count: usize,
+    invoked: &str,
+) -> String {
+    format!(
+        "the task program left {} unchecked, and `{invoked} --fail-unchecked` makes that fail \
+         the task",
+        if count == 1 {
+            "a non-zero exit".to_owned()
+        } else {
+            format!("{count} non-zero exits")
+        }
+    )
 }
 
 /// Write one captured stream under a header, decoded as UTF-8 with invalid bytes

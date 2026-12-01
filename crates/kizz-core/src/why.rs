@@ -470,7 +470,7 @@ fn exit_text(exit: StepExit) -> String {
 
 /// The name of the Linux signal with number `signal`, such as `SIGKILL`, or the
 /// number for a signal without a name, such as a real-time signal.
-fn signal_name(signal: i32) -> String {
+pub(crate) fn signal_name(signal: i32) -> String {
     let name = match signal {
         1 => "SIGHUP",
         2 => "SIGINT",
@@ -510,7 +510,7 @@ fn signal_name(signal: i32) -> String {
 
 /// The lines of `bytes`, with invalid UTF-8 replaced: a final line without a
 /// newline counts, and nothing after a final newline does.
-fn text_lines(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn text_lines(bytes: &[u8]) -> Vec<String> {
     if bytes.is_empty() {
         return Vec::new();
     }

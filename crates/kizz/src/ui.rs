@@ -281,13 +281,9 @@ pub(crate) fn print_text(text: &str) {
     out(format_args!("{text}"));
 }
 
-/// Print one indented line of detail under an error, to standard error.
-pub(crate) fn print_error_detail(line: &str) {
-    err(format_args!("  {}\n", style(line).for_stderr().bold()));
-}
-
 /// Print to standard error that `task` failed, with `message`, which holds the
-/// error, the Starlark stack, and the failing command's captured output, indented.
+/// error, the Starlark stack, and the failing command's captured output, indented:
+/// `kizz run` prints its failure so; `kizz build` holds failures as blocks instead.
 pub(crate) fn print_task_failure(
     task: &str,
     message: &str,

@@ -22,8 +22,15 @@
 //! says what the pass before did, each step that ran and each cached step the first
 //! time the build reaches it has its line with its full reasons under it, and every
 //! fetch, remote modules included, gets its full decision the first time the build
-//! reaches it, unchanged ones included. A failing task prints its error, the
-//! Starlark stack, and the failing command's captured output. The final line,
+//! reaches it, unchanged ones included. A failure is held: while the build runs,
+//! only `FAIL` on the task and step lines shows it. When the build ends, after the
+//! `ok:` line, each task failing then has one block on standard output, in the
+//! order the tasks failed in the last pass ([`progress::failure_block`]): its
+//! command, working directory, how it ended, the paths it looked for and did not
+//! find, its `print()` lines, the last 40 lines of its output with a pointer to
+//! `kizz why file:line`, and the Starlark error; a task that failed and passed
+//! later has none, and counts as an intermediate failure. A build that does not
+//! settle says why in the same place, on standard output. The final line,
 //! `VERDICT: T tasks, F failed, R ran, C cached[; intermediate failures: N]  time`,
 //! is the last line of standard output. Warnings are loud, on standard error, and
 //! repeated in a summary on standard error after the build. Among them: a command
@@ -595,6 +602,12 @@ pub(crate) struct Output<'a> {
     /// The failures of each task's runs so far, so a run that fails again as before
     /// has no new line.
     failures: Cell<BTreeMap<TaskId, Vec<TaskFailure>>>,
+    /// The lines that task programs printed since the last task finished: those of
+    /// the run in progress.
+    printed: Cell<Vec<String>>,
+    /// The lines that each task's program printed in its latest run, for its
+    /// failure block.
+    prints: Cell<BTreeMap<TaskId, Vec<String>>>,
     /// When the build started, for the time of its final line.
     started: Instant,
 }
@@ -631,6 +644,8 @@ impl<'a> Output<'a> {
             unreadable: Cell::new(None),
             fetches_seen: Cell::new(BTreeSet::new()),
             failures: Cell::new(BTreeMap::new()),
+            printed: Cell::new(Vec::new()),
+            prints: Cell::new(BTreeMap::new()),
             started: Instant::now(),
         }
     }
@@ -647,6 +662,7 @@ impl PrintSink for Output<'_> {
         line: &str,
     ) {
         ui::print_line(line);
+        update(&self.printed, |printed| printed.push(line.to_owned()));
     }
 }
 
@@ -683,14 +699,13 @@ impl BuildEvents for Output<'_> {
                 ui::print_line(&line);
             }
         }
-        // A failure is shown when it is new: in the first pass, or when the task ran
-        // a command; a task that fails again from the cache in a later pass is not
-        // shown again.
-        if let Err(failure) = &result.result
-            && (pass == 1 || result.ran())
-        {
-            ui::print_task_failure(&task, &failure.to_string());
-        }
+        // A failure is held: the task's lines say `FAIL`, and its block is printed
+        // once, when the build ends. The lines its program printed in this run are
+        // kept for that block, in place of those of its earlier runs.
+        let printed = self.printed.take();
+        update(&self.prints, |prints| {
+            prints.insert(task_id(&result.task), printed);
+        });
         if let Err(error) = self.check_warnings() {
             // Only the first such error of the build is printed.
             self.unreadable(&error);
@@ -1021,39 +1036,32 @@ impl Output<'_> {
         update(&self.unreadable, |unreadable| unreadable.is_some())
     }
 
-    /// Print the fully cached tasks, then the unchecked exits that stand, then how
-    /// the build ended and its final line; return the exit status.
+    /// Print the fully cached tasks, then the block of each task failing when the
+    /// build ends, then why a build that did not settle did not, then the unchecked
+    /// exits that stand, then the interruption notice of an interrupted build, and
+    /// the final line; return the exit status.
     fn finish(
         &self,
         report: &BuildReport,
     ) -> u8 {
         let counts = BuildCounts::of(report);
         self.print_unchanged(report, &counts);
+        self.print_failures(report);
+        if let BuildOutcome::NotSettled {
+            limit,
+            changing,
+            written,
+            worked,
+        } = &report.outcome
+        {
+            self.not_settled(*limit, changing, written, worked);
+        }
         for step in report.unchecked() {
             self.warn(self.unchecked(&step));
         }
         let status = match &report.outcome {
             BuildOutcome::Succeeded => 0,
-            BuildOutcome::Failed { failures } => {
-                for failed in failures {
-                    let missing: Vec<String> = failed
-                        .missing
-                        .iter()
-                        .map(|path| format!("`{}`", self.render.path(path)))
-                        .collect();
-                    ui::print_failed_task(&self.render.task(&task_label(&failed.task)), &missing);
-                }
-                TASK_FAILED
-            },
-            BuildOutcome::NotSettled {
-                limit,
-                changing,
-                written,
-                worked,
-            } => {
-                self.not_settled(*limit, changing, written, worked);
-                TASK_FAILED
-            },
+            BuildOutcome::Failed { .. } | BuildOutcome::NotSettled { .. } => TASK_FAILED,
             BuildOutcome::Interrupted => {
                 ui::print_error(
                     "the build was interrupted: it started nothing new, the running command \
@@ -1069,6 +1077,50 @@ impl Output<'_> {
         } else {
             status
         }
+    }
+
+    /// Print the block of each task of `report` failing when the build ends, in
+    /// failure order ([`progress::held_failures`]), with the lines its program
+    /// printed in its latest run.
+    fn print_failures(
+        &self,
+        report: &BuildReport,
+    ) {
+        let prints = self.prints.take();
+        for held in progress::held_failures(report) {
+            let printed = prints
+                .get(&task_id(&held.result.task))
+                .map_or(&[][..], Vec::as_slice);
+            let stored = self.stored_outputs(&held.result.task);
+            let block = progress::failure_block(&self.render, held, printed, &|position| {
+                stored.contains(&position)
+            });
+            for line in block {
+                ui::print_line(&line);
+            }
+        }
+    }
+
+    /// The positions of the steps of the latest recorded run of `task` whose
+    /// stored record holds their output, so `kizz why` can show it; none when the
+    /// records cannot be read.
+    fn stored_outputs(
+        &self,
+        task: &TaskInfo,
+    ) -> BTreeSet<u32> {
+        let id = task_id(task);
+        let line = u32::try_from(task.line).unwrap_or(u32::MAX);
+        let Ok(report) = kizz_core::why_at(self.store, task.file.as_path(), line) else {
+            return BTreeSet::new();
+        };
+        report
+            .tasks
+            .into_iter()
+            .filter(|recorded| recorded.id == id)
+            .flat_map(|recorded| recorded.steps)
+            .filter(|step| step.output.is_some())
+            .map(|step| step.position)
+            .collect()
     }
 
     /// Print the fully cached tasks of `report`, whose counts are `counts`, after
@@ -1101,10 +1153,10 @@ impl Output<'_> {
         }
     }
 
-    /// Print why a build that reached its pass limit `limit` did not settle: the
-    /// inputs `changing` that kept changing and who writes them, the files `written`
-    /// that task programs kept changing, or else the tasks `worked` that kept
-    /// running commands.
+    /// Print, where failures are and on standard output, why a build that reached
+    /// its pass limit `limit` did not settle: the inputs `changing` that kept
+    /// changing and who writes them, the files `written` that task programs kept
+    /// changing, or else the tasks `worked` that kept running commands.
     fn not_settled(
         &self,
         limit: usize,
@@ -1117,12 +1169,12 @@ impl Output<'_> {
             (false, true) => "a task program still changed a file",
             (_, false) => "still ran a command",
         };
-        ui::print_error(&format!(
+        ui::print_line(&format!(
             "the build did not settle: its last allowed pass, pass {limit}, {what}"
         ));
         if changing.is_empty() && written.is_empty() {
             for task in worked {
-                ui::print_error_detail(&format!(
+                ui::print_detail(&format!(
                     "{} kept running commands",
                     self.render.task(&task_label(task))
                 ));
@@ -1130,10 +1182,10 @@ impl Output<'_> {
             return;
         }
         if !changing.is_empty() {
-            ui::print_error_detail("these inputs kept changing:");
+            ui::print_detail("these inputs kept changing:");
         }
         for input in changing {
-            ui::print_error_detail(&format!(
+            ui::print_detail(&format!(
                 "`{}`, read by step {} of {}, last written by {}",
                 self.render.path(&input.path),
                 input.position.saturating_add(1),
@@ -1142,10 +1194,10 @@ impl Output<'_> {
             ));
         }
         if !written.is_empty() {
-            ui::print_error_detail("task programs kept changing these files:");
+            ui::print_detail("task programs kept changing these files:");
         }
         for file in written {
-            ui::print_error_detail(&format!(
+            ui::print_detail(&format!(
                 "`{}`, written by the program of {}",
                 self.render.path(&file.path),
                 self.render.task(&file.writer)

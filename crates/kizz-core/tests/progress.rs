@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use kizz_core::{
     BuildOutcome, BuildReport, Pass, Render, StepDecision, TaskFailure, TaskInfo, TaskResult,
-    UnexpectedExit, progress, task_id,
+    UncheckedExit, UnexpectedExit, progress, task_id,
 };
 use kizz_store::{
     Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
@@ -1028,4 +1028,324 @@ fn the_final_line_of_every_outcome_reads_whole() {
             )
         );
     }
+}
+
+/// The bytes of the lines `line 1` to `line N`, each ended with a newline.
+fn numbered(count: usize) -> Vec<u8> {
+    (1..=count)
+        .flat_map(|number| format!("line {number}\n").into_bytes())
+        .collect()
+}
+
+/// The block lines of the output lines `line FIRST` to `line LAST`, indented.
+fn numbered_lines(
+    first: usize,
+    last: usize,
+) -> Vec<String> {
+    (first..=last)
+        .map(|number| format!("  line {number}"))
+        .collect()
+}
+
+/// The rejected exit of `argv` in `cwd`, which ended as `termination`, under an
+/// `expect` of `expect`, with the output `output` and the Starlark message
+/// `message`.
+fn rejected(
+    argv: &[&str],
+    cwd: &str,
+    termination: Termination,
+    expect: Vec<i32>,
+    output: CapturedOutput,
+) -> TaskFailure {
+    TaskFailure::UnexpectedExit {
+        exit: Box::new(UnexpectedExit {
+            argv: argv.iter().map(|word| (*word).to_owned()).collect(),
+            cwd: AbsolutePath::new(cwd).unwrap(),
+            termination,
+            expect,
+            output,
+        }),
+        message: "Traceback (most recent call last):\n  * kizz.md:5, in <module>\nerror: run(): \
+                  rejected\n"
+            .to_owned(),
+    }
+}
+
+/// The run of the task `lint`, on line 180, that failed with `failure` at step
+/// `failed_step`, whose second step ran, looking for the missing paths `missing`.
+fn failed_lint(
+    failure: TaskFailure,
+    failed_step: Option<u32>,
+    missing: &[&str],
+) -> TaskResult {
+    TaskResult {
+        result: Err(failure),
+        failed_step,
+        missing: missing.iter().map(PathBuf::from).collect(),
+        ..run(
+            info(Some("lint"), None, 180, 0),
+            vec![
+                step(0, "cargo clippy", Verdict::Cached, None, None),
+                step(
+                    1,
+                    "sh -c exit 3",
+                    ran(vec![Reason::NeverRun]),
+                    Some(ms(5)),
+                    None,
+                ),
+            ],
+            ms(9),
+        )
+    }
+}
+
+/// The block of `result`, failing since pass `pass`, with the `print()` lines
+/// `prints`, whose steps' output is stored when `stored`.
+fn block(
+    result: &TaskResult,
+    pass: usize,
+    prints: &[&str],
+    stored: bool,
+) -> Vec<String> {
+    let prints: Vec<String> = prints.iter().map(|line| (*line).to_owned()).collect();
+    progress::failure_block(
+        &render(),
+        progress::HeldFailure { pass, result },
+        &prints,
+        &|_| stored,
+    )
+}
+
+/// The lines `lines`, owned.
+fn owned(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| (*line).to_owned()).collect()
+}
+
+/// A rejected exit's block, as the spec shows it: the header with the pass and
+/// the step, the command, `cwd`, the exit with what `expect` accepts, the missing
+/// paths, the `print()` lines, the last 40 of 45 lines of output under the pointer
+/// to `kizz why`, and the Starlark error, its later lines indented.
+#[test]
+fn a_rejected_exit_has_the_block_of_the_spec() {
+    let result = failed_lint(
+        rejected(
+            &["sh", "-c", "exit 3"],
+            "/w",
+            Termination::Exited(3),
+            vec![0],
+            CapturedOutput::Merged {
+                output: numbered(45),
+            },
+        ),
+        Some(1),
+        &["/w/target/x", "/w/Cargo.toml.orig"],
+    );
+    let mut expected = owned(&[
+        "━━ FAIL lint  kizz.md:180  pass 2  step 2 ━━",
+        "command: sh -c exit 3",
+        "cwd: .",
+        "exit: 3 (expect accepts 0)",
+        "looked for and did not find: `target/x`, `Cargo.toml.orig`",
+        "print: lint: starting",
+        "output:",
+        "  … last 40 of 45 lines; full output: kizz why kizz.md:180",
+    ]);
+    expected.extend(numbered_lines(6, 45));
+    expected.extend(owned(&[
+        "error: run(): rejected",
+        "  Traceback (most recent call last):",
+        "    * kizz.md:5, in <module>",
+    ]));
+    assert_eq!(block(&result, 2, &["lint: starting"], true), expected);
+
+    // Without a stored record, the `…` line says that the output was not stored;
+    // in pass 1 the header has no pass.
+    let not_stored = block(&result, 1, &[], false);
+    assert_eq!(
+        not_stored.first().unwrap(),
+        "━━ FAIL lint  kizz.md:180  step 2 ━━"
+    );
+    assert!(
+        not_stored.contains(&"  … last 40 of 45 lines; the full output was not stored".to_owned()),
+        "{not_stored:?}"
+    );
+}
+
+/// Output of 40 lines is shown whole without the `…` line; split capture has a
+/// `stdout:` and a `stderr:` section, each with its own rule, and an empty stream
+/// reads `none`; a signal is named in place of the exit code; `cwd` is relative,
+/// and several accepted codes read `0 or 1`.
+#[test]
+fn output_sections_signals_and_working_directories() {
+    let whole = failed_lint(
+        rejected(
+            &["seq", "40"],
+            "/w/sub",
+            Termination::Signaled(9),
+            vec![0, 1],
+            CapturedOutput::Merged {
+                output: numbered(40),
+            },
+        ),
+        Some(1),
+        &[],
+    );
+    let mut expected = owned(&[
+        "━━ FAIL lint  kizz.md:180  step 2 ━━",
+        "command: seq 40",
+        "cwd: sub",
+        "signal: SIGKILL (expect accepts 0 or 1)",
+        "output:",
+    ]);
+    expected.extend(numbered_lines(1, 40));
+    expected.extend(owned(&[
+        "error: run(): rejected",
+        "  Traceback (most recent call last):",
+        "    * kizz.md:5, in <module>",
+    ]));
+    assert_eq!(block(&whole, 1, &[], true), expected);
+
+    let split = failed_lint(
+        rejected(
+            &["tool"],
+            "/w",
+            Termination::Exited(2),
+            vec![0],
+            CapturedOutput::Split {
+                stdout: numbered(41),
+                stderr: Vec::new(),
+            },
+        ),
+        Some(1),
+        &[],
+    );
+    let mut expected = owned(&[
+        "━━ FAIL lint  kizz.md:180  step 2 ━━",
+        "command: tool",
+        "cwd: .",
+        "exit: 2 (expect accepts 0)",
+        "stdout:",
+        "  … last 40 of 41 lines; full output: kizz why kizz.md:180",
+    ]);
+    expected.extend(numbered_lines(2, 41));
+    expected.extend(owned(&[
+        "stderr: none",
+        "error: run(): rejected",
+        "  Traceback (most recent call last):",
+        "    * kizz.md:5, in <module>",
+    ]));
+    assert_eq!(block(&split, 1, &[], true), expected);
+}
+
+/// A failure without a command has only its missing paths, its `print()` lines
+/// and its error: no `command:`, `cwd:`, `exit:` or `output:` line, and no step
+/// in the header. Six missing paths are counted, not listed.
+#[test]
+fn a_failure_without_a_command_has_only_its_error() {
+    let missing = ["/w/a", "/w/b", "/w/c", "/w/d", "/w/e", "/w/f"];
+    let result = failed_lint(
+        program_failure("error: fail: no\n --> kizz.md:4:1\n"),
+        None,
+        &missing,
+    );
+    assert_eq!(
+        block(&result, 1, &["lint: here"], true),
+        owned(&[
+            "━━ FAIL lint  kizz.md:180 ━━",
+            "looked for and did not find: 6 paths",
+            "print: lint: here",
+            "error: fail: no",
+            "   --> kizz.md:4:1",
+        ])
+    );
+    let five = failed_lint(program_failure("no"), None, missing.get(..5).unwrap());
+    assert_eq!(
+        block(&five, 1, &[], true),
+        owned(&[
+            "━━ FAIL lint  kizz.md:180 ━━",
+            "looked for and did not find: `a`, `b`, `c`, `d`, `e`",
+            "error: no",
+        ])
+    );
+}
+
+/// With `--fail-unchecked`, the block lists each unchecked command with its
+/// working directory, its exit and its own output section, then the error that
+/// names the option.
+#[test]
+fn unchecked_commands_are_listed_with_their_output() {
+    let exit = |position: u32, argv: &str, code: i32, output: Vec<u8>| {
+        UncheckedExit {
+            position,
+            argv: vec![argv.to_owned()],
+            cwd: AbsolutePath::new("/w").unwrap(),
+            termination: Termination::Exited(code),
+            output: CapturedOutput::Merged { output },
+            cached: false,
+        }
+    };
+    let result = failed_lint(
+        TaskFailure::Unchecked {
+            exits: vec![
+                exit(0, "false", 1, Vec::new()),
+                exit(1, "noisy", 3, numbered(2)),
+            ],
+            invoked: "kizz build",
+        },
+        None,
+        &[],
+    );
+    assert_eq!(
+        block(&result, 1, &[], true),
+        owned(&[
+            "━━ FAIL lint  kizz.md:180 ━━",
+            "command: false",
+            "cwd: .",
+            "exit: 1 (unchecked)",
+            "output: none",
+            "command: noisy",
+            "cwd: .",
+            "exit: 3 (unchecked)",
+            "output:",
+            "  line 1",
+            "  line 2",
+            "error: the task program left 2 non-zero exits unchecked, and `kizz build \
+             --fail-unchecked` makes that fail the task",
+        ])
+    );
+}
+
+/// Only tasks failing when the build ends have a block, in the order they failed
+/// in the last pass, each with the pass in which it first failed as it fails now;
+/// a task that failed and passed later has none. A run that did not fail has an
+/// empty block.
+#[test]
+fn held_failures_are_the_tasks_failing_at_the_end_in_failure_order() {
+    let fails = |index: u32, ran_step: bool, message: &str| {
+        one_step(index, ran_step, Some(program_failure(message)))
+    };
+    let report = report(
+        vec![
+            vec![
+                fails(0, true, "a"),
+                one_step(1, true, None),
+                fails(2, true, "c"),
+            ],
+            vec![
+                fails(1, true, "b"),
+                fails(0, false, "a"),
+                one_step(2, true, None),
+            ],
+        ],
+        BuildOutcome::Failed {
+            failures: Vec::new(),
+        },
+    );
+    let held: Vec<(u32, usize)> = progress::held_failures(&report)
+        .into_iter()
+        .map(|held| (held.result.task.index, held.pass))
+        .collect();
+    assert_eq!(held, [(1, 2), (0, 1)]);
+    let passed = one_step(0, true, None);
+    assert_eq!(block(&passed, 1, &[], true), Vec::<String>::new());
 }

@@ -413,24 +413,29 @@ The exit codes that are acceptable, so that any other exit fails the task.
   With a list, the task fails when the command exits with a code that is not in it, or when a signal killed it.
   An empty list accepts no exit.
   The check applies to a result from the cache too, so such a step fails again on a cache hit.
-* When it fails the task, kizz prints the command, its exit status and its captured output, then the Starlark error:
+* When it fails the task in a build, the task's lines say `FAIL`, and when the build ends its block shows the command,
+  its working directory, its exit status with the codes that `expect` accepts, its captured output, then the Starlark error:
 
 ```text
-error: kizz.md:33 (Expect) failed:
-  command `sh -c echo oops; exit 2`: exit code 2, but `expect` accepts exit code 0 or 1
-  --- stdout ---
+━━ FAIL Expect  kizz.md:33  step 1 ━━
+command: sh -c echo oops; exit 2
+cwd: .
+exit: 2 (expect accepts 0 or 1)
+stdout:
   oops
-  --- stderr ---
-  Traceback (most recent call last):
-    * kizz.md:35, in <module>
-        run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
-  error: run(): command `sh -c echo oops; exit 2`: exit code 2, which `expect` does not accept
+stderr: none
+error: run(): command `sh -c echo oops; exit 2`: exit code 2, which `expect` does not accept
     --> kizz.md:35:1
      |
   35 | run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
      |
+  Traceback (most recent call last):
+    * kizz.md:35, in <module>
+        run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
 ```
+
+  A command killed by a signal shows `signal:` and the signal's name in place of `exit:`.
 
 * A step without `expect` whose command exits with a non-zero code or is killed by a signal is *unchecked*,
   unless the program checks its result, as [Checking a result](@/reference/starlark.md#checking-a-result) describes.
@@ -475,10 +480,10 @@ A bare program name without `PATH` and an invalid pattern fail the task before k
 Kizz prints no step line and no `run` or `cached` line for such a call, and its task's line shows the failure.
 A tracer failure counts as a command that ran and leaves no record, and no later pass of the same build runs that command again.
 
-A program that is not found names every location checked:
+A program that is not found names every location checked, on the `error:` line of its task's failure block:
 
 ```text
-  error: run(): program `tool` was not found in the task environment's PATH; checked /opt/bin/tool, /opt/other/tool
+error: run(): program `tool` was not found in the task environment's PATH; checked /opt/bin/tool, /opt/other/tool
 ```
 
 Commands that finished before a failure keep their cache entries.
@@ -564,6 +569,18 @@ The warning names the task, the command and how it ended, and says that the prog
 `kizz run` warns once the run ends.
 [`kizz build --fail-unchecked`](@/reference/command-line.md#fail-unchecked)
 and `kizz run --fail-unchecked` make each one fail its task instead.
+In a build, the task's failure block then lists each unchecked command with its working directory,
+its exit marked `(unchecked)` and its own output, and its `error:` names the option:
+
+```text
+━━ FAIL Ignore  kizz.md:3 ━━
+command: false
+cwd: .
+exit: 1 (unchecked)
+stdout: none
+stderr: none
+error: the task program left a non-zero exit unchecked, and `kizz build --fail-unchecked` makes that fail the task
+```
 
 ## `env`
 
@@ -953,19 +970,21 @@ See the [Starlark specification][starlark-print] for the standard function.
 
 * Parameters: any number of values, given positionally, joined with spaces into the message: strings as they are,
   other values as their `repr()`.
-* The task fails at once, and kizz prints the message with the Starlark stack:
+* The task fails at once.
+  In a build, its lines say `FAIL`, and when the build ends its block shows the message, where it is and the Starlark stack,
+  with no `command:` line:
 
 ```text
-error: kizz.md:27 (Fail) failed:
-  Traceback (most recent call last):
-    * kizz.md:28, in <module>
-        fail("the version is", 3, None)
-  error: fail: the version is 3 None
+━━ FAIL Fail  kizz.md:27 ━━
+error: fail: the version is 3 None
     --> kizz.md:28:1
      |
   28 | fail("the version is", 3, None)
      | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
      |
+  Traceback (most recent call last):
+    * kizz.md:28, in <module>
+        fail("the version is", 3, None)
 ```
 
 * While a module loads, it fails the task that loads the module.

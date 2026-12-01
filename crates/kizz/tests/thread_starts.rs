@@ -115,7 +115,15 @@ fn a_build_whose_first_thread_starts_fail_succeeds_as_without_them() -> TestResu
     let retried = build(&retried_root, retried_cache.path(), Some("3"))?;
     let _final = support::final_line(&plain.stdout);
     let _final = support::final_line(&retried.stdout);
-    assert_eq!(retried, plain);
+    assert_eq!(
+        (
+            retried.status,
+            support::untimed(&retried.stdout),
+            &retried.stderr
+        ),
+        (plain.status, support::untimed(&plain.stdout), &plain.stderr),
+        "{retried:?} against {plain:?}"
+    );
     assert_ne!(retried.status, Some(101));
     assert!(!retried.stderr.contains("panicked"), "{retried:?}");
     assert!(!retried_cache.path().join(LOCK_FILE_NAME).exists());

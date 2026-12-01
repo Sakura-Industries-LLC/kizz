@@ -257,26 +257,11 @@ run("sh", "-c", "mkdir -p gen; echo hi > gen/notes.txt", expect = [0])
 ```
 ````
 
-The first build fails "Package", runs "Generate", and then runs "Package" again, in pass 2, because the file it looked for appeared.
-Standard output and standard error are shown together:
+The first build fails "Package", runs "Generate", and then runs "Package" again, in pass 2, because the file it looked for appeared:
 
 ```text
 Package  kizz.md:5  new  FAIL  0.0s
   step 1  cat gen/notes.txt  new  FAIL
-error: kizz.md:5 (Package) failed:
-  command `cat gen/notes.txt`: exit code 1, but `expect` accepts exit code 0
-  --- stdout ---
-  --- stderr ---
-  cat: gen/notes.txt: No such file or directory
-  Traceback (most recent call last):
-    * kizz.md:7, in <module>
-        copy = run("cat", "gen/notes.txt", expect = [0])
-  error: run(): command `cat gen/notes.txt`: exit code 1, which `expect` does not accept
-   --> kizz.md:7:8
-    |
-  7 | copy = run("cat", "gen/notes.txt", expect = [0])
-    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    |
 Generate  kizz.md:13  new  OK  0.0s
   step 1  sh -c mkdir -p gen; echo hi > gen/notes.txt  new  OK
 Package  kizz.md:5  pass 2  changed: gen/notes.txt  OK  0.0s
@@ -286,6 +271,7 @@ build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1  0
 
 The build succeeded, because no task failed in the pass that ended it;
 the final line counts "Package" among the intermediate failures, the tasks that failed in an earlier pass only.
+A failure is held until the build ends, so the failure of pass 1, which pass 2 replaced, shows only as `FAIL` on its lines.
 The next build finds everything cached:
 
 ```text
@@ -302,7 +288,37 @@ A non-zero exit code never fails a task by itself; the task program decides.
 * `fail("message")` fails the task, and so does any error of the program.
 * A command whose program cannot be found or started fails its task.
 
-When a task fails, kizz prints the error, the Starlark stack, and the command with its exit status and captured output.
+When a task fails, its lines say `FAIL` and nothing more while the build runs.
+When the build ends, each task still failing then has one block, after the progress lines and before the final line,
+in the order in which the tasks failed in the last pass.
+If "Generate" did not exist, the build would end with this block for "Package":
+
+```text
+━━ FAIL Package  kizz.md:5  step 1 ━━
+command: cat gen/notes.txt
+cwd: .
+exit: 1 (expect accepts 0)
+looked for and did not find: `gen/notes.txt`
+stdout: none
+stderr:
+  cat: gen/notes.txt: No such file or directory
+error: run(): command `cat gen/notes.txt`: exit code 1, which `expect` does not accept
+   --> kizz.md:7:8
+    |
+  7 | copy = run("cat", "gen/notes.txt", expect = [0])
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+  Traceback (most recent call last):
+    * kizz.md:7, in <module>
+        copy = run("cat", "gen/notes.txt", expect = [0])
+build failed: 1 task, 1 failed, 1 ran, 0 cached  0.0s
+```
+
+The block names the task, its `file:line` and the failing step, then the command, its working directory,
+how it ended and the `expect` that rejected it, the paths the task looked for and did not find, the lines its program printed,
+the last 40 lines of each output stream, and the Starlark error with where it is and the stack.
+Longer output starts with `… last 40 of N lines; full output: kizz why kizz.md:5`, and `kizz why kizz.md:5` shows it whole.
+A failure without a command, such as `fail()`, has only the error after the paths and printed lines.
 
 A non-zero exit or a signal is *unchecked* when its `run()` has no `expect` and the program never reads its `rc` or `signal`.
 Reading them as attributes or with `getattr` checks a result, and so does encoding it with `json.encode` or `fs.write_json`;
@@ -321,7 +337,8 @@ A build has no fail-fast and no `--keep-going`: it tries every task, even after 
   Kizz checks both before the cache check, so every pass fails such a call the same way, and it counts as no command that ran.
 * A tracer failure counts as a command that ran and leaves no record, and no later pass of the same build runs it again.
 * When a pass runs nothing and failures remain, the build stops with exit status 1.
-  It lists each failed task with the paths it looked for and did not find, since any of them may be the cause.
+  Each failed task's block lists the paths it looked for and did not find, up to 5, since any of them may be the cause,
+  and counts them above 5.
 * Commands that finished before a failure keep their cache entries.
 
 `kizz build` exits with 0 on success, 1 when a task fails, 2 for usage and configuration errors, and 130 when interrupted.

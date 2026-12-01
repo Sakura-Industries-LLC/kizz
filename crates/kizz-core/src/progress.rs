@@ -19,16 +19,24 @@
 //! * [`ok_line`]: `ok: N tasks unchanged  T`, left out when N is 0.
 //! * [`progress_runs`]: the runs of a [`BuildReport`] that have a line, and
 //!   [`BuildCounts`]: the counts of the final line, which [`final_line`] writes.
+//! * [`held_failures`]: the tasks failing when a build ends, in failure order, and
+//!   [`failure_block`]: the block printed for each, once, when the build ends
+//!   ("Failures"): `━━ FAIL task  file:line  [pass N]  [step N] ━━`, then the command,
+//!   its working directory, how it ended and the `expect` that rejected it, the paths
+//!   looked for and not found, the task's `print()` lines, the last
+//!   [`BLOCK_OUTPUT_LINES`] lines of each output stream, and the Starlark error.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use kizz_store::{FetchExplanation, TaskId, Verdict};
+use kizz_trace::{CapturedOutput, Termination};
 
 use crate::{
     build::{BuildOutcome, BuildReport, TaskResult, task_id},
     explain::StepDecision,
     render::Render,
-    runtime::{TaskFailure, TaskInfo},
+    runtime::{TaskFailure, TaskInfo, UncheckedExit, unchecked_headline},
+    why::{signal_name, text_lines},
 };
 
 /// The separator between the fields of a line when standard output is not a
@@ -115,20 +123,27 @@ pub fn step_time_field(
 /// [`COMMAND_WIDTH`] characters cut to that many, the last one `…`.
 #[must_use]
 pub fn command_text(command: &str) -> String {
-    let mut escaped = String::new();
-    for character in command.chars() {
-        if character.is_control() {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
-        }
-    }
+    let escaped = escaped(command);
     if escaped.chars().count() <= COMMAND_WIDTH {
         return escaped;
     }
     let mut cut: String = escaped.chars().take(COMMAND_KEPT).collect();
     cut.push('…');
     cut
+}
+
+/// `text` on one line: every control character escaped, such as a newline as `\n`
+/// and a tab as `\t`.
+fn escaped(text: &str) -> String {
+    let mut escaped = String::new();
+    for character in text.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
 }
 
 /// `OK`, or `FAIL` when `failed`.
@@ -509,4 +524,277 @@ pub fn final_line(
         counts.cached,
         time(nanos)
     )
+}
+
+/// The most lines of one output stream that a failure block shows: a longer
+/// stream shows its last this many, under a line that says so.
+pub const BLOCK_OUTPUT_LINES: usize = 40;
+
+/// The most missing paths that a failure block lists: above it, the block counts
+/// them.
+pub const BLOCK_MISSING_PATHS: usize = 5;
+
+/// A task failing when a build ends: its latest run, and the pass in which it
+/// first failed as it fails now, the pass of the progress line that showed the
+/// failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldFailure<'a> {
+    /// The pass in which the task first failed as it fails now.
+    pub pass: usize,
+    /// The task's latest run in the build, which failed.
+    pub result: &'a TaskResult,
+}
+
+/// The tasks of `report` failing when the build ends, by their latest runs, in
+/// failure order: the order in which they failed in the last pass, then, for a
+/// build interrupted before the last pass reached them, the build's order.
+#[must_use]
+pub fn held_failures(report: &BuildReport) -> Vec<HeldFailure<'_>> {
+    let mut latest: BTreeMap<TaskId, HeldFailure<'_>> = BTreeMap::new();
+    for pass in &report.passes {
+        for result in &pass.tasks {
+            let id = task_id(&result.task);
+            let since = match latest.get(&id) {
+                Some(held) if held.result.failed() && held.result.result == result.result => {
+                    held.pass
+                },
+                Some(_) | None => pass.number,
+            };
+            latest.insert(id, HeldFailure {
+                pass: since,
+                result,
+            });
+        }
+    }
+    let mut order: Vec<TaskId> = report.passes.last().map_or_default(|pass| {
+        pass.tasks
+            .iter()
+            .map(|result| task_id(&result.task))
+            .collect()
+    });
+    for id in &report.order {
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| latest.remove(&id))
+        .filter(|held| held.result.failed())
+        .collect()
+}
+
+/// The block of the failing task `held`, printed once when the build ends
+/// ("Failures"), whose task program printed the lines `prints` in its latest run;
+/// `stored` says whether a stored record holds the full output of the step at a
+/// position of that run, so `kizz why` can show it. Empty when the run did not
+/// fail.
+///
+/// The header, `━━ FAIL task  file:line  [pass N]  [step N] ━━`, has the pass from
+/// pass 2 on and the step of a failing step. A command that its `expect` rejected
+/// has `command:`, `cwd:`, `exit: N (expect accepts …)` or `signal: NAME (expect
+/// accepts …)`, and its output; with `--fail-unchecked`, each unchecked command has
+/// the same lines, its exit marked `(unchecked)`, each with its output. Then come
+/// the paths looked for and not found, listed up to [`BLOCK_MISSING_PATHS`] and
+/// counted above, the `print:` lines, the output of a rejected command, and last
+/// the `error:` with its Starlark message, later lines indented by two spaces. A
+/// stream of output is shown under its heading, `output:`, or `stdout:` and
+/// `stderr:` for split capture, `none` when empty, its last
+/// [`BLOCK_OUTPUT_LINES`] lines indented by two spaces, under `… last 40 of N
+/// lines; full output: kizz why file:line` when it has more, or `the full output
+/// was not stored` in place of the pointer. A failure without a command, such as
+/// `fail()`, has only its `error:` after the paths and the `print:` lines; a step
+/// that failed before its command started also names its `command:`.
+#[must_use]
+pub fn failure_block(
+    render: &Render,
+    held: HeldFailure<'_>,
+    prints: &[String],
+    stored: &dyn Fn(u32) -> bool,
+) -> Vec<String> {
+    let result = held.result;
+    let Err(failure) = &result.result else {
+        return Vec::new();
+    };
+    let location = file_line(render, &result.task);
+    let note = |position: Option<u32>| {
+        if position.is_some_and(stored) {
+            format!("full output: kizz why {location}")
+        } else {
+            "the full output was not stored".to_owned()
+        }
+    };
+    // A step that failed before kizz recorded it, such as a bare program name
+    // without `PATH` or an invalid pattern, has no decision: such a failure names
+    // no step and no command.
+    let decision = result.failed_step.and_then(|position| {
+        result
+            .decisions
+            .iter()
+            .find(|decision| decision.position == position)
+    });
+    let step = match failure {
+        TaskFailure::Unchecked { .. } => None,
+        TaskFailure::Program { .. } => decision.map(|decision| decision.position),
+        TaskFailure::UnexpectedExit { .. } => result.failed_step,
+    };
+    let mut header = vec![result.task.display_name(), location.clone()];
+    header.extend(pass_field(held.pass));
+    header.extend(step.map(|position| format!("step {}", position.saturating_add(1))));
+    let mut lines = vec![format!("━━ FAIL {} ━━", header.join(SEPARATOR))];
+    let mut output = Vec::new();
+    let error = match failure {
+        TaskFailure::Program { message } => {
+            if let Some(decision) = decision {
+                lines.push(format!("command: {}", escaped(&decision.command)));
+            }
+            message_lines(message)
+        },
+        TaskFailure::UnexpectedExit { exit, message } => {
+            lines.push(format!("command: {}", escaped(&exit.argv.join(" "))));
+            lines.push(format!("cwd: {}", render.path(exit.cwd.as_path())));
+            lines.push(format!(
+                "{} (expect accepts {})",
+                end_text(exit.termination),
+                accepted(&exit.expect)
+            ));
+            output = output_lines(&exit.output, &note(step));
+            message_lines(message)
+        },
+        TaskFailure::Unchecked { exits, invoked } => {
+            for exit in exits {
+                lines.extend(unchecked_lines(render, exit, &note(Some(exit.position))));
+            }
+            vec![format!(
+                "error: {}",
+                unchecked_headline(exits.len(), invoked)
+            )]
+        },
+    };
+    lines.extend(missing_line(render, result));
+    lines.extend(prints.iter().map(|line| format!("print: {line}")));
+    lines.extend(output);
+    lines.extend(error);
+    lines
+}
+
+/// The lines of the unchecked command `exit` in a failure block: its command,
+/// working directory, how it ended, and its output, whose `…` line ends with
+/// `note`.
+fn unchecked_lines(
+    render: &Render,
+    exit: &UncheckedExit,
+    note: &str,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("command: {}", escaped(&exit.command())),
+        format!("cwd: {}", render.path(exit.cwd.as_path())),
+        format!("{} (unchecked)", end_text(exit.termination)),
+    ];
+    lines.extend(output_lines(&exit.output, note));
+    lines
+}
+
+/// How a command ended, as a failure block shows it: `exit: N`, or `signal: NAME`
+/// for a command that a signal killed.
+fn end_text(termination: Termination) -> String {
+    match termination {
+        Termination::Exited(code) => format!("exit: {code}"),
+        Termination::Signaled(signal) => format!("signal: {}", signal_name(signal)),
+    }
+}
+
+/// The exit codes that an `expect` accepts: `0`, `0 or 1`, or `none`.
+fn accepted(expect: &[i32]) -> String {
+    if expect.is_empty() {
+        return "none".to_owned();
+    }
+    let codes: Vec<String> = expect.iter().map(ToString::to_string).collect();
+    codes.join(" or ")
+}
+
+/// The line of the paths that the run `result` looked for and did not find:
+/// each in backticks up to [`BLOCK_MISSING_PATHS`], else how many; `None` when
+/// there is none.
+fn missing_line(
+    render: &Render,
+    result: &TaskResult,
+) -> Option<String> {
+    if result.missing.is_empty() {
+        return None;
+    }
+    if result.missing.len() > BLOCK_MISSING_PATHS {
+        return Some(format!(
+            "looked for and did not find: {} paths",
+            result.missing.len()
+        ));
+    }
+    let paths: Vec<String> = result
+        .missing
+        .iter()
+        .map(|path| format!("`{}`", render.path(path)))
+        .collect();
+    Some(format!("looked for and did not find: {}", paths.join(", ")))
+}
+
+/// The output sections of `output`: one for each stream, under its heading, with
+/// its last [`BLOCK_OUTPUT_LINES`] lines indented by two spaces, under a line that
+/// says how many it has and ends with `note` when it has more.
+fn output_lines(
+    output: &CapturedOutput,
+    note: &str,
+) -> Vec<String> {
+    let streams: Vec<(&str, &[u8])> = match output {
+        CapturedOutput::Split { stdout, stderr } => {
+            vec![("stdout", stdout.as_slice()), ("stderr", stderr.as_slice())]
+        },
+        CapturedOutput::Merged { output } => vec![("output", output.as_slice())],
+    };
+    let mut lines = Vec::new();
+    for (name, bytes) in streams {
+        let shown = text_lines(bytes);
+        if shown.is_empty() {
+            lines.push(format!("{name}: none"));
+            continue;
+        }
+        lines.push(format!("{name}:"));
+        let count = shown.len();
+        let skipped = count.saturating_sub(BLOCK_OUTPUT_LINES);
+        if skipped > 0 {
+            lines.push(format!(
+                "  … last {BLOCK_OUTPUT_LINES} of {count} lines; {note}"
+            ));
+        }
+        lines.extend(
+            shown
+                .into_iter()
+                .skip(skipped)
+                .map(|line| format!("  {line}")),
+        );
+    }
+    lines
+}
+
+/// The `error:` lines of the Starlark message `message`: its error line, the first
+/// that starts with `error: `, after `error: ` once, then the lines after it, which
+/// show where the error is, then the lines before it, the Starlark stack, each
+/// indented by two spaces, trailing spaces and empty lines at the ends left out. A
+/// message without such a line reads in its own order.
+fn message_lines(message: &str) -> Vec<String> {
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("error: "))
+        .unwrap_or(0);
+    let first = lines.get(at).copied().unwrap_or_default();
+    let first = first.strip_prefix("error: ").unwrap_or(first);
+    let mut shown = vec![format!("error: {first}").trim_end().to_owned()];
+    let after = lines.iter().skip(at.saturating_add(1));
+    let before = lines.iter().take(at);
+    shown.extend(
+        after
+            .chain(before)
+            .map(|line| format!("  {line}").trim_end().to_owned()),
+    );
+    shown
 }

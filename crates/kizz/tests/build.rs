@@ -100,6 +100,42 @@ fn text(lines: &[&str]) -> String {
     out
 }
 
+/// `lines`, owned.
+fn lines(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| (*line).to_owned()).collect()
+}
+
+/// The text of `lines`, each ended with a newline.
+fn owned_text(lines: &[String]) -> String {
+    let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
+    text(&borrowed)
+}
+
+/// The `error:` lines of a failure block for the Starlark error `message` of the
+/// call `source`, a whole statement on line `line` of `kizz.md`: the message, then
+/// where it is, then the Starlark stack, as Starlark shows them, indented by two
+/// spaces.
+fn starlark_error(
+    message: &str,
+    line: usize,
+    source: &str,
+) -> Vec<String> {
+    let width = line.to_string().len();
+    let margin = " ".repeat(width.saturating_add(1));
+    let carets = "^".repeat(source.chars().count());
+    vec![
+        format!("error: {message}"),
+        format!("  {}--> kizz.md:{line}:1", " ".repeat(width)),
+        format!("  {margin}|"),
+        format!("  {line} | {source}"),
+        format!("  {margin}| {carets}"),
+        format!("  {margin}|"),
+        "  Traceback (most recent call last):".to_owned(),
+        format!("    * kizz.md:{line}, in <module>"),
+        format!("        {source}"),
+    ]
+}
+
 /// The line `kizz build` prints for a run of a task, without its time field:
 /// `name  file:line  [pass N]  status  OK|FAIL`, with the pass field from pass 2 on.
 fn task(
@@ -139,11 +175,43 @@ fn cut(command: &str) -> String {
 }
 
 /// The standard output of the build `run`, which reached its end, with its time
-/// fields removed ([`support::untimed`]), after asserting that its final line is
-/// its last line ([`support::final_line`]).
+/// fields removed ([`support::untimed`]) and only the project's paths in the
+/// missing-path lines of its failure blocks ([`project_paths_only`]), after
+/// asserting that its final line is its last line ([`support::final_line`]).
 fn untimed(run: &Run) -> String {
     let _final = support::final_line(&run.stdout);
-    support::untimed(&run.stdout)
+    project_paths_only(&support::untimed(&run.stdout))
+}
+
+/// The start of the missing-path line of a failure block.
+const LOOKED_FOR: &str = "looked for and did not find: ";
+
+/// `output` with the absolute paths left out of each missing-path line that lists
+/// paths, and a line left with none left out: the paths a command's loader or
+/// shell looks for outside the project, such as `/etc/ld.so.preload`, depend on the
+/// machine, while the paths in the project, which the line shows relative to it,
+/// do not.
+fn project_paths_only(output: &str) -> String {
+    let mut kept = String::new();
+    for line in output.lines() {
+        if let Some(paths) = line.strip_prefix(LOOKED_FOR)
+            && paths.starts_with('`')
+        {
+            let relative: Vec<&str> = paths
+                .split(", ")
+                .filter(|path| !path.starts_with("`/"))
+                .collect();
+            if !relative.is_empty() {
+                kept.push_str(LOOKED_FOR);
+                kept.push_str(&relative.join(", "));
+                kept.push('\n');
+            }
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
 }
 
 /// The line `kizz build --explain` prints when pass `pass` begins.
@@ -841,9 +909,10 @@ fn the_running_command_receives_an_interrupt_sent_to_the_group_exactly_once() ->
     interrupt_a_command_that_handles_it(Interrupt::Group)
 }
 
-/// A task that fails because a file it looks for does not exist yet prints its
-/// error and the failing command's captured output, and runs again, and succeeds,
-/// once a later task creates the file.
+/// A task that fails because a file it looks for does not exist yet runs again,
+/// and succeeds, once a later task creates the file: its failure shows only as
+/// `FAIL` on its lines and as an intermediate failure on the final line, with no
+/// block, nothing on standard error, and exit status 0.
 #[test]
 fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it() -> TestResult {
     let project = Project::new()?;
@@ -866,13 +935,7 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
     );
-    for expected in [
-        "error: kizz.md:3 (Check) failed:\n",
-        "  command `cat gen.txt`: exit code 1, but `expect` accepts exit code 0\n",
-        "  --- stderr ---\n  cat: gen.txt: No such file or directory\n",
-    ] {
-        assert!(run.stderr.contains(expected), "{expected:?}: {run:?}");
-    }
+    assert_eq!(run.stderr, "", "{run:?}");
     Ok(())
 }
 
@@ -910,17 +973,15 @@ fn a_task_whose_program_a_later_task_builds_runs_again_once_it_exists() -> TestR
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
     );
-    assert!(
-        run.stderr.contains("error: kizz.md:3 (Use) failed:\n"),
-        "{run:?}"
-    );
-    assert_eq!(run.stderr.matches(" failed:\n").count(), 1, "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
     Ok(())
 }
 
 /// A task that keeps failing with unchanged inputs runs once, then fails from the
-/// cache; the build stops with exit status 1 after a pass that runs nothing and
-/// lists the failed task with the paths it looked for and did not find.
+/// cache; the build stops with exit status 1 after a pass that runs nothing. Its
+/// block, with the path it looked for and did not find, is printed once, after the
+/// progress lines, and a second build, which fails from the cache, prints it once
+/// again; nothing goes to standard error.
 #[test]
 fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult {
     let project = Project::new()?;
@@ -928,52 +989,46 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
         ("Check", "run(\"cat\", \"never.txt\", expect = [0])"),
         ("Fine", "run(\"true\")"),
     ])?;
+    let mut block = lines(&[
+        "━━ FAIL Check  kizz.md:3  step 1 ━━",
+        "command: cat never.txt",
+        "cwd: .",
+        "exit: 1 (expect accepts 0)",
+        "looked for and did not find: `never.txt`",
+        "stdout: none",
+        "stderr:",
+        "  cat: never.txt: No such file or directory",
+    ]);
+    block.extend(starlark_error(
+        "run(): command `cat never.txt`: exit code 1, which `expect` does not accept",
+        5,
+        "run(\"cat\", \"never.txt\", expect = [0])",
+    ));
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(1), "{first:?}");
-    assert_eq!(
-        untimed(&first),
-        text(&[
-            &task("Check", "kizz.md:3", 1, NEW, "FAIL"),
-            &step(1, "cat never.txt", NEW, "FAIL"),
-            &task("Fine", "kizz.md:10", 1, NEW, "OK"),
-            &step(1, "true", NEW, "OK"),
-            "build failed: 2 tasks, 1 failed, 2 ran, 0 cached",
-        ])
-    );
-    // The error is printed once, when the task ran, and the summary lists the task
-    // with the paths it looked for.
-    assert_eq!(
-        first
-            .stderr
-            .matches("error: kizz.md:3 (Check) failed:\n")
-            .count(),
-        1,
-        "{first:?}"
-    );
-    for expected in [
-        "  --- stderr ---\n  cat: never.txt: No such file or directory\n",
-        "failed: kizz.md:3 (Check)\n  it looked for these paths and did not find them:\n",
-        "\n    `never.txt`\n",
-    ] {
-        assert!(first.stderr.contains(expected), "{expected:?}: {first:?}");
-    }
+    let mut expected = vec![
+        task("Check", "kizz.md:3", 1, NEW, "FAIL"),
+        step(1, "cat never.txt", NEW, "FAIL"),
+        task("Fine", "kizz.md:10", 1, NEW, "OK"),
+        step(1, "true", NEW, "OK"),
+    ];
+    expected.extend(block.iter().cloned());
+    expected.push("build failed: 2 tasks, 1 failed, 2 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&first), owned_text(&expected));
+    assert_eq!(first.stderr, "", "{first:?}");
 
     // A second build has nothing new to try: it fails from the cache at once.
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(1), "{second:?}");
-    assert_eq!(
-        untimed(&second),
-        text(&[
-            &task("Check", "kizz.md:3", 1, "failed before", "FAIL"),
-            "ok: 1 task unchanged",
-            "build failed: 2 tasks, 1 failed, 1 ran, 1 cached",
-        ])
-    );
-    assert!(
-        second.stderr.contains("error: kizz.md:3 (Check) failed:\n"),
-        "{second:?}"
-    );
+    let mut expected = vec![
+        task("Check", "kizz.md:3", 1, "failed before", "FAIL"),
+        "ok: 1 task unchanged".to_owned(),
+    ];
+    expected.extend(block);
+    expected.push("build failed: 2 tasks, 1 failed, 1 ran, 1 cached".to_owned());
+    assert_eq!(untimed(&second), owned_text(&expected));
+    assert_eq!(second.stderr, "", "{second:?}");
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -981,7 +1036,8 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
 /// A task that runs `./tool.sh`, an executable script, is cached until
 /// `chmod a-x tool.sh` leaves its bytes as they were: the next build runs the step
 /// again, its reason names the permission change, and the task fails because the
-/// program is not executable.
+/// program is not executable: its block names the step and its command, which never
+/// started, so it has no `cwd:`, `exit:` or `output:` line.
 #[test]
 fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let project = Project::new()?;
@@ -1014,17 +1070,23 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     fs::set_permissions(&tool, fs::Permissions::from_mode(mode & !0o111))?;
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(1), "{third:?}");
-    assert_eq!(
-        untimed(&third),
-        text(&[
-            &task("Tool", "kizz.md:3", 1, "changed: tool.sh", "FAIL"),
-            &step(1, "./tool.sh", "changed: tool.sh", "FAIL"),
-            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
-        ])
-    );
-    for expected in ["error: kizz.md:3 (Tool) failed:\n", "is not executable"] {
-        assert!(third.stderr.contains(expected), "{expected:?}: {third:?}");
-    }
+    let mut expected = lines(&[
+        &task("Tool", "kizz.md:3", 1, "changed: tool.sh", "FAIL"),
+        &step(1, "./tool.sh", "changed: tool.sh", "FAIL"),
+        "━━ FAIL Tool  kizz.md:3  step 1 ━━",
+        "command: ./tool.sh",
+    ]);
+    expected.extend(starlark_error(
+        &format!(
+            "run(): program is not executable: {}: Permission denied (os error 13)",
+            tool.display()
+        ),
+        5,
+        "run(\"./tool.sh\", expect = [0])",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&third), owned_text(&expected));
+    assert_eq!(third.stderr, "", "{third:?}");
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -1040,9 +1102,9 @@ const NO_PATH: &str = "cannot run `true`: a program name without `/` is looked u
 const BARE: &str = "# Bare\n\n```starlark ci name=bare\nrun(\"true\")\n```\n";
 
 /// `kizz build` of a task whose `run("true")` has no `PATH` fails before kizz
-/// starts anything: it exits with 1, prints the task's error with the message of
-/// `NoPathError` once, prints the task's line with no step line and no "did not
-/// settle".
+/// starts anything: it exits with 1, prints the task's line with no step line, then
+/// its block, with the Starlark location and the message of `NoPathError` once and
+/// no `command:`, `cwd:`, `exit:` or `output:` line, and no "did not settle".
 #[test]
 fn a_build_whose_run_has_no_path_fails_after_one_pass() -> TestResult {
     let project = Project::new()?;
@@ -1050,35 +1112,20 @@ fn a_build_whose_run_has_no_path_fails_after_one_pass() -> TestResult {
 
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
-    assert_eq!(
-        untimed(&run),
-        text(&[
-            &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
-            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
-        ])
-    );
-    assert!(
-        !run.stdout.lines().any(|line| line.starts_with("  step ")),
-        "{run:?}"
-    );
-    assert_eq!(run.stderr.matches(NO_PATH).count(), 1, "{run:?}");
-    assert_eq!(
-        run.stderr
-            .matches("error: kizz.md:3 (Bare) failed:\n")
-            .count(),
-        1,
-        "{run:?}"
-    );
-    assert!(
-        run.stderr
-            .lines()
-            .any(|line| line == format!("  error: run(): {NO_PATH}")),
-        "{run:?}"
-    );
-    for output in [&run.stdout, &run.stderr] {
-        assert!(!output.contains("did not settle"), "{run:?}");
-        assert!(!output.contains("run(): run():"), "{run:?}");
-    }
+    let mut expected = lines(&[
+        &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL bare  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        &format!("run(): {NO_PATH}"),
+        4,
+        "run(\"true\")",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert_eq!(run.stdout.matches(NO_PATH).count(), 1, "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert!(!run.stdout.contains("run(): run():"), "{run:?}");
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -1102,16 +1149,21 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
 
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
-    assert_eq!(
-        untimed(&run),
-        text(&[
-            &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
-            &task("Make", "kizz.md:9", 1, NEW, "OK"),
-            &step(1, "sh -c echo made > out.txt", NEW, "OK"),
-            "build failed: 2 tasks, 1 failed, 2 ran, 0 cached",
-        ])
-    );
-    assert_eq!(run.stderr.matches(NO_PATH).count(), 1, "{run:?}");
+    let mut expected = lines(&[
+        &task("bare", "kizz.md:3", 1, "program changed", "FAIL"),
+        &task("Make", "kizz.md:9", 1, NEW, "OK"),
+        &step(1, "sh -c echo made > out.txt", NEW, "OK"),
+        "━━ FAIL bare  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        &format!("run(): {NO_PATH}"),
+        4,
+        "run(\"true\")",
+    ));
+    expected.push("build failed: 2 tasks, 1 failed, 2 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert_eq!(run.stdout.matches(NO_PATH).count(), 1, "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
     for output in [&run.stdout, &run.stderr] {
         assert!(!output.contains("did not settle"), "{run:?}");
         assert!(!output.contains("run(): run():"), "{run:?}");
@@ -1122,8 +1174,9 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
 }
 
 /// A pattern that starts with `~/`, with no `HOME` in kizz's environment, fails its
-/// task with the Starlark error of `run()`, whose line holds the prefix `run(): `
-/// once, and no output holds `run(): run():`.
+/// task with the Starlark error of `run()`, which its block shows with its location
+/// and the prefix `run(): ` once, and no `command:` line; no output holds
+/// `run(): run():`.
 #[test]
 fn a_pattern_error_has_one_run_prefix() -> TestResult {
     let project = Project::new()?;
@@ -1131,32 +1184,21 @@ fn a_pattern_error_has_one_run_prefix() -> TestResult {
 
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
-    let expected = "  error: run(): pattern `~/x` starts with `~/`, but the caller environment \
-                    has no HOME";
-    assert_eq!(
-        run.stderr.lines().filter(|line| *line == expected).count(),
-        1,
-        "{run:?}"
-    );
-    assert_eq!(
-        run.stderr
-            .matches(
-                "run(): pattern `~/x` starts with `~/`, but the caller environment has no HOME"
-            )
-            .count(),
-        1,
-        "{run:?}"
-    );
-    assert_eq!(
-        untimed(&run),
-        text(&[
-            &task("Home", "kizz.md:3", 1, "program changed", "FAIL"),
-            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
-        ])
-    );
-    for output in [&run.stdout, &run.stderr] {
-        assert!(!output.contains("run(): run():"), "{run:?}");
-    }
+    let message = "run(): pattern `~/x` starts with `~/`, but the caller environment has no HOME";
+    let mut expected = lines(&[
+        &task("Home", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Home  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        message,
+        5,
+        "run(\"true\", ignore = [\"~/x\"])",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert_eq!(run.stdout.matches(message).count(), 1, "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert!(!run.stdout.contains("run(): run():"), "{run:?}");
     Ok(())
 }
 
@@ -1601,7 +1643,8 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
 
 /// Tasks that keep changing each other's inputs stop at the pass limit, one more
 /// than the number of tasks; the build names the inputs that kept changing and who
-/// writes them, and exits with status 1.
+/// writes them on standard output, where failures are, before the final line, and
+/// exits with status 1, with nothing on standard error.
 #[test]
 fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     let project = Project::new()?;
@@ -1634,20 +1677,16 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
             &step(1, ping, "changed: b.txt", "OK"),
             &task("Pong", "kizz.md:10", 3, "changed: a.txt", "OK"),
             &step(1, reply, "changed: a.txt", "OK"),
-            "build did not settle: 2 tasks, 0 failed, 2 ran, 0 cached",
-        ])
-    );
-    assert_eq!(
-        run.stderr,
-        text(&[
-            "error: the build did not settle: its last allowed pass, pass 3, still ran a command",
+            "the build did not settle: its last allowed pass, pass 3, still ran a command",
             "  these inputs kept changing:",
             "  `a.txt`, read by step 1 of kizz.md:10 (Pong), last written by step 1 of kizz.md:3 \
              (Ping) in this build",
             "  `b.txt`, read by step 1 of kizz.md:3 (Ping), last written by step 1 of kizz.md:10 \
              (Pong) in this build",
+            "build did not settle: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
     );
+    assert_eq!(run.stderr, "", "{run:?}");
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -2199,9 +2238,10 @@ fn only_the_unchecked_exits_that_stand_warn() -> TestResult {
 }
 
 /// When a task that ignores `run("false")` runs before a task that calls `fail()`,
-/// standard error holds the later task's failure, then the warning for `false`,
-/// which comes after the last pass, then the `failed:` line, then the summary of
-/// warnings, in that order.
+/// standard output ends with the later task's block, with the Starlark location
+/// and message and no `command:`, `cwd:`, `exit:` or `output:` line, then the
+/// final line; standard error holds the warning for `false`, which comes after the
+/// last pass, then the summary of warnings.
 #[test]
 fn the_unchecked_warning_comes_after_the_last_pass() -> TestResult {
     let project = Project::new()?;
@@ -2211,43 +2251,58 @@ fn the_unchecked_warning_comes_after_the_last_pass() -> TestResult {
     ])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
+    let mut expected = lines(&[
+        &task("Ignore", "kizz.md:3", 1, NEW, "OK"),
+        &step(1, "false", NEW, "OK"),
+        &task("Stop", "kizz.md:10", 1, "program changed", "FAIL"),
+        "━━ FAIL Stop  kizz.md:10 ━━",
+    ]);
+    expected.extend(starlark_error(
+        "fail: stopped on purpose",
+        12,
+        "fail(\"stopped on purpose\")",
+    ));
+    expected.push("build failed: 2 tasks, 1 failed, 2 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    let message = false_unchecked(false, false);
     assert_eq!(
-        support::final_line(&run.stdout),
-        "build failed: 2 tasks, 1 failed, 2 ran, 0 cached",
+        run.stderr,
+        format!("warning: {message}\n1 warning:\n  {message}\n"),
         "{run:?}"
     );
-    let message = false_unchecked(false, false);
-    let warning = format!("warning: {message}\n");
-    let summary = format!("1 warning:\n  {message}\n");
-    let parts = [
-        "error: kizz.md:10 (Stop) failed:",
-        warning.as_str(),
-        "failed: kizz.md:10 (Stop)\n",
-        summary.as_str(),
-    ];
-    let mut from = 0_usize;
-    for part in parts {
-        let found = run
-            .stderr
-            .get(from..)
-            .and_then(|rest| rest.find(part))
-            .ok_or_else(|| format!("{part:?} after byte {from} in {run:?}"))?;
-        from = from.saturating_add(found).saturating_add(part.len());
-    }
-    assert!(run.stderr.ends_with(&summary), "{run:?}");
-    assert_eq!(
-        run.stderr.matches(&warning).count(),
-        1,
-        "the warning is printed once, then repeated in the summary: {run:?}"
-    );
     Ok(())
+}
+
+/// The block of the task `Ignore`, whose `run("false")` `--fail-unchecked` fails:
+/// the command, its working directory, its exit, marked unchecked, its empty
+/// output, and the error that names the option. When `cached`, the result came
+/// from an earlier build and the header names no pass; otherwise it names pass 2,
+/// whose run replays the step from the cache and so fails with an unchecked exit
+/// that says so, a failure that its progress line shows as new.
+fn ignore_block(cached: bool) -> Vec<String> {
+    let header = if cached {
+        "━━ FAIL Ignore  kizz.md:3 ━━"
+    } else {
+        "━━ FAIL Ignore  kizz.md:3  pass 2 ━━"
+    };
+    lines(&[
+        header,
+        "command: false",
+        "cwd: .",
+        "exit: 1 (unchecked)",
+        "stdout: none",
+        "stderr: none",
+        "error: the task program left a non-zero exit unchecked, and `kizz build \
+         --fail-unchecked` makes that fail the task",
+    ])
 }
 
 /// A task that runs `false` and ignores the result builds with exit status 0, with
 /// one loud warning that names the task, the command and how it ended, repeated in
 /// the summary; the next build, whose result comes from the cache, warns again. The
-/// same build with `--fail-unchecked` exits with status 1 and prints the command,
-/// its exit status and its captured output, and so does a fresh build with it.
+/// same build with `--fail-unchecked` exits with status 1 and its block lists the
+/// command, its exit status and its captured output, and so does a fresh build with
+/// it.
 #[test]
 fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
     let project = Project::new()?;
@@ -2289,19 +2344,20 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
     assert_eq!(fresh_run.status, Some(1), "{fresh_run:?}");
     for (run, cached) in [(&failing, true), (&fresh_run, false)] {
         let message = false_unchecked(cached, true);
-        for part in [
-            "error: kizz.md:3 (Ignore) failed:\n  the task program left a non-zero exit \
-             unchecked, and `kizz build --fail-unchecked` makes that fail the task\n  command \
-             `false`: exit code 1, which the task program never checked: its `run()` has no \
-             `expect`, and the program never read the result's `rc` or `signal`\n  --- stdout \
-             ---\n  --- stderr ---\n"
-                .to_owned(),
-            format!("warning: {message}\n"),
-            "failed: kizz.md:3 (Ignore)\n".to_owned(),
-            format!("1 warning:\n  {message}\n"),
-        ] {
-            assert!(run.stderr.contains(&part), "{part:?} in {run:?}");
-        }
+        assert_eq!(
+            run.stderr,
+            format!("warning: {message}\n1 warning:\n  {message}\n"),
+            "{run:?}"
+        );
+        let block = ignore_block(cached);
+        let shown: Vec<String> = untimed(run)
+            .lines()
+            .skip_while(|line| !line.starts_with("━━ "))
+            .map(str::to_owned)
+            .collect();
+        let mut expected = block;
+        expected.push(support::final_line(&run.stdout));
+        assert_eq!(shown, expected, "{run:?}");
         assert!(
             support::final_line(&run.stdout).starts_with("build failed: 1 task, 1 failed, 1 ran, "),
             "{run:?}"
@@ -2310,8 +2366,9 @@ fn an_unchecked_false_warns_and_fails_with_fail_unchecked() -> TestResult {
     Ok(())
 }
 
-/// With `--fail-unchecked`, the failure of a task that leaves a command's non-zero
-/// exit unchecked prints the command's captured output.
+/// With `--fail-unchecked`, the block of a task that leaves a command's non-zero
+/// exit unchecked shows the command's captured output, each stream in its own
+/// section; nothing but the warning goes to standard error.
 #[test]
 fn fail_unchecked_prints_the_captured_output() -> TestResult {
     let project = Project::new()?;
@@ -2321,22 +2378,375 @@ fn fail_unchecked_prints_the_captured_output() -> TestResult {
     )])?;
     let run = project.run("", &["build", "--fail-unchecked", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
-    assert!(
-        support::final_line(&run.stdout).starts_with("build failed: 1 task, 1 failed, 1 ran, "),
-        "{run:?}"
+    let command = "sh -c echo printed; echo complained >&2; exit 3";
+    assert_eq!(
+        untimed(&run),
+        text(&[
+            &task("Noisy", "kizz.md:3", 1, NEW, "FAIL"),
+            &step(1, command, NEW, "OK"),
+            &task("Noisy", "kizz.md:3", 2, "program changed", "FAIL"),
+            "━━ FAIL Noisy  kizz.md:3  pass 2 ━━",
+            &format!("command: {command}"),
+            "cwd: .",
+            "exit: 3 (unchecked)",
+            "stdout:",
+            "  printed",
+            "stderr:",
+            "  complained",
+            "error: the task program left a non-zero exit unchecked, and `kizz build \
+             --fail-unchecked` makes that fail the task",
+            "build failed: 1 task, 1 failed, 1 ran, 0 cached",
+        ])
     );
     assert!(
-        run.stderr.contains(
-            "  command `sh -c echo printed; echo complained >&2; exit 3`: exit code 3, which the \
-             task program never checked"
+        run.stderr.starts_with("warning: kizz.md:3 (Noisy) left "),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// The project of one task `Show`, of target `ci`, whose body is `body`, built
+/// once with exit status 1; returns the build.
+fn failing_build(body: &str) -> TestResult<(Project, Run)> {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Show", body)])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    Ok((project, run))
+}
+
+/// Two failing tasks and one that passes: the progress lines come first, then the
+/// block of each failing task, in the order the tasks failed, each with its
+/// command, working directory, exit and output in `stdout:` and `stderr:`
+/// sections, then the final line; standard error is empty.
+#[test]
+fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[
+        (
+            "One",
+            "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0])",
         ),
-        "{run:?}"
-    );
-    assert!(
-        run.stderr
-            .contains("  --- stdout ---\n  printed\n  --- stderr ---\n  complained\n"),
-        "{run:?}"
-    );
+        ("Fine", "run(\"true\")"),
+        (
+            "Two",
+            "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0])",
+        ),
+    ])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let mut expected = lines(&[
+        &task("One", "kizz.md:3", 1, NEW, "FAIL"),
+        &step(1, "sh -c echo one; exit 3", NEW, "FAIL"),
+        &task("Fine", "kizz.md:10", 1, NEW, "OK"),
+        &step(1, "true", NEW, "OK"),
+        &task("Two", "kizz.md:17", 1, NEW, "FAIL"),
+        &step(1, "sh -c echo two >&2; exit 4", NEW, "FAIL"),
+        "━━ FAIL One  kizz.md:3  step 1 ━━",
+        "command: sh -c echo one; exit 3",
+        "cwd: .",
+        "exit: 3 (expect accepts 0)",
+        "stdout:",
+        "  one",
+        "stderr: none",
+    ]);
+    expected.extend(starlark_error(
+        "run(): command `sh -c echo one; exit 3`: exit code 3, which `expect` does not accept",
+        5,
+        "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0])",
+    ));
+    expected.extend(lines(&[
+        "━━ FAIL Two  kizz.md:17  step 1 ━━",
+        "command: sh -c echo two >&2; exit 4",
+        "cwd: .",
+        "exit: 4 (expect accepts 0)",
+        "stdout: none",
+        "stderr:",
+        "  two",
+    ]));
+    expected.extend(starlark_error(
+        "run(): command `sh -c echo two >&2; exit 4`: exit code 4, which `expect` does not \
+         accept",
+        19,
+        "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0])",
+    ));
+    expected.push("build failed: 3 tasks, 2 failed, 3 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert_eq!(run.stderr, "", "{run:?}");
+    Ok(())
+}
+
+/// The numbers `first` to `last`, each a line of output in a block, indented.
+fn numbers(
+    first: usize,
+    last: usize,
+) -> Vec<String> {
+    (first..=last).map(|number| format!("  {number}")).collect()
+}
+
+/// A command that prints 212 lines and exits with 3 under `expect = [0]`: its block
+/// shows the exit with what `expect` accepts, the `…` line with the pointer to
+/// `kizz why kizz.md:3`, and exactly lines 173 to 212; the printed `kizz why`
+/// shows all 212 lines, in order. A command that prints 40 lines shows all 40, and
+/// no `…` line.
+#[test]
+fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
+    let source = "run(\"seq\", \"212\", capture = \"merged\", expect = [0, 1])\nrun(\"sh\", \"-c\", \
+                  \"seq 212; exit 3\", capture = \"merged\", expect = [0])";
+    let (project, run) = failing_build(source)?;
+    let mut expected = lines(&[
+        &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
+        &step(1, "seq 212", NEW, "OK"),
+        &step(2, "sh -c seq 212; exit 3", NEW, "FAIL"),
+        "━━ FAIL Show  kizz.md:3  step 2 ━━",
+        "command: sh -c seq 212; exit 3",
+        "cwd: .",
+        "exit: 3 (expect accepts 0)",
+        "output:",
+        "  … last 40 of 212 lines; full output: kizz why kizz.md:3",
+    ]);
+    expected.extend(numbers(173, 212));
+    expected.extend(starlark_error(
+        "run(): command `sh -c seq 212; exit 3`: exit code 3, which `expect` does not accept",
+        6,
+        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0])",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+
+    let why = project.run("", &["why", "kizz.md:3"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    let shown: Vec<usize> = why
+        .stdout
+        .lines()
+        .skip_while(|line| !line.contains("sh -c seq 212; exit 3"))
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    assert_eq!(shown, (1..=212).collect::<Vec<usize>>(), "{why:?}");
+
+    let (_, forty) = failing_build("run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])")?;
+    let mut expected = lines(&[
+        &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
+        &step(1, "sh -c seq 40; exit 3", NEW, "FAIL"),
+        "━━ FAIL Show  kizz.md:3  step 1 ━━",
+        "command: sh -c seq 40; exit 3",
+        "cwd: .",
+        "exit: 3 (expect accepts 0)",
+        "stdout:",
+    ]);
+    expected.extend(numbers(1, 40));
+    expected.push("stderr: none".to_owned());
+    expected.extend(starlark_error(
+        "run(): command `sh -c seq 40; exit 3`: exit code 3, which `expect` does not accept",
+        5,
+        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&forty), owned_text(&expected));
+    Ok(())
+}
+
+/// A command run with `cwd = "sub"` shows `cwd: sub`; a command killed by a
+/// signal shows the signal by name and no exit code.
+#[test]
+fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
+    let project = Project::new()?;
+    project.write("sub/keep", "")?;
+    project.kizz_md("", &[
+        (
+            "Sub",
+            "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0])",
+        ),
+        ("Kill", "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0])"),
+    ])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let mut expected = lines(&[
+        &task("Sub", "kizz.md:3", 1, NEW, "FAIL"),
+        &step(1, "sh -c exit 5", NEW, "FAIL"),
+        &task("Kill", "kizz.md:10", 1, NEW, "FAIL"),
+        &step(1, "sh -c kill -9 $$", NEW, "FAIL"),
+        "━━ FAIL Sub  kizz.md:3  step 1 ━━",
+        "command: sh -c exit 5",
+        "cwd: sub",
+        "exit: 5 (expect accepts 0)",
+        "stdout: none",
+        "stderr: none",
+    ]);
+    expected.extend(starlark_error(
+        "run(): command `sh -c exit 5`: exit code 5, which `expect` does not accept",
+        5,
+        "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0])",
+    ));
+    expected.extend(lines(&[
+        "━━ FAIL Kill  kizz.md:10  step 1 ━━",
+        "command: sh -c kill -9 $$",
+        "cwd: .",
+        "signal: SIGKILL (expect accepts 0)",
+        "stdout: none",
+        "stderr: none",
+    ]));
+    expected.extend(starlark_error(
+        "run(): command `sh -c kill -9 $$`: killed by signal 9, which `expect` does not accept",
+        12,
+        "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0])",
+    ));
+    expected.push("build failed: 2 tasks, 2 failed, 2 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert_eq!(run.stderr, "", "{run:?}");
+    Ok(())
+}
+
+/// `fail("no")` and a script error each have a block with the Starlark location and
+/// message, and no `command:`, `cwd:`, `exit:` or `output:` line.
+#[test]
+fn a_failure_without_a_command_shows_the_starlark_error() -> TestResult {
+    let (_, failed) = failing_build("fail(\"no\")")?;
+    let mut expected = lines(&[
+        &task("Show", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Show  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error("fail: no", 5, "fail(\"no\")"));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&failed), owned_text(&expected));
+
+    let (_, script) = failing_build("x = [1][3]")?;
+    let mut expected = lines(&[
+        &task("Show", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Show  kizz.md:3 ━━",
+    ]);
+    expected.extend(lines(&[
+        "error: Index `3` is out of bound",
+        "   --> kizz.md:5:5",
+        "    |",
+        "  5 | x = [1][3]",
+        "    |     ^^^^^^",
+        "    |",
+    ]));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&script), owned_text(&expected));
+    Ok(())
+}
+
+/// The program of a task that looks for each of `paths`, which do not exist, with
+/// `fs.exists()`, then fails with `fail("missing")`.
+fn looks_for(paths: &[&str]) -> String {
+    let mut program = String::new();
+    for path in paths {
+        program.push_str("fs.exists(\"");
+        program.push_str(path);
+        program.push_str("\")\n");
+    }
+    program.push_str("fail(\"missing\")");
+    program
+}
+
+/// A failing task that looked for 2 missing paths lists both; one that looked for
+/// 6 counts them and lists none; one that looked for none has no such line. Each
+/// block is compared whole, and the paths are looked for by the task program, not
+/// by a command, whose loader looks for paths that depend on the machine.
+#[test]
+fn a_block_lists_up_to_five_missing_paths() -> TestResult {
+    for (paths, shown) in [
+        (
+            &["a.txt", "b.txt"][..],
+            Some("looked for and did not find: `a.txt`, `b.txt`"),
+        ),
+        (
+            &["1", "2", "3", "4", "5", "6"][..],
+            Some("looked for and did not find: 6 paths"),
+        ),
+        (&[][..], None),
+    ] {
+        let (_, run) = failing_build(&looks_for(paths))?;
+        let line = paths.len().saturating_add(5);
+        let mut expected = lines(&[
+            &task("Show", "kizz.md:3", 1, "program changed", "FAIL"),
+            "━━ FAIL Show  kizz.md:3 ━━",
+        ]);
+        expected.extend(shown.map(str::to_owned));
+        expected.extend(starlark_error("fail: missing", line, "fail(\"missing\")"));
+        expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+        assert_eq!(
+            support::untimed(&run.stdout),
+            owned_text(&expected),
+            "{paths:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A failing task's `print()` lines are in its block, after the paths and before
+/// the output.
+#[test]
+fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
+    let (_, run) =
+        failing_build("print(\"starting\")\nrun(\"sh\", \"-c\", \"exit 2\", expect = [0])")?;
+    let block: Vec<String> = untimed(&run)
+        .lines()
+        .skip_while(|line| !line.starts_with("━━ "))
+        .take(6)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(block, [
+        "━━ FAIL Show  kizz.md:3  step 1 ━━",
+        "command: sh -c exit 2",
+        "cwd: .",
+        "exit: 2 (expect accepts 0)",
+        "print: Show: starting",
+        "stdout: none",
+    ]);
+    Ok(())
+}
+
+/// While a later task still runs, standard output holds the failing task's lines
+/// and no line of its block: the block arrives only after the last task's line.
+#[test]
+fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[
+        ("Bad", "run(\"sh\", \"-c\", \"exit 3\", expect = [0])"),
+        (
+            "Hold",
+            "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
+             sleep 0.1; i=$((i + 1)); done\", stream = True)",
+        ),
+    ])?;
+    let mut child = project
+        .command("", &["build", "ci"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("no standard output")?;
+    let mut output = BufReader::new(stdout).lines();
+    let mut before = Vec::new();
+    loop {
+        let line = output
+            .next()
+            .ok_or("kizz ended before its command started")??;
+        if line == "started" {
+            break;
+        }
+        before.push(support::untimed_line(&line).to_owned());
+    }
+    assert_eq!(before, [
+        task("Bad", "kizz.md:3", 1, NEW, "FAIL"),
+        step(1, "sh -c exit 3", NEW, "FAIL"),
+    ]);
+    project.write("go", "")?;
+    let rest: Vec<String> = output.collect::<Result<_, _>>()?;
+    let finished = child.wait_with_output()?;
+    assert_eq!(finished.status.code(), Some(1), "{rest:?}");
+    let hold = rest
+        .iter()
+        .position(|line| line.starts_with("Hold  kizz.md:10  "))
+        .ok_or("no line of Hold")?;
+    let block = rest
+        .iter()
+        .position(|line| line.starts_with("━━ FAIL Bad"))
+        .ok_or("no block of Bad")?;
+    assert!(hold < block, "{rest:?}");
     Ok(())
 }
 

@@ -46,7 +46,8 @@ run("echo", "hello,", who, expect = [0])
 ```
 ````
 
-Kizz writes the lines of its commands to standard output, and its errors, warnings and questions to standard error.
+Kizz writes the lines of its commands to standard output, and its errors, warnings and questions to standard error;
+the failures of a build are reported on standard output, once, when it ends.
 An error starts with `error:` and a warning with `warning:`, and most warnings are repeated in a summary at the end.
 Socket activity warnings appear only once per step.
 A write that fails, such as one to a closed pipe, is dropped, and kizz goes on with the exit status that its work gives.
@@ -236,7 +237,8 @@ Prints the help of `kizz build` and exits with 0.
 
 ### Output
 
-Standard output holds the progress lines and the final line; [Output of a build](#output-of-a-build) below explains them.
+Standard output holds the progress lines, the failure blocks and the final line;
+[Output of a build](#output-of-a-build) and [Failures](#failures) below explain them.
 
 * For each run of a task that ran, when that run ends, the task line,
   then one step line for each fetch that changed files and each command that ran.
@@ -253,8 +255,7 @@ Standard output holds the progress lines and the final line; [Output of a build]
 * A program that is not found or not executable, a command that cannot start, such as one whose `cwd` does not exist,
   and a tracer failure get their step line, with `FAIL`.
 * What each task program prints with `print`, after its task's name, else its heading, else its `kizz.md` and line.
-* For a failed task, on standard error, `error:`, the task, the error,
-  the captured output of the failing command and the Starlark stack, when it fails.
+* Nothing about a failure while the build runs, beyond `FAIL` on its task and step lines.
 * Loud warnings, on standard error: a command traced incompletely, with the reason;
   a file that something else changed while a command ran, after the command read it;
   a command that made system calls that the tracer does not know;
@@ -262,7 +263,10 @@ Standard output holds the progress lines and the final line; [Output of a build]
   and a step that runs again in consecutive builds for a reason that it causes itself.
 * Once the build settles, a warning for each unchecked exit in the results that stand, which names the task, the command,
   how it ended, and whether the result came from the cache.
-* When the build failed, `failed:` and each failed task, on standard error, with the paths that it looked for and did not find.
+* After the `ok:` line, on standard output, one block for each task failing when the build ends,
+  in the order in which the tasks failed in the last pass; [Failures](#failures) below describes it.
+  A task that failed in an earlier pass and succeeds when the build ends has no block.
+* When the build did not settle, on standard output where the blocks are, why it did not.
 * The final line, always the last line of standard output: `build succeeded`, `build failed`,
   `build did not settle` or `build interrupted`, then `: T tasks, F failed, R ran, C cached`,
   `; intermediate failures: N` when tasks failed in an earlier pass and succeed when the build ends,
@@ -312,9 +316,45 @@ The status of a line comes from one fixed vocabulary:
   and the fetch's text when only a fetch changed files.
 * `--explain` and [`kizz why`](#kizz-why) give the full reasons.
 
+#### Failures
+
+Failures are held, never printed while the build runs, and printed once when it ends.
+Each task failing then has one block:
+
+```text
+━━ FAIL lint  kizz.md:180  pass 2  step 2 ━━
+command: sh -c exit 3
+cwd: .
+exit: 3 (expect accepts 0)
+looked for and did not find: `target/x`, `Cargo.toml.orig`
+print: lint: starting
+output:
+  … last 40 of 212 lines; full output: kizz why kizz.md:180
+  <the last 40 lines>
+error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accept
+  <where the error is, and the Starlark stack>
+```
+
+* The header names the task, its `file:line`, the pass from pass 2 on, and the failing step.
+* `command:` is the command, whole, `cwd:` its working directory, and `exit:` its exit code with the codes that `expect` accepts.
+  A command killed by a signal shows `signal: SIGKILL`, with the signal's name, in place of `exit:`.
+* `looked for and did not find:` lists the paths that the task looked for and did not find, any of which may be the cause, up to 5,
+  and reads `N paths` above 5; the line is left out when there are none.
+* A `print:` line for each line that the task program printed in its latest run.
+* The command's output, under `output:`, or under `stdout:` and `stderr:` with `capture = "split"`, the default;
+  an empty stream reads `none`.
+  A stream of more than 40 lines shows its last 40, under `… last 40 of N lines; full output: kizz why <file:line>`,
+  which ends with `the full output was not stored` when no stored record holds it.
+* `error:` and the Starlark error, then, indented, where it is and the Starlark stack.
+* A failure with no command, such as a bare program name without `PATH`, an invalid pattern, `fail()` or a script error,
+  has no `command:`, `cwd:`, `exit:` or output lines.
+  A program that is not found or not executable has the `command:` line only.
+* With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
+  its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
+
 When the build has not settled after one more pass than it has tasks, kizz stops, says what the last pass still did,
 and names the inputs that kept changing and who wrote them, the files that task programs kept changing,
-or else the tasks that kept running commands.
+or else the tasks that kept running commands, on standard output, where the blocks are.
 
 On Ctrl-C, kizz starts nothing new, and the running command receives the interrupt once.
 For a traced command, kizz kills whatever still runs 2 seconds later, and the command's result is not cached.
@@ -388,30 +428,28 @@ build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 
 In another directory, a task whose command exits with a code that its `expect` does not accept fails the build, with status 1.
 Its `kizz.md` has the heading "Check the config" on line 3, and on line 7, under `env.inherit("PATH")`,
-the call `run("cat", "config.txt", expect = [0])`, while `config.txt` does not exist.
-Standard output and standard error are shown together:
+the call `run("cat", "config.txt", expect = [0])`, while `config.txt` does not exist:
 
 ```text
 Check the config  kizz.md:5  new  FAIL  0.0s
   step 1  cat config.txt  new  FAIL
-error: kizz.md:5 (Check the config) failed:
-  command `cat config.txt`: exit code 1, but `expect` accepts exit code 0
-  --- stdout ---
-  --- stderr ---
+━━ FAIL Check the config  kizz.md:5  step 1 ━━
+command: cat config.txt
+cwd: .
+exit: 1 (expect accepts 0)
+looked for and did not find: `/etc/ld.so.preload`, `config.txt`
+stdout: none
+stderr:
   cat: config.txt: No such file or directory
-  Traceback (most recent call last):
-    * kizz.md:7, in <module>
-        run("cat", "config.txt", expect = [0])
-  error: run(): command `cat config.txt`: exit code 1, which `expect` does not accept
+error: run(): command `cat config.txt`: exit code 1, which `expect` does not accept
    --> kizz.md:7:1
     |
   7 | run("cat", "config.txt", expect = [0])
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     |
-failed: kizz.md:5 (Check the config)
-  it looked for these paths and did not find them:
-    `/etc/ld.so.preload`
-    `config.txt`
+  Traceback (most recent call last):
+    * kizz.md:7, in <module>
+        run("cat", "config.txt", expect = [0])
 build failed: 1 task, 1 failed, 1 ran, 0 cached  0.1s
 ```
 
