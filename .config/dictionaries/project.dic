@@ -278,6 +278,7 @@ MAXIOV
 MAXSYMLINKS
 memlock
 memtable
+metaschema
 minicbor
 minio
 MINSIGSTKSZ
@@ -341,6 +342,7 @@ pollfd
 POLLIN
 POLLOUT
 prctl
+preloadable
 PRIVS
 prlimit
 projid
