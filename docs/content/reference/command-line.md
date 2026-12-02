@@ -162,7 +162,8 @@ Runs the tasks of the given targets that kizz discovers in the current directory
 
 ```text
 kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
-           [--json] [--output=<file>] [--sequential | --parallel] <targets>
+           [--json] [--output=<file>] [--no-preload] [--no-save-preload]
+           [--sequential | --parallel] <targets>
 ```
 
 1. Without a target, `kizz build` discovers the tasks, prints an error that lists the available targets, and exits with 2.
@@ -261,6 +262,23 @@ An `--output` that names a directory, or a file in a directory that does not exi
 checked before the cache lock is taken, so nothing waits and nothing runs.
 A file that cannot be written is an error: a build that otherwise succeeded then exits with 2, and any other status stays.
 [The kizz build records](@/reference/build-report.md) lists every record and field.
+
+### `--no-preload`
+
+Does not read `kizz.preload.json` for the order of the tasks, and reports nothing about it, not even when it is invalid.
+A build with an empty cache then takes the passes of the order in which the tasks are discovered.
+A build that succeeds still saves the file, unless `--no-save-preload` is given too:
+the order of each task comes from the cache alone,
+and kizz reads the file then only to compare and to keep the sections it does not know; an invalid file is replaced silently.
+The option is off by default, and it is not part of a step's key, a program hash or a record.
+
+### `--no-save-preload`
+
+Never writes `kizz.preload.json`: a build that succeeds neither creates nor replaces it.
+The file is still read for the order of the tasks, and its warnings are still reported.
+It is recommended in CI, so that a build never changes the checkout.
+With `--no-preload` too, the file is not opened at all.
+The option is off by default, and it is not part of a step's key, a program hash or a record.
 
 ### `--sequential`
 

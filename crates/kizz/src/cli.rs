@@ -180,6 +180,8 @@ fn build(
             offline,
             json,
             output,
+            no_preload,
+            no_save_preload,
             ..
         } => {
             crate::build::run(
@@ -194,6 +196,10 @@ fn build(
                     },
                 },
                 &crate::build::Records { json, output },
+                crate::build::Preload {
+                    read: !no_preload,
+                    save: !no_save_preload,
+                },
             )
         },
         Command::Why { .. }
@@ -357,6 +363,17 @@ pub enum Command {
         /// standard output keeps the text.
         #[bpaf(long, argument("FILE"))]
         output: Option<PathBuf>,
+
+        /// Do not read kizz.preload.json for the build order, and report nothing
+        /// about it. A build that succeeds still saves the file, its order learned
+        /// from the cache alone, unless --no-save-preload is given too.
+        #[bpaf(long)]
+        no_preload: bool,
+
+        /// Never write, create or replace kizz.preload.json; recommended in CI, so
+        /// that a build never changes the checkout. The file is still read.
+        #[bpaf(long)]
+        no_save_preload: bool,
 
         /// How tasks are scheduled.
         #[bpaf(external(execution), fallback(Execution::Sequential))]
@@ -691,9 +708,12 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload);
                 assert!(!explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -709,9 +729,12 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload);
                 assert!(explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Parallel);
@@ -727,9 +750,12 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload);
                 assert!(!explain && cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -772,9 +798,12 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload);
                 assert!(fail_unchecked && !explain && !cache_unknown_syscalls && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -797,9 +826,12 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload);
                 assert!(offline && !explain && !cache_unknown_syscalls && !fail_unchecked);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -831,6 +863,51 @@ mod tests {
         for args in [
             &["execute", "--offline", "--output=out.txt", "--", "make"][..],
             &["execute", "--output=out.txt", "--offline", "--", "make"][..],
+        ] {
+            let failure = cli().run_inner(args).unwrap_err();
+            assert_eq!(
+                super::parse_failure_status(&failure),
+                USAGE_ERROR,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// `kizz build --no-preload` and `--no-save-preload` parse, each alone and both
+    /// together, and each is off unless given; `kizz run` has neither, so giving
+    /// either there is a usage error.
+    #[test]
+    fn parses_preload_options() {
+        for (args, read_off, save_off) in [
+            (&["build", "ci"][..], false, false),
+            (&["build", "--no-preload", "ci"][..], true, false),
+            (&["build", "--no-save-preload", "ci"][..], false, true),
+            (
+                &["build", "--no-preload", "--no-save-preload", "ci"][..],
+                true,
+                true,
+            ),
+        ] {
+            match parse(args).command {
+                Command::Build {
+                    no_preload,
+                    no_save_preload,
+                    targets,
+                    ..
+                } => {
+                    assert_eq!(
+                        (no_preload, no_save_preload),
+                        (read_off, save_off),
+                        "{args:?}"
+                    );
+                    assert_eq!(targets.as_deref(), Some("ci"));
+                },
+                other => panic!("expected build, got {other:?}"),
+            }
+        }
+        for args in [
+            &["run", "--no-preload", "lint"][..],
+            &["run", "--no-save-preload", "lint"][..],
         ] {
             let failure = cli().run_inner(args).unwrap_err();
             assert_eq!(

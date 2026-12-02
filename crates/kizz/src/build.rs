@@ -120,7 +120,11 @@
 //! task it does not know. A failed, unsettled or interrupted build, a build that
 //! ends with a cache error, and `kizz run` never write it. A write that fails holds
 //! the loose warning "`kizz.preload.json` was not saved: `<system error>`" and leaves
-//! the exit status as it was.
+//! the exit status as it was. With `--no-preload` the build does not read the file
+//! for the order and reports nothing about it; a build that succeeds still saves it,
+//! reading it then only to compare and to preserve, with each order from the cache
+//! alone. With `--no-save-preload` the file is never written; with both it is never
+//! opened.
 //!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
@@ -227,6 +231,17 @@ pub(crate) struct Records {
     pub output: Option<PathBuf>,
 }
 
+/// What `kizz build` does with `kizz.preload.json`: neither is in a step key, a
+/// program hash or a record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Preload {
+    /// Read the file for the build order and report its warnings; off with
+    /// `--no-preload`.
+    pub read: bool,
+    /// Save the file after a build that succeeded; off with `--no-save-preload`.
+    pub save: bool,
+}
+
 /// Where the records of a build go once its options are checked: standard
 /// output, a file whose path is absolute, or both, with the target expression
 /// that the `build` record names.
@@ -246,6 +261,7 @@ pub(crate) fn run(
     targets: Option<&str>,
     options: Options,
     records: &Records,
+    preload: Preload,
 ) -> ExitCode {
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
@@ -305,7 +321,15 @@ pub(crate) fn run(
     // releases the lock and deletes its file, and kizz exits with
     // [`USAGE_ERROR`], its status for its own errors.
     let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(&cache, &cwd, &expression, options, sink.as_ref(), &cancel);
+        let mut status = with_store(
+            &cache,
+            &cwd,
+            &expression,
+            options,
+            preload,
+            sink.as_ref(),
+            &cancel,
+        );
         if let Err(error) = lock.release() {
             ui::print_error(&error.to_string());
             status = worse(status);
@@ -415,6 +439,7 @@ fn with_store(
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    preload: Preload,
     sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
@@ -425,7 +450,7 @@ fn with_store(
             return USAGE_ERROR;
         },
     };
-    let mut status = build_selected(&store, cwd, expression, options, sink, cancel);
+    let mut status = build_selected(&store, cwd, expression, options, preload, sink, cancel);
     if let Err(error) = store.close() {
         ui::print_error(&error.to_string());
         status = worse(status);
@@ -440,6 +465,7 @@ fn build_selected(
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    preload: Preload,
     sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
@@ -452,8 +478,13 @@ fn build_selected(
     // Warnings that belong to no task are held, and printed whole when the build
     // ends, before the line of each kind.
     let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
-    // The usable edges of the preload order the tasks that the cache does not know.
-    let (found, usable) = read_preload(cwd, &project, &mut loose);
+    // The usable edges of the preload order the tasks that the cache does not know;
+    // with `--no-preload` the file is not read, and so orders nothing.
+    let (mut found, usable) = if preload.read {
+        read_preload(cwd, &project, &mut loose)
+    } else {
+        (Found::Absent, BTreeSet::new())
+    };
     let preload_edges = build_edges(&usable, &project.tasks);
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
@@ -511,10 +542,15 @@ fn build_selected(
     .with_records(sink.map(|sink| sink.targets.clone()));
     match build(&engine, &tasks, &preload_edges, &caller, &output, &output) {
         Ok(report) => {
-            if report.outcome == BuildOutcome::Succeeded
-                && let Some(warning) = save_preload(store, cwd, &project, &found, &usable)
-            {
-                output.hold_loose(warning);
+            if report.outcome == BuildOutcome::Succeeded && preload.save {
+                // With `--no-preload`, the file is read now only to compare and to
+                // preserve, and nothing about it is reported.
+                if !preload.read {
+                    found = read_preload(cwd, &project, &mut Vec::new()).0;
+                }
+                if let Some(warning) = save_preload(store, cwd, &project, &found, &usable) {
+                    output.hold_loose(warning);
+                }
             }
             let status = output.finish(&report);
             match sink {

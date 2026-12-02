@@ -733,3 +733,96 @@ fn kizz_run_writes_no_file() -> TestResult {
     assert_eq!(project.preload()?, None);
     Ok(())
 }
+
+/// With `--no-preload`, a file whose edge would put the producer first does not
+/// order a build with an empty cache, which takes the two passes of the default
+/// order and reports nothing about the file; the save then replaces the file's
+/// edges with what the cache learned, dropping one of a task that does not exist.
+/// An invalid file gives no warning and is replaced silently.
+#[test]
+fn no_preload_does_not_read_the_file_and_still_saves() -> TestResult {
+    let [generate, test] = LEARNING;
+    let hint: &[u8] = b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \
+          \"kizz.md#gone\", \"before\": \"kizz.md#generate\"}, {\"after\": \"kizz.md#test\", \
+          \"before\": \"kizz.md#generate\"}]}}";
+    for content in [hint, &b"{ not json"[..]] {
+        let project = Project::new(&[test, generate])?;
+        project.write("kizz.preload.json", content)?;
+        let run = project.run("", &["build", "--no-preload", "--json", "ci"])?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert_eq!(last_pass_that_ran(&run.stdout)?, 2, "{run:?}");
+        assert_eq!(warning_messages(&run.stdout)?, Vec::<String>::new());
+        assert_eq!(project.preload()?.as_deref(), Some(LEARNED.as_bytes()));
+        assert_eq!(project.temporary_files()?, Vec::<String>::new());
+    }
+    Ok(())
+}
+
+/// With `--no-preload`, an unknown section and an unknown plain key survive the
+/// save.
+#[test]
+fn no_preload_keeps_unknown_sections() -> TestResult {
+    let project = Project::new(&LEARNING)?;
+    project.write(
+        "kizz.preload.json",
+        b"{\"$format\": 1, \"later\": {\"$format\": 3, \"data\": [1, 2]}, \"note\": \"kept\", \
+          \"order\": {\"$format\": 1, \"edges\": []}}",
+    )?;
+    let run = project.run("", &["build", "--no-preload", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.warnings(), Vec::<&str>::new(), "{run:?}");
+    let value: Value = serde_json::from_slice(&project.preload()?.ok_or("no file")?)?;
+    let mut expected: Value = serde_json::from_str(LEARNED)?;
+    let object = expected.as_object_mut().ok_or("not an object")?;
+    object.insert(
+        "later".to_owned(),
+        serde_json::json!({"$format": 3, "data": [1, 2]}),
+    );
+    object.insert("note".to_owned(), Value::from("kept"));
+    assert_eq!(value, expected);
+    Ok(())
+}
+
+/// With `--no-save-preload`, a successful build that learned a new edge leaves an
+/// existing file's bytes and modification time untouched, and creates no file
+/// where none was.
+#[test]
+fn no_save_preload_never_writes() -> TestResult {
+    let with = Project::new(&LEARNING)?;
+    with.write("kizz.preload.json", NO_EDGE)?;
+    let path = with.root.join("kizz.preload.json");
+    let modified = fs::metadata(&path)?.modified()?;
+    let run = with.run("", &["build", "--no-save-preload", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(with.preload()?.as_deref(), Some(NO_EDGE));
+    assert_eq!(fs::metadata(&path)?.modified()?, modified);
+    assert_eq!(with.temporary_files()?, Vec::<String>::new());
+
+    let without = Project::new(&LEARNING)?;
+    let run = without.run("", &["build", "--no-save-preload", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(without.preload()?, None, "{run:?}");
+    Ok(())
+}
+
+/// With `--no-save-preload`, the file is still read: an invalid one gives its
+/// warning. With both options, it gives no warning and stays as it is.
+#[test]
+fn both_options_leave_an_invalid_file_alone() -> TestResult {
+    let invalid: &[u8] = b"{ not json";
+    let project = Project::new(&LEARNING)?;
+    project.write("kizz.preload.json", invalid)?;
+    let read = project.run("", &["build", "--no-save-preload", "ci"])?;
+    assert_eq!(read.status, Some(0), "{read:?}");
+    assert_eq!(read.warnings().len(), 1, "{read:?}");
+    assert!(read.warnings()[0].starts_with(FILE_IGNORED), "{read:?}");
+    assert_eq!(project.preload()?.as_deref(), Some(invalid));
+
+    let project = Project::new(&LEARNING)?;
+    project.write("kizz.preload.json", invalid)?;
+    let run = project.run("", &["build", "--no-preload", "--no-save-preload", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.warnings(), Vec::<&str>::new(), "{run:?}");
+    assert_eq!(project.preload()?.as_deref(), Some(invalid));
+    Ok(())
+}
