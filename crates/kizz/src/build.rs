@@ -113,6 +113,14 @@
 //! it learned, and an edge that would close a cycle is left out
 //! ([`kizz_core::build`]). The file never changes the exit status, a step key, a
 //! program hash or a record; only the order in a pass, and so the number of passes.
+//! After a build that succeeded, still under the cache lock and before the held
+//! warnings are printed, the build writes the file ([`kizz_core::preload::rewrite`])
+//! when its edges differ from the file's, through a new file renamed over it: the
+//! cache's learned order of each task it knows, and the file's usable edges of each
+//! task it does not know. A failed, unsettled or interrupted build, a build that
+//! ends with a cache error, and `kizz run` never write it. A write that fails holds
+//! the loose warning "`kizz.preload.json` was not saved: `<system error>`" and leaves
+//! the exit status as it was.
 //!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
@@ -155,10 +163,10 @@ use std::{
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
-    FileReason, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite, Project,
-    Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
+    FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
+    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
     TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build,
-    build_edges, detail_lines, identities, load, preload,
+    build_edges, cache_knowledge, detail_lines, edges_to_write, identities, load, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label, usable_edges,
@@ -445,7 +453,8 @@ fn build_selected(
     // ends, before the line of each kind.
     let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
     // The usable edges of the preload order the tasks that the cache does not know.
-    let preload_edges = build_edges(&read_preload(cwd, &project, &mut loose), &project.tasks);
+    let (found, usable) = read_preload(cwd, &project, &mut loose);
+    let preload_edges = build_edges(&usable, &project.tasks);
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
         loose.push(format!(
@@ -502,6 +511,11 @@ fn build_selected(
     .with_records(sink.map(|sink| sink.targets.clone()));
     match build(&engine, &tasks, &preload_edges, &caller, &output, &output) {
         Ok(report) => {
+            if report.outcome == BuildOutcome::Succeeded
+                && let Some(warning) = save_preload(store, cwd, &project, &found, &usable)
+            {
+                output.hold_loose(warning);
+            }
             let status = output.finish(&report);
             match sink {
                 Some(sink) => write_records(sink, &output.take_records(), status),
@@ -517,29 +531,65 @@ fn build_selected(
 }
 
 /// Read the `kizz.preload.json` of `cwd`, the directory where kizz runs, and of no
-/// other directory, and return its usable edges as positions in `project.tasks`.
-/// An absent file is nothing. The warning of each reason the file or its `order`
-/// section is ignored is pushed to `loose`; a file that exists and cannot be read is
-/// ignored with the system's error.
+/// other directory: return what it held and its usable edges as positions in
+/// `project.tasks`. An absent file is nothing. The warning of each reason the file or
+/// its `order` section is ignored is pushed to `loose`; a file that exists and
+/// cannot be read is ignored with the system's error.
 fn read_preload(
     cwd: &Path,
     project: &Project,
     loose: &mut Vec<String>,
-) -> BTreeSet<(usize, usize)> {
+) -> (Found, BTreeSet<(usize, usize)>) {
     let parsed = match fs::read(cwd.join(PRELOAD_FILE_NAME)) {
         Ok(bytes) => preload::parse(&bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (Found::Absent, BTreeSet::new());
+        },
         Err(error) => Err(FileReason::Unreadable(error.to_string())),
     };
     match parsed {
         Ok(content) => {
             loose.extend(content.warnings());
-            usable_edges(content.edges(), &identities(&project.tasks))
+            let usable = usable_edges(content.edges(), &identities(&project.tasks));
+            (Found::Usable(content), usable)
         },
         Err(reason) => {
             loose.push(reason.warning());
-            BTreeSet::new()
+            (Found::Ignored(reason), BTreeSet::new())
         },
+    }
+}
+
+/// After a build that succeeded, under the cache lock, write the `kizz.preload.json`
+/// of `cwd` when [`preload::rewrite`] says so: the edges of [`edges_to_write`] for
+/// the tasks of `project`, from what `store` knows now and the usable edges `usable`
+/// read before the build, over the file that held `found`. The text goes to a new
+/// file in `cwd` that is renamed over it ([`replace`]), which removes the new file
+/// when a step fails. Return the warning of a write that failed, which kizz holds;
+/// it never changes the exit status. Kizz writes the file itself, untraced, so the
+/// write makes no step observation, no last-writer entry and no learned order.
+fn save_preload(
+    store: &Store,
+    cwd: &Path,
+    project: &Project,
+    found: &Found,
+    usable: &BTreeSet<(usize, usize)>,
+) -> Option<String> {
+    let failed =
+        |error: &dyn std::fmt::Display| format!("`{PRELOAD_FILE_NAME}` was not saved: {error}");
+    let known = match cache_knowledge(store, &project.tasks) {
+        Ok(known) => known,
+        Err(error) => return Some(failed(&error)),
+    };
+    let edges = edges_to_write(&project.tasks, &known, usable);
+    match preload::rewrite(found, &edges) {
+        Ok(Some(text)) => {
+            replace(&cwd.join(PRELOAD_FILE_NAME), text.as_bytes())
+                .err()
+                .map(|error| failed(&error))
+        },
+        Ok(None) => None,
+        Err(error) => Some(failed(&error)),
     }
 }
 
@@ -1095,6 +1145,17 @@ impl<'a> Output<'a> {
         self.hold = true;
         self.loose = Cell::new(loose);
         self
+    }
+
+    /// Hold the warning `message`, which belongs to no task, with the others, to be
+    /// printed when the build ends.
+    pub(crate) fn hold_loose(
+        &self,
+        message: String,
+    ) {
+        let mut loose = self.loose.take();
+        loose.push(message);
+        self.loose.set(loose);
     }
 
     /// This output, writing the records of the build when `targets`, the target

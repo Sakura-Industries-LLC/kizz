@@ -66,7 +66,8 @@
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
 //!   through `kizz_threads`, so `rayon`'s global pool never starts.
 //! * [`preload`]: `kizz.preload.json`, the file that preloads a build with the order it
-//!   learned: its format, its warnings, and the identities of tasks in it.
+//!   learned: its format, its warnings, the identities of tasks in it, and the text that
+//!   a successful build writes.
 //!
 //! State that one thread changes through shared references lives in a `Cell`, which
 //! the private `cells` module takes out, changes and puts back, where a `RefCell`
@@ -146,9 +147,9 @@ pub use observe::{
 pub use patterns::{PathPatterns, PatternError, REGEX_PREFIX};
 pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
 pub use preload::{
-    Edge, FileReason, ORDER_FORMAT, ORDER_SECTION, OrderSection, PRELOAD_COMMENT,
+    Edge, FileReason, Found, ORDER_FORMAT, ORDER_SECTION, OrderSection, PRELOAD_COMMENT,
     PRELOAD_FILE_NAME, PRELOAD_FORMAT, PRELOAD_SCHEMA, Preload, SectionReason, build_edges,
-    identities, task_identity, usable_edges,
+    cache_knowledge, edges_to_write, identities, rewrite, task_identity, usable_edges,
 };
 pub use project::{ConfigError, LoadError, Project, load};
 pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};
