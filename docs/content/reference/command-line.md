@@ -171,10 +171,13 @@ kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
    While another kizz command holds it, `kizz build` prints `waiting for the kizz cache, which is in use by` and the holder,
    and waits.
 3. It opens the cache, discovers every `kizz.md` under the current directory, and selects the tasks of the targets.
+   It reads the [`kizz.preload.json`](@/reference/kizz-preload-json.md) of the current directory, if there is one,
+   for the order of the tasks that the cache does not know yet.
 4. It runs the selected tasks in passes until a pass runs no command and no task program changes a file,
    as [the kizz.md page](@/guide/kizz-md.md) explains.
    A failed task does not stop the build: every pass tries every selected task.
-5. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
+5. When the build succeeded, it saves the learned order in `kizz.preload.json` if the order differs from the file's.
+6. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
    then releases and deletes the lock file.
 
 A configuration error in any `kizz.md` under the current directory stops the build before any task runs.
@@ -265,7 +268,8 @@ A file that cannot be written is an error: a build that otherwise succeeded then
 
 ### `--no-preload`
 
-Does not read `kizz.preload.json` for the order of the tasks, and reports nothing about it, not even when it is invalid.
+Does not read [`kizz.preload.json`](@/reference/kizz-preload-json.md) for the order of the tasks, and reports nothing about it,
+not even when it is invalid.
 A build with an empty cache then takes the passes of the order in which the tasks are discovered.
 A build that succeeds still saves the file, unless `--no-save-preload` is given too:
 the order of each task comes from the cache alone,
@@ -274,7 +278,7 @@ The option is off by default, and it is not part of a step's key, a program hash
 
 ### `--no-save-preload`
 
-Never writes `kizz.preload.json`: a build that succeeds neither creates nor replaces it.
+Never writes [`kizz.preload.json`](@/reference/kizz-preload-json.md): a build that succeeds neither creates nor replaces it.
 The file is still read for the order of the tasks, and its warnings are still reported.
 It is recommended in CI, so that a build never changes the checkout.
 With `--no-preload` too, the file is not opened at all.
@@ -477,7 +481,9 @@ or else the tasks that kept running commands, on standard output, where the bloc
 Warnings are held too, never printed while the build runs.
 When it ends, after the failure blocks and before the final line, on standard output,
 each warning that belongs to no task is printed whole, `warning: <message>`: the discovery warnings,
-such as the one for a block with neither a target nor a name, and a target expression that selects no task.
+such as the one for a block with neither a target nor a name, a target expression that selects no task,
+and those about [`kizz.preload.json`](@/reference/kizz-preload-json.md#reading): a file or section that is ignored,
+or a file that was not saved.
 Then each kind of warning that occurred has one line, in this order:
 
 ```text
@@ -829,6 +835,7 @@ They change cache entries only, never project files, with one exception:
 `kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 `kizz cache` without one of them is a command-line error, with status 2.
 [Caching](@/guide/caching.md) explains what the cache holds.
+Neither reads, writes nor deletes [`kizz.preload.json`](@/reference/kizz-preload-json.md).
 
 ### `-h`, `--help`
 
@@ -1170,6 +1177,7 @@ kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-
 
 A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build.
 Planned: interactive commands, which would read the terminal; [planned features](@/guide/planned.md) describes them.
+`kizz run` neither reads nor writes [`kizz.preload.json`](@/reference/kizz-preload-json.md), and has no option for it.
 
 ### `NAME`
 

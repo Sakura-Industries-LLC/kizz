@@ -223,6 +223,21 @@ Mark a command that breaks either assumption with `always = True`.
   Kizz warns about it by number, and the result is not cached unless `--cache-unknown-syscalls` is given.
 * Devices, FIFOs and sockets are compared by type only, never by what they deliver.
 
+## The learned order and kizz.preload.json
+
+Besides the steps, the cache keeps the learned order of the tasks: which task consumed what another task wrote,
+so that the next build runs the producer first.
+The cache is not portable and is not committed, so a successful `kizz build` also saves that order in `kizz.preload.json`,
+in the directory where it runs.
+The file carries the order to a build without a cache, such as a fresh CI run, which then needs no extra passes to find it.
+Where the cache has learned the order of a task, the cache wins; the file is only a hint, and never fails a build.
+
+Kizz's own read and write of the file are not traced, so they are never a step's inputs.
+But a task whose commands read `kizz.preload.json`, or list the directory that holds it, depends on it like on any other file,
+so it runs again once in the build after kizz first writes or changes the file.
+[The kizz.preload.json file](@/reference/kizz-preload-json.md) describes the file,
+and [recommended usage](@/guide/recommended-usage.md#commit-kizz-preload-json) how to use it.
+
 ## The cache identity
 
 The cache is not portable: it belongs to the machine and the user that created it.

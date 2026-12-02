@@ -95,6 +95,8 @@ So a short, descriptive heading above each task makes kizz's output easy to read
 A task is identified by the absolute path of its `kizz.md` and its position among the task blocks of that file.
 The cache keeps each task's program hash, the commands it ran at each step and its learned order under that identity.
 Two tasks are never confused, even when they have the same heading or name in different files.
+`kizz.preload.json`, which is kept with the project, names a task by its file and its name or heading instead,
+as [its page](@/reference/kizz-preload-json.md#task-identity) explains.
 
 ## Untagged blocks
 
@@ -230,6 +232,8 @@ Planned: `kizz build --parallel`, to run independent tasks at once; today it is 
 * After each build, kizz records which tasks consumed paths that another task wrote,
   through its commands or through `fs.write` and `fs.write_json`.
   The next build runs those producers before their consumers, and keeps the default order elsewhere.
+  A build that succeeds also saves that order in `kizz.preload.json`, which carries it to a build without a cache,
+  as [the kizz.preload.json file](@/reference/kizz-preload-json.md) explains.
 * Every pass tries every selected task, and a failed task does not stop the pass.
 * When a command ran in a pass, or a task program changed a file, kizz checks every selected task again in another pass.
   A task whose recorded inputs changed runs again; one whose inputs did not change is a cache hit.

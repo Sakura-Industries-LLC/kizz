@@ -260,6 +260,21 @@ KIZZ_CACHE_DIR=/var/cache/kizz-job-1 kizz build ci
 
 `KIZZ_CACHE_DIR` must be an absolute path.
 
+## Commit kizz.preload.json
+
+A successful `kizz build` saves the build order that it learned in `kizz.preload.json`, in the directory where it runs,
+so that a build without a cache, such as a fresh CI run, runs the tasks in the right order from the start.
+Commit the `kizz.preload.json` of the directory where CI runs, and pass `--no-save-preload` in CI,
+so that a build never dirties a checkout:
+
+```sh
+kizz build --no-save-preload ci
+```
+
+Build the same targets locally from the same directory, and commit the file when kizz changes it.
+Give a name to each task that the order involves, since a `name=` makes a task preloadable for certain.
+[The kizz.preload.json file](@/reference/kizz-preload-json.md) describes the file.
+
 ## Use containers for isolation
 
 Kizz is not a sandbox: a task can read and write any file and run any command that its user can.
