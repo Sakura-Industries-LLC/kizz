@@ -258,6 +258,7 @@ iovec
 isdigit
 JSET
 jsonl
+jsonschema
 kibibytes
 kizz
 kwargs

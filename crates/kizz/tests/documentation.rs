@@ -2806,7 +2806,8 @@ fn check_every_sidebar(
 /// every section and page, with a visible link to every command, Starlark global
 /// and member, a link inside a closed group to every option, positional argument,
 /// `run()` parameter and result attribute, and a link to every level 2, 3 and 4
-/// heading of the two reference pages.
+/// heading of the two reference pages. It also publishes the committed JSON Schema
+/// of `kizz.preload.json` at `schemas/kizz-preload.schema.json`, byte for byte.
 #[test]
 fn the_sidebar_links_every_command_global_and_member() -> io::Result<()> {
     let output = tempfile::tempdir()?;
@@ -2816,6 +2817,15 @@ fn the_sidebar_links_every_command_global_and_member() -> io::Result<()> {
         "the built site has too few pages: {pages:?}"
     );
     assert_none(&check_sidebars(&pages));
+    assert_eq!(
+        fs::read(
+            output
+                .path()
+                .join("public/schemas/kizz-preload.schema.json")
+        )?,
+        fs::read(site_dir().join("static/schemas/kizz-preload.schema.json"))?,
+        "the built site does not publish the committed schema of kizz.preload.json"
+    );
     let helps = all_helps()?;
     let names = program_names();
     let command_line = built_page(&pages, COMMAND_LINE)?;

@@ -1,0 +1,85 @@
+{
+  "$id": "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "kizz.preload.json preloads kizz with what it learns about a project, starting with the build order of its tasks. Kizz generates and rewrites this file after a build that succeeds; it is not configuration and is not edited by hand. It is only a hint: kizz ignores an invalid file or section with a warning, and a build never fails because of it. Kizz reads and writes only the file of the directory where it runs, so a project commits the file of the directory where its CI runs. This schema describes format 1 and accepts newer formats, unknown sections and unknown $ keys.",
+  "properties": {
+    "$comment": {
+      "description": "A note that kizz writes: the file is generated, is not edited, and is only a hint. Kizz never rejects a file because this note is missing or differs.",
+      "readOnly": true,
+      "title": "Comment",
+      "type": "string"
+    },
+    "$format": {
+      "description": "The version of the file format. This schema describes format 1. Kizz ignores the whole file, with a warning, when this is missing, is not an integer, or is a version that it does not read; it never rewrites a file of a newer format.",
+      "minimum": 1,
+      "readOnly": true,
+      "title": "File format",
+      "type": "integer"
+    },
+    "$schema": {
+      "description": "The address of this schema, which kizz writes so that an editor can validate and document the file.",
+      "examples": [
+        "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json"
+      ],
+      "format": "uri",
+      "readOnly": true,
+      "title": "Schema",
+      "type": "string"
+    },
+    "order": {
+      "description": "The learned build order: which task runs after which, because it consumed what the other wrote. Kizz uses an edge only for a task that its cache does not know yet, and never lets an edge reverse an order that the cache learned.",
+      "properties": {
+        "$format": {
+          "description": "The version of the format of this section. This schema describes format 1. Kizz drops the section, with a warning, when this is missing, is not an integer, or is a version that it does not read.",
+          "minimum": 1,
+          "readOnly": true,
+          "title": "Section format",
+          "type": "integer"
+        },
+        "edges": {
+          "description": "The edges of the build order, sorted by after and then by before, without repeats.",
+          "items": {
+            "description": "One edge: the task after runs after the task before, because it consumed what before wrote. Kizz skips an edge that names no task of the project, or a task identity that two tasks share.",
+            "properties": {
+              "after": {
+                "description": "The identity of the task that runs later: the path of its kizz.md relative to the directory of this file, with / separators, then #, then the task's name, or its heading when it has no name. For example kizz.md#test or crates/kizz.md#Build the library. A name makes a task's identity unique.",
+                "readOnly": true,
+                "title": "After",
+                "type": "string"
+              },
+              "before": {
+                "description": "The identity of the task that runs first, whose output the after task consumed, in the same form as after.",
+                "readOnly": true,
+                "title": "Before",
+                "type": "string"
+              }
+            },
+            "readOnly": true,
+            "required": [
+              "after",
+              "before"
+            ],
+            "title": "Edge",
+            "type": "object"
+          },
+          "readOnly": true,
+          "title": "Edges",
+          "type": "array"
+        }
+      },
+      "readOnly": true,
+      "required": [
+        "$format",
+        "edges"
+      ],
+      "title": "Build order",
+      "type": "object"
+    }
+  },
+  "readOnly": true,
+  "required": [
+    "$format"
+  ],
+  "title": "kizz.preload.json",
+  "type": "object"
+}
