@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "kizz"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "bpaf",
  "build-info",
@@ -1536,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "kizz-core"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "allocative",
  "blake3",
