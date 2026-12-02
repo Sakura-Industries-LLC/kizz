@@ -13,6 +13,21 @@
 //! selected tasks runs after them, and every other task keeps its default place
 //! ([`learned_order`]).
 //!
+//! Where the cache has learned nothing, the preload fills in (`kizz.preload.json`,
+//! [`crate::preload`]). The cache knows a task when it holds a [`TaskRecord`] for it;
+//! the absence of a [`LearnedOrder`] says nothing, because a task that consumed
+//! nothing has none. A selected task that the cache knows takes its producers from
+//! its learned order alone, and the preload's edges with it as `after` are not used.
+//! A selected task that the cache does not know takes them from the preload's edges
+//! with it as `after` whose `before` is selected too. The preload's edges are taken in
+//! the order the caller gives, sorted by their identities, `after` and then `before`,
+//! and one is left out when it would close a cycle: when the producers taken so far,
+//! the cache's and the preload's, already lead from its `before` back to its `after`.
+//! So a preload edge never reverses an order the cache learned. The merged producers
+//! go through [`learned_order`] unchanged. The preload changes only the order of the
+//! tasks in a pass, and so how many passes a build takes: never a step key, a program
+//! hash, a stored record or the outcome of a build that settles.
+//!
 //! Every pass tries every selected task, and a failed task does not stop the pass.
 //! Each task program runs again in every pass, and every `run()` goes through the
 //! engine's cache check, so a task whose recorded inputs changed runs those commands
@@ -83,7 +98,8 @@ use std::{
 
 use kizz_store::{
     AccessBits, FetchExplanation, LastWriter, LearnedOrder, PathKey, PathState, Reason, StepKey,
-    StepRecord, Store, StoreError, TaskId, TaskLabel, Txn, Verdict, Writer, path_prefix,
+    StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, Writer,
+    path_prefix,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses};
 
@@ -715,8 +731,11 @@ impl Builder<'_> {
 }
 
 /// Build `tasks`, the selected tasks in the default order, with `engine`, in
-/// passes until a pass does no work; `caller` is the caller environment, the lines
-/// task programs print go to `print`, and `events` follows the build.
+/// passes until a pass does no work; `preload` holds the usable edges of
+/// `kizz.preload.json` as `(after, before)` pairs, sorted by the tasks' identities,
+/// which order the tasks that the cache does not know; `caller` is the caller
+/// environment, the lines task programs print go to `print`, and `events` follows
+/// the build.
 ///
 /// # Errors
 ///
@@ -724,12 +743,13 @@ impl Builder<'_> {
 pub fn build(
     engine: &Engine<'_>,
     tasks: &[TaskInfo],
+    preload: &[(TaskId, TaskId)],
     caller: &BTreeMap<String, String>,
     print: &dyn PrintSink,
     events: &dyn BuildEvents,
 ) -> Result<BuildReport, StoreError> {
     let store = engine.store();
-    let ordered: Vec<TaskInfo> = stored_order(store, tasks)?
+    let ordered: Vec<TaskInfo> = stored_order(store, tasks, preload)?
         .into_iter()
         .filter_map(|index| tasks.get(index).cloned())
         .collect();
@@ -964,20 +984,23 @@ pub fn learned_order(producers: &[Vec<usize>]) -> Vec<usize> {
 }
 
 /// The order of `tasks`, given in the default order, as indices: the learned order
-/// stored for them, which runs each task's selected producers first and keeps the
-/// default order elsewhere.
+/// stored for them, merged with the edges of `preload` for the tasks the cache does
+/// not know, which runs each task's selected producers first and keeps the default
+/// order elsewhere (see the module documentation).
 ///
 /// # Errors
 ///
-/// A [`StoreError`] when a learned-order record cannot be read.
+/// A [`StoreError`] when a task or learned-order record cannot be read.
 fn stored_order(
     store: &Store,
     tasks: &[TaskInfo],
+    preload: &[(TaskId, TaskId)],
 ) -> Result<Vec<usize>, StoreError> {
     let ids: Vec<TaskId> = tasks.iter().map(task_id).collect();
     let index: HashMap<&TaskId, usize> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
     let txn = store.read()?;
     let mut producers = Vec::with_capacity(ids.len());
+    let mut known = Vec::with_capacity(ids.len());
     for id in &ids {
         let before: Vec<usize> = txn.get::<LearnedOrder>(id)?.map_or_default(|order| {
             order
@@ -987,8 +1010,47 @@ fn stored_order(
                 .collect()
         });
         producers.push(before);
+        known.push(txn.get::<TaskRecord>(id)?.is_some());
+    }
+    for (after, before) in preload {
+        let (Some(&after), Some(&before)) = (index.get(after), index.get(before)) else {
+            continue;
+        };
+        if after == before
+            || known.get(after).copied().unwrap_or(true)
+            || leads_to(&producers, before, after)
+        {
+            continue;
+        }
+        if let Some(list) = producers.get_mut(after)
+            && !list.contains(&before)
+        {
+            list.push(before);
+        }
     }
     Ok(learned_order(&producers))
+}
+
+/// Whether the producers `producers` lead from task `from` back to task `to`: `to`
+/// is `from` or one of its producers, directly or through other producers.
+fn leads_to(
+    producers: &[Vec<usize>],
+    from: usize,
+    to: usize,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![from];
+    while let Some(task) = pending.pop() {
+        if task == to {
+            return true;
+        }
+        if seen.insert(task)
+            && let Some(list) = producers.get(task)
+        {
+            pending.extend(list.iter().copied());
+        }
+    }
+    false
 }
 
 /// The paths a task run consumed, with whether it listed each one: every path its

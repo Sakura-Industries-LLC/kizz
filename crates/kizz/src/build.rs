@@ -108,8 +108,11 @@
 //! lock, the build reads `kizz.preload.json` of the current directory, never of
 //! another. An absent file is nothing. A file that cannot be read, or whose content
 //! or `order` section is ignored, gives one held loose warning that names the file,
-//! the reason and "ignored"; the file never changes the exit status, a step key, a
-//! program hash or a record.
+//! the reason and "ignored". The usable edges order the selected tasks that the cache
+//! does not know, which have no task record; a task the cache knows keeps the order
+//! it learned, and an edge that would close a cycle is left out
+//! ([`kizz_core::build`]). The file never changes the exit status, a step key, a
+//! program hash or a record; only the order in a pass, and so the number of passes.
 //!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
@@ -155,7 +158,7 @@ use kizz_core::{
     FileReason, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite, Project,
     Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
     TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build,
-    detail_lines, identities, load, preload,
+    build_edges, detail_lines, identities, load, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label, usable_edges,
@@ -441,8 +444,8 @@ fn build_selected(
     // Warnings that belong to no task are held, and printed whole when the build
     // ends, before the line of each kind.
     let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
-    // Step 4 orders the tasks with these edges; until then they change nothing.
-    let _preload_edges = read_preload(cwd, &project, &mut loose);
+    // The usable edges of the preload order the tasks that the cache does not know.
+    let preload_edges = build_edges(&read_preload(cwd, &project, &mut loose), &project.tasks);
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
         loose.push(format!(
@@ -497,7 +500,7 @@ fn build_selected(
     )
     .holding_warnings(loose)
     .with_records(sink.map(|sink| sink.targets.clone()));
-    match build(&engine, &tasks, &caller, &output, &output) {
+    match build(&engine, &tasks, &preload_edges, &caller, &output, &output) {
         Ok(report) => {
             let status = output.finish(&report);
             match sink {

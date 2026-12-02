@@ -603,6 +603,7 @@ fn untracked_files_stop_the_mirror() -> TestResult {
     let report = build(
         &harness.engine(),
         &tasks,
+        &[],
         &BTreeMap::new(),
         &Printed::default(),
         &kizz_core::NoEvents,
@@ -1151,6 +1152,7 @@ fn mirror_changes_are_work() -> TestResult {
         let report = build(
             &harness.engine(),
             &tasks,
+            &[],
             &BTreeMap::new(),
             &Printed::default(),
             &kizz_core::NoEvents,

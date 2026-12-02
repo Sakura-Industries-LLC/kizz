@@ -15,7 +15,16 @@
 //! without one, its heading ([`task_identity`]). An identity that two or more tasks of
 //! the project share identifies none of them ([`identities`]). [`usable_edges`]
 //! resolves the edges to the tasks of the project, skipping every other edge
-//! silently.
+//! silently, and [`build_edges`] hands them to [`build`](crate::build::build) as
+//! pairs of task ids, sorted by their identities.
+//!
+//! The merge with the cache: a task the cache knows, which has a task record, is
+//! ordered by the cache's learned order alone; a task the cache does not know takes
+//! its producers from the file's edges with it as `after` whose `before` is selected
+//! too. The edges are taken in sorted order, `after` and then `before`, and one that
+//! would close a cycle with the producers taken so far is left out, so the file never
+//! reverses an order the cache learned. It changes only the order of the tasks in a
+//! pass, never a step key, a program hash or the outcome of a build that settles.
 //!
 //! This module does no file access: `kizz build` reads the file of its current
 //! directory and hands its bytes here.
@@ -25,6 +34,7 @@ use std::{
     fmt,
 };
 
+use kizz_store::TaskId;
 use serde_json::{Map, Number, Value};
 
 use crate::tasks::Task;
@@ -370,6 +380,30 @@ pub fn usable_edges(
         .collect()
 }
 
+/// The usable edges `usable`, positions in `tasks`, as the `(after, before)` pairs of
+/// task ids that [`build`](crate::build::build) takes, sorted by the identities of
+/// their tasks, `after` and then `before`, as bytes. An edge whose position or
+/// identity is missing is skipped.
+#[must_use]
+pub fn build_edges(
+    usable: &BTreeSet<(usize, usize)>,
+    tasks: &[Task],
+) -> Vec<(TaskId, TaskId)> {
+    let mut edges: Vec<((String, String), (TaskId, TaskId))> = usable
+        .iter()
+        .filter_map(|&(after, before)| {
+            let after = tasks.get(after)?;
+            let before = tasks.get(before)?;
+            Some((
+                (task_identity(after)?, task_identity(before)?),
+                (after.id.clone(), before.id.clone()),
+            ))
+        })
+        .collect();
+    edges.sort_by(|a, b| a.0.cmp(&b.0));
+    edges.into_iter().map(|(_, ids)| ids).collect()
+}
+
 /// Unit tests of the file's format and of task identities.
 #[cfg(test)]
 #[allow(
@@ -383,8 +417,8 @@ mod tests {
     use kizz_store::TaskId;
 
     use super::{
-        Edge, FileReason, OrderSection, PRELOAD_COMMENT, SectionReason, identities, parse,
-        task_identity, usable_edges,
+        Edge, FileReason, OrderSection, PRELOAD_COMMENT, SectionReason, build_edges, identities,
+        parse, task_identity, usable_edges,
     };
     use crate::tasks::{Task, TaskOptions};
 
@@ -686,5 +720,24 @@ mod tests {
             usable_edges(&edges, &known).into_iter().collect::<Vec<_>>(),
             [(1, 0), (6, 0)]
         );
+    }
+
+    /// The edges handed to the build are task ids sorted by the identities of their
+    /// tasks, `after` and then `before`, not by position.
+    #[test]
+    fn build_edges_sort_by_identity() {
+        let tasks = [
+            task("kizz.md", 0, Some("zeta"), None),
+            task("kizz.md", 1, Some("alpha"), None),
+            task("kizz.md", 2, Some("beta"), None),
+        ];
+        let usable = [(0, 1), (1, 2), (1, 0), (2, 0)].into_iter().collect();
+        let [zeta, alpha, beta] = tasks.each_ref().map(|task| task.id.clone());
+        assert_eq!(build_edges(&usable, &tasks), [
+            (alpha.clone(), beta.clone()),
+            (alpha.clone(), zeta.clone()),
+            (beta, zeta.clone()),
+            (zeta, alpha),
+        ]);
     }
 }

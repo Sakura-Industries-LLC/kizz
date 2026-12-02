@@ -147,8 +147,8 @@ pub use patterns::{PathPatterns, PatternError, REGEX_PREFIX};
 pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
 pub use preload::{
     Edge, FileReason, ORDER_FORMAT, ORDER_SECTION, OrderSection, PRELOAD_COMMENT,
-    PRELOAD_FILE_NAME, PRELOAD_FORMAT, PRELOAD_SCHEMA, Preload, SectionReason, identities,
-    task_identity, usable_edges,
+    PRELOAD_FILE_NAME, PRELOAD_FORMAT, PRELOAD_SCHEMA, Preload, SectionReason, build_edges,
+    identities, task_identity, usable_edges,
 };
 pub use project::{ConfigError, LoadError, Project, load};
 pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};

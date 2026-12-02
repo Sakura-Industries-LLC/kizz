@@ -4,7 +4,8 @@
 
 //! End-to-end tests of how `kizz build` reads `kizz.preload.json`: only the file of
 //! the directory where it runs, as a hint whose problems are held warnings and never
-//! change the outcome of the build.
+//! change the outcome of the build, and whose edges order the tasks that the cache
+//! does not know.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
 //! `kizz` a cache in another, with an explicit environment that holds only
@@ -17,12 +18,14 @@
 )]
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
+use kizz_store::{StepKey, StepRecord, Store, TaskId, TaskRecord};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -131,11 +134,22 @@ impl Project {
         dir: &str,
         args: &[&str],
     ) -> TestResult<Run> {
+        self.run_with(self.cache.path(), dir, args)
+    }
+
+    /// Run `kizz --color never --no-banner` with `args` in the directory `dir` of the
+    /// project, with the cache `cache`, `PATH`, and no other environment.
+    fn run_with(
+        &self,
+        cache: &Path,
+        dir: &str,
+        args: &[&str],
+    ) -> TestResult<Run> {
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(["--color", "never", "--no-banner"])
             .args(args)
             .env_clear()
-            .env("KIZZ_CACHE_DIR", self.cache.path())
+            .env("KIZZ_CACHE_DIR", cache)
             .env("PATH", PATH)
             .current_dir(self.root.join(dir))
             .stdin(Stdio::null())
@@ -328,5 +342,83 @@ fn other_commands_do_not_read_the_file() -> TestResult {
             "{args:?}: {run:?}"
         );
     }
+    Ok(())
+}
+
+/// The step keys and the program hashes of every task in a cache.
+type KeysAndHashes = (BTreeSet<StepKey>, Vec<(TaskId, [u8; 32])>);
+
+/// The step keys and the program hashes of every task in the cache `cache`.
+fn keys_and_hashes(cache: &Path) -> TestResult<KeysAndHashes> {
+    let store = Store::open(cache)?;
+    let found = {
+        let txn = store.read()?;
+        let keys = txn
+            .scan::<StepRecord>(&[])?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        let hashes = txn
+            .scan::<TaskRecord>(&[])?
+            .into_iter()
+            .map(|(task, record)| (task, record.program_hash))
+            .collect();
+        (keys, hashes)
+    };
+    store.close()?;
+    Ok(found)
+}
+
+/// The greatest pass of the `task` records of `stdout`, the output of `kizz build
+/// --json`: the last pass in which a task ran.
+fn last_pass_that_ran(stdout: &str) -> TestResult<u64> {
+    let mut last = 0;
+    for record in support::untimed_records(stdout)? {
+        if record.get("type") == Some(&Value::from("task")) {
+            let pass = record
+                .get("pass")
+                .and_then(Value::as_u64)
+                .ok_or("a task record without a pass")?;
+            last = last.max(pass);
+        }
+    }
+    Ok(last)
+}
+
+/// A project whose first build with an empty cache takes two passes, because its
+/// consumer comes before its producer, takes one with a committed file that says so
+/// and a new empty cache; the step keys, the program hashes and the exit status of
+/// the two builds are equal.
+#[test]
+fn a_committed_file_orders_a_build_with_an_empty_cache() -> TestResult {
+    let project = Project::new(&[
+        ("test", "env.inherit(\"PATH\")\nrun(\"cat\", \"out.txt\")"),
+        (
+            "generate",
+            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"echo made > out.txt\")",
+        ),
+    ])?;
+    let plain = project.run("", &["build", "--json", "ci"])?;
+    assert_eq!(plain.status, Some(0), "{plain:?}");
+    assert_eq!(last_pass_that_ran(&plain.stdout)?, 2, "{plain:?}");
+
+    fs::remove_file(project.root.join("out.txt"))?;
+    project.write(
+        "kizz.preload.json",
+        b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#test\", \
+          \"before\": \"kizz.md#generate\"}]}}",
+    )?;
+    let cache = tempfile::tempdir()?;
+    let hinted = project.run_with(cache.path(), "", &["build", "--json", "ci"])?;
+    assert_eq!(hinted.status, plain.status, "{hinted:?}");
+    assert_eq!(last_pass_that_ran(&hinted.stdout)?, 1, "{hinted:?}");
+    assert_eq!(warning_messages(&hinted.stdout)?, Vec::<String>::new());
+
+    let (plain_keys, plain_hashes) = keys_and_hashes(project.cache.path())?;
+    let (hinted_keys, hinted_hashes) = keys_and_hashes(cache.path())?;
+    assert!(!plain_keys.is_empty());
+    assert_eq!(hinted_keys, plain_keys);
+    assert_eq!(hinted_hashes.len(), 2);
+    assert_eq!(hinted_hashes, plain_hashes);
     Ok(())
 }

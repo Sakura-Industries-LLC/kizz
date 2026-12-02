@@ -440,18 +440,19 @@ impl Fixture {
         cancel: Cancellation,
         events: &dyn BuildEvents,
     ) -> TestResult<Built> {
-        self.build_full(tracer, cancel, events, &[])
+        self.build_full(tracer, cancel, events, &[], &[])
     }
 
     /// Run one build of the tasks of target `ci` with `tracer` and `cancel`,
     /// reporting to `events`, with the variables `vars` in the caller environment
-    /// besides `PATH`.
+    /// besides `PATH`, and with the preload edges `preload`.
     fn build_full(
         &self,
         tracer: &FakeTracer,
         cancel: Cancellation,
         events: &dyn BuildEvents,
         vars: &[(&str, &str)],
+        preload: &[(TaskId, TaskId)],
     ) -> TestResult<Built> {
         let tasks = self.tasks()?;
         let mut caller: BTreeMap<String, String> = [(
@@ -464,7 +465,7 @@ impl Fixture {
         }
         let store = self.store()?;
         let engine = Engine::new(tracer, &store, &NoEcho, cancel, None, &WorkerPool::new()?);
-        let report = build(&engine, &tasks, &caller, &NoPrint, events)?;
+        let report = build(&engine, &tasks, preload, &caller, &NoPrint, events)?;
         let id = engine.build();
         drop(engine);
         store.close()?;
@@ -487,7 +488,25 @@ impl Fixture {
         vars: &[(&str, &str)],
     ) -> TestResult<BuildReport> {
         Ok(self
-            .build_full(tracer, Cancellation::new(), &Events::default(), vars)?
+            .build_full(tracer, Cancellation::new(), &Events::default(), vars, &[])?
+            .report)
+    }
+
+    /// Run one build of the tasks of target `ci` with `tracer` and the preload edges
+    /// `preload`, `(after, before)` pairs in the order the build takes them.
+    fn build_preload(
+        &self,
+        tracer: &FakeTracer,
+        preload: &[(TaskId, TaskId)],
+    ) -> TestResult<BuildReport> {
+        Ok(self
+            .build_full(
+                tracer,
+                Cancellation::new(),
+                &Events::default(),
+                &[],
+                preload,
+            )?
             .report)
     }
 
@@ -550,7 +569,7 @@ impl Fixture {
         )
         .with_fail_unchecked(fail);
         assert_eq!(engine.fails_unchecked(), fail);
-        let report = build(&engine, &tasks, &caller, &NoPrint, &Events::default())?;
+        let report = build(&engine, &tasks, &[], &caller, &NoPrint, &Events::default())?;
         drop(engine);
         store.close()?;
         Ok(report)
@@ -699,6 +718,125 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
         tracer.runs().get(3..),
         Some(&lines(&["tool write:out.txt=changed", "tool read:out.txt"])[..])
     );
+    Ok(())
+}
+
+/// With an empty cache, a preload edge from the consumer to its producer runs the
+/// producer first, and the build settles in one pass, where without it the build
+/// settles in two.
+#[test]
+fn a_preload_edge_orders_tasks_that_the_cache_does_not_know() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Use", "run(\"tool\", \"read:out.txt\")"),
+        ("Make", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let preloaded = fixture.build_preload(&tracer, &[(fixture.id("", 0), fixture.id("", 1))])?;
+    assert_eq!(preloaded.outcome, BuildOutcome::Succeeded);
+    assert_eq!(order_headings(&preloaded)?, lines(&["Make", "Use"]));
+    assert_eq!(passes(&preloaded), vec![
+        lines(&["Make ran ok", "Use ran ok"]),
+        lines(&["Make cached ok", "Use cached ok"]),
+    ]);
+    assert_eq!(preloaded.settled_in(), 1);
+
+    let without = Fixture::new()?;
+    without.kizz("", &[
+        ("Use", "run(\"tool\", \"read:out.txt\")"),
+        ("Make", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    let plain = without.build(&FakeTracer::default())?.report;
+    assert_eq!(plain.outcome, BuildOutcome::Succeeded);
+    assert_eq!(order_headings(&plain)?, lines(&["Use", "Make"]));
+    assert_eq!(plain.settled_in(), 2);
+    Ok(())
+}
+
+/// A task that the cache knows, which has a task record, keeps the order the cache
+/// learned, here none, and a preload edge with it as `after` is not used.
+#[test]
+fn a_preload_edge_of_a_task_the_cache_knows_is_not_used() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Use", "run(\"tool\", \"nothing\")"),
+        ("Make", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let first = fixture.build(&tracer)?.report;
+    assert_eq!(first.outcome, BuildOutcome::Succeeded);
+    fixture.task_record(&fixture.id("", 0))?;
+    assert_eq!(fixture.learned(&fixture.id("", 0))?, None);
+    let second = fixture.build_preload(&tracer, &[(fixture.id("", 0), fixture.id("", 1))])?;
+    assert_eq!(second.outcome, BuildOutcome::Succeeded);
+    assert_eq!(order_headings(&second)?, lines(&["Use", "Make"]));
+    assert_eq!(second.order, first.order);
+    Ok(())
+}
+
+/// A preload edge that the cache's learned order reverses would close a cycle, so
+/// it is left out and the order is the cache's, even for tasks the cache does not
+/// otherwise know.
+#[test]
+fn a_preload_edge_never_reverses_the_learned_order() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Use", "run(\"tool\", \"read:out.txt\")"),
+        ("Make", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    // The cache learned that `Make` runs after `Use`, and holds no task record.
+    let store = fixture.store()?;
+    let mut txn = store.write()?;
+    txn.put(&fixture.id("", 1), &LearnedOrder {
+        producers: [fixture.id("", 0)].into(),
+    })?;
+    txn.commit()?;
+    store.close()?;
+    let report = fixture.build_preload(&FakeTracer::default(), &[(
+        fixture.id("", 0),
+        fixture.id("", 1),
+    )])?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(order_headings(&report)?, lines(&["Use", "Make"]));
+    Ok(())
+}
+
+/// A preload edge whose task is not selected changes nothing.
+#[test]
+fn a_preload_edge_to_a_task_not_selected_changes_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Use", "run(\"tool\", \"read:out.txt\")"),
+        ("Make", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    let report = fixture.build_preload(&FakeTracer::default(), &[
+        (fixture.id("", 0), fixture.id("other", 0)),
+        (fixture.id("other", 0), fixture.id("", 0)),
+    ])?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(order_headings(&report)?, lines(&["Use", "Make"]));
+    assert_eq!(report.settled_in(), 2);
+    Ok(())
+}
+
+/// Of two preload edges that form a cycle, only the first in sorted order is used:
+/// `kizz.md#Consume` after `kizz.md#Produce` sorts before the reverse edge.
+#[test]
+fn of_two_preload_edges_in_a_cycle_only_the_first_is_used() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Consume", "run(\"tool\", \"read:out.txt\")"),
+        ("Produce", "run(\"tool\", \"write:out.txt=made\")"),
+    ])?;
+    let consume = fixture.id("", 0);
+    let produce = fixture.id("", 1);
+    let report = fixture.build_preload(&FakeTracer::default(), &[
+        (consume.clone(), produce.clone()),
+        (produce, consume),
+    ])?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(order_headings(&report)?, lines(&["Produce", "Consume"]));
+    assert_eq!(report.settled_in(), 1);
     Ok(())
 }
 

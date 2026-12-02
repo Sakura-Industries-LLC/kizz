@@ -1195,6 +1195,7 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     let first = build(
         &harness.engine(),
         &tasks,
+        &[],
         &path,
         &Printed::default(),
         &NoEvents,
@@ -1206,6 +1207,7 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     let second = build(
         &harness.engine(),
         &tasks,
+        &[],
         &path,
         &Printed::default(),
         &NoEvents,
@@ -1218,6 +1220,7 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     let third = build(
         &harness.engine(),
         &tasks,
+        &[],
         &path,
         &Printed::default(),
         &NoEvents,
