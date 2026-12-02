@@ -104,6 +104,13 @@
 //! output. `kizz run` without `--quiet` prints its warnings as they come, on
 //! standard error, and repeats them in a summary.
 //!
+//! Preload file ([`kizz_core::preload`]): after the project is loaded, under the cache
+//! lock, the build reads `kizz.preload.json` of the current directory, never of
+//! another. An absent file is nothing. A file that cannot be read, or whose content
+//! or `order` section is ignored, gives one held loose warning that names the file,
+//! the reason and "ignored"; the file never changes the exit status, a step key, a
+//! program hash or a record.
+//!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
 //! cannot be used, and [`INTERRUPTED`] when interrupted. On Ctrl-C (`SIGINT`) the
@@ -136,6 +143,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::c_int,
+    fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -144,12 +152,13 @@ use std::{
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
-    LoadError, LoadNotice, Pass, PrintSink, ProgramWrite, Project, Render, RunReport,
-    StepConnections, StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo,
-    TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build, detail_lines, load,
+    FileReason, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite, Project,
+    Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
+    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build,
+    detail_lines, identities, load, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
-    task_id, task_label,
+    task_id, task_label, usable_edges,
 };
 use kizz_store::{
     CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
@@ -432,6 +441,8 @@ fn build_selected(
     // Warnings that belong to no task are held, and printed whole when the build
     // ends, before the line of each kind.
     let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
+    // Step 4 orders the tasks with these edges; until then they change nothing.
+    let _preload_edges = read_preload(cwd, &project, &mut loose);
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
         loose.push(format!(
@@ -498,6 +509,33 @@ fn build_selected(
             ui::print_error(&format!("cannot use the cache: {error}"));
             output.print_held_warnings();
             USAGE_ERROR
+        },
+    }
+}
+
+/// Read the `kizz.preload.json` of `cwd`, the directory where kizz runs, and of no
+/// other directory, and return its usable edges as positions in `project.tasks`.
+/// An absent file is nothing. The warning of each reason the file or its `order`
+/// section is ignored is pushed to `loose`; a file that exists and cannot be read is
+/// ignored with the system's error.
+fn read_preload(
+    cwd: &Path,
+    project: &Project,
+    loose: &mut Vec<String>,
+) -> BTreeSet<(usize, usize)> {
+    let parsed = match fs::read(cwd.join(PRELOAD_FILE_NAME)) {
+        Ok(bytes) => preload::parse(&bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(error) => Err(FileReason::Unreadable(error.to_string())),
+    };
+    match parsed {
+        Ok(content) => {
+            loose.extend(content.warnings());
+            usable_edges(content.edges(), &identities(&project.tasks))
+        },
+        Err(reason) => {
+            loose.push(reason.warning());
+            BTreeSet::new()
         },
     }
 }

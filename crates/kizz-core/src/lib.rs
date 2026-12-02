@@ -65,6 +65,8 @@
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
 //!   through `kizz_threads`, so `rayon`'s global pool never starts.
+//! * [`preload`]: `kizz.preload.json`, the file that preloads a build with the order it
+//!   learned: its format, its warnings, and the identities of tasks in it.
 //!
 //! State that one thread changes through shared references lives in a `Cell`, which
 //! the private `cells` module takes out, changes and puts back, where a `RefCell`
@@ -88,6 +90,7 @@ pub mod mirror;
 pub mod observe;
 pub mod patterns;
 pub mod pool;
+pub mod preload;
 pub mod progress;
 pub mod project;
 pub mod records;
@@ -142,6 +145,11 @@ pub use observe::{
 };
 pub use patterns::{PathPatterns, PatternError, REGEX_PREFIX};
 pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
+pub use preload::{
+    Edge, FileReason, ORDER_FORMAT, ORDER_SECTION, OrderSection, PRELOAD_COMMENT,
+    PRELOAD_FILE_NAME, PRELOAD_FORMAT, PRELOAD_SCHEMA, Preload, SectionReason, identities,
+    task_identity, usable_edges,
+};
 pub use project::{ConfigError, LoadError, Project, load};
 pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};
 pub use report::{
