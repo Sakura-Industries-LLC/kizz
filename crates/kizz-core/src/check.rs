@@ -20,8 +20,10 @@
 //! * When the recorded modification time is within two seconds of when the record was
 //!   written, or later, metadata cannot prove the file unchanged, so it is hashed even
 //!   when the metadata matches, as git does for racily clean files.
-//! * A regular file that was not read has no hash: any difference in size or metadata,
-//!   the owner included, is a change.
+//! * A regular file that was neither read nor run has no hash: any difference in size or
+//!   metadata, the owner included, is one metadata change that keeps the recorded and the
+//!   current metadata, so that every field that differs can be named. Its permission
+//!   bits, owner and size are part of it, not changes of their own.
 //! * A directory's mode and owner are always compared. A listed directory is listed again
 //!   and compared by its entries, in the order the file system returns them: an equal
 //!   listing hash is unchanged; otherwise an equal hash of the sorted entries means only
@@ -59,7 +61,7 @@ use std::{
 
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, ContentHash, Difference, DirEntry, EntryKind,
-    FileMeta, Listing, Observation, Owner, PathState, Times, permission_bits,
+    FileMeta, Listing, Observation, Owner, PathState, PathType, Times, permission_bits,
 };
 use kizz_trace::Tracer;
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
@@ -195,6 +197,7 @@ pub fn check(
                 checked.differences.push(Difference {
                     path: observation.path.clone(),
                     change,
+                    access: observation.access,
                 });
             },
         }
@@ -313,7 +316,7 @@ fn compare(
                 Ok(current) => {
                     listing_change(listing, &current).map_or(Compared::Same, Compared::Changed)
                 },
-                Err(_) => Compared::Changed(Change::Type),
+                Err(_) => Compared::Changed(unnamed_type_change()),
             }
         },
         PathState::Symlink { target, pointee } if file_type.is_symlink() => {
@@ -335,7 +338,7 @@ fn compare(
                         new: current,
                     })
                 },
-                Err(_) => Compared::Changed(Change::Type),
+                Err(_) => Compared::Changed(unnamed_type_change()),
             }
         },
         PathState::Special { kind }
@@ -346,7 +349,12 @@ fn compare(
         {
             Compared::Same
         },
-        _ => Compared::Changed(Change::Type),
+        _ => {
+            Compared::Changed(type_change(
+                PathType::of_state(recorded),
+                Some(current_type(file_type)),
+            ))
+        },
     }
 }
 
@@ -365,7 +373,52 @@ fn compare_missing(
         {
             Compared::Same
         },
-        _ => Compared::Changed(Change::Type),
+        _ => {
+            Compared::Changed(type_change(
+                PathType::of_state(recorded),
+                PathType::of_state(current),
+            ))
+        },
+    }
+}
+
+/// A type change whose types the check cannot name, as when a listing or a hash
+/// fails.
+const fn unnamed_type_change() -> Change {
+    Change::Type {
+        old: None,
+        new: None,
+    }
+}
+
+/// The type change from `old` to `new`, which names both only when both are known
+/// and differ; otherwise it names neither.
+fn type_change(
+    old: Option<PathType>,
+    new: Option<PathType>,
+) -> Change {
+    match (old, new) {
+        (Some(old), Some(new)) if old != new => {
+            Change::Type {
+                old: Some(old),
+                new: Some(new),
+            }
+        },
+        _ => unnamed_type_change(),
+    }
+}
+
+/// The type of what is at a path whose metadata, read without following a final
+/// symbolic link or following it, gives `file_type`.
+fn current_type(file_type: std::fs::FileType) -> PathType {
+    if file_type.is_file() {
+        PathType::File
+    } else if file_type.is_dir() {
+        PathType::Directory
+    } else if file_type.is_symlink() {
+        PathType::Symlink
+    } else {
+        PathType::of_special(special_kind(file_type))
     }
 }
 
@@ -456,9 +509,12 @@ fn entries_change(
 }
 
 /// Compare a regular file at `path`, recorded with `meta` and, when it was read,
-/// `hash`, with its current `metadata`. Its permission bits and owner come first,
-/// so a refresh of its metadata never hides a change of either; with `timestamps`,
-/// the times of a file that was read come next, after its size, and before any hash.
+/// `hash`, with its current `metadata`. A file that was neither read nor run, and
+/// that is not tracked, is compared by its whole metadata at once, and any
+/// difference is one [`Change::Metadata`]. Otherwise its permission bits and owner
+/// come first, so a refresh of its metadata never hides a change of either; with
+/// `timestamps`, the times of a file that was read come next, after its size, and
+/// before any hash.
 fn compare_file(
     path: &Path,
     meta: &FileMeta,
@@ -468,21 +524,21 @@ fn compare_file(
     context: Context<'_>,
 ) -> Compared {
     let current = file_meta(metadata);
+    if tracked {
+        return compare_tracked(path, meta, hash, &current, context);
+    }
+    let Some(hash) = hash else {
+        return if current == *meta {
+            Compared::Same
+        } else {
+            Compared::Changed(Change::Metadata {
+                old: *meta,
+                new: current,
+            })
+        };
+    };
     if let Some(change) = access_change(meta.mode, meta.owner, current.mode, current.owner) {
         return Compared::Changed(change);
-    }
-    if tracked {
-        if hash.is_some()
-            && context.timestamps
-            && let Some(change) = times_change(meta.times(), current.times())
-        {
-            return Compared::Changed(change);
-        }
-        return match context.states.hash_uncached(path) {
-            Ok(now) if Some(&now) == hash => Compared::Same,
-            Ok(_) => Compared::Changed(Change::Content),
-            Err(_) => Compared::Changed(Change::Type),
-        };
     }
     if current.size != meta.size {
         return Compared::Changed(Change::Size {
@@ -490,13 +546,6 @@ fn compare_file(
             new: current.size,
         });
     }
-    let Some(hash) = hash else {
-        return if current == *meta {
-            Compared::Same
-        } else {
-            Compared::Changed(Change::Metadata)
-        };
-    };
     if context.timestamps
         && let Some(change) = times_change(meta.times(), current.times())
     {
@@ -518,7 +567,34 @@ fn compare_file(
             }
         },
         Ok(_) => Compared::Changed(Change::Content),
-        Err(_) => Compared::Changed(Change::Type),
+        Err(_) => Compared::Changed(unnamed_type_change()),
+    }
+}
+
+/// Compare a tracked `/proc` or `/sys` file at `path`, recorded with `meta` and,
+/// when it was read, `hash`, with its `current` metadata: its permission bits and
+/// owner, then, with `timestamps`, the times of a file that was read, and then its
+/// content, hashed again without the cache of file states.
+fn compare_tracked(
+    path: &Path,
+    meta: &FileMeta,
+    hash: Option<&ContentHash>,
+    current: &FileMeta,
+    context: Context<'_>,
+) -> Compared {
+    if let Some(change) = access_change(meta.mode, meta.owner, current.mode, current.owner) {
+        return Compared::Changed(change);
+    }
+    if hash.is_some()
+        && context.timestamps
+        && let Some(change) = times_change(meta.times(), current.times())
+    {
+        return Compared::Changed(change);
+    }
+    match context.states.hash_uncached(path) {
+        Ok(now) if Some(&now) == hash => Compared::Same,
+        Ok(_) => Compared::Changed(Change::Content),
+        Err(_) => Compared::Changed(unnamed_type_change()),
     }
 }
 
@@ -809,26 +885,135 @@ mod tests {
         assert_eq!(states.files_hashed(), 1);
     }
 
+    /// The recorded metadata of `observation`, a regular file.
+    fn recorded_meta(observation: &Observation) -> FileMeta {
+        match &observation.state {
+            PathState::File { meta, .. } => *meta,
+            other => panic!("no file in {other:?}"),
+        }
+    }
+
+    /// The metadata change from what `observation`, a regular file, recorded to the
+    /// current metadata of `path`.
+    fn metadata_change(
+        observation: &Observation,
+        path: &Path,
+    ) -> Change {
+        Change::Metadata {
+            old: recorded_meta(observation),
+            new: file_meta(&fs::symlink_metadata(path).unwrap()),
+        }
+    }
+
     #[test]
     fn files_that_were_not_read_compare_by_metadata() {
         let dir = Dir::new();
         dir.write_old("checked", "content");
         fs::set_permissions(dir.path("checked"), fs::Permissions::from_mode(0o644)).unwrap();
         let observations = vec![dir.observe("checked", AccessKind::Probe)];
-        set_modified(&dir.path("checked"), 7_200);
+        let path = dir.path("checked");
+        set_modified(&path, 7_200);
         let states = fresh_states();
         let checked = check(&observations, now(), false, &states, &NoAttributes);
-        assert_eq!(changes(&checked), [Change::Metadata]);
-        fs::write(dir.path("checked"), "longer content").unwrap();
+        assert_eq!(changes(&checked), [metadata_change(
+            &observations[0],
+            &path
+        )]);
+        // A size or a mode that changed is part of the one metadata change too.
+        fs::write(&path, "longer content").unwrap();
         let checked = check(&observations, now(), false, &states, &NoAttributes);
-        assert_eq!(changes(&checked), [Change::Size { old: 7, new: 14 }]);
-        fs::set_permissions(dir.path("checked"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(changes(&checked), [metadata_change(
+            &observations[0],
+            &path
+        )]);
+        let shown = changes(&checked)[0].to_string();
+        assert!(shown.contains("size 7 → 14"), "{shown}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let checked = check(&observations, now(), false, &states, &NoAttributes);
-        assert_eq!(changes(&checked), [Change::Permissions {
-            old: 0o644,
-            new: 0o600,
-        }]);
+        assert_eq!(changes(&checked), [metadata_change(
+            &observations[0],
+            &path
+        )]);
+        let shown = changes(&checked)[0].to_string();
+        assert!(
+            shown.contains("size 7 → 14") && shown.contains("mode 0644 → 0600"),
+            "{shown}"
+        );
         assert_eq!(states.files_hashed(), 0);
+    }
+
+    /// A file that was only checked and whose inode and modification time changed
+    /// gives one metadata change that names both fields, old and new, and no field
+    /// that is equal.
+    #[test]
+    fn an_unread_file_names_every_field_that_differs_and_no_other() {
+        let dir = Dir::new();
+        dir.write_old("checked", "content");
+        let mut observations = vec![dir.observe("checked", AccessKind::Probe)];
+        let current = recorded_meta(&observations[0]);
+        let recorded = FileMeta {
+            inode: current.inode.wrapping_add(1),
+            mtime_nanos: current.mtime_nanos.wrapping_sub(1_000_000_000),
+            ..current
+        };
+        observations[0].state = PathState::File {
+            meta: recorded,
+            hash: None,
+        };
+        let states = fresh_states();
+        let checked = check(&observations, now(), false, &states, &NoAttributes);
+        assert_eq!(changes(&checked), [Change::Metadata {
+            old: recorded,
+            new: current,
+        }]);
+        let fields: Vec<&str> = recorded
+            .changed_fields(&current)
+            .iter()
+            .map(|field| field.name)
+            .collect();
+        assert_eq!(fields, ["modified", "inode"]);
+        assert_eq!(
+            changes(&checked)[0].to_string(),
+            format!(
+                "metadata changed: modified {} → {}, inode {} → {}",
+                kizz_store::time_text(recorded.mtime_nanos),
+                kizz_store::time_text(current.mtime_nanos),
+                recorded.inode,
+                current.inode
+            )
+        );
+        assert_eq!(states.files_hashed(), 0);
+    }
+
+    /// Each difference holds the access kinds of its observation: of a path that
+    /// was read, of one that was only checked, and of one used several ways.
+    #[test]
+    fn differences_hold_the_access_kinds_of_their_observations() {
+        let dir = Dir::new();
+        dir.write_old("checked", "content");
+        dir.write_old("read", "content");
+        fs::create_dir(dir.path("used")).unwrap();
+        let mut observations = vec![
+            dir.observe("checked", AccessKind::Probe),
+            dir.observe("read", AccessKind::Read),
+            dir.observe("used", AccessKind::List),
+        ];
+        let several = AccessBits(AccessBits::LIST | AccessBits::PROBE | AccessBits::WRITE);
+        observations[2].access = several;
+        set_modified(&dir.path("checked"), 7_200);
+        fs::write(dir.path("read"), "CONTENT").unwrap();
+        fs::write(dir.path("used/entry"), "").unwrap();
+        let checked = check(&observations, now(), false, &fresh_states(), &NoAttributes);
+        let access: Vec<AccessBits> = checked
+            .differences
+            .iter()
+            .map(|difference| difference.access)
+            .collect();
+        assert_eq!(access, [
+            AccessBits(AccessBits::PROBE),
+            AccessBits(AccessBits::READ),
+            several,
+        ]);
     }
 
     /// Set the modification time of `path`, a file or a directory, to `seconds`
@@ -900,7 +1085,10 @@ mod tests {
         // never compared; a checked file compares all of its metadata, as before.
         let states = fresh_states();
         let checked = check(&observations, now(), false, &states, &NoAttributes);
-        assert_eq!(changes(&checked), [Change::Metadata]);
+        assert_eq!(changes(&checked), [metadata_change(
+            &observations[0],
+            &dir.path("checked")
+        )]);
         assert!(checked.refresh);
         assert_eq!(states.files_hashed(), 2);
 
@@ -909,7 +1097,7 @@ mod tests {
         let states = fresh_states();
         let checked = check(&observations, now(), true, &states, &NoAttributes);
         assert_eq!(changes(&checked), [
-            Change::Metadata,
+            metadata_change(&observations[0], &dir.path("checked")),
             timestamps_change(&observations[1], &dir.path("read")),
             timestamps_change(&observations[2], &dir.path("listed")),
             timestamps_change(&observations[3], &dir.path("opened")),
@@ -1060,7 +1248,10 @@ mod tests {
             new: current,
         };
         assert_eq!(changes(&checked), [
-            owner.clone(),
+            Change::Metadata {
+                old: recorded_meta(&observations[0]),
+                new: file_meta(&fs::metadata(dir.path("checked")).unwrap()),
+            },
             owner.clone(),
             owner.clone(),
             owner
@@ -1142,7 +1333,10 @@ mod tests {
                 disappeared: Vec::new(),
                 retyped: Vec::new(),
             },
-            Change::Type,
+            Change::Type {
+                old: Some(PathType::File),
+                new: Some(PathType::Directory),
+            },
         ]);
 
         fs::remove_file(dir.path("link")).unwrap();
@@ -1475,7 +1669,8 @@ mod tests {
     }
 
     /// A change of the rest of the state is found before the attributes, which are
-    /// then not compared.
+    /// then not compared: for a file whose attributes alone were read, so that it was
+    /// not hashed, that change is its metadata.
     #[test]
     fn state_changes_come_before_attribute_changes() {
         let dir = Dir::new();
@@ -1487,9 +1682,9 @@ mod tests {
         fs::set_permissions(dir.path("file"), fs::Permissions::from_mode(0o600)).unwrap();
         query.set(&dir.path("file"), false, &[("user.a", "2")]);
         let checked = check(&observations, now(), false, &fresh_states(), &query);
-        assert_eq!(changes(&checked), [Change::Permissions {
-            old: 0o644,
-            new: 0o600,
-        }]);
+        assert_eq!(changes(&checked), [metadata_change(
+            &observations[0],
+            &dir.path("file")
+        )]);
     }
 }

@@ -2536,6 +2536,7 @@ impl TaskSteps<'_> {
             unknown_system_calls: finished.unknown_system_calls,
             connections: finished.connections,
             machine: finished.machine,
+            rewritten: Vec::new(),
         }
     }
 

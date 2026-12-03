@@ -111,6 +111,7 @@ fn step(
         unknown_system_calls: Vec::new(),
         connections: Vec::new(),
         machine: kizz_store::MachineStateRecord::default(),
+        rewritten: Vec::new(),
     }
 }
 

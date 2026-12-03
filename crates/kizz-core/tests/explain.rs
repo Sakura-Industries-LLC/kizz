@@ -61,8 +61,8 @@ use kizz_core::{
     observe, parse_tasks, why,
 };
 use kizz_store::{
-    Explanation, Owner, PathState, Reason, SelfInflicted, StepPosition, StepRecord, Store, TaskId,
-    TaskRecord, Verdict, Writer,
+    AccessBits, Explanation, Owner, PathState, Reason, SelfInflicted, StepPosition, StepRecord,
+    Store, TaskId, TaskRecord, Verdict, Writer,
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Connection,
@@ -775,6 +775,60 @@ fn changed_inputs_name_who_last_wrote_them() -> TestResult {
         .map(|input| &input.writer)
         .collect();
     assert_eq!(writers, [&Writer::Outside]);
+    Ok(())
+}
+
+/// The stored explanation of a step that ran because its inputs changed holds, for
+/// each changed input, the access kinds of the step's observation of it: of a path
+/// that was read, one that was only checked, and one used both ways.
+#[test]
+fn stored_changed_inputs_hold_their_access_kinds() -> TestResult {
+    let fixture = Fixture::new()?;
+    for name in ["both.txt", "probed.txt", "read.txt"] {
+        fixture.write(name, "a")?;
+    }
+    let tracer = FakeTracer::default();
+    let task = fixture.task(0, 3, "Build")?;
+    let step = fixture.step(&[
+        "tool",
+        "read:read.txt",
+        "probe:probed.txt",
+        "read:both.txt",
+        "probe:both.txt",
+    ])?;
+    fixture.build(&tracer, &[(&task, &[&step])])?;
+    for name in ["both.txt", "probed.txt", "read.txt"] {
+        fixture.write(name, "longer")?;
+    }
+    let built = fixture.build(&tracer, &[(&task, &[&step])])?;
+
+    let store = fixture.store()?;
+    let txn = store.read()?;
+    let positions = txn.scan::<StepPosition>(&task.id.key_prefix())?;
+    let (_, position) = positions.first().ok_or("no step position")?;
+    assert_eq!(&position.verdict, built.verdict(0, 0)?);
+    let Verdict::Ran(explanation) = &position.verdict else {
+        return Err("the step must run".into());
+    };
+    let access: Vec<(PathBuf, Option<AccessBits>)> = explanation
+        .reasons
+        .iter()
+        .flat_map(Reason::inputs)
+        .map(|input| (input.path.clone(), input.access))
+        .collect();
+    assert_eq!(access, [
+        (
+            fixture.path("both.txt"),
+            Some(AccessBits(AccessBits::READ | AccessBits::PROBE))
+        ),
+        (
+            fixture.path("probed.txt"),
+            Some(AccessBits(AccessBits::PROBE))
+        ),
+        (fixture.path("read.txt"), Some(AccessBits(AccessBits::READ))),
+    ]);
+    drop(txn);
+    store.close()?;
     Ok(())
 }
 

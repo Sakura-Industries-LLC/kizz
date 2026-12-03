@@ -147,6 +147,7 @@ fn input(path: &str) -> ChangedInput {
         change: Change::Content,
         writer: Writer::Outside,
         self_inflicted: None,
+        access: Some(kizz_store::AccessBits(kizz_store::AccessBits::READ)),
     }
 }
 
@@ -436,6 +437,7 @@ fn a_previous_run_that_was_not_cached_is_uncacheable_with_at_most_a_count() {
                     kizz_store::ChangedRead {
                         path: PathBuf::from(path),
                         written: true,
+                        content: None,
                     }
                 })
                 .collect(),
@@ -1490,6 +1492,7 @@ fn changed_reads(count: usize) -> NotCachedReason {
                         PathBuf::from(format!("/w/target/release/deps/f{index:02}.rlib"))
                     },
                     written: true,
+                    content: None,
                 }
             })
             .collect(),
@@ -1888,10 +1891,12 @@ fn every_uncacheable_reason_with_a_list_is_detailed_one_to_a_line() {
             kizz_store::ChangedRead {
                 path: PathBuf::from("/w/a.txt"),
                 written: true,
+                content: None,
             },
             kizz_store::ChangedRead {
                 path: PathBuf::from("/w/c.txt"),
                 written: false,
+                content: None,
             },
         ],
     };

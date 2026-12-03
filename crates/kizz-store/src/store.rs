@@ -155,7 +155,12 @@ fn tree_options(path: PathBuf) -> Options {
 /// task's last build to its task record, remote modules included: each with its
 /// canonical URL, its kind, how kizz decided, its old and new revision, whether a
 /// stale copy was used, and the counts of files written, removed and adopted.
-pub const SCHEMA_VERSION: u32 = 25;
+/// Version 26 adds the access kinds of each changed path to the differences of a
+/// cache check and to the changed inputs of an explanation, the recorded and the
+/// current metadata to a metadata change, the old and new types to a type change,
+/// whether the content of a file the command wrote after reading it changed, and
+/// the files a run rewrote to its step record.
+pub const SCHEMA_VERSION: u32 = 26;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1027,11 +1032,11 @@ mod tests {
         }
     }
 
-    /// Version 25 adds the fetches of a task's last build to its task record, after
-    /// version 24 named each module as a local path or a canonical URL.
+    /// Version 26 adds the access kinds and the old and new values of changes,
+    /// after version 25 added the fetches of a task's last build to its task record.
     #[test]
-    fn schema_version_25_records_the_fetches_of_tasks() {
-        assert_eq!(SCHEMA_VERSION, 25);
+    fn schema_version_26_records_access_kinds_and_change_values() {
+        assert_eq!(SCHEMA_VERSION, 26);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

@@ -2060,6 +2060,7 @@ fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> Test
             files: vec![ChangedRead {
                 path: project.root.join("input"),
                 written: true,
+                content: None,
             }],
         }),
         "{record:?}"
@@ -2237,6 +2238,7 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
             files: vec![ChangedRead {
                 path: project.root.join("input"),
                 written: false,
+                content: None,
             }],
         }),
         "{record:?}"

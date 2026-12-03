@@ -659,6 +659,7 @@ pub fn changed_after_read(
                 ChangedRead {
                     path: path.to_path_buf(),
                     written: observation.access.contains(AccessBits::WRITE),
+                    content: None,
                 }
             })
         })

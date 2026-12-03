@@ -334,6 +334,7 @@ fn changed(files: &[(&Path, bool)]) -> NotCachedReason {
                 ChangedRead {
                     path: path.to_path_buf(),
                     written: *written,
+                    content: None,
                 }
             })
             .collect(),

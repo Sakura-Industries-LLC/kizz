@@ -401,6 +401,7 @@ pub fn changed_inputs(
                 change: difference.change.clone(),
                 writer,
                 self_inflicted,
+                access: Some(difference.access),
             })
         })
         .collect()
@@ -832,6 +833,7 @@ mod tests {
             change: Change::Content,
             writer: Writer::Outside,
             self_inflicted: Some(SelfInflicted::WritesAndReads),
+            access: Some(AccessBits(AccessBits::READ | AccessBits::WRITE)),
         };
         let ran = StepPosition {
             step: StepKey([1; 32]),
