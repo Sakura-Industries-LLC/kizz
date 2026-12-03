@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use kizz_core::{
     BuildOutcome, BuildReport, Pass, Render, StepDecision, TaskFailure, TaskInfo, TaskResult,
-    UncheckedExit, UnexpectedExit, progress, task_id,
+    UncheckedExit, UnexpectedExit, Unsettled, progress, task_id,
 };
 use kizz_store::{
     Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
@@ -1125,7 +1125,19 @@ fn the_final_line_of_every_outcome_reads_whole() {
         ),
         (
             BuildOutcome::NotSettled {
-                limit: 17,
+                stop: Unsettled::Limit { limit: 17 },
+                changing: Vec::new(),
+                written: Vec::new(),
+                worked: Vec::new(),
+            },
+            "build did not settle",
+        ),
+        (
+            BuildOutcome::NotSettled {
+                stop: Unsettled::Same {
+                    pass: 3,
+                    previous: 2,
+                },
                 changing: Vec::new(),
                 written: Vec::new(),
                 worked: Vec::new(),

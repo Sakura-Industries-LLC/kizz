@@ -46,6 +46,7 @@ use std::{
     error::Error,
     fmt::Write as _,
     fs, io,
+    num::NonZeroUsize,
     os::unix::fs::PermissionsExt as _,
     path::PathBuf,
     sync::{
@@ -57,7 +58,7 @@ use std::{
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Engine, INTERRUPTED, NoPathError, Pass,
     PrintSink, Render, StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo,
-    TaskResult, UncheckedStep, WhyReport, WorkerPool, build, load, task_id, why,
+    TaskResult, UncheckedStep, Unsettled, WhyReport, WorkerPool, build, load, task_id, why,
 };
 use kizz_store::{
     AccessBits, BuildId, Change, Explanation, LastWriter, LearnedOrder, MachineChange, Reason,
@@ -449,12 +450,13 @@ impl Fixture {
         cancel: Cancellation,
         events: &dyn BuildEvents,
     ) -> TestResult<Built> {
-        self.build_full(tracer, cancel, events, &[], &[])
+        self.build_full(tracer, cancel, events, &[], &[], None)
     }
 
     /// Run one build of the tasks of target `ci` with `tracer` and `cancel`,
     /// reporting to `events`, with the variables `vars` in the caller environment
-    /// besides `PATH`, and with the preload edges `preload`.
+    /// besides `PATH`, with the preload edges `preload`, and with the pass limit
+    /// `max_passes` in place of the default one.
     fn build_full(
         &self,
         tracer: &FakeTracer,
@@ -462,6 +464,7 @@ impl Fixture {
         events: &dyn BuildEvents,
         vars: &[(&str, &str)],
         preload: &[(TaskId, TaskId)],
+        max_passes: Option<NonZeroUsize>,
     ) -> TestResult<Built> {
         let tasks = self.tasks()?;
         let mut caller: BTreeMap<String, String> = [(
@@ -474,7 +477,9 @@ impl Fixture {
         }
         let store = self.store()?;
         let engine = Engine::new(tracer, &store, &NoEcho, cancel, None, &WorkerPool::new()?);
-        let report = build(&engine, &tasks, preload, &caller, &NoPrint, events)?;
+        let report = build(
+            &engine, &tasks, preload, max_passes, &caller, &NoPrint, events,
+        )?;
         let id = engine.build();
         drop(engine);
         store.close()?;
@@ -497,7 +502,14 @@ impl Fixture {
         vars: &[(&str, &str)],
     ) -> TestResult<BuildReport> {
         Ok(self
-            .build_full(tracer, Cancellation::new(), &Events::default(), vars, &[])?
+            .build_full(
+                tracer,
+                Cancellation::new(),
+                &Events::default(),
+                vars,
+                &[],
+                None,
+            )?
             .report)
     }
 
@@ -515,6 +527,27 @@ impl Fixture {
                 &Events::default(),
                 &[],
                 preload,
+                None,
+            )?
+            .report)
+    }
+
+    /// Run one build of the tasks of target `ci` with `tracer`, the preload edges
+    /// `preload` and the pass limit `max_passes` (`--max-passes`).
+    fn build_limited(
+        &self,
+        tracer: &FakeTracer,
+        preload: &[(TaskId, TaskId)],
+        max_passes: Option<usize>,
+    ) -> TestResult<BuildReport> {
+        Ok(self
+            .build_full(
+                tracer,
+                Cancellation::new(),
+                &Events::default(),
+                &[],
+                preload,
+                max_passes.and_then(NonZeroUsize::new),
             )?
             .report)
     }
@@ -578,7 +611,15 @@ impl Fixture {
         )
         .with_fail_unchecked(fail);
         assert_eq!(engine.fails_unchecked(), fail);
-        let report = build(&engine, &tasks, &[], &caller, &NoPrint, &Events::default())?;
+        let report = build(
+            &engine,
+            &tasks,
+            &[],
+            None,
+            &caller,
+            &NoPrint,
+            &Events::default(),
+        )?;
         drop(engine);
         store.close()?;
         Ok(report)
@@ -1020,10 +1061,12 @@ fn a_task_that_keeps_failing_runs_once_then_fails_from_the_cache() -> TestResult
     Ok(())
 }
 
-/// Tasks that keep changing each other's inputs stop at the pass limit, one more
-/// than the number of tasks, with the paths that keep changing and their writers.
+/// Tasks that keep changing each other's inputs work in every pass, so pass 3 leaves
+/// the same tasks unsettled as pass 2 and the build stops by the early stop, before
+/// any limit, with the paths that keep changing and their writers.
 #[test]
-fn tasks_that_keep_changing_each_others_inputs_stop_at_the_pass_limit() -> TestResult {
+fn tasks_that_keep_changing_each_others_inputs_stop_when_the_same_tasks_stay_unsettled()
+-> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("", &[
         ("Ping", "run(\"tool\", \"read:b.txt\", \"bump:a.txt\")"),
@@ -1038,7 +1081,7 @@ fn tasks_that_keep_changing_each_others_inputs_stop_at_the_pass_limit() -> TestR
     ]);
     assert_eq!(tracer.runs().len(), 6);
     let BuildOutcome::NotSettled {
-        limit,
+        stop,
         changing,
         written,
         worked,
@@ -1046,7 +1089,10 @@ fn tasks_that_keep_changing_each_others_inputs_stop_at_the_pass_limit() -> TestR
     else {
         return Err(format!("unexpected outcome {:?}", report.outcome).into());
     };
-    assert_eq!(*limit, 3);
+    assert_eq!(*stop, Unsettled::Same {
+        pass: 3,
+        previous: 2
+    });
     assert_eq!(report.settled_in(), 3);
     let described: Vec<(PathBuf, Option<&str>, Option<&str>)> = changing
         .iter()
@@ -1070,6 +1116,169 @@ fn tasks_that_keep_changing_each_others_inputs_stop_at_the_pass_limit() -> TestR
     assert!(written.is_empty(), "{written:?}");
     let worked: Vec<Option<&str>> = worked.iter().map(|task| task.heading.as_deref()).collect();
     assert_eq!(worked, vec![Some("Ping"), Some("Pong")]);
+    Ok(())
+}
+
+/// The program of an oscillating task, `Osc`: it appends a `+` to `b.txt` on every
+/// run, and writes `m.txt` with a text that changes on every second run, so the
+/// task `Reader`, which reads `m.txt`, works in every second pass only.
+const OSCILLATOR: &str = "b = fs.read(\"b.txt\")\nfs.write(\"b.txt\", b + \"+\")\nfs.write(\"m.txt\", \
+                          str(len(b) // 2))";
+
+/// Write the tasks `Reader` and `Osc`, whose working tasks differ from pass to pass,
+/// and then `idle` tasks that run one command once, all in the root `kizz.md`.
+fn oscillation(
+    fixture: &Fixture,
+    idle: usize,
+) -> TestResult {
+    fixture.write("b.txt", "")?;
+    let names: Vec<String> = (0..idle).map(|index| format!("Idle{index}")).collect();
+    let commands: Vec<String> = (0..idle)
+        .map(|index| format!("run(\"tool\", \"idle{index}\")"))
+        .collect();
+    let mut tasks = vec![
+        ("Reader", "run(\"tool\", \"read:m.txt\")"),
+        ("Osc", OSCILLATOR),
+    ];
+    tasks.extend(
+        names
+            .iter()
+            .map(String::as_str)
+            .zip(commands.iter().map(String::as_str)),
+    );
+    fixture.kizz("", &tasks)
+}
+
+/// The limit that stopped the build of `report`, which must have stopped by the
+/// limit after exactly that many passes.
+fn stopped_at_limit(report: &BuildReport) -> TestResult<usize> {
+    let BuildOutcome::NotSettled {
+        stop: Unsettled::Limit { limit },
+        ..
+    } = report.outcome
+    else {
+        return Err(format!("unexpected outcome {:?}", report.outcome).into());
+    };
+    assert_eq!(report.passes.len(), limit);
+    Ok(limit)
+}
+
+/// Two tasks whose working tasks differ from pass to pass never meet the early
+/// stop, so `--max-passes` stops them: after pass 4 with a limit of 4.
+#[test]
+fn an_oscillation_stops_at_the_limit_of_max_passes() -> TestResult {
+    let fixture = Fixture::new()?;
+    oscillation(&fixture, 0)?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build_limited(&tracer, &[], Some(4))?;
+    assert_eq!(stopped_at_limit(&report)?, 4);
+    let worked: Vec<Vec<String>> = report
+        .passes
+        .iter()
+        .map(|pass| {
+            pass.tasks
+                .iter()
+                .filter(|result| result.did_work())
+                .map(|result| result.task.heading.clone().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    assert_eq!(worked, vec![
+        vec!["Reader".to_owned(), "Osc".to_owned()],
+        vec!["Reader".to_owned(), "Osc".to_owned()],
+        vec!["Osc".to_owned()],
+        vec!["Reader".to_owned(), "Osc".to_owned()],
+    ]);
+    // A larger limit than the default replaces it too.
+    let fixture = Fixture::new()?;
+    oscillation(&fixture, 0)?;
+    let report = fixture.build_limited(&FakeTracer::default(), &[], Some(13))?;
+    assert_eq!(stopped_at_limit(&report)?, 13);
+    Ok(())
+}
+
+/// The default limit: on a learning run it is 10 among 2 selected tasks, and one
+/// more than the number of selected tasks among 11 or more; once every selected
+/// task is known, by the cache or by the preload, it is 10 among 11 tasks too; and
+/// when one selected task is unknown it is the learning limit again.
+#[test]
+fn the_default_limit_follows_whether_the_order_is_learned() -> TestResult {
+    // A learning run of 2 tasks.
+    let fixture = Fixture::new()?;
+    oscillation(&fixture, 0)?;
+    let tracer = FakeTracer::default();
+    assert_eq!(stopped_at_limit(&fixture.build(&tracer)?.report)?, 10);
+
+    // A learning run of 12 tasks, then the same tasks known by the cache.
+    let fixture = Fixture::new()?;
+    oscillation(&fixture, 10)?;
+    assert_eq!(stopped_at_limit(&fixture.build(&tracer)?.report)?, 13);
+    assert_eq!(stopped_at_limit(&fixture.build(&tracer)?.report)?, 10);
+
+    // One more task, which the cache does not know: a learning run of 13 tasks.
+    oscillation(&fixture, 11)?;
+    assert_eq!(stopped_at_limit(&fixture.build(&tracer)?.report)?, 14);
+
+    // A cold cache whose preload names every selected task in an edge.
+    let fixture = Fixture::new()?;
+    oscillation(&fixture, 10)?;
+    let osc = fixture.id("", 1);
+    let mut preload = vec![(fixture.id("", 0), osc.clone())];
+    preload.extend((2..12).map(|index| (fixture.id("", index), osc.clone())));
+    preload.sort();
+    let report = fixture.build_limited(&tracer, &preload, None)?;
+    assert_eq!(stopped_at_limit(&report)?, 10);
+
+    // The same preload without the edge of one task leaves it unknown.
+    let fixture = Fixture::new()?;
+    oscillation(&fixture, 10)?;
+    let partial: Vec<(TaskId, TaskId)> = preload
+        .iter()
+        .filter(|(after, _)| *after != fixture.id("", 11))
+        .cloned()
+        .collect();
+    let report = fixture.build_limited(&tracer, &partial, None)?;
+    assert_eq!(stopped_at_limit(&report)?, 13);
+    Ok(())
+}
+
+/// When the early stop and the limit apply at the same pass, the early stop is
+/// the one reported.
+#[test]
+fn the_early_stop_wins_over_the_limit_at_the_same_pass() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Ping", "run(\"tool\", \"read:b.txt\", \"bump:a.txt\")"),
+        ("Pong", "run(\"tool\", \"read:a.txt\", \"bump:b.txt\")"),
+    ])?;
+    let report = fixture.build_limited(&FakeTracer::default(), &[], Some(3))?;
+    assert_eq!(report.passes.len(), 3);
+    assert!(
+        matches!(report.outcome, BuildOutcome::NotSettled {
+            stop: Unsettled::Same {
+                pass: 3,
+                previous: 2
+            },
+            ..
+        }),
+        "{:?}",
+        report.outcome
+    );
+    Ok(())
+}
+
+/// With a limit of 1, a build that runs nothing succeeds, and one that runs a
+/// command stops by the limit after its first pass.
+#[test]
+fn a_limit_of_one_pass_allows_only_a_build_that_runs_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[("Once", "run(\"tool\", \"once\")")])?;
+    let tracer = FakeTracer::default();
+    let first = fixture.build_limited(&tracer, &[], Some(1))?;
+    assert_eq!(stopped_at_limit(&first)?, 1);
+    let second = fixture.build_limited(&tracer, &[], Some(1))?;
+    assert_eq!(second.outcome, BuildOutcome::Succeeded);
+    assert_eq!(second.passes.len(), 1);
     Ok(())
 }
 
@@ -1649,11 +1858,11 @@ fn a_program_write_that_changes_nothing_adds_no_pass() -> TestResult {
     Ok(())
 }
 
-/// A program that writes different text to a file it reads, on every pass, stops
-/// the build at the pass limit, and the outcome names the file with that task's
-/// program as its writer.
+/// A program that writes different text to a file it reads, on every pass, leaves
+/// the same task unsettled in pass 3 as in pass 2, so the build stops by the early
+/// stop, and the outcome names the file with that task's program as its writer.
 #[test]
-fn a_program_that_keeps_changing_a_file_stops_at_the_pass_limit() -> TestResult {
+fn a_program_that_keeps_changing_a_file_stops_when_the_same_task_stays_unsettled() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write("count.txt", "")?;
     fixture.kizz("", &[(
@@ -1662,11 +1871,11 @@ fn a_program_that_keeps_changing_a_file_stops_at_the_pass_limit() -> TestResult 
     )])?;
     let tracer = FakeTracer::default();
     let report = fixture.build(&tracer)?.report;
-    assert_eq!(report.passes.len(), 2);
-    assert_eq!(report.settled_in(), 2);
-    assert_eq!(fixture.read("count.txt")?, "++");
+    assert_eq!(report.passes.len(), 3);
+    assert_eq!(report.settled_in(), 3);
+    assert_eq!(fixture.read("count.txt")?, "+++");
     let BuildOutcome::NotSettled {
-        limit,
+        stop,
         changing,
         written,
         worked,
@@ -1674,7 +1883,10 @@ fn a_program_that_keeps_changing_a_file_stops_at_the_pass_limit() -> TestResult 
     else {
         return Err(format!("unexpected outcome {:?}", report.outcome).into());
     };
-    assert_eq!(*limit, 2);
+    assert_eq!(*stop, Unsettled::Same {
+        pass: 3,
+        previous: 2
+    });
     assert!(changing.is_empty(), "{changing:?}");
     let [write] = written.as_slice() else {
         return Err(format!("unexpected writes {written:?}").into());
@@ -1854,7 +2066,8 @@ fn unsettled_and_interrupted_builds_have_no_standing_unchecked_exit() -> TestRes
         "{:?}",
         report.outcome
     );
-    assert_eq!(unchecked_per_run(&report), [vec![1], vec![1]]);
+    // One task that keeps working stops by the early stop, after pass 3.
+    assert_eq!(unchecked_per_run(&report), [vec![1], vec![1], vec![1]]);
     assert!(report.unchecked().is_empty(), "{:?}", report.unchecked());
     let settled = BuildReport {
         outcome: BuildOutcome::Succeeded,

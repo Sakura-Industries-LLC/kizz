@@ -162,7 +162,7 @@ Runs the tasks of the given targets that kizz discovers in the current directory
 
 ```text
 kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
-           [--json] [--output=<file>] [--no-preload] [--no-save-preload]
+           [--json] [--output=<file>] [--no-preload] [--no-save-preload] [--max-passes=<N>]
            [--sequential | --parallel] <targets>
 ```
 
@@ -283,6 +283,18 @@ The file is still read for the order of the tasks, and its warnings are still re
 It is recommended in CI, so that a build never changes the checkout.
 With `--no-preload` too, the file is not opened at all.
 The option is off by default, and it is not part of a step's key, a program hash or a record.
+
+### `--max-passes`
+
+`--max-passes=N` stops a build that has not settled once pass N still did work, the pass that confirms nothing changed included,
+so with `--max-passes=1` a build succeeds only if it runs nothing.
+N is a whole number of at least 1; `0`, a negative number or anything else is a usage error with status 2, and nothing runs.
+Without it, the limit is 10 when every selected task is known,
+by a task record in the cache or by an edge of [`kizz.preload.json`](@/reference/kizz-preload-json.md) that names it, and otherwise,
+on a learning run, the larger of 10 and one more than the number of selected tasks.
+The option replaces either default, smaller or larger.
+A build can also stop earlier, when two passes in a row leave the same tasks unsettled: [Failures](#failures) gives both rules.
+It is not part of a step's key, a program hash or a record, and `kizz run` has no such option.
 
 ### `--sequential`
 
@@ -472,8 +484,15 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
-When the build has not settled after one more pass than it has tasks, kizz stops, says what the last pass still did,
-and names the inputs that kept changing and who wrote them, the files that task programs kept changing,
+A build that does not settle stops by one of two rules, and its first line says which.
+The tasks that a pass leaves unsettled are the tasks that do work in the next pass.
+The early stop: when pass K, for K of at least 3, did work in exactly the tasks that worked in pass K-1,
+kizz stops with `the build did not settle: pass K left the same tasks unsettled as pass K-1`.
+The limit: when pass N, the last that [`--max-passes`](@/reference/command-line.md#max-passes) allows, still did work,
+kizz stops with `the build did not settle: it reached the limit of N passes (--max-passes), and pass N` and what
+that pass still did.
+When both apply at the same pass, the early stop is the one reported.
+Under either line, kizz names the inputs that kept changing and who wrote them, the files that task programs kept changing,
 or else the tasks that kept running commands, on standard output, where the blocks are.
 
 #### Warnings

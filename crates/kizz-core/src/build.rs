@@ -39,12 +39,24 @@
 //! A pass does work when a command runs in it or a task program changes a file in
 //! it through `fs.write` or `fs.write_json`; a write that leaves the file as it was
 //! is no change. After a pass that did work, another pass checks every selected
-//! task. The build ends when a pass does no work: it succeeds if no task failed in
-//! that pass, and otherwise it fails, listing each failed task with the paths it
-//! looked for and did not find. The pass limit is one more than the number of tasks
-//! ([`pass_limit`]); when the last pass it allows still does work, the build stops,
-//! naming the paths that keep changing and who writes them, and the files that task
-//! programs changed in it. A command marked
+//! task. The build ends when a pass does no work: then no task is unsettled, and
+//! the build succeeds if no task failed in that pass, and otherwise it fails,
+//! listing each failed task with the paths it looked for and did not find.
+//!
+//! The tasks that pass k leaves unsettled are the tasks that do work in pass
+//! k + 1, because of what pass k changed; the work of pass 1 is what the build was
+//! asked to do. Two rules stop a build that does not settle, and
+//! [`BuildOutcome::NotSettled`] says which ([`Unsettled`]). The early stop: at the
+//! end of pass k, for k of at least 3, when the tasks that did work in pass k are
+//! exactly those that did work in pass k - 1, the build stops. The limit: when
+//! pass N, the last pass the limit allows ([`pass_limit`]), still did work, the
+//! build stops. When both apply at the same pass, the early stop is the one
+//! reported. The limit is `--max-passes` when given; otherwise it is 10 when every
+//! selected task is known, by a task record in the cache or by an edge of the
+//! preload, and on a learning run it is the larger of 10 and one more than the
+//! number of selected tasks. A build that stops names the paths that keep changing
+//! and who writes them, and the files that task programs changed in its last pass.
+//! A command marked
 //! `always` runs at most once per build, when a pass first reaches it, normally the
 //! first one, because the engine runs each `always` step key once per build; later
 //! passes reuse its result, and one first reached in a later pass, or with a new step
@@ -92,6 +104,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs, io,
+    num::NonZeroUsize,
     path::PathBuf,
     time::Instant,
 };
@@ -118,10 +131,24 @@ use crate::{
 /// The message of a step that the build did not start because it was interrupted.
 pub const INTERRUPTED: &str = "the build was interrupted, so this command did not start";
 
-/// The number of passes a build may take: one more than the number of tasks.
+/// The pass limit of a build that has learned the order of its selected tasks.
+pub const LEARNED_PASS_LIMIT: usize = 10;
+
+/// The number of passes a build may take, counting the confirming one: `max_passes`
+/// when given (`--max-passes`); otherwise [`LEARNED_PASS_LIMIT`] when every
+/// selected task is `known`, and on a learning run the larger of
+/// [`LEARNED_PASS_LIMIT`] and one more than the number of selected tasks `tasks`.
 #[must_use]
-pub const fn pass_limit(tasks: usize) -> usize {
-    tasks.saturating_add(1)
+pub fn pass_limit(
+    tasks: usize,
+    known: bool,
+    max_passes: Option<NonZeroUsize>,
+) -> usize {
+    match max_passes {
+        Some(limit) => limit.get(),
+        None if known => LEARNED_PASS_LIMIT,
+        None => tasks.saturating_add(1).max(LEARNED_PASS_LIMIT),
+    }
 }
 
 /// The identity of the task `task`.
@@ -344,10 +371,10 @@ pub enum BuildOutcome {
         /// The failed tasks.
         failures: Vec<FailedTask>,
     },
-    /// The last pass the limit allows still did work.
+    /// The build stopped before a pass did no work, as `stop` says.
     NotSettled {
-        /// The pass limit.
-        limit: usize,
+        /// The rule that stopped the build.
+        stop: Unsettled,
         /// The changed inputs that made steps run in that pass, sorted by path.
         changing: Vec<ChangingInput>,
         /// The files that task programs changed in that pass, each with its task,
@@ -358,6 +385,24 @@ pub enum BuildOutcome {
     },
     /// Cancellation was requested, so the build started nothing new.
     Interrupted,
+}
+
+/// The rule that stopped a build that did not settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsettled {
+    /// Pass `pass` left the same tasks unsettled as pass `previous`, the pass
+    /// before it: the same tasks did work in both.
+    Same {
+        /// The last pass.
+        pass: usize,
+        /// The pass before it.
+        previous: usize,
+    },
+    /// Pass `limit`, the last one the limit allows, still did work.
+    Limit {
+        /// The pass limit.
+        limit: usize,
+    },
 }
 
 /// What a build did.
@@ -730,11 +775,12 @@ impl Builder<'_> {
 }
 
 /// Build `tasks`, the selected tasks in the default order, with `engine`, in
-/// passes until a pass does no work; `preload` holds the usable edges of
-/// `kizz.preload.json` as `(after, before)` pairs, sorted by the tasks' identities,
-/// which order the tasks that the cache does not know; `caller` is the caller
-/// environment, the lines task programs print go to `print`, and `events` follows
-/// the build.
+/// passes until a pass does no work, or until a rule stops a build that does not
+/// settle; `preload` holds the usable edges of `kizz.preload.json` as
+/// `(after, before)` pairs, sorted by the tasks' identities, which order the tasks
+/// that the cache does not know; `max_passes` replaces the default pass limit
+/// ([`pass_limit`]); `caller` is the caller environment, the lines task programs
+/// print go to `print`, and `events` follows the build.
 ///
 /// # Errors
 ///
@@ -743,12 +789,14 @@ pub fn build(
     engine: &Engine<'_>,
     tasks: &[TaskInfo],
     preload: &[(TaskId, TaskId)],
+    max_passes: Option<NonZeroUsize>,
     caller: &BTreeMap<String, String>,
     print: &dyn PrintSink,
     events: &dyn BuildEvents,
 ) -> Result<BuildReport, StoreError> {
     let store = engine.store();
-    let ordered: Vec<TaskInfo> = stored_order(store, tasks, preload)?
+    let (order, known) = stored_order(store, tasks, preload)?;
+    let ordered: Vec<TaskInfo> = order
         .into_iter()
         .filter_map(|index| tasks.get(index).cloned())
         .collect();
@@ -761,7 +809,7 @@ pub fn build(
         pass: 1,
         ran: BTreeSet::new(),
     };
-    let limit = pass_limit(ordered.len());
+    let limit = pass_limit(ordered.len(), known, max_passes);
     let mut passes: Vec<Pass> = Vec::new();
     let mut traces = BTreeMap::new();
     let outcome = loop {
@@ -771,8 +819,17 @@ pub fn build(
             Some(BuildOutcome::Interrupted)
         } else if !pass.did_work() {
             Some(settled(&pass))
+        } else if number >= 3
+            && passes
+                .last()
+                .is_some_and(|previous| worked(previous) == worked(&pass))
+        {
+            Some(not_settled(&pass, Unsettled::Same {
+                pass: number,
+                previous: number.saturating_sub(1),
+            }))
         } else if number >= limit {
-            Some(not_settled(&pass, limit))
+            Some(not_settled(&pass, Unsettled::Limit { limit }))
         } else {
             None
         };
@@ -851,11 +908,20 @@ fn settled(pass: &Pass) -> BuildOutcome {
     }
 }
 
-/// The outcome of a build whose pass `pass`, the last one `limit` allows, still did
-/// work.
+/// The tasks that did work in the pass `pass`.
+fn worked(pass: &Pass) -> BTreeSet<TaskId> {
+    pass.tasks
+        .iter()
+        .filter(|result| result.did_work())
+        .map(|result| task_id(&result.task))
+        .collect()
+}
+
+/// The outcome of a build whose pass `pass` still did work when the rule `stop`
+/// stopped it.
 fn not_settled(
     pass: &Pass,
-    limit: usize,
+    stop: Unsettled,
 ) -> BuildOutcome {
     let mut changing = Vec::new();
     let mut written = Vec::new();
@@ -887,7 +953,7 @@ fn not_settled(
     written.sort_by(|a, b| (&a.path, &a.writer.task).cmp(&(&b.path, &b.writer.task)));
     written.dedup();
     BuildOutcome::NotSettled {
-        limit,
+        stop,
         changing,
         written,
         worked: pass
@@ -985,7 +1051,9 @@ pub fn learned_order(producers: &[Vec<usize>]) -> Vec<usize> {
 /// The order of `tasks`, given in the default order, as indices: the learned order
 /// stored for them, merged with the edges of `preload` for the tasks the cache does
 /// not know, which runs each task's selected producers first and keeps the default
-/// order elsewhere (see the module documentation).
+/// order elsewhere (see the module documentation); and whether every task is
+/// known, by a task record in the cache or by an edge of `preload` that names it,
+/// so that a learned order exists for them.
 ///
 /// # Errors
 ///
@@ -994,7 +1062,7 @@ fn stored_order(
     store: &Store,
     tasks: &[TaskInfo],
     preload: &[(TaskId, TaskId)],
-) -> Result<Vec<usize>, StoreError> {
+) -> Result<(Vec<usize>, bool), StoreError> {
     let ids: Vec<TaskId> = tasks.iter().map(task_id).collect();
     let index: HashMap<&TaskId, usize> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
     let txn = store.read()?;
@@ -1027,7 +1095,15 @@ fn stored_order(
             list.push(before);
         }
     }
-    Ok(learned_order(&producers))
+    let named: BTreeSet<&TaskId> = preload
+        .iter()
+        .flat_map(|(after, before)| [after, before])
+        .collect();
+    let all_known = ids
+        .iter()
+        .zip(&known)
+        .all(|(id, cached)| *cached || named.contains(id));
+    Ok((learned_order(&producers), all_known))
 }
 
 /// Whether the producers `producers` lead from task `from` back to task `to`: `to`
@@ -1162,6 +1238,8 @@ fn learn(
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::{learned_order, pass_limit};
 
     /// Without producers, the tasks keep the default order.
@@ -1200,11 +1278,26 @@ mod tests {
         ]);
     }
 
-    /// The pass limit is one more than the number of tasks.
+    /// The pass limit is 10 when every selected task is known, on a learning run
+    /// the larger of 10 and one more than the number of tasks, and `--max-passes`
+    /// replaces either, smaller or larger.
     #[test]
-    fn the_pass_limit_is_one_more_than_the_number_of_tasks() {
-        assert_eq!(pass_limit(0), 1);
-        assert_eq!(pass_limit(2), 3);
-        assert_eq!(pass_limit(usize::MAX), usize::MAX);
+    fn the_pass_limit_follows_the_learned_order_and_the_option() {
+        // A learning run.
+        assert_eq!(pass_limit(0, false, None), 10);
+        assert_eq!(pass_limit(2, false, None), 10);
+        assert_eq!(pass_limit(9, false, None), 10);
+        assert_eq!(pass_limit(11, false, None), 12);
+        assert_eq!(pass_limit(usize::MAX, false, None), usize::MAX);
+        // A learned order.
+        assert_eq!(pass_limit(2, true, None), 10);
+        assert_eq!(pass_limit(11, true, None), 10);
+        // The option replaces either default.
+        let one = NonZeroUsize::new(1);
+        let fifty = NonZeroUsize::new(50);
+        for (tasks, known) in [(2, false), (11, false), (11, true)] {
+            assert_eq!(pass_limit(tasks, known, one), 1);
+            assert_eq!(pass_limit(tasks, known, fifty), 50);
+        }
     }
 }

@@ -1815,10 +1815,11 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     Ok(())
 }
 
-/// Tasks that keep changing each other's inputs stop at the pass limit, one more
-/// than the number of tasks; the build names the inputs that kept changing and who
-/// writes them on standard output, where failures are, before the final line, and
-/// exits with status 1, with nothing on standard error.
+/// Tasks that keep changing each other's inputs work in every pass, so pass 3 leaves
+/// the same tasks unsettled as pass 2 and the build stops by the early stop, which
+/// it names and not the limit; the build names the inputs that kept changing and
+/// who writes them on standard output, where failures are, before the final line,
+/// and exits with status 1, with nothing on standard error.
 #[test]
 fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     let project = Project::new()?;
@@ -1851,7 +1852,7 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
             &bare_step(1, ping, "OK"),
             &task("Pong", "kizz.md:10", 3, "changed (1 read)", "OK"),
             &bare_step(1, reply, "OK"),
-            "the build did not settle: its last allowed pass, pass 3, still ran a command",
+            "the build did not settle: pass 3 left the same tasks unsettled as pass 2",
             "  these inputs kept changing:",
             "  `a.txt`, read by step 1 of kizz.md:10 (Pong), last written by step 1 of kizz.md:3 \
              (Ping) in this build",
@@ -1862,6 +1863,125 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     );
     assert_eq!(run.stderr, "", "{run:?}");
     assert!(!project.has_lock_file());
+    Ok(())
+}
+
+/// One task whose program changes its own input on every run works in every pass,
+/// so the build stops by the early stop at the end of pass 3, names the task and the
+/// path it keeps changing, and does not mention the limit.
+#[test]
+fn a_task_that_changes_its_own_input_stops_by_the_early_stop() -> TestResult {
+    let project = Project::new()?;
+    project.write("count.txt", "")?;
+    project.kizz_md("", &[(
+        "Count",
+        "fs.write(\"count.txt\", fs.read(\"count.txt\") + \"+\")",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let output = untimed(&run);
+    let tail: Vec<&str> = output.lines().rev().take(4).collect();
+    let [last, file, heading, first] = tail.as_slice() else {
+        return Err(format!("too few lines: {run:?}").into());
+    };
+    assert!(
+        last.starts_with("build did not settle: 1 task, "),
+        "{run:?}"
+    );
+    assert_eq!(
+        [*first, *heading, *file],
+        [
+            "the build did not settle: pass 3 left the same tasks unsettled as pass 2",
+            "  task programs kept changing these files:",
+            "  `count.txt`, written by the program of kizz.md:3 (Count)",
+        ],
+        "{run:?}"
+    );
+    assert!(!output.contains("limit"), "{run:?}");
+    assert!(!output.contains("pass 4"), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("count.txt"))?, "+++");
+    assert_eq!(run.stderr, "", "{run:?}");
+    Ok(())
+}
+
+/// Write the tasks `Reader`, which reads `m.txt` with a command, and `Osc`, whose
+/// program appends to `b.txt` on every run and changes `m.txt` on every second run,
+/// so `Reader` works in every second pass only and the early stop never applies.
+fn oscillation(project: &Project) -> TestResult {
+    project.write("b.txt", "")?;
+    project.kizz_md("", &[
+        (
+            "Reader",
+            "run(\"sh\", \"-c\", \"cat m.txt 2>/dev/null; true\")",
+        ),
+        (
+            "Osc",
+            "b = fs.read(\"b.txt\")\nfs.write(\"b.txt\", b + \"+\")\nfs.write(\"m.txt\", \
+             str(len(b) // 2))",
+        ),
+    ])
+}
+
+/// An oscillation whose working tasks differ from pass to pass stops at the limit
+/// that `--max-passes=4` sets, after pass 4, and names the rule, the tasks and the
+/// paths.
+#[test]
+fn an_oscillation_stops_at_the_limit_of_max_passes() -> TestResult {
+    let project = Project::new()?;
+    oscillation(&project)?;
+    let run = project.run("", &["build", "--max-passes=4", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let output = untimed(&run);
+    assert!(
+        output.lines().any(|line| {
+            line == "the build did not settle: it reached the limit of 4 passes \
+                     (--max-passes), and pass 4 still ran a command, and a task program \
+                     still changed a file"
+        }),
+        "{run:?}"
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("  `m.txt`, read by step 1 of kizz.md:3 (Reader)")),
+        "{run:?}"
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line == "  `b.txt`, written by the program of kizz.md:10 (Osc)"),
+        "{run:?}"
+    );
+    assert!(!output.contains("pass 5"), "{run:?}");
+    assert!(!output.contains("left the same tasks"), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("b.txt"))?, "++++");
+    Ok(())
+}
+
+/// `--max-passes=0`, `-1` and `x` are usage errors that run nothing; with
+/// `--max-passes=1`, a build that runs a command fails by the limit, and the next
+/// build, which runs nothing, succeeds.
+#[test]
+fn max_passes_is_checked_and_one_pass_allows_only_a_build_that_runs_nothing() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Touch", "run(\"touch\", \"ran.txt\")")])?;
+    for value in ["0", "-1", "x"] {
+        let option = format!("--max-passes={value}");
+        let run = project.run("", &["build", &option, "ci"])?;
+        assert_eq!(run.status, Some(2), "{option}: {run:?}");
+        assert!(!project.root.join("ran.txt").exists(), "{option}");
+    }
+    let first = project.run("", &["build", "--max-passes=1", "ci"])?;
+    assert_eq!(first.status, Some(1), "{first:?}");
+    assert!(
+        untimed(&first).lines().any(|line| {
+            line == "the build did not settle: it reached the limit of 1 pass (--max-passes), \
+                     and pass 1 still ran a command"
+        }),
+        "{first:?}"
+    );
+    let second = project.run("", &["build", "--max-passes=1", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
     Ok(())
 }
 

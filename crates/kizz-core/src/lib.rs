@@ -108,8 +108,9 @@ pub mod warning;
 pub mod why;
 
 pub use build::{
-    BuildEvents, BuildOutcome, BuildReport, ChangingInput, FailedTask, INTERRUPTED, NoEvents, Pass,
-    ProgramWrite, TaskResult, UncheckedStep, build, learned_order, pass_limit, task_id, task_label,
+    BuildEvents, BuildOutcome, BuildReport, ChangingInput, FailedTask, INTERRUPTED,
+    LEARNED_PASS_LIMIT, NoEvents, Pass, ProgramWrite, TaskResult, UncheckedStep, Unsettled, build,
+    learned_order, pass_limit, task_id, task_label,
 };
 pub use check::{Checked, RACY_WINDOW_NANOS, check};
 pub use cleanup::{

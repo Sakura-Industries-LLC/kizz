@@ -1009,14 +1009,22 @@ fn a_changed_module_gives_one_notice_and_explains_each_rerun() -> TestResult {
     let path = caller(&[("PATH", &harness.path("bin").display().to_string())]);
     let tasks = project_tasks(&harness)?;
     let printed = Printed::default();
-    let first = build(&harness.engine(), &tasks, &[], &path, &printed, &NoEvents)?;
+    let first = build(
+        &harness.engine(),
+        &tasks,
+        &[],
+        None,
+        &path,
+        &printed,
+        &NoEvents,
+    )?;
     assert!(first.succeeded(), "{:?}", first.outcome);
 
     let new = harness
         .fake
         .set_file("https://h/lib.star", "# Edited.\nflag = \"-v\"\n")?;
     let engine = harness.engine();
-    let second = build(&engine, &tasks, &[], &path, &printed, &NoEvents)?;
+    let second = build(&engine, &tasks, &[], None, &path, &printed, &NoEvents)?;
     assert!(second.succeeded(), "{:?}", second.outcome);
     assert_eq!(engine.load_notices()?, [LoadNotice::ModuleChanged {
         url: "https://h/lib.star".to_owned(),
@@ -1085,6 +1093,7 @@ fn a_failed_module_fails_its_task_and_the_others_run() -> TestResult {
         &harness.engine(),
         &tasks,
         &[],
+        None,
         &path,
         &Printed::default(),
         &NoEvents,

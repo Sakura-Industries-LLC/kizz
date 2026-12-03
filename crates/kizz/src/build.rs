@@ -159,6 +159,7 @@ use std::{
     env,
     ffi::c_int,
     fs, io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -169,8 +170,8 @@ use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
     FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
     Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
-    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build,
-    build_edges, cache_knowledge, detail_lines, edges_to_write, identities, load, preload,
+    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning, WorkerPool,
+    build, build_edges, cache_knowledge, detail_lines, edges_to_write, identities, load, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label, usable_edges,
@@ -231,8 +232,8 @@ pub(crate) struct Records {
     pub output: Option<PathBuf>,
 }
 
-/// What `kizz build` does with `kizz.preload.json`: neither is in a step key, a
-/// program hash or a record.
+/// What `kizz build` does with `kizz.preload.json`, and how many passes it may
+/// take: none of it is in a step key, a program hash or a record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Preload {
     /// Read the file for the build order and report its warnings; off with
@@ -240,6 +241,8 @@ pub(crate) struct Preload {
     pub read: bool,
     /// Save the file after a build that succeeded; off with `--no-save-preload`.
     pub save: bool,
+    /// The pass limit, `--max-passes`, in place of the default one.
+    pub max_passes: Option<NonZeroUsize>,
 }
 
 /// Where the records of a build go once its options are checked: standard
@@ -540,7 +543,15 @@ fn build_selected(
     )
     .holding_warnings(loose)
     .with_records(sink.map(|sink| sink.targets.clone()));
-    match build(&engine, &tasks, &preload_edges, &caller, &output, &output) {
+    match build(
+        &engine,
+        &tasks,
+        &preload_edges,
+        preload.max_passes,
+        &caller,
+        &output,
+        &output,
+    ) {
         Ok(report) => {
             if report.outcome == BuildOutcome::Succeeded && preload.save {
                 // With `--no-preload`, the file is read now only to compare and to
@@ -1873,13 +1884,13 @@ impl Output<'_> {
         let prints = self.prints.take();
         self.print_failures(report, &prints);
         if let BuildOutcome::NotSettled {
-            limit,
+            stop,
             changing,
             written,
             worked,
         } = &report.outcome
         {
-            self.not_settled(*limit, changing, written, worked);
+            self.not_settled(*stop, changing, written, worked);
         }
         for step in report.unchecked() {
             let location = format!(
@@ -2068,25 +2079,37 @@ impl Output<'_> {
         }
     }
 
-    /// Print, where failures are and on standard output, why a build that reached
-    /// its pass limit `limit` did not settle: the inputs `changing` that kept
+    /// Print, where failures are and on standard output, why a build that the rule
+    /// `stop` stopped did not settle: which rule, the inputs `changing` that kept
     /// changing and who writes them, the files `written` that task programs kept
     /// changing, or else the tasks `worked` that kept running commands.
     fn not_settled(
         &self,
-        limit: usize,
+        stop: Unsettled,
         changing: &[ChangingInput],
         written: &[ProgramWrite],
         worked: &[TaskInfo],
     ) {
-        let what = match (self.pass_ran.get(), self.pass_changed.get()) {
-            (true, true) => "still ran a command, and a task program still changed a file",
-            (false, true) => "a task program still changed a file",
-            (_, false) => "still ran a command",
-        };
-        ui::print_line(&format!(
-            "the build did not settle: its last allowed pass, pass {limit}, {what}"
-        ));
+        match stop {
+            Unsettled::Same { pass, previous } => {
+                ui::print_line(&format!(
+                    "the build did not settle: pass {pass} left the same tasks unsettled as \
+                     pass {previous}"
+                ));
+            },
+            Unsettled::Limit { limit } => {
+                let what = match (self.pass_ran.get(), self.pass_changed.get()) {
+                    (true, true) => "still ran a command, and a task program still changed a file",
+                    (false, true) => "a task program still changed a file",
+                    (_, false) => "still ran a command",
+                };
+                let passes = if limit == 1 { "pass" } else { "passes" };
+                ui::print_line(&format!(
+                    "the build did not settle: it reached the limit of {limit} {passes} \
+                     (--max-passes), and pass {limit} {what}"
+                ));
+            },
+        }
         if changing.is_empty() && written.is_empty() {
             for task in worked {
                 ui::print_detail(&format!(
