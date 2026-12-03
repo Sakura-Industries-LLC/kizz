@@ -1,6 +1,6 @@
 [package]
 name = "kizz-store"
-version = "0.0.4"
+version = "0.0.5"
 description = "The kizz cache location, lock file, and record store."
 edition.workspace = true
 rust-version.workspace = true
