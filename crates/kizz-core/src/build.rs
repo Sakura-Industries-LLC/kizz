@@ -626,7 +626,7 @@ impl Builder<'_> {
                     steps.decisions(),
                     steps.keys(),
                     run.unchecked,
-                    steps.commands(),
+                    steps.kept(),
                 )
             },
         };
@@ -655,11 +655,10 @@ impl Builder<'_> {
                 keys,
                 accesses,
                 observed: outcomes.map(|outcomes| {
-                    RunObservations {
+                    RunObservations::new(
                         commands,
-                        task_program: outcomes
-                            .observations(|errno| self.engine.tracer().error_name(errno)),
-                    }
+                        outcomes.observations(|errno| self.engine.tracer().error_name(errno)),
+                    )
                 }),
             },
         ))

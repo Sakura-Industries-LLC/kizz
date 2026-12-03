@@ -179,7 +179,7 @@ use std::{
 
 use kizz_fetch::Registry;
 use kizz_store::{
-    AccessBits, BuildId, Capture, Connection, ContentHash, DiskRecord, Explanation,
+    AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
     MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
     PositionKey, ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition,
@@ -1053,10 +1053,10 @@ pub struct TaskSteps<'a> {
     /// marked `always`.
     cache_never: bool,
     /// The command of each step of the run that reached a decision, and of each
-    /// step whose bare program name has no `PATH`, in order, with its step key,
-    /// kept for the observation report only when the engine writes one
-    /// ([`Engine::with_report`]).
-    commands: Cell<Vec<(StepKey, CommandInput)>>,
+    /// step whose bare program name has no `PATH`, in order, with its step key and
+    /// the changed inputs that made it run, kept for the observation report only
+    /// when the engine writes one ([`Engine::with_report`]).
+    commands: Cell<Vec<(StepKey, CommandInput, Vec<ChangedInput>)>>,
     /// Follows the steps as they start or come from the cache.
     events: &'a dyn StepEvents,
 }
@@ -1512,7 +1512,22 @@ impl TaskSteps<'_> {
         cells::update(&self.commands, |commands| {
             commands
                 .iter()
-                .map(|(_, command)| command.clone())
+                .map(|(_, command, _)| command.clone())
+                .collect()
+        })
+    }
+
+    /// The command of each step so far, as [`TaskSteps::commands`] gives them,
+    /// each with the changed inputs that made it run, in the order of the step's
+    /// reasons; none for a command that came from the cache, that ran for a
+    /// reason without changed inputs, or that started no process for a missing
+    /// `PATH`.
+    #[must_use]
+    pub fn kept(&self) -> Vec<(CommandInput, Vec<ChangedInput>)> {
+        cells::update(&self.commands, |commands| {
+            commands
+                .iter()
+                .map(|(_, command, inputs)| (command.clone(), inputs.clone()))
                 .collect()
         })
     }
@@ -1526,7 +1541,32 @@ impl TaskSteps<'_> {
     ) {
         if self.engine.reports() {
             let command = command();
-            cells::update(&self.commands, |commands| commands.push((key, command)));
+            cells::update(&self.commands, |commands| {
+                commands.push((key, command, Vec::new()));
+            });
+        }
+    }
+
+    /// Keep the command that `command` makes, the command of the step of
+    /// `pending`, which ran, for the observation report, as [`TaskSteps::keep`]
+    /// does, with the changed inputs of its explanation.
+    fn keep_ran(
+        &self,
+        pending: &Pending,
+        command: impl FnOnce() -> CommandInput,
+    ) {
+        if self.engine.reports() {
+            let command = command();
+            let inputs = pending
+                .explanation
+                .reasons
+                .iter()
+                .flat_map(Reason::inputs)
+                .cloned()
+                .collect();
+            cells::update(&self.commands, |commands| {
+                commands.push((pending.key, command, inputs));
+            });
         }
     }
 
@@ -1545,8 +1585,8 @@ impl TaskSteps<'_> {
             commands
                 .iter()
                 .rev()
-                .find(|(kept, _)| *kept == key)
-                .map(|(_, command)| command.clone())
+                .find(|(kept, ..)| *kept == key)
+                .map(|(_, command, _)| command.clone())
         });
         let (program, outcome) = match earlier {
             Some(CommandInput {
@@ -2321,7 +2361,7 @@ impl TaskSteps<'_> {
         checked: Option<&str>,
         lookup: Observations,
     ) {
-        self.keep(pending.key, || {
+        self.keep_ran(pending, || {
             let (outcome, tree) = match result {
                 Ok(result) => {
                     (
@@ -2629,7 +2669,7 @@ impl TaskSteps<'_> {
             ProgramLookup::NotExecutable { .. } => StepExit::ProgramNotExecutable,
         };
         let message = missing_program_message(name, &lookup);
-        self.keep(pending.key, || {
+        self.keep_ran(pending, || {
             let (program, outcome) = match &lookup {
                 ProgramLookup::NotExecutable { candidate, .. } => {
                     (

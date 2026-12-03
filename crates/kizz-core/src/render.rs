@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use kizz_store::{
     AccessBits, Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision,
     FetchExplanation, FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason,
-    Reason, SelfInflicted, TaskLabel, Verdict, Writer, changed_reads_head, unknown_calls_head,
+    Reason, SelfInflicted, TaskLabel, Verdict, Writer, changed_reads_head, permission_bits,
+    time_text, unknown_calls_head,
 };
 
 use crate::{explain::RepeatedWarning, warning::location};
@@ -440,6 +441,204 @@ pub fn change_text(input: &ChangedInput) -> String {
     }
 }
 
+/// The fixed word of a change, as machine output names it: `content`,
+/// `metadata`, `size`, `permissions`, `owner`, `timestamps`, `type`, `appeared`,
+/// `disappeared`, `entries`, `order`, `attributes` or `link_target`.
+#[must_use]
+pub const fn change_word(change: &Change) -> &'static str {
+    match change {
+        Change::Content => "content",
+        Change::Metadata { .. } => "metadata",
+        Change::Size { .. } => "size",
+        Change::Permissions { .. } => "permissions",
+        Change::Owner { .. } => "owner",
+        Change::Timestamps { .. } => "timestamps",
+        Change::Type { .. } => "type",
+        Change::Appeared => "appeared",
+        Change::Disappeared => "disappeared",
+        Change::Entries { .. } => "entries",
+        Change::Order => "order",
+        Change::Attributes { .. } => "attributes",
+        Change::LinkTarget { .. } => "link_target",
+    }
+}
+
+/// One field of a change with its old and new value, as machine output holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedField {
+    /// The field's name, such as `inode`.
+    pub name: String,
+    /// The recorded value.
+    pub old: String,
+    /// The current value.
+    pub new: String,
+}
+
+/// Each field of `change` that differs, with its old and new value: every
+/// differing field of a metadata change, in the order of
+/// [`kizz_store::FileMeta::changed_fields`]; `mode` of a permissions change;
+/// `owner`; `size`; `modified` and `changed` of a timestamps change, each when it
+/// differs; `type` when both types are known; `target` of a link. None for any
+/// other change.
+#[must_use]
+pub fn changed_fields(change: &Change) -> Vec<ChangedField> {
+    let field = |name: &str, old: String, new: String| {
+        ChangedField {
+            name: name.to_owned(),
+            old,
+            new,
+        }
+    };
+    match change {
+        Change::Metadata { old, new } => {
+            old.changed_fields(new)
+                .into_iter()
+                .map(|changed| field(changed.name, changed.old, changed.new))
+                .collect()
+        },
+        Change::Permissions { old, new } => {
+            vec![field(
+                "mode",
+                format!("{:04o}", permission_bits(*old)),
+                format!("{:04o}", permission_bits(*new)),
+            )]
+        },
+        Change::Owner { old, new } => vec![field("owner", old.to_string(), new.to_string())],
+        Change::Size { old, new } => vec![field("size", old.to_string(), new.to_string())],
+        Change::Timestamps { old, new } => {
+            let mut fields = Vec::new();
+            if old.mtime_nanos != new.mtime_nanos {
+                fields.push(field(
+                    "modified",
+                    time_text(old.mtime_nanos),
+                    time_text(new.mtime_nanos),
+                ));
+            }
+            if old.ctime_nanos != new.ctime_nanos {
+                fields.push(field(
+                    "changed",
+                    time_text(old.ctime_nanos),
+                    time_text(new.ctime_nanos),
+                ));
+            }
+            fields
+        },
+        Change::Type {
+            old: Some(old),
+            new: Some(new),
+        } => vec![field("type", old.to_string(), new.to_string())],
+        Change::LinkTarget { old, new } => {
+            vec![field(
+                "target",
+                old.display().to_string(),
+                new.display().to_string(),
+            )]
+        },
+        Change::Content
+        | Change::Type { .. }
+        | Change::Appeared
+        | Change::Disappeared
+        | Change::Entries { .. }
+        | Change::Order
+        | Change::Attributes { .. } => Vec::new(),
+    }
+}
+
+/// The names that a change of entries or of extended attributes adds, removes
+/// and retypes (or changes the value of), in the order the change keeps them,
+/// every name whole; three empty lists for any other change.
+#[must_use]
+pub fn changed_names(change: &Change) -> (Vec<String>, Vec<String>, Vec<String>) {
+    /// Each name as text.
+    fn texts<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+        names
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    }
+    match change {
+        Change::Entries {
+            appeared,
+            disappeared,
+            retyped,
+        } => {
+            (
+                texts(appeared.iter().map(|entry| entry.name.as_slice())),
+                texts(disappeared.iter().map(|entry| entry.name.as_slice())),
+                texts(retyped.iter().map(|entry| entry.name.as_slice())),
+            )
+        },
+        Change::Attributes {
+            appeared,
+            disappeared,
+            changed,
+        } => {
+            (
+                texts(appeared.iter().map(|attribute| attribute.name.as_slice())),
+                texts(
+                    disappeared
+                        .iter()
+                        .map(|attribute| attribute.name.as_slice()),
+                ),
+                texts(changed.iter().map(|attribute| attribute.name.as_slice())),
+            )
+        },
+        Change::Content
+        | Change::Metadata { .. }
+        | Change::Size { .. }
+        | Change::Permissions { .. }
+        | Change::Owner { .. }
+        | Change::Timestamps { .. }
+        | Change::Type { .. }
+        | Change::Appeared
+        | Change::Disappeared
+        | Change::Order
+        | Change::LinkTarget { .. } => (Vec::new(), Vec::new(), Vec::new()),
+    }
+}
+
+/// One changed input as machine output holds it: the `input` record of
+/// `kizz build --json` and an element of `commands[].changed_inputs` of the
+/// observation report. Its kinds and texts are those that the explanation's entry
+/// shows, from the same functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputFacts {
+    /// The absolute path.
+    pub path: PathBuf,
+    /// The summary kind ([`summary_kind`]).
+    pub kind: InputKind,
+    /// Every listed kind ([`input_kinds`]), in strength order.
+    pub kinds: Vec<InputKind>,
+    /// The fixed word of the change ([`change_word`]).
+    pub change: &'static str,
+    /// The text of the change ([`change_text`]), without the writer.
+    pub detail: String,
+    /// Each differing field ([`changed_fields`]).
+    pub fields: Vec<ChangedField>,
+    /// The names that appeared ([`changed_names`]).
+    pub added: Vec<String>,
+    /// The names that disappeared.
+    pub removed: Vec<String>,
+    /// The names whose type or value changed.
+    pub retyped: Vec<String>,
+    /// Who last wrote it, the text after "last written by".
+    pub writer: String,
+    /// The direct explanation of a self-inflicted input, such as "re-ran because
+    /// `out` changed; this command writes that file and also reads it", or `None`.
+    pub self_inflicted: Option<String>,
+}
+
+impl InputFacts {
+    /// The kinds label, the listed kinds joined with `+`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.kinds
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+}
+
 impl Render {
     /// The reason of the warning for a step that re-ran in consecutive builds for
     /// the same self-inflicted reason, without its list of inputs.
@@ -599,6 +798,48 @@ impl Render {
             self.quoted_path(&input.path),
             self.self_inflicted(how)
         )
+    }
+
+    /// The machine form of the changed input `input` ([`InputFacts`]), from the
+    /// same kinds and texts as its entry in an explanation.
+    #[must_use]
+    pub fn input_facts(
+        &self,
+        input: &ChangedInput,
+    ) -> InputFacts {
+        let kinds = input_kinds(input);
+        let (added, removed, retyped) = changed_names(&input.change);
+        InputFacts {
+            path: input.path.clone(),
+            kind: kinds.first().copied().unwrap_or(InputKind::Unknown),
+            kinds,
+            change: change_word(&input.change),
+            detail: change_text(input),
+            fields: changed_fields(&input.change),
+            added,
+            removed,
+            retyped,
+            writer: self.writer(&input.writer),
+            self_inflicted: input
+                .self_inflicted
+                .as_ref()
+                .map(|how| self.direct(input, how)),
+        }
+    }
+
+    /// The machine form of every changed input of `explanation`, in the order of
+    /// its reasons, each reason's inputs in their order.
+    #[must_use]
+    pub fn explanation_inputs(
+        &self,
+        explanation: &Explanation,
+    ) -> Vec<InputFacts> {
+        explanation
+            .reasons
+            .iter()
+            .flat_map(Reason::inputs)
+            .map(|input| self.input_facts(input))
+            .collect()
     }
 
     /// One changed input as an entry: its kinds label ([`kinds_label`]) padded with

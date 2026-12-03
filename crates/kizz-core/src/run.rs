@@ -33,13 +33,14 @@
 
 use std::{collections::BTreeMap, path::Component};
 
-use kizz_store::{StoreError, Verdict};
+use kizz_store::{ChangedInput, StoreError, Verdict};
 use kizz_trace::Observations;
 use thiserror::Error;
 
 use crate::{
     build::{TaskResult, UncheckedStep, run_task_once},
     engine::{Engine, StepEvents},
+    render::Render,
     report::{CommandInput, Report, TaskProgramInput},
     runtime::{PrintSink, TaskInfo},
     targets::is_valid_target,
@@ -169,9 +170,31 @@ pub struct RunObservations {
     /// or whose program kizz did not find, with its outcome, its process tree and
     /// the lookup's observations, and a cache hit as cached.
     pub commands: Vec<CommandInput>,
+    /// The changed inputs that made each command of `commands` run, in the same
+    /// order; empty for a cache hit, a command that ran for another reason, and a
+    /// command that started no process for a missing `PATH`.
+    pub changed_inputs: Vec<Vec<ChangedInput>>,
     /// The task program's own file accesses, its module reads and its `fs` and
     /// `env.load_file` accesses, each with its outcomes.
     pub task_program: Observations,
+}
+
+impl RunObservations {
+    /// What a run observed: each command of `kept`, in order, with the changed
+    /// inputs that made it run, and the task program's own accesses
+    /// `task_program`.
+    #[must_use]
+    pub fn new(
+        kept: Vec<(CommandInput, Vec<ChangedInput>)>,
+        task_program: Observations,
+    ) -> Self {
+        let (commands, changed_inputs) = kept.into_iter().unzip();
+        Self {
+            commands,
+            changed_inputs,
+            task_program,
+        }
+    }
 }
 
 /// What one `kizz run` did.
@@ -239,6 +262,31 @@ impl RunReport {
             )
             .with_fetches(self.result.fetches.clone())
         })
+    }
+
+    /// The observation report of the run, as [`RunReport::observation_report`]
+    /// makes it, with the changed inputs that made each command run, rendered
+    /// with `render` from the same model as their explanation
+    /// ([`Render::input_facts`]). `None` when the engine wrote no report.
+    #[must_use]
+    pub fn explained_report(
+        &self,
+        task: &str,
+        render: &Render,
+    ) -> Option<Report> {
+        let observed = self.observed.as_ref()?;
+        let inputs = observed
+            .changed_inputs
+            .iter()
+            .map(|inputs| {
+                inputs
+                    .iter()
+                    .map(|input| render.input_facts(input))
+                    .collect()
+            })
+            .collect();
+        self.observation_report(task)
+            .map(|report| report.with_changed_inputs(inputs))
     }
 }
 

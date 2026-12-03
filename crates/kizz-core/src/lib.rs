@@ -153,8 +153,9 @@ pub use preload::{
 };
 pub use project::{ConfigError, LoadError, Project, load};
 pub use render::{
-    CACHED, Detail, Entry, InputKind, Render, VERBOSE_ENTRIES, access_kinds, change_text,
-    detail_lines, input_kinds, kind_counts, kinds_label, summary_kind,
+    CACHED, ChangedField, Detail, Entry, InputFacts, InputKind, Render, VERBOSE_ENTRIES,
+    access_kinds, change_text, change_word, changed_fields, changed_names, detail_lines,
+    input_kinds, kind_counts, kinds_label, summary_kind,
 };
 pub use report::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, JsonField, Report, ReportFormat,

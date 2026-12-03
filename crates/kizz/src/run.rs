@@ -401,7 +401,7 @@ fn write_report(
     status: u8,
 ) -> u8 {
     let task = render.task(&task_label(&report.result.task));
-    let Some(observed) = report.observation_report(&task) else {
+    let Some(observed) = report.explained_report(&task, render) else {
         return status;
     };
     let text = observed.render(destination.format, destination.mode);

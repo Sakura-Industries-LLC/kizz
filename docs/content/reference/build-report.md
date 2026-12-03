@@ -16,7 +16,8 @@ The records of a build come in this order:
 
 1. one `build` record;
 2. for each run of a task that ran, in the order the runs ended, its `task` record,
-   then a `step` record for each fetch that changed files and for each step, the cached ones included;
+   then a `step` record for each fetch that changed files and for each step, the cached ones included,
+   each `step` record of a step that ran followed by an `input` record for each changed input of its reasons;
 3. for each fully cached task, in the order of the build, its `task` record, with the status `unchanged`,
    then a `step` record for each of its steps, with the status `cached`;
 4. a `failure` record for each task failing when the build ends, in the order the tasks failed in the last pass;
@@ -28,6 +29,7 @@ where a task that the build never reached has none.
 A build that ends because kizz cannot use its cache writes no record, so `--json` then leaves standard output empty,
 and kizz's error is on standard error.
 Every record holds every field of its type, in the order this page lists them; a field without a value is `null`.
+A field that holds objects, such as `input.fields`, lists their members as `input.fields[].name`.
 Times are in seconds, with three decimals, such as `41.200`.
 A new field or record type may appear without a new `version`; a field that changes its meaning or disappears raises it.
 
@@ -145,6 +147,104 @@ How long the command ran, or the fetch took; `null` for a step that came from th
 ### `step.last_seconds`
 
 How long the command ran in the record that the cache check compared it with; `null` when there is none.
+
+## `input` records
+
+One changed input of a step that ran because of it, as the entry of an explanation shows it, from the same model.
+The input records of a step follow its `step` record, one for each changed input of its reasons, in their order.
+A step that came from the cache, or that ran for a reason that names no changed input, such as `new`, has none;
+a step that ran because its previous run could not be cached has one for each input that changed since that run.
+Kizz never decides from these fields whether excluding a path is safe; they say how the command used it and what changed.
+
+### `input.type`
+
+`"input"`.
+
+### `input.task`
+
+The task's name, as `task.task`.
+
+### `input.file`
+
+The path of the task's `kizz.md`, as `task.file`.
+
+### `input.line`
+
+The line of the task's opening fence.
+
+### `input.pass`
+
+The pass of the run, as `task.pass`.
+
+### `input.step`
+
+The number of the step in the run, as `step.step` of the step record it follows.
+
+### `input.path`
+
+The path of the input, as the progress lines show paths: relative to the current directory when under it.
+
+### `input.kind`
+
+The summary kind of the input, the first of `input.kinds`: `"read"`, `"exec"`, `"list"`, `"xattr"`, `"probe"`, `"missing"`,
+`"write"` or `"unknown"`.
+`"missing"` is a path that the command looked for and did not find, and that now exists;
+`"unknown"` is an input whose access kinds are not known.
+
+### `input.kinds`
+
+Every kind of the input, strings in the order `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write`, `unknown`.
+`missing` and `unknown` are always alone, and `write` is listed only for a self-inflicted input or one that was only written.
+
+### `input.change`
+
+The kind of change: `"content"`, `"metadata"`, `"size"`, `"permissions"`, `"owner"`, `"timestamps"`, `"type"`, `"appeared"`,
+`"disappeared"`, `"entries"`, `"order"`, `"attributes"` or `"link_target"`.
+
+### `input.detail`
+
+The text of the change as an explanation prints it, without the writer,
+such as `"metadata only, not read, so not hashed: inode 1234 → 5678"`.
+
+### `input.fields`
+
+The fields that differ, one object for each, with their old and new values; empty when the change has no such field,
+as for `content`, `appeared`, `entries` or `order`.
+
+### `input.fields[].name`
+
+The name of the field: `"size"`, `"modified"`, `"changed"`, `"inode"`, `"device"`, `"mode"`, `"owner"`, `"type"` or `"target"`.
+
+### `input.fields[].old`
+
+The recorded value, as a string, as the explanation writes it: times in seconds since the Unix epoch with nine decimals,
+`mode` as four octal digits, `owner` as `uid:gid`.
+
+### `input.fields[].new`
+
+The current value, written as `old` is.
+
+### `input.added`
+
+The entries of a listed directory, or the extended attributes, that appeared, every one, in the order of their names;
+empty for any other change.
+
+### `input.removed`
+
+The entries or the extended attributes that disappeared, as `input.added` lists them.
+
+### `input.retyped`
+
+The entries whose type changed, or the extended attributes whose value changed, as `input.added` lists them.
+
+### `input.writer`
+
+Who last wrote the input: the text that follows "last written by" in the explanation, such as `"something outside kizz"`.
+
+### `input.self_inflicted`
+
+`true` when the change is self-inflicted: the command writes the input and also reads it, or another step writes it on every build;
+`false` otherwise.
 
 ## `failure` records
 

@@ -3806,6 +3806,13 @@ fn expected_records() -> Vec<Value> {
         step_record("Ignore", 31, 1, "false", NEW, true),
         task_record("Use", 10, 2, "changed (1 missing)", true),
         step_record("Use", 10, 2, "cat out.txt", "changed (1 missing)", true),
+        json!({
+            "type": "input", "task": "Use", "file": "kizz.md", "line": 10, "pass": 2,
+            "step": 1, "path": "out.txt", "kind": "missing", "kinds": ["missing"],
+            "change": "appeared", "detail": "looked for and not found, now appeared",
+            "fields": [], "added": [], "removed": [], "retyped": [],
+            "writer": "step 1 of kizz.md:17 (Make) in this build", "self_inflicted": false,
+        }),
         task_record("Stable", 3, 3, "unchanged", true),
         step_record("Stable", 3, 3, "true", "cached", true),
         json!({
@@ -4483,6 +4490,170 @@ fn a_listed_directory_names_its_entries_or_its_order() -> TestResult {
         &format!("`listed`: order of entries changed; {OUTSIDE}"),
     )?;
     assert!(label.starts_with("list"), "{label} in {run:?}");
+    Ok(())
+}
+
+/// The `input` records of the records `records` whose task is `name`.
+fn input_records<'r>(
+    records: &'r [Value],
+    name: &str,
+) -> Vec<&'r Value> {
+    records
+        .iter()
+        .filter(|record| record["type"] == "input" && record["task"] == name)
+        .collect()
+}
+
+/// `kizz build --json` follows the `step` record of each step that ran because
+/// inputs changed with an `input` record for each of them: a read file whose
+/// content changed, a probed file that was replaced, with an object for each
+/// differing field, and a listed directory with the names that appeared and
+/// disappeared. Each record's kinds and detail are those of the entry that
+/// `kizz why` prints for it. A cached step and a step that ran because it is
+/// marked `always` have none. `--output` writes the same records.
+#[test]
+fn json_input_records_name_the_kind_and_change_of_each_input() -> TestResult {
+    let project = Project::new()?;
+    project.write("a.txt", "aaa")?;
+    project.write("probed.txt", "p")?;
+    for name in ["a", "b"] {
+        project.write(&format!("listed/{name}"), name)?;
+    }
+    project.kizz_md("", &[
+        ("Read", "run(\"cat\", \"a.txt\")"),
+        ("Probe", "run(\"test\", \"-e\", \"probed.txt\")"),
+        ("List", "run(\"ls\", \"listed\")"),
+        ("Stable", "run(\"true\")"),
+        ("Again", "run(\"true\", always = True)"),
+    ])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    project.write("a.txt", "bbb")?;
+    let probed = project.root.join("probed.txt");
+    let old = fs::metadata(&probed)?;
+    project.write("probed.new", "longer")?;
+    fs::rename(project.root.join("probed.new"), &probed)?;
+    let new = fs::metadata(&probed)?;
+    fs::remove_file(project.root.join("listed/a"))?;
+    project.write("listed/c", "c")?;
+
+    let run = project.run("", &["build", "--json", "--output=records.jsonl", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_record_fields(&run.stdout)?;
+    let records = records_of(&run.stdout)?;
+    let written = fs::read_to_string(project.root.join("records.jsonl"))?;
+    assert_eq!(records_of(&written)?, records);
+
+    // Each input record follows the step record of its step.
+    for (index, record) in records.iter().enumerate() {
+        if record["type"] == "input" {
+            let before = index
+                .checked_sub(1)
+                .and_then(|before| records.get(before))
+                .ok_or("an input record comes first")?;
+            assert!(
+                ["step", "input"].contains(&before["type"].as_str().unwrap_or("")),
+                "{before}"
+            );
+            assert_eq!(before["task"], record["task"], "{before}");
+        }
+    }
+    assert_eq!(input_records(&records, "Stable"), Vec::<&Value>::new());
+    assert_eq!(input_records(&records, "Again"), Vec::<&Value>::new());
+
+    let [read] = input_records(&records, "Read")[..] else {
+        return Err(format!("not one input of Read: {records:?}").into());
+    };
+    assert_eq!(
+        read,
+        &json!({
+            "type": "input", "task": "Read", "file": "kizz.md", "line": 3, "pass": 1,
+            "step": 1, "path": "a.txt", "kind": "read", "kinds": ["read"],
+            "change": "content", "detail": "content changed (hash differs)",
+            "fields": [], "added": [], "removed": [], "retyped": [],
+            "writer": "something outside kizz", "self_inflicted": false,
+        })
+    );
+
+    let [probe] = input_records(&records, "Probe")[..] else {
+        return Err(format!("not one input of Probe: {records:?}").into());
+    };
+    let fields = record_fields(probe)?;
+    assert_eq!(fields, differing_fields(&old, &new), "{probe}");
+    assert!(fields.iter().any(|field| field.starts_with("inode ")));
+    assert_eq!(probe["path"], "probed.txt");
+    assert_eq!(probe["kind"], "probe");
+    assert_eq!(probe["kinds"], json!(["probe"]));
+    assert_eq!(probe["change"], "metadata");
+    assert_eq!(
+        probe["detail"],
+        format!(
+            "metadata only, not read, so not hashed: {}",
+            fields.join(", ")
+        )
+    );
+
+    let list = input_records(&records, "List")
+        .into_iter()
+        .find(|record| record["path"] == "listed")
+        .ok_or("no input record of `listed`")?;
+    assert_eq!(list["kind"], "list");
+    assert_eq!(list["change"], "entries");
+    assert_eq!(list["added"], json!(["c"]));
+    assert_eq!(list["removed"], json!(["a"]));
+    assert_eq!(list["retyped"], json!([]));
+    assert_eq!(list["detail"], "entries changed: + `c`, - `a`");
+
+    // `kizz why` prints the same kinds and the same change text for each.
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    for record in [read, probe, list] {
+        assert_why_entry(&why, record)?;
+    }
+    Ok(())
+}
+
+/// The `fields` of the `input` record `record`, each as an explanation writes a
+/// differing field: `name old → new`.
+fn record_fields(record: &Value) -> TestResult<Vec<String>> {
+    Ok(record["fields"]
+        .as_array()
+        .ok_or("no fields")?
+        .iter()
+        .map(|field| {
+            format!(
+                "{} {} → {}",
+                field["name"].as_str().unwrap_or(""),
+                field["old"].as_str().unwrap_or(""),
+                field["new"].as_str().unwrap_or("")
+            )
+        })
+        .collect())
+}
+
+/// `why`, the output of `kizz why`, has exactly one entry of the input of the
+/// `input` record `record`, with its path, its detail and its writer, whose kinds
+/// label is the record's `kinds` joined with `+`, and starts with its `kind`.
+fn assert_why_entry(
+    why: &Run,
+    record: &Value,
+) -> TestResult {
+    let rest = format!(
+        "`{}`: {}; last written by {}",
+        record["path"].as_str().unwrap_or(""),
+        record["detail"].as_str().unwrap_or(""),
+        record["writer"].as_str().unwrap_or("")
+    );
+    let kinds: Vec<&str> = record["kinds"]
+        .as_array()
+        .ok_or("no kinds")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let label = label_of(why, &rest)?;
+    assert_eq!(label, kinds.join("+"), "{why:?}");
+    assert_eq!(label.split('+').next(), record["kind"].as_str(), "{why:?}");
     Ok(())
 }
 
