@@ -319,7 +319,7 @@ fn a_fetched_file_feeds_a_command_and_follows_upstream() -> TestResult {
     let third = project.build()?;
     assert_eq!(third.status, Some(0), "{third:?}");
     assert!(
-        untimed(&third).contains("\n  step 1  cat build/input.txt  changed (1 file)  OK\n"),
+        untimed(&third).contains("\n  step 1  cat build/input.txt  changed (1 read)  OK\n"),
         "{third:?}"
     );
     assert_eq!(project.read("build/input.txt")?, "two\n");
@@ -487,7 +487,7 @@ fn the_build_output_has_no_tagged_lines() -> TestResult {
     for expected in [
         "ok: 1 task unchanged\n",
         format!("  fetch  file `{url}`  changed 1 file (1 written, 0 removed)  OK\n").as_str(),
-        "Use  kizz.md:10  pass 2  changed (1 file)  OK\n",
+        "Use  kizz.md:10  pass 2  changed (1 missing)  OK\n",
         "build succeeded: 3 tasks, 0 failed, 2 ran, 1 cached\n",
     ] {
         assert!(output.contains(expected), "{expected:?} in {run:?}");

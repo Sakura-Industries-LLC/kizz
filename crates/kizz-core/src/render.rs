@@ -390,6 +390,23 @@ pub fn kinds_label(input: &ChangedInput) -> String {
         .join("+")
 }
 
+/// The counts of `inputs` by summary kind, as the status of a step that ran
+/// because inputs changed shows them: `<n> <kind>` for each summary kind with at
+/// least one input, in strength order, joined with `, `, such as `2 read, 1
+/// probe`. An input with several kinds counts once, under its summary kind.
+#[must_use]
+pub fn kind_counts(inputs: &[ChangedInput]) -> String {
+    let summaries: Vec<InputKind> = inputs.iter().map(summary_kind).collect();
+    InputKind::ALL
+        .iter()
+        .filter_map(|kind| {
+            let count = summaries.iter().filter(|summary| *summary == kind).count();
+            (count > 0).then(|| format!("{count} {}", kind.name()))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The text of the change of `input`, as an entry of changed inputs shows it
 /// before the writer: `content changed (hash differs)`, or `the program changed
 /// (hash differs)` for an input whose summary kind is `exec`; `metadata only, not
@@ -1006,8 +1023,9 @@ impl Render {
 
     /// The status of a step that ran for the reasons of `explanation`: the short
     /// kind of its reason that comes first in the order of the status table, with
-    /// the count of that reason's list when it has one, such as `changed (3
-    /// files)` or `uncacheable (14 files)`, and never a path, a name or a value.
+    /// the count of that reason's list when it has one, such as `changed (2 read,
+    /// 1 probe)`, which counts changed inputs by summary kind ([`kind_counts`]),
+    /// or `uncacheable (14 files)`, and never a path, a name or a value.
     /// Every changed run option counts toward `options changed`. An explanation
     /// without a reason reads `new`.
     #[must_use]
@@ -1021,7 +1039,8 @@ impl Render {
         };
         match first {
             Reason::NeverRun => "new".to_owned(),
-            Reason::InputsChanged { inputs } => counted("changed", inputs.len(), "file"),
+            Reason::InputsChanged { inputs } if inputs.is_empty() => "changed".to_owned(),
+            Reason::InputsChanged { inputs } => format!("changed ({})", kind_counts(inputs)),
             Reason::ProgramChanged { .. } => "program changed".to_owned(),
             Reason::ArgumentsChanged { .. } => "args changed".to_owned(),
             Reason::EnvironmentChanged { changes } => {
@@ -1371,6 +1390,50 @@ mod tests {
                 render.one_line(&verdict),
                 "unknown `old`: content changed (hash differs)"
             );
+            assert_eq!(render.status(&verdict), "changed (1 unknown)");
         }
+    }
+
+    /// The status of a run because inputs changed counts the inputs by summary
+    /// kind, in strength order whatever the order of the inputs, without a kind
+    /// of count zero, and holds no path, name or value.
+    #[test]
+    fn the_status_counts_changed_inputs_by_summary_kind() {
+        let status = |inputs: Vec<ChangedInput>| {
+            Render::explanation_status(&Explanation {
+                reasons: vec![Reason::InputsChanged { inputs }],
+                repeated: Vec::new(),
+            })
+        };
+        let read = |path: &str| changed(path, Change::Content, Some(AccessBits::READ));
+        let probe = changed(
+            "/w/p",
+            Change::Size { old: 1, new: 2 },
+            Some(AccessBits::PROBE),
+        );
+        assert_eq!(
+            status(vec![probe.clone(), read("/w/a"), read("/w/b")]),
+            "changed (2 read, 1 probe)"
+        );
+        assert_eq!(status(vec![read("/w/a")]), "changed (1 read)");
+        // A path used several ways counts once, under its summary kind.
+        let several = changed(
+            "/w/s",
+            Change::Content,
+            Some(AccessBits::PROBE | AccessBits::LIST | AccessBits::READ),
+        );
+        assert_eq!(status(vec![probe, several]), "changed (1 read, 1 probe)");
+        assert_eq!(
+            status(vec![changed(
+                "/w/m",
+                Change::Appeared,
+                Some(AccessBits::PROBE)
+            )]),
+            "changed (1 missing)"
+        );
+        assert_eq!(
+            status(vec![changed("/w/u", Change::Content, None)]),
+            "changed (1 unknown)"
+        );
     }
 }

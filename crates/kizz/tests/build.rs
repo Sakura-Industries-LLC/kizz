@@ -437,7 +437,7 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
             &bare_step(1, "cat out.txt", "OK"),
             &task("Make", "kizz.md:10", 1, NEW, "OK"),
             &bare_step(1, "sh -c echo made > out.txt", "OK"),
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "cat out.txt", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
@@ -495,7 +495,7 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
             "    ran because:",
             &format!("      {NEVER_RUN}"),
             &pass(2),
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "cat out.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
@@ -673,7 +673,7 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
             &task("Update", "kizz.md:10", 1, "program changed", "OK"),
             "pass 2: a task program changed a file in pass 1, so every selected task is checked \
              again",
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 read)", "OK"),
             &bare_step(1, "cat in.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
@@ -973,7 +973,7 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
             &bare_step(1, "cat gen.txt", "FAIL"),
             &task("Gen", "kizz.md:10", 1, NEW, "OK"),
             &bare_step(1, "sh -c echo gen > gen.txt", "OK"),
-            &task("Check", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Check", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "cat gen.txt", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
@@ -1011,7 +1011,7 @@ fn a_task_whose_program_a_later_task_builds_runs_again_once_it_exists() -> TestR
             &bare_step(1, "gen", "FAIL"),
             &task("Compile", "kizz.md:11", 1, NEW, "OK"),
             &bare_step(1, "cp gen.sh bin/gen", "OK"),
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "gen", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
@@ -1115,7 +1115,7 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(1), "{third:?}");
     let mut expected = lines(&[
-        &task("Tool", "kizz.md:3", 1, "changed (1 file)", "FAIL"),
+        &task("Tool", "kizz.md:3", 1, "changed (1 read)", "FAIL"),
         &bare_step(1, "./tool.sh", "FAIL"),
         "━━ FAIL Tool  kizz.md:3  step 1 ━━",
         "command: ./tool.sh",
@@ -1318,7 +1318,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             assert_eq!(
                 untimed(&third),
                 text(&[
-                    &task("Copy", "kizz.md:3", 1, "changed (1 file)", "OK"),
+                    &task("Copy", "kizz.md:3", 1, "changed (1 read)", "OK"),
                     &bare_step(1, copy, "OK"),
                     "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
                 ])
@@ -1722,7 +1722,7 @@ fn a_command_that_read_an_extended_attribute_runs_again_when_it_changes() -> Tes
     set_attribute(&input, "user.kizz", b"two")?;
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(0), "{third:?}");
-    let changed = "changed (1 file)";
+    let changed = "changed (1 read)";
     assert!(
         untimed(&third).starts_with(&text(&[
             &task("Attr", "kizz.md:3", 1, changed, "OK"),
@@ -1843,13 +1843,13 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
             &bare_step(1, ping, "OK"),
             &task("Pong", "kizz.md:10", 1, NEW, "OK"),
             &bare_step(1, reply, "OK"),
-            &task("Ping", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Ping", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, ping, "OK"),
-            &task("Pong", "kizz.md:10", 2, "changed (1 file)", "OK"),
+            &task("Pong", "kizz.md:10", 2, "changed (1 read)", "OK"),
             &bare_step(1, reply, "OK"),
-            &task("Ping", "kizz.md:3", 3, "changed (1 file)", "OK"),
+            &task("Ping", "kizz.md:3", 3, "changed (1 read)", "OK"),
             &bare_step(1, ping, "OK"),
-            &task("Pong", "kizz.md:10", 3, "changed (1 file)", "OK"),
+            &task("Pong", "kizz.md:10", 3, "changed (1 read)", "OK"),
             &bare_step(1, reply, "OK"),
             "the build did not settle: its last allowed pass, pass 3, still ran a command",
             "  these inputs kept changing:",
@@ -2010,7 +2010,7 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
         ])
     );
 
-    let file_changed = "changed (1 file)";
+    let file_changed = "changed (1 read)";
     relink("input.txt", &file_link)?;
     reruns_then_hits(&project, &command, file_changed)?;
     relink("/proc/version", &file_link)?;
@@ -2018,8 +2018,9 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
     fs::remove_file(&file_link)?;
     fs::write(file_link, "replaced\n")?;
     reruns_then_hits(&project, &command, file_changed)?;
+    // The directory link is only followed on the way to `version`, never read.
     relink("inputs", &dir_link)?;
-    reruns_then_hits(&project, &command, file_changed)?;
+    reruns_then_hits(&project, &command, "changed (1 probe)")?;
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -2760,7 +2761,7 @@ fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
         text(&[
             &task("Stamp", "kizz.md:3", 1, "always", "OK"),
             &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
-            &task("Check", "kizz.md:10", 1, "changed (1 file)", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed (1 read)", "OK"),
             &bare_step(1, "cat shared.txt", "OK"),
             &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
@@ -2804,7 +2805,7 @@ fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
         text(&[
             &task("Stamp", "kizz.md:3", 1, "always", "OK"),
             &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
-            &task("Check", "kizz.md:10", 1, "changed (1 file)", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed (1 read)", "OK"),
             &bare_step(1, "cat shared.txt", "OK"),
             &task("Connect", "kizz.md:17", 1, "always", "OK"),
             &bare_step(1, &command, "OK"),
@@ -3803,8 +3804,8 @@ fn expected_records() -> Vec<Value> {
         step_record("Bad", 24, 1, bad, NEW, false),
         task_record("Ignore", 31, 1, NEW, true),
         step_record("Ignore", 31, 1, "false", NEW, true),
-        task_record("Use", 10, 2, "changed (1 file)", true),
-        step_record("Use", 10, 2, "cat out.txt", "changed (1 file)", true),
+        task_record("Use", 10, 2, "changed (1 missing)", true),
+        step_record("Use", 10, 2, "cat out.txt", "changed (1 missing)", true),
         task_record("Stable", 3, 3, "unchanged", true),
         step_record("Stable", 3, 3, "true", "cached", true),
         json!({
@@ -3837,7 +3838,7 @@ fn expected_text() -> String {
         &bare_step(1, "sh -c echo bad; exit 3", "FAIL"),
         &task("Ignore", "kizz.md:31", 1, NEW, "OK"),
         &bare_step(1, "false", "OK"),
-        &task("Use", "kizz.md:10", 2, "changed (1 file)", "OK"),
+        &task("Use", "kizz.md:10", 2, "changed (1 missing)", "OK"),
         &bare_step(1, "cat out.txt", "OK"),
         "ok: 1 task unchanged",
         "━━ FAIL Bad  kizz.md:24  step 1 ━━",
@@ -4345,6 +4346,64 @@ fn a_replaced_probed_file_names_every_field_that_differs() -> TestResult {
         label_of(&run, &format!("`probed.txt`: {change}; {OUTSIDE}"))?,
         "probe",
         "{run:?}"
+    );
+    Ok(())
+}
+
+/// The status of a step that ran because inputs changed counts them by kind, on
+/// the task line and the step line, in the cyan of the other `… changed`
+/// statuses, and holds no path.
+#[test]
+fn the_status_counts_changed_inputs_by_kind() -> TestResult {
+    let project = Project::new()?;
+    project.write("a.txt", "aaa")?;
+    project.write("b.txt", "aaa")?;
+    project.write("c.txt", "c")?;
+    // A second step that also runs again, so that each step line carries its own
+    // status.
+    project.kizz_md("", &[(
+        "Mix",
+        "run(\"sh\", \"-c\", \"cat a.txt b.txt && test -e c.txt\")\nrun(\"cat\", \"a.txt\")",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    let change = |content: &str| -> TestResult {
+        project.write("a.txt", content)?;
+        project.write("b.txt", content)?;
+        project.write("c.new", content)?;
+        fs::rename(project.root.join("c.new"), project.root.join("c.txt"))?;
+        Ok(())
+    };
+    let status = "changed (2 read, 1 probe)";
+    change("bbb")?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        untimed(&run).starts_with(&text(&[
+            &task("Mix", "kizz.md:3", 1, status, "OK"),
+            &step(1, "sh -c cat a.txt b.txt && test -e c.txt", status, "OK"),
+            &step(2, "cat a.txt", "changed (1 read)", "OK"),
+        ])),
+        "{run:?}"
+    );
+
+    // The same build with `--color always`: the status is cyan, as `changed (N
+    // files)` was.
+    change("ccc")?;
+    let styled = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(["--color", "always", "--no-banner", "build", "ci"])
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", project.cache.path())
+        .env("PATH", PATH)
+        .current_dir(&project.root)
+        .stdin(Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&styled.stdout);
+    assert_eq!(styled.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains(&format!("\u{1b}[36m{status}\u{1b}[0m")),
+        "{stdout}"
     );
     Ok(())
 }

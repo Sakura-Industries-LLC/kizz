@@ -295,7 +295,7 @@ fn changed_inputs_show_the_kind_and_how_many_and_never_a_path() {
         status(vec![Reason::InputsChanged {
             inputs: vec![input("/w/src/a.rs")],
         }]),
-        "changed (1 file)"
+        "changed (1 read)"
     );
     let shown = status(vec![Reason::InputsChanged {
         inputs: vec![
@@ -305,7 +305,7 @@ fn changed_inputs_show_the_kind_and_how_many_and_never_a_path() {
             input("/w/d"),
         ],
     }]);
-    assert_eq!(shown, "changed (4 files)");
+    assert_eq!(shown, "changed (4 read)");
     assert_names_none(&shown, &["ui.rs", "crates"]);
     assert_eq!(
         status(vec![Reason::InputsChanged { inputs: Vec::new() }]),
@@ -485,7 +485,7 @@ fn a_step_with_several_reasons_shows_the_first_in_the_order_of_the_table() {
                 inputs: vec![input("/w/a"), input("/w/b")],
             },
         ]),
-        "changed (2 files)"
+        "changed (2 read)"
     );
     assert_eq!(
         status(vec![
@@ -946,7 +946,7 @@ fn the_example_of_the_spec_reads_whole() {
     assert_eq!(
         lines.join("\n"),
         [
-            "test  kizz.md:258  changed (4 files)  OK  41.2s / 1m12s",
+            "test  kizz.md:258  changed (4 read)  OK  41.2s / 1m12s",
             "  step 1  cargo test --workspace --all-features  OK  41.2s / 1m12s",
             "lint  kizz.md:180  pass 2  new  FAIL  3.4s",
             "  step 1  cargo clippy --workspace  new  OK  3.3s",
@@ -1646,14 +1646,14 @@ fn a_task_with_two_step_lines_keeps_every_status_and_details_each_under_its_step
         ms(2100),
     );
     assert_eq!(progress::task_lines(&render(), 1, &result, false), [
-        "build  kizz.md:3  changed (2 files)  OK  2.0s",
-        "  step 1  cc a.c  changed (2 files)  OK  1.0s",
+        "build  kizz.md:3  changed (2 read)  OK  2.0s",
+        "  step 1  cc a.c  changed (2 read)  OK  1.0s",
         "  step 2  cc b.c  new  OK  1.0s",
     ]);
     assert_eq!(progress::bare_step(&render(), &result, false), None);
     assert_eq!(progress::task_lines(&render(), 1, &result, true), [
-        "build  kizz.md:3  changed (2 files)  OK  2.0s",
-        "  step 1  cc a.c  changed (2 files)  OK  1.0s",
+        "build  kizz.md:3  changed (2 read)  OK  2.0s",
+        "  step 1  cc a.c  changed (2 read)  OK  1.0s",
         "    ran because:",
         "      2 inputs changed:",
         "        read  `target/release/libkizz_core.rlib`: content changed (hash differs); last \

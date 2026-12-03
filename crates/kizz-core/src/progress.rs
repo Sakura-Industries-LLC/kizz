@@ -275,12 +275,14 @@ pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u6
 }
 
 /// The status of a run of a task ("Statuses"): the status of its first step that
-/// ran; for a run that ran no command, `program changed` when its program changed
-/// a file other than through a fetch, else `changed (N files)` with the files that
-/// its first fetch that changed files changed, else `failed before` when it failed
-/// again from the cache (the step it failed at was cached), else `program changed`
-/// when it failed outside a command, a `run()` that failed before starting its
-/// command included, and `unchanged` when nothing ran and nothing failed.
+/// ran, so `changed (2 read, 1 probe)`, which counts the step's changed inputs by
+/// access kind, for a step that ran because inputs changed; for a run that ran no
+/// command, `program changed` when its program changed a file other than through
+/// a fetch, else `changed (N files)`, which counts the files that its first fetch
+/// that changed files wrote, else `failed before` when it failed again from the
+/// cache (the step it failed at was cached), else `program changed` when it
+/// failed outside a command, a `run()` that failed before starting its command
+/// included, and `unchanged` when nothing ran and nothing failed.
 #[must_use]
 pub fn task_status(
     render: &Render,
