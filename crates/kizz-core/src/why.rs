@@ -32,7 +32,7 @@ use kizz_store::{
 };
 
 use crate::{
-    explain::RepeatedWarning,
+    explain::{RepeatedWarning, RewrittenInput, rewritten_inputs},
     render::{Detail, Entry, Render, detail_lines},
 };
 
@@ -68,6 +68,10 @@ pub struct WhyStep {
     pub exit: Option<StepExit>,
     /// The raw captured output, or `None` when the step record is gone.
     pub output: Option<RecordedOutput>,
+    /// The files that the step's run rewrote itself after it first read them, as
+    /// its record lists them, with their access kinds; empty when the step record
+    /// is gone.
+    pub rewritten: Vec<RewrittenInput>,
 }
 
 impl WhyStep {
@@ -271,6 +275,7 @@ fn step(
             machine: MachineStateRecord::default(),
             exit: None,
             output: None,
+            rewritten: Vec::new(),
         };
     };
     let untracked = record
@@ -283,6 +288,7 @@ fn step(
         position,
         key: stored.step,
         verdict: stored.verdict,
+        rewritten: rewritten_inputs(&record.rewritten, &record.observations),
         argv: Some(record.spec.argv),
         untracked,
         ignored: record.ignored,
@@ -354,7 +360,7 @@ impl Render {
                     lines.push(format!("    {}", exit_text(exit)));
                 }
                 lines.extend(
-                    self.full(&step.verdict)
+                    self.verdict_detail(&step.verdict, &step.rewritten, None)
                         .into_iter()
                         .map(|line| format!("    {line}")),
                 );

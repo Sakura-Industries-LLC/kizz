@@ -1478,7 +1478,7 @@ impl Output<'_> {
                 &progress::step_line_with(&self.render, decision, result.failed_step, carries),
                 self.screen,
             );
-            for line in self.render.full(&decision.verdict) {
+            for line in self.render.decision_full(decision) {
                 ui::print_detail(&format!("  {line}"));
             }
         }
@@ -2291,6 +2291,7 @@ mod tests {
                         },
                         duration_nanos: None,
                         previous_duration_nanos: None,
+                        rewritten: Vec::new(),
                     }
                 })
                 .collect(),

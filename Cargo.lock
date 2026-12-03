@@ -1609,6 +1609,7 @@ dependencies = [
 name = "kizz-trace"
 version = "0.0.2"
 dependencies = [
+ "blake3",
  "thiserror",
 ]
 

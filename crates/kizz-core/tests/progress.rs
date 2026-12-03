@@ -91,6 +91,7 @@ fn step(
         verdict,
         duration_nanos: nanos,
         previous_duration_nanos: last,
+        rewritten: Vec::new(),
     }
 }
 

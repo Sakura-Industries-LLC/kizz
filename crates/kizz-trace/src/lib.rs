@@ -16,10 +16,11 @@
 //!
 //! The first reads hold, for each path whose first read or run of a regular file
 //! came before any write of that path in the run, the file's [`FileMetadata`] at
-//! that moment. The engine compares them with the final state of each path, so a
-//! file that changed after the command read it, whether the command rewrote it or
-//! something else changed it while the command ran, keeps the result out of the
-//! cache.
+//! that moment, and for such a path that the command then wrote, the file's
+//! metadata and content hash at the entry of its first write ([`BeforeWrite`]).
+//! The engine compares them with the final state of each path: a file that
+//! something else changed while the command ran keeps the result out of the
+//! cache, and a file that the command rewrote itself is compared by content.
 //!
 //! A system call that the tracer does not know is not a reason for an incomplete
 //! trace: the tracer reports its number in [`RunResult::unknown_system_calls`], and
@@ -78,7 +79,9 @@
 //!
 //! Version 1 has one tracer, for Linux, in `kizz_trace_linux`; tests of the engine
 //! implement [`Tracer`] with a fake, which notes first reads with
-//! [`FirstReads::note_at`] as it reads or runs files, as the Linux tracer does,
+//! [`FirstReads::note_at`] as it reads or runs files, and the state before a write
+//! with [`FirstReads::note_before_write_at`] as it writes them, as the Linux tracer
+//! does,
 //! answers the attribute query from attributes that the test sets and the machine
 //! query with a state that the test scripts, and builds the tree of one process
 //! that a request asks for with [`ProcessTree::of_request`]. A fake whose run a
@@ -570,18 +573,68 @@ impl FileMetadata {
     }
 }
 
+/// The state of a file at the entry of the command's first write of it: its
+/// [`FileMetadata`] and the BLAKE3 hash of its content at that moment, which is
+/// the content before the write. Either is `None` when the path named no regular
+/// file then, or the file could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BeforeWrite {
+    /// The metadata of the regular file at the path.
+    pub metadata: Option<FileMetadata>,
+    /// The BLAKE3 hash of its content, as kizz hashes the content of a file it
+    /// records.
+    pub hash: Option<[u8; 32]>,
+}
+
+impl BeforeWrite {
+    /// The state of the regular file at `path` now, following symbolic links: its
+    /// metadata and the hash of its content, both read through one open file.
+    /// Nothing is known when `path` names no regular file or cannot be opened, and
+    /// no hash when its content cannot be read.
+    #[must_use]
+    pub fn at(path: &Path) -> Self {
+        let Ok(mut file) = fs::File::open(path) else {
+            return Self::default();
+        };
+        let Some(metadata) = file.metadata().ok().as_ref().and_then(FileMetadata::of) else {
+            return Self::default();
+        };
+        let mut hasher = blake3::Hasher::new();
+        let hash = io::copy(&mut file, &mut hasher)
+            .ok()
+            .map(|_| *hasher.finalize().as_bytes());
+        Self {
+            metadata: Some(metadata),
+            hash,
+        }
+    }
+}
+
 /// The first reads of a run: for each path whose first read or run of a regular
 /// file came before any write of that path in the run, the file's
-/// [`FileMetadata`] at that moment, in sorted path order.
+/// [`FileMetadata`] at that moment, in sorted path order; and for each such path
+/// that the command then wrote, the [`BeforeWrite`] state of the file at the entry
+/// of its first write.
 ///
 /// A tracer notes a file when the command opens it for reading or runs it, and the
 /// kernel's loads of interpreters and loaders count as runs. It notes nothing for
 /// a path that the command wrote earlier in the run, for a path it already noted,
 /// and for a call that created or truncated the file, which writes it first.
+///
+/// For a noted path, a tracer also notes the state before the first write, once:
+/// at the entry of the first call that writes the path, by whatever the tracer
+/// counts as a write of it, such as an open for writing, a truncation, a rename
+/// onto it or a removal; or, for a call that both reads the file first and opens
+/// it for writing, at that call's exit, before the command can write through it.
+/// The engine compares that state with the first read and with the final state, so
+/// it tells a change by something else from the command's own rewrite, and a
+/// rewrite with other content from one with the same bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FirstReads {
     /// The first-read metadata of each noted path.
     files: BTreeMap<AbsolutePath, FileMetadata>,
+    /// The state before the first write of each noted path that was written.
+    before_writes: BTreeMap<AbsolutePath, BeforeWrite>,
 }
 
 impl FirstReads {
@@ -639,6 +692,47 @@ impl FirstReads {
         FileMetadata::at(path.as_path()).is_some_and(|metadata| self.note(path, metadata, accesses))
     }
 
+    /// Whether a write of `path` now would be the first write after its first
+    /// read: the path has a first read and no state before a write yet.
+    #[must_use]
+    pub fn wants_before_write(
+        &self,
+        path: &AbsolutePath,
+    ) -> bool {
+        self.files.contains_key(path) && !self.before_writes.contains_key(path)
+    }
+
+    /// Note `state` as the state of `path` before the command's first write of
+    /// it, when [`FirstReads::wants_before_write`] says so; return whether it was
+    /// noted.
+    pub fn note_before_write(
+        &mut self,
+        path: &AbsolutePath,
+        state: BeforeWrite,
+    ) -> bool {
+        if !self.wants_before_write(path) {
+            return false;
+        }
+        self.before_writes.insert(path.clone(), state);
+        true
+    }
+
+    /// Note the state of the file at `path` now, read with [`BeforeWrite::at`],
+    /// under the rules of [`FirstReads::note_before_write`]; the file is read only
+    /// when the note is wanted. Return whether it was noted.
+    ///
+    /// A tracer calls it at the entry of a call that writes `path`, before the
+    /// call changes anything.
+    pub fn note_before_write_at(
+        &mut self,
+        path: &AbsolutePath,
+    ) -> bool {
+        if !self.wants_before_write(path) {
+            return false;
+        }
+        self.note_before_write(path, BeforeWrite::at(path.as_path()))
+    }
+
     /// The first-read metadata of `path`, if it was noted.
     #[must_use]
     pub fn get(
@@ -646,6 +740,16 @@ impl FirstReads {
         path: &AbsolutePath,
     ) -> Option<&FileMetadata> {
         self.files.get(path)
+    }
+
+    /// The state of `path` before the command's first write of it, if it was
+    /// noted.
+    #[must_use]
+    pub fn before_write(
+        &self,
+        path: &AbsolutePath,
+    ) -> Option<&BeforeWrite> {
+        self.before_writes.get(path)
     }
 
     /// The number of noted paths.
@@ -1769,10 +1873,11 @@ mod tests {
     };
 
     use super::{
-        AbsolutePath, AccessKind, AccessKinds, Accesses, Cancellation, CaptureMode, CapturedOutput,
-        Connection, EchoSink, ExtendedAttributes, FileMetadata, FirstReads, IncompleteReason,
-        MachineState, NotAbsoluteError, Observations, Outcome, Process, ProcessTree, Program,
-        RunRequest, RunResult, Signal, Termination, TraceError, Tracer, unnamed_error,
+        AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
+        CapturedOutput, Connection, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
+        IncompleteReason, MachineState, NotAbsoluteError, Observations, Outcome, Process,
+        ProcessTree, Program, RunRequest, RunResult, Signal, Termination, TraceError, Tracer,
+        unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -2061,6 +2166,40 @@ mod tests {
         assert!(!reads.note_at(&missing, &accesses));
         assert_eq!(reads.get(&file).copied(), FileMetadata::at(&manifest));
         assert_eq!(reads.len(), 1);
+    }
+
+    /// The state before a write is noted once, only for a path with a first read,
+    /// and holds the metadata and the BLAKE3 hash of the file's content then; a
+    /// path that names no regular file gives neither.
+    #[test]
+    fn the_state_before_the_first_write_is_noted_once_after_a_first_read() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let file = AbsolutePath::new(&manifest).unwrap();
+        let directory = AbsolutePath::new(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let accesses = Accesses::new();
+        let mut reads = FirstReads::new();
+        // Without a first read, nothing is wanted or noted.
+        assert!(!reads.wants_before_write(&file));
+        assert!(!reads.note_before_write_at(&file));
+        assert_eq!(reads.before_write(&file), None);
+        assert!(reads.note_at(&file, &accesses));
+        assert!(reads.wants_before_write(&file));
+        assert!(reads.note_before_write_at(&file));
+        let content = fs::read(&manifest).unwrap();
+        let expected = BeforeWrite {
+            metadata: FileMetadata::at(&manifest),
+            hash: Some(*blake3::hash(&content).as_bytes()),
+        };
+        assert_eq!(reads.before_write(&file), Some(&expected));
+        // A later write keeps the first note.
+        assert!(!reads.wants_before_write(&file));
+        assert!(!reads.note_before_write(&file, BeforeWrite::default()));
+        assert_eq!(reads.before_write(&file), Some(&expected));
+        assert_eq!(BeforeWrite::at(directory.as_path()), BeforeWrite::default());
+        assert_eq!(
+            BeforeWrite::at(directory.join("no-such-file").as_path()),
+            BeforeWrite::default()
+        );
     }
 
     /// A result is complete only without an incomplete-trace report.

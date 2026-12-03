@@ -1088,13 +1088,16 @@ pub struct ChangedRead {
     /// The absolute path that the command read or ran.
     #[cbor(n(0), with = "path_bytes")]
     pub path: PathBuf,
-    /// Whether the command wrote the path, as its access kinds show; when it did
-    /// not, something else changed the file while the command ran.
+    /// Whether the change is the command's own rewrite: the command wrote the
+    /// path, as its access kinds show, and nothing else changed the file between
+    /// the command's read and its first write. When not, something else changed
+    /// the file while the command ran.
     #[n(1)]
     pub written: bool,
-    /// For a file the command wrote, whether its content changed: `Some(true)` for
-    /// changed content, `Some(false)` for the same content, and `None` where it was
-    /// not compared, as for a file that something else changed.
+    /// For a file the command rewrote itself, whether its content changed:
+    /// `Some(true)` for changed content, `Some(false)` for the same content, and
+    /// `None` where it was not compared, as for a file that something else
+    /// changed.
     #[n(2)]
     pub content: Option<bool>,
 }

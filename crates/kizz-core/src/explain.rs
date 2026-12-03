@@ -37,14 +37,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use kizz_store::{
-    AccessBits, BuildId, ChangedInput, ContentHash, Difference, EnvChange, FetchExplanation,
-    LastWriter, ModuleChange, ModuleChangeKind, ModuleHash, ModuleName, Observation, PathKey,
-    PositionKey, Reason, SelfInflicted, StepKey, StepPosition, StepSpecRecord, StoreError, TaskId,
-    TaskLabel, TaskRecord, Txn, Verdict, Writer, WrittenBy,
+    AccessBits, BuildId, Change, ChangedInput, ChangedRead, ContentHash, Difference, EnvChange,
+    FetchExplanation, LastWriter, ModuleChange, ModuleChangeKind, ModuleHash, ModuleName,
+    Observation, PathKey, PositionKey, Reason, SelfInflicted, StepKey, StepPosition,
+    StepSpecRecord, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, Writer, WrittenBy,
 };
 use kizz_trace::AbsolutePath;
 
@@ -141,6 +141,56 @@ pub struct StepDecision {
     /// The duration, in nanoseconds, of the record that the cache check compared
     /// the step with; `None` when it compared none. Nothing new is stored for it.
     pub previous_duration_nanos: Option<u64>,
+    /// The files that the command rewrote itself after it first read them, in its
+    /// run of this decision, sorted by path, each with whether its content changed,
+    /// as its record lists them ([`kizz_store::StepRecord::rewritten`]); empty for
+    /// a step from the cache, and for a run that rewrote none or was not cached.
+    pub rewritten: Vec<RewrittenInput>,
+}
+
+/// A file that a run rewrote itself after it first read it, with the access kinds
+/// of the run to it, as the explanation of that run lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrittenInput {
+    /// The file and whether its content changed.
+    pub file: ChangedRead,
+    /// The combined access kinds of the run to the path, as its record holds them.
+    pub access: AccessBits,
+}
+
+/// The files of `rewritten`, a record's rewritten files, with the access kinds of
+/// their observations in `observations`, sorted by path; a file that no
+/// observation holds counts as read and written.
+#[must_use]
+pub fn rewritten_inputs(
+    rewritten: &[ChangedRead],
+    observations: &[Observation],
+) -> Vec<RewrittenInput> {
+    rewritten
+        .iter()
+        .map(|file| {
+            RewrittenInput {
+                file: file.clone(),
+                access: access_of(&file.path, observations),
+            }
+        })
+        .collect()
+}
+
+/// The access kinds of the observation of `path` in `observations`, sorted by
+/// path, or read and write when none holds it.
+fn access_of(
+    path: &Path,
+    observations: &[Observation],
+) -> AccessBits {
+    observations
+        .binary_search_by(|observation| observation.path.as_path().cmp(path))
+        .ok()
+        .and_then(|index| observations.get(index))
+        .map_or(
+            AccessBits(AccessBits::READ | AccessBits::WRITE),
+            |observation| observation.access,
+        )
 }
 
 /// The loud warning for a step that re-ran in consecutive builds for the same
@@ -158,13 +208,19 @@ pub struct RepeatedWarning {
 }
 
 /// The recorded state a cache check compared the file system with: the paths the
-/// step wrote and also read, and when the state was taken.
+/// step wrote and also read, the files whose content its run changed itself after
+/// it first read them, and when the state was taken.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Baseline {
     /// When kizz began recording the states, in nanoseconds since the Unix epoch.
     pub recorded_at_nanos: u64,
     /// The recorded paths that the step both wrote and read.
     pub writes_and_reads: BTreeSet<PathBuf>,
+    /// The files that the run of the record rewrote itself after it first read
+    /// them, with other content ([`kizz_store::StepRecord::rewritten`]), and that
+    /// the check found no other change of: each a changed input that this command
+    /// wrote, self-inflicted.
+    pub rewritten: BTreeSet<PathBuf>,
 }
 
 impl Baseline {
@@ -185,8 +241,51 @@ impl Baseline {
                 })
                 .map(|observation| observation.path.clone())
                 .collect(),
+            rewritten: BTreeSet::new(),
         }
     }
+
+    /// This baseline with `rewritten` as its rewritten files.
+    #[must_use]
+    pub fn with_rewritten(
+        mut self,
+        rewritten: BTreeSet<PathBuf>,
+    ) -> Self {
+        self.rewritten = rewritten;
+        self
+    }
+}
+
+/// Add to `differences`, sorted by path, a change of content for each file of
+/// `rewritten`, the rewritten files of a record, whose content changed and that
+/// `differences` does not name yet, with its access kinds in `observations`; and
+/// return the paths of the files added. Such a record is no cache hit: its run
+/// changed what it read, so the step runs again to read the new content.
+#[must_use]
+pub fn rewrite_differences(
+    rewritten: &[ChangedRead],
+    observations: &[Observation],
+    differences: &mut Vec<Difference>,
+) -> BTreeSet<PathBuf> {
+    let added: BTreeSet<PathBuf> = rewritten
+        .iter()
+        .filter(|file| file.content == Some(true))
+        .filter(|file| {
+            !differences
+                .iter()
+                .any(|difference| difference.path == file.path)
+        })
+        .map(|file| file.path.clone())
+        .collect();
+    for path in &added {
+        differences.push(Difference {
+            path: path.clone(),
+            change: Change::Content,
+            access: access_of(path, observations),
+        });
+    }
+    differences.sort_by(|left, right| left.path.cmp(&right.path));
+    added
 }
 
 /// What attributing the changed inputs of one step needs.
@@ -376,7 +475,17 @@ pub fn changed_inputs(
         .iter()
         .map(|difference| {
             let entry = txn.get::<LastWriter>(&PathKey(difference.path.clone()))?;
-            let writer = attribute(txn, context, entry.as_ref())?;
+            // A file that the record's own run rewrote with other content: this
+            // command wrote it, after it read it, whatever the last-writer record
+            // says about the time of that write.
+            let rewritten = context
+                .baseline
+                .is_some_and(|baseline| baseline.rewritten.contains(&difference.path));
+            let writer = if rewritten {
+                Writer::ThisCommand
+            } else {
+                attribute(txn, context, entry.as_ref())?
+            };
             // The change is this command's own doing only when kizz attributes the
             // write to this command; a path it read and wrote before can still be
             // changed outside kizz or by another task.
@@ -384,7 +493,7 @@ pub fn changed_inputs(
                 && context
                     .baseline
                     .is_some_and(|baseline| baseline.writes_and_reads.contains(&difference.path));
-            let self_inflicted = if writes_and_reads {
+            let self_inflicted = if writes_and_reads || rewritten {
                 Some(SelfInflicted::WritesAndReads)
             } else if let (Writer::ThisBuild { task, position }, Some(entry)) = (&writer, &entry)
                 && writes_every_build(txn, entry, context.build)?

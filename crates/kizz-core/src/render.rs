@@ -28,7 +28,10 @@ use kizz_store::{
     time_text, unknown_calls_head,
 };
 
-use crate::{explain::RepeatedWarning, warning::location};
+use crate::{
+    explain::{RepeatedWarning, RewrittenInput, StepDecision},
+    warning::location,
+};
 
 /// The one-line reason of a step that was cached.
 pub const CACHED: &str = "cached: no recorded input changed";
@@ -408,17 +411,42 @@ pub fn kind_counts(inputs: &[ChangedInput]) -> String {
         .join(", ")
 }
 
+/// The change of a file that the command rewrote itself after it read it, with
+/// other content.
+pub const REWRITTEN_CHANGED: &str = "rewritten by this command, content changed";
+
+/// The change of a file that the command rewrote itself after it read it, with
+/// the same content.
+pub const REWRITTEN_SAME: &str = "rewritten by this command with the same content";
+
+/// What follows [`REWRITTEN_CHANGED`] under the run that rewrote the file: the
+/// step runs again, to read what it wrote.
+pub const RUNS_AGAIN: &str = "runs again next pass";
+
+/// Whether `input` is a file that this command rewrote itself after it read it,
+/// as the run that follows such a rewrite holds it: changed content, last written
+/// by this command, which writes it and also reads it.
+#[must_use]
+pub fn is_own_rewrite(input: &ChangedInput) -> bool {
+    input.change == Change::Content
+        && input.writer == Writer::ThisCommand
+        && input.self_inflicted == Some(SelfInflicted::WritesAndReads)
+}
+
 /// The text of the change of `input`, as an entry of changed inputs shows it
-/// before the writer: `content changed (hash differs)`, or `the program changed
-/// (hash differs)` for an input whose summary kind is `exec`; `metadata only, not
-/// read, so not hashed: ` and each differing field as `name old → new`; `looked
-/// for and not found, now appeared`; for any other change of an input whose
-/// summary kind is `probe`, `not read, so not hashed: ` and the change; and
-/// otherwise the change as it reads.
+/// before the writer: `rewritten by this command, content changed` for an input
+/// that this command rewrote itself after it read it ([`is_own_rewrite`]);
+/// `content changed (hash differs)`, or `the program changed (hash differs)` for
+/// an input whose summary kind is `exec`; `metadata only, not read, so not
+/// hashed: ` and each differing field as `name old → new`; `looked for and not
+/// found, now appeared`; for any other change of an input whose summary kind is
+/// `probe`, `not read, so not hashed: ` and the change; and otherwise the change
+/// as it reads.
 #[must_use]
 pub fn change_text(input: &ChangedInput) -> String {
     let summary = summary_kind(input);
     match &input.change {
+        Change::Content if is_own_rewrite(input) => REWRITTEN_CHANGED.to_owned(),
         Change::Content if summary == InputKind::Exec => {
             "the program changed (hash differs)".to_owned()
         },
@@ -1358,6 +1386,94 @@ impl Render {
                 &self.repeated_detail(&explanation.repeated),
                 cap,
             ));
+        }
+        lines
+    }
+
+    /// The detail of the files that a run rewrote itself after it first read them,
+    /// `rewritten`: `rewrote N of its own inputs`, then one entry for each file,
+    /// its kinds label, such as `read+write`, padded to the longest label of the
+    /// list, two spaces and the path, then `rewritten by this command, content
+    /// changed; runs again next pass` or `rewritten by this command with the same
+    /// content`; `None` for no file.
+    #[must_use]
+    pub fn rewrote(
+        &self,
+        rewritten: &[RewrittenInput],
+    ) -> Option<Detail> {
+        if rewritten.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = rewritten
+            .iter()
+            .map(|input| {
+                kinds_label(&ChangedInput {
+                    path: input.file.path.clone(),
+                    change: Change::Content,
+                    writer: Writer::ThisCommand,
+                    self_inflicted: Some(SelfInflicted::WritesAndReads),
+                    access: Some(input.access),
+                })
+            })
+            .collect();
+        let width = labels.iter().map(String::len).max().unwrap_or(0);
+        let entries = rewritten
+            .iter()
+            .zip(labels)
+            .map(|(input, label)| {
+                let note = if input.file.content == Some(false) {
+                    REWRITTEN_SAME.to_owned()
+                } else {
+                    format!("{REWRITTEN_CHANGED}; {RUNS_AGAIN}")
+                };
+                Entry::noted(
+                    format!("{label:<width$}  {}", self.quoted_path(&input.file.path)),
+                    note,
+                )
+            })
+            .collect();
+        Some(Detail {
+            reason: format!("rewrote {} of its own inputs", rewritten.len()),
+            entries,
+        })
+    }
+
+    /// The detail of the step `decision`, as [`Render::detail`] gives the detail
+    /// of its verdict, followed for a step that ran by the files its run rewrote
+    /// itself ([`Render::rewrote`]), whose list `cap` cuts the same way.
+    #[must_use]
+    pub fn decision_detail(
+        &self,
+        decision: &StepDecision,
+        cap: Option<usize>,
+    ) -> Vec<String> {
+        self.verdict_detail(&decision.verdict, &decision.rewritten, cap)
+    }
+
+    /// The full detail of the step `decision`, as `--explain` prints it
+    /// ([`Render::decision_detail`] without a cap).
+    #[must_use]
+    pub fn decision_full(
+        &self,
+        decision: &StepDecision,
+    ) -> Vec<String> {
+        self.decision_detail(decision, None)
+    }
+
+    /// The detail of `verdict` ([`Render::detail`]), followed, when it ran, by the
+    /// files `rewritten` that its run rewrote itself ([`Render::rewrote`]).
+    #[must_use]
+    pub fn verdict_detail(
+        &self,
+        verdict: &Verdict,
+        rewritten: &[RewrittenInput],
+        cap: Option<usize>,
+    ) -> Vec<String> {
+        let mut lines = self.detail(verdict, cap);
+        if matches!(verdict, Verdict::Ran(_))
+            && let Some(detail) = self.rewrote(rewritten)
+        {
+            lines.extend(detail_lines(&detail, cap));
         }
         lines
     }

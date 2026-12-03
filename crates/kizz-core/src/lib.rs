@@ -124,8 +124,9 @@ pub use execute::{
     exit_status, not_executed,
 };
 pub use explain::{
-    Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-    changed_inputs, combine_fetches, spec_reasons,
+    Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
+    carried_from, changed_inputs, combine_fetches, rewrite_differences, rewritten_inputs,
+    spec_reasons,
 };
 pub use fetch::{
     AtCommit, Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched,
@@ -153,9 +154,10 @@ pub use preload::{
 };
 pub use project::{ConfigError, LoadError, Project, load};
 pub use render::{
-    CACHED, ChangedField, Detail, Entry, InputFacts, InputKind, Render, VERBOSE_ENTRIES,
-    access_kinds, change_text, change_word, changed_fields, changed_names, detail_lines,
-    input_kinds, kind_counts, kinds_label, summary_kind,
+    CACHED, ChangedField, Detail, Entry, InputFacts, InputKind, REWRITTEN_CHANGED, REWRITTEN_SAME,
+    RUNS_AGAIN, Render, VERBOSE_ENTRIES, access_kinds, change_text, change_word, changed_fields,
+    changed_names, detail_lines, input_kinds, is_own_rewrite, kind_counts, kinds_label,
+    summary_kind,
 };
 pub use report::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, JsonField, Report, ReportFormat,

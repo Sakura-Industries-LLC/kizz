@@ -29,9 +29,10 @@
  * Run with one argument, a mode that starts with `change-`, the program is a step of
  * the coverage-changes task: it first reads or runs one committed file under
  * in/changes through the one call of that mode, then rewrites that file with
- * content of another size, so the step's result is not cached. The `control` mode
- * instead creates a file under out/changes, reads it and rewrites it, which stays
- * cached. Each mode touches only its own paths; the modes through the C library,
+ * content of another size, so the step's result lists that file as rewritten by
+ * the command with changed content. The `control` mode instead creates a file
+ * under out/changes, reads it and rewrites it, which lists nothing. Each mode
+ * touches only its own paths; the modes through the C library,
  * fopen and execv, are in the portable core, and the others are Linux calls.
  *
  * Linux names some paths through out/linux/made-link, a symbolic link to

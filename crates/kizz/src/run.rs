@@ -76,7 +76,7 @@ use std::{
 
 use kizz_core::{
     BuildEvents, Engine, Render, ReportFormat, ReportMode, RunReport, StepDecision, StepError,
-    StepEvents, StepOutcome, TaskInfo, select_by_name, task_label,
+    StepEvents, StepOutcome, TaskInfo, detail_lines, select_by_name, task_label,
 };
 use kizz_store::{CacheLock, LockDetails, Store, cache_dir_from_env};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
@@ -534,6 +534,23 @@ impl StepEvents for Live {
             replay(&outcome.output);
         }
     }
+
+    /// With `--explain`, the files that the step's run rewrote itself after it
+    /// first read them, under its output, once the run knows them.
+    fn step_finished(
+        &self,
+        decision: &StepDecision,
+        _result: &Result<StepOutcome, StepError>,
+    ) {
+        if !self.explain {
+            return;
+        }
+        if let Some(detail) = self.render.rewrote(&decision.rewritten) {
+            for line in detail_lines(&detail, None) {
+                ui::print_detail(&line);
+            }
+        }
+    }
 }
 
 /// Print the stored output `output` of a cache hit: standard error to standard
@@ -643,6 +660,7 @@ mod tests {
             verdict: Verdict::Cached,
             duration_nanos: None,
             previous_duration_nanos: None,
+            rewritten: Vec::new(),
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

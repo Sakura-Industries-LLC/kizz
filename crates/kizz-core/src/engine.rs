@@ -198,8 +198,9 @@ use crate::{
     check::{Checked, check},
     execute::run_tree,
     explain::{
-        Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-        changed_inputs, combine_fetches, spec_reasons,
+        Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
+        carried_from, changed_inputs, combine_fetches, rewrite_differences, rewritten_inputs,
+        spec_reasons,
     },
     fetch::{FetchCache, FetchWarning, LoadNotice, WallClock},
     files::FileChanges,
@@ -1866,12 +1867,19 @@ impl TaskSteps<'_> {
             return Ok(Decision::Run(RunReason::NeverRun, None, None));
         };
         let checked_at_nanos = now_nanos();
-        let checked = check(
+        let mut checked = check(
             &record.observations,
             record.recorded_at_nanos,
             record.spec.timestamps,
             &self.engine.states,
             self.engine.tracer,
+        );
+        // A run that changed the content of what it read is no cache hit: the step
+        // runs again, to read what it wrote.
+        let rewritten = rewrite_differences(
+            &record.rewritten,
+            &record.observations,
+            &mut checked.differences,
         );
         if let Some(why) = record.not_cached {
             // The record of a run of an earlier build whose result was not cached:
@@ -1901,10 +1909,10 @@ impl TaskSteps<'_> {
                     differences: checked.differences,
                     machine,
                 },
-                Some(Baseline::new(
-                    &record.observations,
-                    record.recorded_at_nanos,
-                )),
+                Some(
+                    Baseline::new(&record.observations, record.recorded_at_nanos)
+                        .with_rewritten(rewritten),
+                ),
                 Some(record.duration_nanos),
             )
         })
@@ -2075,6 +2083,7 @@ impl TaskSteps<'_> {
             verdict: Verdict::Cached,
             duration_nanos: None,
             previous_duration_nanos: previous,
+            rewritten: Vec::new(),
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2137,6 +2146,7 @@ impl TaskSteps<'_> {
             verdict: Verdict::Ran(pending.explanation.clone()),
             duration_nanos: None,
             previous_duration_nanos: pending.previous_duration_nanos,
+            rewritten: Vec::new(),
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2157,6 +2167,27 @@ impl TaskSteps<'_> {
                 .find(|decision| decision.position == position)
             {
                 decision.duration_nanos = Some(nanos(duration));
+            }
+        });
+    }
+
+    /// Note in the decision of the step at `position` the files that its command
+    /// rewrote itself after it first read them, `rewritten`.
+    fn note_rewritten(
+        &self,
+        position: u32,
+        rewritten: Vec<RewrittenInput>,
+    ) {
+        if rewritten.is_empty() {
+            return;
+        }
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == position)
+            {
+                decision.rewritten = rewritten;
             }
         });
     }
@@ -2429,13 +2460,18 @@ impl TaskSteps<'_> {
     /// and its task.
     ///
     /// The result is not cached for the reason `why`, or, when there is none, when
-    /// a file changed after the command first read it or ran it, as the comparison
-    /// of the first-read metadata with the recorded states finds. Such a record is
-    /// marked with the reason and replaces any older record of its key, so no older
-    /// result is replayed, and the result is kept in memory for the rest of the
-    /// build, with the states of the paths it touched. A run that made system calls
-    /// that the tracer does not know, and a run that made connections, is kept for
-    /// the build's warnings, with whether its result was cached.
+    /// something else changed a file while the command ran, after the command first
+    /// read it or ran it, as the comparison of the first reads with the recorded
+    /// states finds ([`changed_after_read`]). Such a record is marked with the
+    /// reason, listing every changed file, and replaces any older record of its key,
+    /// so no older result is replayed, and the result is kept in memory for the rest
+    /// of the build, with the states of the paths it touched. Files that the command
+    /// rewrote itself, and nothing else changed, keep the result cached: the record
+    /// lists them in [`StepRecord::rewritten`], and one whose content changed makes
+    /// the record no cache hit at its next check ([`TaskSteps::decide`]). A run that
+    /// made system calls that the tracer does not know, and a run that made
+    /// connections, is kept for the build's warnings, with whether its result was
+    /// cached.
     fn finish_run(
         &self,
         step: &StepSpec,
@@ -2446,10 +2482,22 @@ impl TaskSteps<'_> {
     ) -> Result<(), StepError> {
         let first_reads = mem::take(&mut finished.first_reads);
         let mut record = self.record_of(step, pending, finished);
+        let changed = changed_after_read(&record.observations, &first_reads);
+        let raced = changed.iter().any(|file| !file.written);
         let why = why.or_else(|| {
-            let files = changed_after_read(&record.observations, &first_reads);
-            (!files.is_empty()).then_some(NotCachedReason::ChangedAfterRead { files })
+            raced.then(|| {
+                NotCachedReason::ChangedAfterRead {
+                    files: changed.clone(),
+                }
+            })
         });
+        if why.is_none() {
+            record.rewritten = changed;
+            self.note_rewritten(
+                pending.position,
+                rewritten_inputs(&record.rewritten, &record.observations),
+            );
+        }
         if !record.unknown_system_calls.is_empty() {
             step_lock(
                 &self.engine.unknown_calls,

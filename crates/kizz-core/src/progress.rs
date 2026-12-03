@@ -214,9 +214,9 @@ pub fn step_line_with(
 }
 
 /// The detail of the step `decision` under a progress line, as `--verbose` prints
-/// it: the full reasons of a step that ran, each list cut at
-/// [`VERBOSE_ENTRIES`] entries ([`Render::detail`]), each line indented by
-/// `indent`; none for a step from the cache.
+/// it: the full reasons of a step that ran, then the files its run rewrote itself,
+/// each list cut at [`VERBOSE_ENTRIES`] entries ([`Render::decision_detail`]),
+/// each line indented by `indent`; none for a step from the cache.
 #[must_use]
 pub fn verbose_detail(
     render: &Render,
@@ -227,7 +227,7 @@ pub fn verbose_detail(
         return Vec::new();
     }
     render
-        .detail(&decision.verdict, Some(VERBOSE_ENTRIES))
+        .decision_detail(decision, Some(VERBOSE_ENTRIES))
         .into_iter()
         .map(|line| format!("{indent}{line}"))
         .collect()

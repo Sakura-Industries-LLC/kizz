@@ -1989,19 +1989,17 @@ fn change_problems(
             output_of(record)
         ));
     }
-    let expected = rewritten.map(|file| {
-        NotCachedReason::ChangedAfterRead {
-            files: vec![ChangedRead {
-                path: copy.join(file),
-                written: true,
-                content: None,
-            }],
-        }
+    let expected = rewritten.map_or_else(Vec::new, |file| {
+        vec![ChangedRead {
+            path: copy.join(file),
+            written: true,
+            content: Some(true),
+        }]
     });
-    if record.not_cached != expected {
+    if record.not_cached.is_some() || record.rewritten != expected {
         problems.push(format!(
-            "the {mode} step is marked {:?}, not {expected:?}",
-            record.not_cached
+            "the {mode} step is marked {:?} with rewritten {:?}, not {expected:?}",
+            record.not_cached, record.rewritten
         ));
     }
     problems
@@ -2024,7 +2022,7 @@ fn each_way_of_first_reading_a_file_is_checked_for_a_rewrite() -> TestResult {
     for args in [
         &["build", "coverage-build"][..],
         &["cache", "reset", copy_text, "--yes"][..],
-        &["build", "coverage-changes"][..],
+        &["run", "changes"][..],
     ] {
         let run = run_kizz(&copy, cache.path(), args)?;
         if run.status != Some(0) {

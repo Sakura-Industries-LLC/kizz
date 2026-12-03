@@ -29,8 +29,9 @@
 //! and any other argument does nothing. Relative paths are relative to the
 //! command's working directory, the task directory. As the Linux tracer does, the
 //! fake notes the metadata of each file that a command reads or runs before it
-//! writes it, at the moment of the read, so a `bump` leaves a result that is not
-//! cached, because the file changed after the command read it.
+//! writes it, at the moment of the read, and the file's state before the first
+//! write of it, so a `bump` rewrites what the command read with other content: the
+//! result is cached, and the next check of the step runs it again.
 
 #![allow(
     clippy::disallowed_macros,
@@ -63,9 +64,9 @@ use kizz_store::{
     RunReason, StepRecord, Store, TaskId, TaskLabel, TaskRecord, Verdict, Writer,
 };
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, EchoSink, FirstReads,
-    MachineState, Memory, OutputStream, ProcessTree, RunRequest, RunResult, Termination,
-    TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CapturedOutput, EchoSink,
+    FirstReads, MachineState, Memory, OutputStream, ProcessTree, RunRequest, RunResult,
+    Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -95,14 +96,19 @@ fn script(
     first_reads.note_at(&request.program, &accesses);
     accesses.record(request.program.clone(), AccessKind::Exec);
     let mut termination = Termination::Exited(0);
-    let mut record = |path: PathBuf, kind: AccessKind| -> Result<(), TraceError> {
-        let path = AbsolutePath::new(path).map_err(|error| tracer_failure(&error))?;
-        if matches!(kind, AccessKind::Read | AccessKind::Exec) {
-            first_reads.note_at(&path, &accesses);
-        }
-        accesses.record(path, kind);
-        Ok(())
-    };
+    // `before` is the state of the path before a write, read before the write.
+    let mut record =
+        |path: PathBuf, kind: AccessKind, before: Option<BeforeWrite>| -> Result<(), TraceError> {
+            let path = AbsolutePath::new(path).map_err(|error| tracer_failure(&error))?;
+            if matches!(kind, AccessKind::Read | AccessKind::Exec) {
+                first_reads.note_at(&path, &accesses);
+            }
+            if let Some(before) = before {
+                first_reads.note_before_write(&path, before);
+            }
+            accesses.record(path, kind);
+            Ok(())
+        };
     for arg in request.args.iter().skip(1) {
         let arg = arg.to_str().unwrap_or_default();
         let (op, rest) = arg.split_once(':').unwrap_or((arg, ""));
@@ -112,34 +118,37 @@ fn script(
         match op {
             "read" => {
                 let _content: Vec<u8> = fs::read(&path).unwrap_or_default();
-                record(path, AccessKind::Read)?;
+                record(path, AccessKind::Read, None)?;
             },
             "need" => {
                 if fs::read(&path).is_err() {
                     termination = Termination::Exited(1);
                 }
-                record(path, AccessKind::Read)?;
+                record(path, AccessKind::Read, None)?;
             },
             "write" => {
+                let before = BeforeWrite::at(&path);
                 fs::write(&path, text).map_err(failed)?;
-                record(path, AccessKind::Write)?;
+                record(path, AccessKind::Write, Some(before))?;
             },
             "bump" => {
                 let mut content = fs::read_to_string(&path).unwrap_or_default();
-                record(path.clone(), AccessKind::Read)?;
+                record(path.clone(), AccessKind::Read, None)?;
+                let before = BeforeWrite::at(&path);
                 content.push('+');
                 fs::write(&path, content).map_err(failed)?;
-                record(path, AccessKind::Write)?;
+                record(path, AccessKind::Write, Some(before))?;
             },
             "exe" => {
+                let before = BeforeWrite::at(&path);
                 fs::write(&path, "#!/bin/sh\n").map_err(failed)?;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).map_err(failed)?;
-                record(path, AccessKind::Write)?;
+                record(path, AccessKind::Write, Some(before))?;
             },
             "list" => {
                 let _entries: Vec<fs::DirEntry> = fs::read_dir(&path)
                     .map_or_default(|entries| entries.filter_map(Result::ok).collect());
-                record(path, AccessKind::List)?;
+                record(path, AccessKind::List, None)?;
             },
             "interrupt" => {
                 cancel.cancel();
@@ -1050,9 +1059,13 @@ fn tasks_that_keep_changing_each_others_inputs_stop_at_the_pass_limit() -> TestR
             (input.path.clone(), input.reader.heading.as_deref(), writer)
         })
         .collect();
+    // Each task also rewrites its own input, `bump`, with other content, so it reads
+    // what it wrote too, written by itself rather than by another task.
     assert_eq!(described, vec![
+        (fixture.path("a.txt"), Some("Ping"), None),
         (fixture.path("a.txt"), Some("Pong"), Some("Ping")),
         (fixture.path("b.txt"), Some("Ping"), Some("Pong")),
+        (fixture.path("b.txt"), Some("Pong"), None),
     ]);
     assert!(written.is_empty(), "{written:?}");
     let worked: Vec<Option<&str>> = worked.iter().map(|task| task.heading.as_deref()).collect();

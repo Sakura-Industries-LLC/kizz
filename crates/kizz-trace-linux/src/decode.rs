@@ -1027,6 +1027,22 @@ impl Call {
         }
     }
 
+    /// The paths that the call writes when it succeeds, by the kinds of its rule,
+    /// in operand order: decoded at its entry, before it changed anything.
+    pub(crate) fn written(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.operands
+            .iter()
+            .filter(|(_, kinds)| kinds.contains(AccessKind::Write))
+            .map(|(path, _)| path)
+    }
+
+    /// Whether the call failed: it returned `result`, an error. A call whose
+    /// result was never seen is not one that failed, since it may have taken
+    /// effect.
+    pub(crate) fn failed(result: Option<i64>) -> bool {
+        result.is_some_and(|result| (LOWEST_ERROR_RESULT..0).contains(&result))
+    }
+
     /// The connections of the call, now that it returned `result`, or `None` when
     /// its result was never seen: each IPv4 or IPv6 destination whatever the
     /// outcome, and each Unix socket, by path or abstract name, unless the call

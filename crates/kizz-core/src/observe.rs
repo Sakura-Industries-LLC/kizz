@@ -632,8 +632,21 @@ fn listing_hash<'a>(entries: impl IntoIterator<Item = &'a DirEntry>) -> ContentH
 /// them, sorted by path: each path in `first_reads` whose recorded state in
 /// `observations`, following a final symbolic link, is not a regular file with the
 /// noted device, inode, size, modification and change times, mode, and owner.
-/// No file, another type, and an inaccessible path are changes too. Each says
-/// whether the command wrote the path, as its access kinds show.
+/// No file, another type, and an inaccessible path are changes too.
+///
+/// Each says whether it is the command's own rewrite, and if so whether its
+/// content changed:
+///
+/// * a path that the command did not write was changed by something else while the
+///   command ran: a race, not written, its content not compared;
+/// * a path that the command wrote, whose state before the command's first write of it
+///   ([`FirstReads::before_write`]) is not the noted first-read metadata, was changed by
+///   something else between the read and that write: a race too;
+/// * otherwise the command rewrote the path itself, and its content is the same when the
+///   hash before the first write equals the recorded hash, whatever else about the file
+///   changed, and changed when they differ or when either hash is missing, as when the
+///   tracer noted no state before the write, the file could not be hashed, or the path is
+///   no regular file after the run.
 ///
 /// A path that no observation holds, because an ignore pattern matched it, is not
 /// compared, and neither is a path under `/proc` or `/sys`, or one that symbolic
@@ -645,8 +658,8 @@ pub fn changed_after_read(
 ) -> Vec<ChangedRead> {
     first_reads
         .iter()
-        .filter_map(|(path, noted)| {
-            let path = path.as_path();
+        .filter_map(|(absolute, noted)| {
+            let path = absolute.as_path();
             let index = observations
                 .binary_search_by(|observation| observation.path.as_path().cmp(path))
                 .ok()?;
@@ -655,15 +668,38 @@ pub fn changed_after_read(
                 return None;
             }
             let unchanged = same_file(&observation.state, noted)?;
-            (!unchanged).then(|| {
-                ChangedRead {
-                    path: path.to_path_buf(),
-                    written: observation.access.contains(AccessBits::WRITE),
-                    content: None,
-                }
+            if unchanged {
+                return None;
+            }
+            let before = first_reads.before_write(absolute);
+            let written = observation.access.contains(AccessBits::WRITE)
+                && before.is_none_or(|before| before.metadata.as_ref() == Some(noted));
+            let content = written.then(|| {
+                let old = before.and_then(|before| before.hash);
+                let new = final_hash(&observation.state);
+                !matches!((old, new), (Some(old), Some(new)) if new.0 == old)
+            });
+            Some(ChangedRead {
+                path: path.to_path_buf(),
+                written,
+                content,
             })
         })
         .collect()
+}
+
+/// The recorded content hash of the regular file that `state` is, following a
+/// final symbolic link, or `None` when it is no regular file or was not hashed.
+fn final_hash(state: &PathState) -> Option<ContentHash> {
+    match state {
+        PathState::Symlink { pointee, .. } => final_hash(pointee),
+        PathState::File { hash, .. } => *hash,
+        PathState::Untracked
+        | PathState::Absent
+        | PathState::Directory { .. }
+        | PathState::Special { .. }
+        | PathState::Inaccessible { .. } => None,
+    }
 }
 
 /// Whether the recorded `state`, following a final symbolic link, is the regular
@@ -708,6 +744,8 @@ fn same_file(
 )]
 mod tests {
     use std::os::unix::fs::symlink;
+
+    use kizz_trace::BeforeWrite;
 
     use super::*;
 
@@ -827,6 +865,66 @@ mod tests {
             ("/p/dir".to_owned(), false),
             ("/p/link-other".to_owned(), true),
             ("/p/mode".to_owned(), false),
+        ]);
+    }
+
+    /// A file that the command rewrote itself is compared by content: the hash
+    /// before its first write against the recorded hash, whatever else changed;
+    /// a missing hash is changed content; and a file whose state before the first
+    /// write is not its first read was changed by something else, a race whose
+    /// content is not compared.
+    #[test]
+    fn a_rewritten_file_is_compared_by_content_and_a_change_before_the_write_is_a_race() {
+        let written = AccessBits::READ | AccessBits::WRITE;
+        let hashed = |inode, byte| {
+            let mut state = file(inode);
+            if let PathState::File { hash, .. } = &mut state {
+                *hash = Some(ContentHash([byte; 32]));
+            }
+            state
+        };
+        let observations = vec![
+            observed("/p/changed", written, false, hashed(2, 8)),
+            observed("/p/gone", written, false, PathState::Absent),
+            observed("/p/no-hash", written, false, file(2)),
+            observed("/p/raced", written, false, hashed(2, 7)),
+            observed("/p/same", written, false, hashed(2, 7)),
+            observed("/p/unnoted", written, false, hashed(2, 7)),
+        ];
+        let accesses = Accesses::new();
+        let mut first_reads = FirstReads::new();
+        let before = |inode| {
+            BeforeWrite {
+                metadata: Some(noted(inode)),
+                hash: Some([7; 32]),
+            }
+        };
+        for (path, state) in [
+            ("/p/changed", Some(before(1))),
+            ("/p/gone", Some(before(1))),
+            ("/p/raced", Some(before(3))),
+            ("/p/same", Some(before(1))),
+            ("/p/no-hash", Some(before(1))),
+            ("/p/unnoted", None),
+        ] {
+            let path = AbsolutePath::new(path).unwrap();
+            first_reads.note(&path, noted(1), &accesses);
+            if let Some(state) = state {
+                first_reads.note_before_write(&path, state);
+            }
+        }
+        let changed: Vec<(String, bool, Option<bool>)> =
+            changed_after_read(&observations, &first_reads)
+                .into_iter()
+                .map(|file| (file.path.display().to_string(), file.written, file.content))
+                .collect();
+        assert_eq!(changed, [
+            ("/p/changed".to_owned(), true, Some(true)),
+            ("/p/gone".to_owned(), true, Some(true)),
+            ("/p/no-hash".to_owned(), true, Some(true)),
+            ("/p/raced".to_owned(), false, None),
+            ("/p/same".to_owned(), true, Some(false)),
+            ("/p/unnoted".to_owned(), true, Some(true)),
         ]);
     }
 

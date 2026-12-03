@@ -33,7 +33,9 @@
 //! and any other argument does nothing. Relative paths are relative to the step's
 //! working directory. As the Linux tracer does, the fake notes the metadata of each
 //! file that a step reads or runs before it writes it, at the moment of the read,
-//! so `rw` and `bump` leave a result that is not cached.
+//! and the file's state before the first write of it, so `rw` with other content
+//! and `bump` rewrite what the step read: the result is cached, and the next check
+//! of the step runs it again.
 
 #![allow(
     clippy::disallowed_macros,
@@ -65,9 +67,9 @@ use kizz_store::{
     Store, TaskId, TaskRecord, Verdict, Writer,
 };
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Connection,
-    EchoSink, FirstReads, OutputStream, ProcessTree, RunRequest, RunResult, Termination,
-    TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CaptureMode, CapturedOutput,
+    Connection, EchoSink, FirstReads, OutputStream, ProcessTree, RunRequest, RunResult,
+    Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -76,14 +78,6 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// The program hash of the tasks that run steps directly.
 const PROGRAM: [u8; 32] = [7; 32];
-
-/// The full reason line of a step whose previous run read `state.txt` and then
-/// rewrote it, so its result was not cached.
-const REWROTE_STATE: &str = "  the previous run could not be cached: a file changed after the \
-                             command read it:";
-
-/// The entry line under [`REWROTE_STATE`]: `state.txt`, which the command wrote.
-const REWROTE_STATE_FILE: &str = "    `state.txt`: written by this command";
 
 /// A tracer failure from `error`.
 fn tracer_failure(error: &dyn Error) -> TraceError {
@@ -104,14 +98,19 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
     let mut termination = Termination::Exited(0);
     let mut unknown = BTreeSet::new();
     let mut connections = BTreeSet::new();
-    let mut record = |path: PathBuf, kind: AccessKind| -> Result<(), TraceError> {
-        let path = AbsolutePath::new(path).map_err(|error| tracer_failure(&error))?;
-        if matches!(kind, AccessKind::Read | AccessKind::Exec) {
-            first_reads.note_at(&path, &accesses);
-        }
-        accesses.record(path, kind);
-        Ok(())
-    };
+    // `before` is the state of the path before a write, read before the write.
+    let mut record =
+        |path: PathBuf, kind: AccessKind, before: Option<BeforeWrite>| -> Result<(), TraceError> {
+            let path = AbsolutePath::new(path).map_err(|error| tracer_failure(&error))?;
+            if matches!(kind, AccessKind::Read | AccessKind::Exec) {
+                first_reads.note_at(&path, &accesses);
+            }
+            if let Some(before) = before {
+                first_reads.note_before_write(&path, before);
+            }
+            accesses.record(path, kind);
+            Ok(())
+        };
     for arg in request.args.iter().skip(1) {
         let arg = arg.to_str().unwrap_or_default();
         let (op, rest) = arg.split_once(':').unwrap_or((arg, ""));
@@ -121,28 +120,31 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
         match op {
             "read" => {
                 let _content: Vec<u8> = fs::read(&path).unwrap_or_default();
-                record(path, AccessKind::Read)?;
+                record(path, AccessKind::Read, None)?;
             },
             "write" => {
+                let before = BeforeWrite::at(&path);
                 fs::write(&path, text).map_err(failed)?;
-                record(path, AccessKind::Write)?;
+                record(path, AccessKind::Write, Some(before))?;
             },
             "rw" => {
                 let _content: Vec<u8> = fs::read(&path).unwrap_or_default();
-                record(path.clone(), AccessKind::Read)?;
+                record(path.clone(), AccessKind::Read, None)?;
+                let before = BeforeWrite::at(&path);
                 fs::write(&path, text).map_err(failed)?;
-                record(path, AccessKind::Write)?;
+                record(path, AccessKind::Write, Some(before))?;
             },
             "bump" => {
                 let mut content = fs::read_to_string(&path).unwrap_or_default();
-                record(path.clone(), AccessKind::Read)?;
+                record(path.clone(), AccessKind::Read, None)?;
+                let before = BeforeWrite::at(&path);
                 content.push('+');
                 fs::write(&path, content).map_err(failed)?;
-                record(path, AccessKind::Write)?;
+                record(path, AccessKind::Write, Some(before))?;
             },
-            "kernel" => record(path, AccessKind::Read)?,
-            "probe" => record(path, AccessKind::Probe)?,
-            "list" => record(path, AccessKind::List)?,
+            "kernel" => record(path, AccessKind::Read, None)?,
+            "probe" => record(path, AccessKind::Probe, None)?,
+            "list" => record(path, AccessKind::List, None)?,
             "signal" => termination = Termination::Signaled(9),
             "unknown" => {
                 unknown.insert(
@@ -258,18 +260,26 @@ struct Built {
 }
 
 impl Built {
+    /// The decision on step `step` of task `task`.
+    fn decision(
+        &self,
+        task: usize,
+        step: usize,
+    ) -> TestResult<&StepDecision> {
+        Ok(self
+            .decisions
+            .get(task)
+            .and_then(|steps| steps.get(step))
+            .ok_or("no such step")?)
+    }
+
     /// The verdict on step `step` of task `task`.
     fn verdict(
         &self,
         task: usize,
         step: usize,
     ) -> TestResult<&Verdict> {
-        Ok(&self
-            .decisions
-            .get(task)
-            .and_then(|steps| steps.get(step))
-            .ok_or("no such step")?
-            .verdict)
+        Ok(&self.decision(task, step)?.verdict)
     }
 }
 
@@ -1183,6 +1193,103 @@ fn a_step_that_writes_a_file_and_also_reads_it_is_explained_directly() -> TestRe
     Ok(())
 }
 
+/// A step that reads a file and rewrites it with other content lists the file
+/// under `rewrote 1 of its own inputs:` in `--explain`, `--verbose` and `kizz why`,
+/// saying that it runs again next pass, and its record is cached; its next check
+/// runs it again for that input, last written by this command, and that run, which
+/// rewrites the file with the same content, says so; the check after that is a
+/// cache hit.
+#[test]
+fn a_step_that_rewrites_its_own_input_lists_it_and_runs_again_once() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("state.txt", "old")?;
+    let tracer = FakeTracer::default();
+    let task = fixture.task(0, 3, "State")?;
+    let step = fixture.step(&["tool", "rw:state.txt=newer"])?;
+    let render = fixture.render(false);
+
+    let first = fixture.build(&tracer, &[(&task, &[&step])])?;
+    let decision = first.decision(0, 0)?;
+    let changed = "  read+write  `state.txt`: rewritten by this command, content changed; runs \
+                   again next pass";
+    assert_eq!(
+        render.decision_full(decision),
+        lines(&[
+            "ran because:",
+            "  never run: there is no record for this step",
+            "rewrote 1 of its own inputs:",
+            changed,
+        ])
+    );
+    assert_eq!(
+        render.decision_detail(decision, Some(20)),
+        render.decision_full(decision)
+    );
+    assert!(
+        fixture.why(false)?.contains(&format!(
+            "    rewrote 1 of its own inputs:\n    {changed}\n"
+        )),
+        "{}",
+        fixture.why(false)?
+    );
+    let records = {
+        let store = fixture.store()?;
+        let records = store.read()?.scan::<StepRecord>(&[])?;
+        store.close()?;
+        records
+    };
+    let (_, record) = records.first().ok_or("no record")?;
+    assert_eq!(record.not_cached, None);
+    assert_eq!(record.rewritten.len(), 1);
+    assert_eq!(
+        record.rewritten.first().map(|file| file.content),
+        Some(Some(true))
+    );
+
+    // An older modification time makes the rewrite with the same bytes change the
+    // file's metadata, whatever the clock's resolution.
+    File::options()
+        .write(true)
+        .open(fixture.path("state.txt"))?
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH))?;
+    let second = fixture.build(&tracer, &[(&task, &[&step])])?;
+    let decision = second.decision(0, 0)?;
+    let same = "  read+write  `state.txt`: rewritten by this command with the same content";
+    assert_eq!(
+        render.decision_full(decision),
+        lines(&[
+            "ran because:",
+            "  1 input changed:",
+            "    read+write  `state.txt`: rewritten by this command, content changed; last \
+             written by this command on its previous run",
+            "      re-ran because `state.txt` changed; this command writes that file and also \
+             reads it",
+            "rewrote 1 of its own inputs:",
+            same,
+        ])
+    );
+    assert_eq!(render.status(&decision.verdict), "changed (1 read)");
+    assert_eq!(
+        render.one_line(&decision.verdict),
+        "re-ran because `state.txt` changed; this command writes that file and also reads it"
+    );
+    assert!(
+        fixture
+            .why(false)?
+            .contains(&format!("    rewrote 1 of its own inputs:\n    {same}\n")),
+        "{}",
+        fixture.why(false)?
+    );
+
+    let third = fixture.build(&tracer, &[(&task, &[&step])])?;
+    assert_eq!(third.verdict(0, 0)?, &Verdict::Cached);
+    assert_eq!(render.decision_full(third.decision(0, 0)?), [
+        "cached: no recorded input changed"
+    ]);
+    assert_eq!(tracer.runs(), 2);
+    Ok(())
+}
+
 /// The self-inflicted causes of `verdict`'s changed inputs, in order.
 fn self_inflicted(verdict: &Verdict) -> TestResult<Vec<Option<SelfInflicted>>> {
     let Verdict::Ran(explanation) = verdict else {
@@ -1212,15 +1319,14 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
 
     fixture.write("state.txt", "xyz")?;
     let second = fixture.build(&tracer, &[(&task, &[&bump])])?;
-    // The step reads the file and then rewrites it, so its result is never cached,
-    // and each explanation starts with that reason.
+    // The step reads the file and then rewrites it itself, so its result is
+    // cached; the edit outside kizz is the reason it runs again, and the step's
+    // own rewrite of the content it read is not reported over that change.
     assert_eq!(
         fixture.full(second.verdict(0, 0)?, false),
         lines(&[
             "ran because:",
-            REWROTE_STATE,
-            REWROTE_STATE_FILE,
-            "  1 input changed since:",
+            "  1 input changed:",
             "    read  `state.txt`: size changed from 2 to 3 bytes; last written by something \
              outside kizz",
         ])
@@ -1235,17 +1341,14 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
         fixture.full(verdict, false),
         lines(&[
             "ran because:",
-            REWROTE_STATE,
-            REWROTE_STATE_FILE,
-            "  1 input changed since:",
+            "  1 input changed:",
             "    read  `state.txt`: size changed from 4 to 7 bytes; last written by something \
              outside kizz",
         ])
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
-        "the previous run could not be cached: a file changed after the command read it; \
-         read `state.txt`: size changed from 4 to 7 bytes"
+        "read `state.txt`: size changed from 4 to 7 bytes"
     );
     assert_eq!(self_inflicted(verdict)?, [None]);
     assert_eq!(third.warnings, Vec::<RepeatedWarning>::new());
@@ -1276,9 +1379,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
         fixture.full(second.verdict(1, 0)?, false),
         lines(&[
             "ran because:",
-            REWROTE_STATE,
-            REWROTE_STATE_FILE,
-            "  1 input changed since:",
+            "  1 input changed:",
             "    read  `state.txt`: size changed from 2 to 4 bytes; last written by step 1 of \
              kizz.md:3 (Other) in this build",
         ])
@@ -1295,28 +1396,34 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
         fixture.full(verdict, false),
         lines(&[
             "ran because:",
-            REWROTE_STATE,
-            REWROTE_STATE_FILE,
-            "  1 input changed since:",
+            "  1 input changed:",
             "    read  `state.txt`: size changed from 5 to 8 bytes; last written by step 1 of \
              kizz.md:3 (Other) in this build",
         ])
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
-        "the previous run could not be cached: a file changed after the command read it; \
-         read `state.txt`: size changed from 5 to 8 bytes"
+        "read `state.txt`: size changed from 5 to 8 bytes"
     );
     assert_eq!(self_inflicted(verdict)?, [None]);
     assert_eq!(third.warnings, Vec::<RepeatedWarning>::new());
 
     // With nothing changed since, the step runs again only because its previous
-    // run was not cached, and it rewrites the file once more.
+    // run rewrote the file it read with other content, and it rewrites it once
+    // more.
     let fourth = fixture.build(&tracer, &[(&state, &[&bump])])?;
     assert_eq!(
         fixture.full(fourth.verdict(0, 0)?, false),
-        lines(&["ran because:", REWROTE_STATE, REWROTE_STATE_FILE])
+        lines(&[
+            "ran because:",
+            "  1 input changed:",
+            "    read+write  `state.txt`: rewritten by this command, content changed; last \
+             written by this command on its previous run",
+            "      re-ran because `state.txt` changed; this command writes that file and also \
+             reads it",
+        ])
     );
+    assert_eq!(fourth.warnings, Vec::<RepeatedWarning>::new());
     // Rewritten in an earlier build, the file names that build's writer instead.
     fixture.build(&tracer, &[(&other, &[&write("dd")?])])?;
     let sixth = fixture.build(&tracer, &[(&state, &[&bump])])?;
@@ -1324,9 +1431,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
         fixture.full(sixth.verdict(0, 0)?, false),
         lines(&[
             "ran because:",
-            REWROTE_STATE,
-            REWROTE_STATE_FILE,
-            "  1 input changed since:",
+            "  1 input changed:",
             "    read  `state.txt`: size changed from 10 to 2 bytes; last written by step 1 of \
              kizz.md:3 (Other) in an earlier build",
         ])

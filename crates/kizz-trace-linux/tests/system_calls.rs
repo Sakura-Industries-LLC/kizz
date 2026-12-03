@@ -77,9 +77,9 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, AccessKind, AccessKinds, Accesses, Cancellation, CaptureMode, CapturedOutput,
-    FileMetadata, FirstReads, IncompleteReason, RunRequest, RunResult, StdioEcho, Termination,
-    TraceError, Tracer,
+    AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
+    CapturedOutput, FileMetadata, FirstReads, IncompleteReason, RunRequest, RunResult, StdioEcho,
+    Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::{LinuxTracer, TRACKED_SYSTEM_CALLS, UNTRACEABLE_SYSTEM_CALLS};
 use libc::{c_int, c_long};
@@ -283,6 +283,7 @@ fn helper_process() {
         "unix_stream" => helper_unix_stream().unwrap(),
         "unix_missing" => helper_unix_missing().unwrap(),
         "unix_abstract" => helper_unix_abstract().unwrap(),
+        "before_write" => helper_before_write().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -2340,6 +2341,101 @@ fn a_script_that_runs_reports_its_own_first_read() {
         result.first_reads.get(&interpreter).copied(),
         FileMetadata::at(Path::new("/bin/sh"))
     );
+}
+
+/// The files of [`helper_before_write`], each read first and then written by the
+/// one way of writing that its name gives.
+const WRITTEN_AFTER_READ: [&str; 11] = [
+    "w-create",
+    "w-append",
+    "w-open",
+    "w-read-write",
+    "w-truncate",
+    "w-rename",
+    "w-unlink",
+    "w-chmod",
+    "w-fchmod",
+    "w-chown",
+    "w-times",
+];
+
+/// Read each file of [`WRITTEN_AFTER_READ`], then write it once in the way its
+/// name gives: created over with new content, appended to, opened for writing and
+/// left as it is, opened for reading and writing and truncated through that
+/// descriptor, truncated by path, renamed onto, removed, its mode changed by path
+/// and through a descriptor, its owner set to the same owner, and its times set
+/// through a descriptor. Then write `w-first`, read it, and write it again.
+fn helper_before_write() -> Outcome<()> {
+    for name in WRITTEN_AFTER_READ {
+        if name != "w-read-write" {
+            fs::read(name)?;
+        }
+    }
+    fs::write("w-create", "created over")?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open("w-append")?
+        .write_all(b" and more")?;
+    drop(fs::OpenOptions::new().write(true).open("w-open")?);
+    let mut both = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("w-read-write")?;
+    let mut content = Vec::new();
+    both.read_to_end(&mut content)?;
+    both.set_len(1)?;
+    drop(both);
+    let path = CString::new("w-truncate")?;
+    // SAFETY: `path` is a NUL-terminated string.
+    if unsafe { libc::truncate(path.as_ptr(), 1) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    fs::write("w-rename-source", "renamed onto")?;
+    fs::rename("w-rename-source", "w-rename")?;
+    fs::remove_file("w-unlink")?;
+    fs::set_permissions("w-chmod", fs::Permissions::from_mode(0o600))?;
+    fs::File::open("w-fchmod")?.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let metadata = fs::metadata("w-chown")?;
+    std::os::unix::fs::chown(
+        "w-chown",
+        Some(std::os::unix::fs::MetadataExt::uid(&metadata)),
+        Some(std::os::unix::fs::MetadataExt::gid(&metadata)),
+    )?;
+    fs::File::open("w-times")?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    fs::write("w-first", "one")?;
+    fs::read("w-first")?;
+    fs::write("w-first", "two")?;
+    Ok(())
+}
+
+/// For each way of writing a file that it first read, the tracer notes the
+/// file's metadata and content hash before that first write, as the test read
+/// them before the run; a file that the command wrote before it read it has no
+/// first read and no state before a write.
+#[test]
+fn the_state_before_the_first_write_of_a_file_read_first_is_noted() {
+    let workspace = Workspace::new().unwrap();
+    workspace.create(&WRITTEN_AFTER_READ).unwrap();
+    let before: Vec<(&str, BeforeWrite)> = WRITTEN_AFTER_READ
+        .iter()
+        .map(|name| (*name, BeforeWrite::at(&workspace.path(name))))
+        .collect();
+    let result = run_successfully(&helper("before_write", &workspace.root).unwrap()).unwrap();
+    for (name, state) in before {
+        assert!(state.metadata.is_some() && state.hash.is_some(), "{name}");
+        let path = AbsolutePath::new(workspace.path(name)).unwrap();
+        assert!(result.first_reads.get(&path).is_some(), "{name}");
+        assert_eq!(
+            result.first_reads.before_write(&path),
+            Some(&state),
+            "{name}"
+        );
+        let written = workspace.kinds(&result, name).unwrap().unwrap();
+        assert!(written.contains(AccessKind::Write), "{name}: {written}");
+    }
+    let first = AbsolutePath::new(workspace.path("w-first")).unwrap();
+    assert_eq!(result.first_reads.get(&first), None);
+    assert_eq!(result.first_reads.before_write(&first), None);
 }
 
 /// The Linux tracer answers the attribute query of the tracer interface: through a

@@ -2025,155 +2025,314 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
     Ok(())
 }
 
-/// The review's example: a command that reads `input` and then rewrites it. Its
-/// result is not cached, without a warning, because the command itself changed
-/// the file, and the next build runs it again with a reason that names `input` and
-/// says that the command wrote it.
+/// The `kizz.md` body of a task that reads `input` and rewrites it with `new`, a
+/// command that changes its input once and then leaves it as it is.
+const REWRITE_INPUT: &str = "run(\"sh\", \"-c\", \"cat input > output; printf 'new\\\\n' > \
+                             input\")";
+
+/// The command of [`REWRITE_INPUT`] as a step line shows it.
+const REWRITE_COMMAND: &str = "sh -c cat input > output; printf 'new\\n' > input";
+
+/// The review's example: a command that reads `input` and then rewrites it with
+/// other content. Its result is cached, without a warning and with no status
+/// `uncacheable`, and the build runs it again in pass 2, with a reason that names
+/// `input` as rewritten by this command; that run writes the same content, so the
+/// build settles in two passes and succeeds, and the next build is a cache hit
+/// that runs nothing. A second task, which runs once, keeps the build's pass limit
+/// above two.
 #[test]
-fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> TestResult {
+fn a_command_that_rewrites_a_file_it_read_settles_in_two_passes() -> TestResult {
     let project = Project::new()?;
     project.write("input", "the old input\n")?;
-    project.kizz_md("", &[(
-        "Rewrite",
-        "run(\"sh\", \"-c\", \"cat input > output; printf 'new\\\\n' > input\")",
-    )])?;
-    let command = "sh -c cat input > output; printf 'new\\n' > input";
+    project.kizz_md("", &[
+        ("Rewrite", REWRITE_INPUT),
+        ("Other", "run(\"true\")"),
+    ])?;
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    assert!(
-        untimed(&first).starts_with(&text(&[
+    assert_eq!(
+        untimed(&first),
+        text(&[
             &task("Rewrite", "kizz.md:3", 1, NEW, "OK"),
-            &bare_step(1, command, "OK"),
-        ])),
-        "{first:?}"
+            &bare_step(1, REWRITE_COMMAND, "OK"),
+            &task("Other", "kizz.md:10", 1, NEW, "OK"),
+            &bare_step(1, "true", "OK"),
+            &task("Rewrite", "kizz.md:3", 2, "changed (1 read)", "OK"),
+            &bare_step(1, REWRITE_COMMAND, "OK"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
+        ])
     );
     assert_eq!(first.stderr, "", "{first:?}");
+    assert_eq!(fs::read_to_string(project.root.join("output"))?, "new\n");
+    assert_eq!(fs::read_to_string(project.root.join("input"))?, "new\n");
+    for record in project.step_records()? {
+        assert_eq!(record.not_cached, None, "{record:?}");
+        assert!(
+            record
+                .rewritten
+                .iter()
+                .all(|file| file.content == Some(false)),
+            "{record:?}"
+        );
+    }
+
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        fs::read_to_string(project.root.join("output"))?,
-        "the old input\n"
+        untimed(&second),
+        text(&[
+            "ok: 2 tasks unchanged",
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached",
+        ])
     );
-    let records = project.step_records()?;
-    let record = records.first().ok_or("no record")?;
+    assert_eq!(second.stderr, "", "{second:?}");
+    assert!(!project.has_lock_file());
+    Ok(())
+}
+
+/// `--explain` lists what a step rewrote of its own inputs under the run that
+/// rewrote them, `rewrote N of its own inputs:`, each file saying that its content
+/// changed and that the step runs again next pass, and the run in pass 2 names each
+/// file as rewritten by this command, last written by this command, and its status
+/// counts them by kind; `--verbose` prints the same lists under the task lines,
+/// pass 2's run listing both files as rewritten with the same content, `kizz why`
+/// the reasons of the last run, and no status reads `uncacheable`.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one golden test of the three outputs that show the same lists"
+)]
+fn a_step_that_rewrites_files_it_read_lists_them_and_runs_again() -> TestResult {
+    let body = "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new > a.txt; echo new > \
+                b.txt\")";
+    let command = "sh -c cat a.txt b.txt > output; echo new > a.txt; echo new > b.txt";
+    let start = || -> TestResult<Project> {
+        let project = Project::new()?;
+        project.write("a.txt", "old a\n")?;
+        project.write("b.txt", "old b\n")?;
+        project.kizz_md("", &[("Rewrite", body), ("Other", "run(\"true\")")])?;
+        Ok(project)
+    };
+    let rewrote = |indent: &str| {
+        [
+            format!("{indent}rewrote 2 of its own inputs:"),
+            format!(
+                "{indent}  read+write  `a.txt`: rewritten by this command, content changed; runs \
+                 again next pass"
+            ),
+            format!(
+                "{indent}  read+write  `b.txt`: rewritten by this command, content changed; runs \
+                 again next pass"
+            ),
+        ]
+        .join("\n")
+    };
+    let rewrote_same = |indent: &str| {
+        [
+            format!("{indent}rewrote 2 of its own inputs:"),
+            format!(
+                "{indent}  read+write  `a.txt`: rewritten by this command with the same content"
+            ),
+            format!(
+                "{indent}  read+write  `b.txt`: rewritten by this command with the same content"
+            ),
+        ]
+        .join("\n")
+    };
+    let ran_again = |indent: &str| {
+        let reason = |file: &str| {
+            [
+                format!(
+                    "{indent}    read+write  `{file}`: rewritten by this command, content \
+                     changed; last written by this command on its previous run"
+                ),
+                format!(
+                    "{indent}      re-ran because `{file}` changed; this command writes that \
+                     file and also reads it"
+                ),
+            ]
+            .join("\n")
+        };
+        format!(
+            "{indent}ran because:\n{indent}  2 inputs changed:\n{}\n{}",
+            reason("a.txt"),
+            reason("b.txt")
+        )
+    };
+
+    let plain = start()?;
+    let built = plain.run("", &["build", "ci"])?;
+    assert_eq!(built.status, Some(0), "{built:?}");
+    let shown = untimed(&built);
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 2, "changed (2 read)", "OK"),
+            bare_step(1, command, "OK")
+        )),
+        "{built:?}"
+    );
+    for hidden in [
+        "`a.txt`",
+        "`b.txt`",
+        "rewrote",
+        "ran because",
+        "uncacheable",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden} in {built:?}");
+    }
+    let why = plain.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(why.stdout.contains(&ran_again("    ")), "{why:?}");
+    for line in why.stdout.lines() {
+        assert!(line.matches('`').count() <= 2, "two paths on {line:?}");
+    }
+
+    let explained = start()?.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(explained.status, Some(0), "{explained:?}");
+    let shown = untimed(&explained);
+    assert!(
+        shown.contains(&format!(
+            "{}\n    ran because:\n      {NEVER_RUN}\n{}\n",
+            bare_step(1, command, "OK"),
+            rewrote("    ")
+        )),
+        "{explained:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 2, "changed (2 read)", "OK"),
+            bare_step(1, command, "OK"),
+            ran_again("    ")
+        )),
+        "{explained:?}"
+    );
+    assert!(!shown.contains("uncacheable"), "{explained:?}");
+
+    let verbose = start()?.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    let shown = untimed(&verbose);
+    assert!(
+        shown.contains(&format!(
+            "{}\n  ran because:\n    {NEVER_RUN}\n{}\n",
+            task("Rewrite", "kizz.md:3", 1, NEW, "OK"),
+            rewrote("  ")
+        )),
+        "{verbose:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 2, "changed (2 read)", "OK"),
+            ran_again("  "),
+            rewrote_same("  ")
+        )),
+        "{verbose:?}"
+    );
+    assert!(!shown.contains("uncacheable"), "{verbose:?}");
+    Ok(())
+}
+
+/// A command that reads files and then rewrites one with the same bytes, opens
+/// another for writing without writing, and only sets the time of a third, takes
+/// one pass: its result is cached, its record lists the files with the same
+/// content, and the next build is a cache hit.
+#[test]
+fn a_rewrite_with_the_same_bytes_an_open_for_writing_or_a_new_time_takes_one_pass() -> TestResult {
+    let project = Project::new()?;
+    project.write("a", "same\n")?;
+    project.write("b", "kept\n")?;
+    project.write("c", "timed\n")?;
+    let script = "cat a b c > /dev/null; printf 'same\\\\n' > a; : >> b; touch -t 200001010000 c";
+    project.kizz_md("", &[(
+        "Same",
+        &format!("run(\"sh\", \"-c\", \"{script}\")"),
+    )])?;
+    let command = "sh -c cat a b c > /dev/null; printf 'same\\n' > a; : >> b; touch -t \
+                   200001010000 c";
+
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        record.not_cached,
-        Some(NotCachedReason::ChangedAfterRead {
-            files: vec![ChangedRead {
-                path: project.root.join("input"),
-                written: true,
-                content: None,
-            }],
+        untimed(&first),
+        text(&[
+            &task("Same", "kizz.md:3", 1, NEW, "OK"),
+            &bare_step(1, &cut(command), "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(first.stderr, "", "{first:?}");
+    let records = project.step_records()?;
+    let [record] = records.as_slice() else {
+        return Err(format!("expected one record, found {records:?}").into());
+    };
+    assert_eq!(record.not_cached, None, "{record:?}");
+    assert!(
+        record
+            .rewritten
+            .iter()
+            .all(|file| file.written && file.content == Some(false)),
+        "{record:?}"
+    );
+    assert!(
+        record.rewritten.contains(&ChangedRead {
+            path: project.root.join("c"),
+            written: true,
+            content: Some(false),
         }),
         "{record:?}"
     );
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    let status = "uncacheable (1 file)";
-    assert!(
-        untimed(&second).starts_with(&text(&[
-            &task("Rewrite", "kizz.md:3", 1, status, "OK"),
-            &bare_step(1, command, "OK"),
-        ])),
-        "{second:?}"
-    );
-    assert_eq!(second.stderr, "", "{second:?}");
-    // The progress lines name no file; `kizz why` names `input` and who changed it.
-    assert!(!untimed(&second).contains("`input`"), "{second:?}");
-    let why = project.run("", &["why"])?;
-    assert!(
-        why.stdout.contains(
-            "      the previous run could not be cached: a file changed after the command read \
-             it:\n        `input`: written by this command\n"
-        ),
-        "{why:?}"
+    assert_eq!(
+        untimed(&second),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     Ok(())
 }
 
-/// The user's case of step 2a: a build whose step rewrites files that it read.
-/// By default its progress lines show the short status `uncacheable (2 files)`,
-/// once, on the task line, and no path; `--verbose` prints the detail under the
-/// task line, one file to a line with who changed it; and `--explain` and
-/// `kizz why` give every file with who changed it, one to a line.
+/// A step that changed its own input in a run that no pass of its build followed,
+/// here `kizz run`, runs again in the next build, for that input, rewritten by
+/// this command.
 #[test]
-fn a_step_that_rewrites_files_it_read_has_a_short_status_and_a_formatted_detail() -> TestResult {
+fn a_step_whose_rewrite_no_pass_followed_runs_again_in_the_next_build() -> TestResult {
     let project = Project::new()?;
-    project.write("a.txt", "old a\n")?;
-    project.write("b.txt", "old b\n")?;
-    project.kizz_md("", &[(
-        "Rewrite",
-        "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new >> a.txt; echo new >> \
-         b.txt\")",
-    )])?;
-    let command = "sh -c cat a.txt b.txt > output; echo new >> a.txt; echo new >> b.txt";
-    let first = project.run("", &["build", "ci"])?;
-    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("input", "the old input\n")?;
+    project.write(
+        "kizz.md",
+        &format!(
+            "# Rewrite\n\n```starlark ci name=rewrite\nenv.inherit(\"PATH\")\n{REWRITE_INPUT}\n\
+             ```\n"
+        ),
+    )?;
+    let ran = project.run("", &["run", "rewrite"])?;
+    assert_eq!(ran.status, Some(0), "{ran:?}");
+    assert_eq!(fs::read_to_string(project.root.join("input"))?, "new\n");
 
-    let detail = "the previous run could not be cached: 2 files changed after the command read \
-                  them:";
-    let files = [
-        "`a.txt`: written by this command",
-        "`b.txt`: written by this command",
-    ];
-    let block = |indent: &str| {
-        let mut lines = vec![
-            format!("{indent}ran because:"),
-            format!("{indent}  {detail}"),
-        ];
-        lines.extend(files.iter().map(|file| format!("{indent}    {file}")));
-        lines.join("\n")
-    };
-
-    let plain = project.run("", &["build", "ci"])?;
-    assert_eq!(plain.status, Some(0), "{plain:?}");
-    let shown = untimed(&plain);
+    let built = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(built.status, Some(0), "{built:?}");
+    let shown = untimed(&built);
     assert!(
         shown.starts_with(&text(&[
-            &task("Rewrite", "kizz.md:3", 1, "uncacheable (2 files)", "OK"),
-            &bare_step(1, command, "OK"),
+            &task("rewrite", "kizz.md:3", 1, "changed (1 read)", "OK"),
+            &bare_step(1, REWRITE_COMMAND, "OK"),
+            "    ran because:",
+            "      1 input changed:",
+            "        read+write  `input`: rewritten by this command, content changed; last \
+             written by this command on its previous run",
         ])),
-        "{plain:?}"
-    );
-    assert_eq!(shown.matches("uncacheable").count(), 1, "{plain:?}");
-    for hidden in ["`a.txt`", "`b.txt`", "written by", "ran because"] {
-        assert!(!shown.contains(hidden), "{hidden} in {plain:?}");
-    }
-
-    let verbose = project.run("", &["--verbose", "build", "ci"])?;
-    assert_eq!(verbose.status, Some(0), "{verbose:?}");
-    let shown = untimed(&verbose);
-    assert!(
-        shown.contains(&format!(
-            "{}\n{}\n",
-            task("Rewrite", "kizz.md:3", 1, "uncacheable (2 files)", "OK"),
-            block("  ")
-        )),
-        "{verbose:?}"
+        "{built:?}"
     );
     assert!(
-        shown.contains(&format!("\n{}\n", bare_step(1, command, "OK"))),
-        "{verbose:?}"
+        shown.ends_with("build succeeded: 1 task, 0 failed, 1 ran, 0 cached\n"),
+        "{built:?}"
     );
-    assert_eq!(shown.matches(detail).count(), 1, "{verbose:?}");
-
-    let explained = project.run("", &["build", "--explain", "ci"])?;
-    assert_eq!(explained.status, Some(0), "{explained:?}");
-    assert!(
-        untimed(&explained).contains(&format!(
-            "{}\n{}\n",
-            bare_step(1, command, "OK"),
-            block("    ")
-        )),
-        "{explained:?}"
-    );
-
-    let why = project.run("", &["why"])?;
-    assert_eq!(why.status, Some(0), "{why:?}");
-    assert!(why.stdout.contains(&block("    ")), "{why:?}");
-    for line in why.stdout.lines() {
-        assert!(line.matches('`').count() <= 2, "two paths on {line:?}");
-    }
     Ok(())
 }
 
@@ -2244,6 +2403,58 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
         }),
         "{record:?}"
     );
+    assert!(!project.has_lock_file());
+    Ok(())
+}
+
+/// A command that reads a file, waits on a FIFO, and then rewrites the file
+/// itself; the test edits the file while the command waits, between the command's
+/// read and its own write. That is a change by something else: the result is not
+/// cached, the build ends with the same warning line as for any such change, and
+/// the record names the file as changed by something else.
+#[test]
+fn a_file_changed_between_the_read_and_the_commands_own_write_is_a_loud_warning() -> TestResult {
+    let project = Project::new()?;
+    project.write("input", "the old input\n")?;
+    make_fifo(&project.root.join("fifo"))?;
+    let script = "cat input > copy; : > started; cat fifo; echo mine > input";
+    project.kizz_md("", &[(
+        "Wait",
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+    )])?;
+    let (child, lines) = project.start_build()?;
+    project.write("input", "edited while the command ran\n")?;
+    {
+        let mut fifo = fs::OpenOptions::new()
+            .write(true)
+            .open(project.root.join("fifo"))?;
+        io::Write::write_all(&mut fifo, b"done\n")?;
+    }
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{rest:?} {stderr}");
+    let shown: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
+    let kind = warning_kind("1 file changed by something else during a run", "kizz.md:3");
+    assert!(shown.contains(&kind.as_str()), "{rest:?}");
+    assert_eq!(fs::read_to_string(project.root.join("input"))?, "mine\n");
+    let records = project.step_records()?;
+    let record = records.first().ok_or("no record")?;
+    assert_eq!(
+        record.not_cached,
+        Some(NotCachedReason::ChangedAfterRead {
+            files: vec![ChangedRead {
+                path: project.root.join("input"),
+                written: false,
+                content: None,
+            }],
+        }),
+        "{record:?}"
+    );
+    assert_eq!(record.rewritten, Vec::new());
     assert!(!project.has_lock_file());
     Ok(())
 }
