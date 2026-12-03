@@ -22,9 +22,9 @@
 use std::path::{Path, PathBuf};
 
 use kizz_store::{
-    AccessBits, Capture, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
-    FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason, Reason, SelfInflicted,
-    TaskLabel, Verdict, Writer, changed_reads_head, unknown_calls_head,
+    AccessBits, Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision,
+    FetchExplanation, FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason,
+    Reason, SelfInflicted, TaskLabel, Verdict, Writer, changed_reads_head, unknown_calls_head,
 };
 
 use crate::{explain::RepeatedWarning, warning::location};
@@ -282,6 +282,147 @@ pub fn access_kinds(bits: AccessBits) -> String {
     .join(", ")
 }
 
+/// How a command used a changed input, as an explanation names it ("Access kinds
+/// of a changed input"), in strength order: the order in which an input lists its
+/// kinds, the first of which is its summary kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputKind {
+    /// The command read the content.
+    Read,
+    /// The command ran the path as a program, or the kernel loaded it to run one.
+    Exec,
+    /// The command read the directory's entries.
+    List,
+    /// The command read or listed the extended attributes.
+    Xattr,
+    /// The command checked only existence or metadata, and never read the path.
+    Probe,
+    /// The command looked for the path and did not find it; now it exists.
+    Missing,
+    /// The command wrote the path.
+    Write,
+    /// The input holds no access kind.
+    Unknown,
+}
+
+impl InputKind {
+    /// Every kind, in strength order.
+    pub const ALL: [Self; 8] = [
+        Self::Read,
+        Self::Exec,
+        Self::List,
+        Self::Xattr,
+        Self::Probe,
+        Self::Missing,
+        Self::Write,
+        Self::Unknown,
+    ];
+
+    /// The kind as output names it, such as `read`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Exec => "exec",
+            Self::List => "list",
+            Self::Xattr => "xattr",
+            Self::Probe => "probe",
+            Self::Missing => "missing",
+            Self::Write => "write",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The kinds that an explanation lists for `input`, in strength order: `missing`
+/// alone for an input that appeared, whatever its access; `unknown` alone for an
+/// input without access or with none of the known kinds; otherwise each recorded
+/// kind, with `write` only when the input is self-inflicted or write is its only
+/// kind.
+#[must_use]
+pub fn input_kinds(input: &ChangedInput) -> Vec<InputKind> {
+    if input.change == Change::Appeared {
+        return vec![InputKind::Missing];
+    }
+    let Some(bits) = input.access else {
+        return vec![InputKind::Unknown];
+    };
+    let write_only = bits.0 == AccessBits::WRITE;
+    let kinds: Vec<InputKind> = [
+        (AccessBits::READ, InputKind::Read),
+        (AccessBits::EXEC, InputKind::Exec),
+        (AccessBits::LIST, InputKind::List),
+        (AccessBits::XATTR, InputKind::Xattr),
+        (AccessBits::PROBE, InputKind::Probe),
+        (AccessBits::WRITE, InputKind::Write),
+    ]
+    .into_iter()
+    .filter(|(bit, kind)| {
+        bits.contains(*bit)
+            && (*kind != InputKind::Write || write_only || input.self_inflicted.is_some())
+    })
+    .map(|(_, kind)| kind)
+    .collect();
+    if kinds.is_empty() {
+        vec![InputKind::Unknown]
+    } else {
+        kinds
+    }
+}
+
+/// The summary kind of `input`: the first, strongest, of its [`input_kinds`].
+#[must_use]
+pub fn summary_kind(input: &ChangedInput) -> InputKind {
+    input_kinds(input)
+        .first()
+        .copied()
+        .unwrap_or(InputKind::Unknown)
+}
+
+/// The kinds label of `input`: its [`input_kinds`] joined with `+`, such as
+/// `read+probe`.
+#[must_use]
+pub fn kinds_label(input: &ChangedInput) -> String {
+    input_kinds(input)
+        .iter()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// The text of the change of `input`, as an entry of changed inputs shows it
+/// before the writer: `content changed (hash differs)`, or `the program changed
+/// (hash differs)` for an input whose summary kind is `exec`; `metadata only, not
+/// read, so not hashed: ` and each differing field as `name old → new`; `looked
+/// for and not found, now appeared`; for any other change of an input whose
+/// summary kind is `probe`, `not read, so not hashed: ` and the change; and
+/// otherwise the change as it reads.
+#[must_use]
+pub fn change_text(input: &ChangedInput) -> String {
+    let summary = summary_kind(input);
+    match &input.change {
+        Change::Content if summary == InputKind::Exec => {
+            "the program changed (hash differs)".to_owned()
+        },
+        Change::Metadata { old, new } => {
+            let fields: Vec<String> = old
+                .changed_fields(new)
+                .into_iter()
+                .map(|field| format!("{} {} → {}", field.name, field.old, field.new))
+                .collect();
+            let head = "metadata only, not read, so not hashed";
+            if fields.is_empty() {
+                head.to_owned()
+            } else {
+                format!("{head}: {}", fields.join(", "))
+            }
+        },
+        Change::Appeared => "looked for and not found, now appeared".to_owned(),
+        change if summary == InputKind::Probe => format!("not read, so not hashed: {change}"),
+        change => change.to_string(),
+    }
+}
+
 impl Render {
     /// The reason of the warning for a step that re-ran in consecutive builds for
     /// the same self-inflicted reason, without its list of inputs.
@@ -443,17 +584,24 @@ impl Render {
         )
     }
 
-    /// One changed input as an entry: the path, then what changed and who last
-    /// wrote it, and under it the direct explanation of a self-inflicted one.
+    /// One changed input as an entry: its kinds label ([`kinds_label`]) padded with
+    /// spaces to `width`, two spaces and the path, then the text of its change
+    /// ([`change_text`]) and who last wrote it, and under it the direct
+    /// explanation of a self-inflicted one.
     fn input(
         &self,
         input: &ChangedInput,
+        width: usize,
     ) -> Entry {
         let mut entry = Entry::noted(
-            self.quoted_path(&input.path),
+            format!(
+                "{:<width$}  {}",
+                kinds_label(input),
+                self.quoted_path(&input.path)
+            ),
             format!(
                 "{}; last written by {}",
-                input.change,
+                change_text(input),
                 self.writer(&input.writer)
             ),
         );
@@ -480,9 +628,10 @@ impl Render {
             .or_else(|| {
                 inputs.first().map(|input| {
                     format!(
-                        "{} changed ({})",
+                        "{} {}: {}",
+                        kinds_label(input),
                         self.quoted_path(&input.path),
-                        input.change
+                        change_text(input)
                     )
                 })
             });
@@ -495,15 +644,25 @@ impl Render {
         }
     }
 
-    /// The detail of changed inputs: `reason`, then one entry for each input.
+    /// The detail of changed inputs: `reason`, then one entry for each input, each
+    /// kinds label padded to the longest label of all the inputs, also of those
+    /// that a cap leaves out.
     fn inputs_detail(
         &self,
         reason: String,
         inputs: &[ChangedInput],
     ) -> Detail {
+        let width = inputs
+            .iter()
+            .map(|input| kinds_label(input).len())
+            .max()
+            .unwrap_or(0);
         Detail {
             reason,
-            entries: inputs.iter().map(|input| self.input(input)).collect(),
+            entries: inputs
+                .iter()
+                .map(|input| self.input(input, width))
+                .collect(),
         }
     }
 
@@ -1113,5 +1272,105 @@ mod tests {
             "word 2: `-O0` became `-O2`",
             "word 4 removed: `-g`"
         ]);
+    }
+
+    /// A changed input of `path` with `change` and `access`, last written outside
+    /// kizz.
+    fn changed(
+        path: &str,
+        change: Change,
+        access: Option<u8>,
+    ) -> ChangedInput {
+        ChangedInput {
+            path: PathBuf::from(path),
+            change,
+            writer: Writer::Outside,
+            self_inflicted: None,
+            access: access.map(AccessBits),
+        }
+    }
+
+    #[test]
+    fn an_input_used_several_ways_lists_every_kind_in_strength_order() {
+        let every = AccessBits::PROBE
+            | AccessBits::XATTR
+            | AccessBits::LIST
+            | AccessBits::EXEC
+            | AccessBits::READ
+            | AccessBits::WRITE;
+        let mut input = changed("/w/a", Change::Content, Some(every));
+        assert_eq!(input_kinds(&input), [
+            InputKind::Read,
+            InputKind::Exec,
+            InputKind::List,
+            InputKind::Xattr,
+            InputKind::Probe,
+        ]);
+        assert_eq!(summary_kind(&input), InputKind::Read);
+        assert_eq!(kinds_label(&input), "read+exec+list+xattr+probe");
+        input.self_inflicted = Some(SelfInflicted::WritesAndReads);
+        assert_eq!(kinds_label(&input), "read+exec+list+xattr+probe+write");
+
+        let probe_list = changed(
+            "/w/b",
+            Change::Order,
+            Some(AccessBits::PROBE | AccessBits::LIST),
+        );
+        assert_eq!(kinds_label(&probe_list), "list+probe");
+        assert_eq!(summary_kind(&probe_list), InputKind::List);
+        assert_eq!(change_text(&probe_list), "order of entries changed");
+
+        let written = changed("/w/c", Change::Disappeared, Some(AccessBits::WRITE));
+        assert_eq!(kinds_label(&written), "write");
+        let appeared = changed("/w/d", Change::Appeared, Some(AccessBits::PROBE));
+        assert_eq!(input_kinds(&appeared), [InputKind::Missing]);
+        assert_eq!(
+            change_text(&appeared),
+            "looked for and not found, now appeared"
+        );
+        let program = changed("/w/e", Change::Content, Some(AccessBits::EXEC));
+        assert_eq!(change_text(&program), "the program changed (hash differs)");
+        let probed = changed("/w/f", Change::Disappeared, Some(AccessBits::PROBE));
+        assert_eq!(change_text(&probed), "not read, so not hashed: disappeared");
+
+        let render = render(false);
+        let detail = render.inputs_detail("3 inputs changed".to_owned(), &[
+            changed("/w/src/lib.rs", Change::Content, Some(AccessBits::READ)),
+            probe_list,
+            written,
+        ]);
+        assert_eq!(detail_lines(&detail, Some(1)), [
+            "3 inputs changed:",
+            "  read        `src/lib.rs`: content changed (hash differs); last written by \
+             something outside kizz",
+            "  … and 2 more",
+        ]);
+    }
+
+    #[test]
+    fn an_input_without_access_renders_unknown() {
+        let render = render(false);
+        for access in [None, Some(0)] {
+            let input = changed("/w/old", Change::Content, access);
+            assert_eq!(input_kinds(&input), [InputKind::Unknown]);
+            assert_eq!(summary_kind(&input), InputKind::Unknown);
+            let explanation = Explanation {
+                reasons: vec![Reason::InputsChanged {
+                    inputs: vec![input],
+                }],
+                repeated: Vec::new(),
+            };
+            let verdict = Verdict::Ran(explanation);
+            assert_eq!(render.full(&verdict), [
+                "ran because:",
+                "  1 input changed:",
+                "    unknown  `old`: content changed (hash differs); last written by something \
+                 outside kizz",
+            ]);
+            assert_eq!(
+                render.one_line(&verdict),
+                "unknown `old`: content changed (hash differs)"
+            );
+        }
     }
 }

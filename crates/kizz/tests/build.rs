@@ -499,8 +499,8 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
             &bare_step(1, "cat out.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
-            "        `out.txt`: appeared; last written by step 1 of kizz.md:10 (Make) in this \
-             build",
+            "        missing  `out.txt`: looked for and not found, now appeared; last written by \
+             step 1 of kizz.md:10 (Make) in this build",
             &pass(3),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
@@ -677,7 +677,7 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
             &bare_step(1, "cat in.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
-            "        `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
+            "        read  `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
              kizz.md:10 (Update) in this build",
             &pass(3),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
@@ -4171,5 +4171,382 @@ fn json_keeps_debug_lines_on_standard_error() -> TestResult {
         records.push(records_of(&run.stdout)?);
     }
     assert_eq!(records.first(), records.last());
+    Ok(())
+}
+
+/// The writer of every changed input in the tests of access kinds.
+const OUTSIDE: &str = "last written by something outside kizz";
+
+/// The kinds labels of the entries of changed inputs in `output` whose path and
+/// note read `rest`: each line that, after its indentation, holds a kinds label,
+/// at least two spaces, and then exactly `rest`.
+fn labels_of(
+    output: &str,
+    rest: &str,
+) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (label, after) = line.trim_start().split_once("  ")?;
+            (after.trim_start() == rest && !label.contains(' ')).then(|| label.to_owned())
+        })
+        .collect()
+}
+
+/// The one kinds label of the entry `rest` in `run`'s standard output, or an error
+/// with the output when there is not exactly one.
+fn label_of(
+    run: &Run,
+    rest: &str,
+) -> TestResult<String> {
+    match labels_of(&run.stdout, rest).as_slice() {
+        [label] => Ok(label.clone()),
+        labels => Err(format!("{} entries `{rest}`: {labels:?} in {run:?}", labels.len()).into()),
+    }
+}
+
+/// A time as explanations show it: seconds since the Unix epoch, nine decimals.
+fn epoch_seconds(
+    seconds: i64,
+    nanos: i64,
+) -> String {
+    format!("{seconds}.{nanos:09}")
+}
+
+/// The fields of a file's metadata that differ from `old` to `new`, as an
+/// explanation names them: size, modified, changed and inode, `name old → new`.
+fn differing_fields(
+    old: &fs::Metadata,
+    new: &fs::Metadata,
+) -> Vec<String> {
+    let fields = [
+        ("size", old.size().to_string(), new.size().to_string()),
+        (
+            "modified",
+            epoch_seconds(old.mtime(), old.mtime_nsec()),
+            epoch_seconds(new.mtime(), new.mtime_nsec()),
+        ),
+        (
+            "changed",
+            epoch_seconds(old.ctime(), old.ctime_nsec()),
+            epoch_seconds(new.ctime(), new.ctime_nsec()),
+        ),
+        ("inode", old.ino().to_string(), new.ino().to_string()),
+    ];
+    fields
+        .into_iter()
+        .filter(|(_, old, new)| old != new)
+        .map(|(name, old, new)| format!("{name} {old} → {new}"))
+        .collect()
+}
+
+/// A file that was read and whose content changed, with the same size, is a
+/// `read` input whose content changed; `kizz build --verbose`, `kizz why` and
+/// `kizz build --explain` show the same entry, with the label padded to its list.
+#[test]
+fn a_read_input_names_its_kind_in_every_explanation() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "aaa")?;
+    project.kizz_md("", &[("Read", "run(\"cat\", \"in.txt\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    let entry = format!("      read  `in.txt`: content changed (hash differs); {OUTSIDE}");
+    project.write("in.txt", "bbb")?;
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert!(
+        untimed(&verbose).contains(&format!("    1 input changed:\n{entry}\n")),
+        "{verbose:?}"
+    );
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains(&format!("      1 input changed:\n  {entry}\n")),
+        "{why:?}"
+    );
+
+    project.write("in.txt", "ccc")?;
+    let explain = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(explain.status, Some(0), "{explain:?}");
+    assert!(
+        untimed(&explain).contains(&format!("      1 input changed:\n  {entry}\n")),
+        "{explain:?}"
+    );
+    Ok(())
+}
+
+/// A program whose content changed, with the same size, is an `exec` input: the
+/// program changed. The program is a copy of `/bin/sh` whose last byte, in its
+/// section headers, which running it never reads, is changed.
+#[test]
+fn a_changed_program_is_an_exec_input() -> TestResult {
+    let project = Project::new()?;
+    let status = Command::new("/bin/cp")
+        .env_clear()
+        .arg("/bin/sh")
+        .arg(project.root.join("prog"))
+        .status()?;
+    assert!(status.success());
+    project.kizz_md("", &[("Exec", "run(\"./prog\", \"-c\", \"exit 0\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    // The new program is written to another file, which nothing runs, and renamed
+    // over the old one, so no child can inherit a handle open for writing on the
+    // program it runs.
+    let program = fs::read(project.root.join("prog"))?;
+    let mut changed = program.clone();
+    let last = changed.last_mut().ok_or("empty program")?;
+    *last ^= 1;
+    let new = project.root.join("prog.new");
+    fs::write(&new, &changed)?;
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&new, project.root.join("prog"))?;
+    assert_eq!(fs::read(project.root.join("prog"))?.len(), program.len());
+
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`prog`: the program changed (hash differs); {OUTSIDE}"),
+    )?;
+    assert!(label.starts_with("exec"), "{label} in {run:?}");
+    Ok(())
+}
+
+/// A file that was only checked, and then replaced by another file, is a
+/// `probe` input: its metadata only, not read, so not hashed, with the inode and
+/// every other field that differs, old and new; `kizz run` names it the same way
+/// on one line.
+#[test]
+fn a_replaced_probed_file_names_every_field_that_differs() -> TestResult {
+    let project = Project::new()?;
+    project.write("probed.txt", "a")?;
+    project.kizz_md("", &[("Probe", "run(\"test\", \"-e\", \"probed.txt\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    let path = project.root.join("probed.txt");
+    let old = fs::metadata(&path)?;
+
+    project.write("probed.new", "longer")?;
+    fs::rename(project.root.join("probed.new"), &path)?;
+    let new = fs::metadata(&path)?;
+    let fields = differing_fields(&old, &new);
+    assert!(fields.iter().any(|field| field.starts_with("inode ")));
+    let change = format!(
+        "metadata only, not read, so not hashed: {}",
+        fields.join(", ")
+    );
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        label_of(&run, &format!("`probed.txt`: {change}; {OUTSIDE}"))?,
+        "probe",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// A path that was looked for and not found, and now exists, is a `missing`
+/// input.
+#[test]
+fn a_path_that_appeared_is_a_missing_input() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Look",
+        "run(\"sh\", \"-c\", \"test -e later.txt || true\")",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("later.txt", "here")?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        label_of(
+            &run,
+            &format!("`later.txt`: looked for and not found, now appeared; {OUTSIDE}")
+        )?,
+        "missing",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// A listed directory with an entry added and one removed is a `list` input that
+/// names both, and one whose entries are the same in another order is a `list`
+/// input whose order changed. The test writes the reversed listing into the
+/// stored record.
+#[test]
+fn a_listed_directory_names_its_entries_or_its_order() -> TestResult {
+    let project = Project::new()?;
+    for name in ["a", "b"] {
+        project.write(&format!("listed/{name}"), name)?;
+    }
+    project.kizz_md("", &[("List", "run(\"ls\", \"listed\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    fs::remove_file(project.root.join("listed/a"))?;
+    project.write("listed/c", "c")?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`listed`: entries changed: + `c`, - `a`; {OUTSIDE}"),
+    )?;
+    assert!(label.starts_with("list"), "{label} in {run:?}");
+
+    let listed = project.root.join("listed");
+    let store = Store::open(project.cache.path())?;
+    let mut txn = store.write()?;
+    for (key, mut record) in txn.scan::<StepRecord>(&[])? {
+        for observation in &mut record.observations {
+            if observation.path == listed
+                && let PathState::Directory {
+                    listing: Some(listing),
+                    ..
+                } = &mut observation.state
+            {
+                let entries = listing.entries.clone().ok_or("no entries")?;
+                *listing = kizz_core::observe::listing(entries.into_iter().rev().collect());
+            }
+        }
+        txn.put(&key, &record)?;
+    }
+    txn.commit()?;
+    store.close()?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`listed`: order of entries changed; {OUTSIDE}"),
+    )?;
+    assert!(label.starts_with("list"), "{label} in {run:?}");
+    Ok(())
+}
+
+/// A path whose extended attribute changed, with the same content, is an input
+/// whose kinds include `xattr`, and its change names the attribute. The command
+/// reads the file too: an attribute change always changes the change time, and
+/// a file that was not read compares that metadata first.
+#[test]
+fn a_changed_extended_attribute_is_an_xattr_input() -> TestResult {
+    let project = Project::new()?;
+    project.write("input.txt", "input\n")?;
+    let input = project.root.join("input.txt");
+    set_attribute(&input, "user.kizz", b"one")?;
+    let helper = std::env::current_exe()?;
+    let helper = helper
+        .to_str()
+        .ok_or("the test executable's path is not UTF-8")?;
+    project.kizz_md("", &[(
+        "Attr",
+        &format!(
+            "run(\"{helper}\", \"helper_process\", \"--exact\", \"--test-threads=1\", env = \
+             {{\"{HELPER_VARIABLE}\": \"xattr\"}})"
+        ),
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    set_attribute(&input, "user.kizz", b"two")?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`input.txt`: extended attributes changed: ~ `user.kizz`; {OUTSIDE}"),
+    )?;
+    assert!(
+        label.split('+').any(|kind| kind == "xattr"),
+        "{label} in {run:?}"
+    );
+    Ok(())
+}
+
+/// A file that its own command writes and then reads, and that this command
+/// wrote with other arguments in the previous build, lists `write` in its label,
+/// with the line of a self-inflicted input under its entry.
+#[test]
+fn a_file_its_command_writes_and_reads_lists_write() -> TestResult {
+    let project = Project::new()?;
+    project.write("state.txt", "x")?;
+    let step =
+        |text: &str| format!("run(\"sh\", \"-c\", \"echo {text} >> state.txt; cat state.txt\")");
+    for text in ["a", "bb"] {
+        project.kizz_md("", &[("State", &step(text))])?;
+        let built = project.run("", &["build", "ci"])?;
+        assert_eq!(built.status, Some(0), "{built:?}");
+    }
+    project.kizz_md("", &[("State", &step("a"))])?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| {
+            line.trim_start()
+                .split_once("  ")
+                .is_some_and(|(label, rest)| {
+                    label.ends_with("+write") && rest.trim_start().starts_with("`state.txt`: ")
+                })
+        })
+        .ok_or_else(|| format!("no entry of `state.txt` with write: {run:?}"))?;
+    let next = lines.get(at.saturating_add(1)).copied().unwrap_or_default();
+    assert_eq!(
+        next.trim_start(),
+        "re-ran because `state.txt` changed; this command writes that file and also reads it",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// Under `--verbose` a list of more than 20 changed inputs shows its first 20,
+/// each label padded to the longest label of the whole list, also of the inputs
+/// it leaves out, and then counts the rest.
+#[test]
+fn a_capped_list_of_inputs_keeps_its_labels_aligned() -> TestResult {
+    let project = Project::new()?;
+    let names: Vec<String> = (0..21).map(|index| format!("f{index:02}.txt")).collect();
+    for name in &names {
+        project.write(name, "a")?;
+    }
+    project.write("p.txt", "p")?;
+    project.kizz_md("", &[(
+        "Many",
+        &format!(
+            "run(\"sh\", \"-c\", \"cat {} >/dev/null; test -e p.txt\")",
+            names.join(" ")
+        ),
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    for name in &names {
+        project.write(name, "b")?;
+    }
+    fs::set_permissions(
+        project.root.join("p.txt"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+    let run = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let shown = untimed(&run);
+    assert!(
+        shown.contains(&format!(
+            "    22 inputs changed:\n      read   `f00.txt`: content changed (hash differs); \
+             {OUTSIDE}\n"
+        )),
+        "{run:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "      read   `f19.txt`: content changed (hash differs); {OUTSIDE}\n      … and 2 \
+             more\n"
+        )),
+        "{run:?}"
+    );
+    assert!(!shown.contains("`p.txt`"), "{run:?}");
     Ok(())
 }

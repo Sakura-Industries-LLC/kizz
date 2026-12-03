@@ -1649,9 +1649,9 @@ mod tests {
         ]);
         let shown: Vec<String> = changes(&checked).iter().map(ToString::to_string).collect();
         assert_eq!(shown, [
-            "extended attributes changed: `user.gone` disappeared",
-            "extended attributes changed: `user.new` appeared",
-            "extended attributes changed: `user.origin` changed",
+            "extended attributes changed: - `user.gone`",
+            "extended attributes changed: + `user.new`",
+            "extended attributes changed: ~ `user.origin`",
         ]);
 
         // Attributes that the query can no longer read count as none, and an

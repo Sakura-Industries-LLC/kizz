@@ -1656,9 +1656,10 @@ fn a_task_with_two_step_lines_keeps_every_status_and_details_each_under_its_step
         "  step 1  cc a.c  changed (2 files)  OK  1.0s",
         "    ran because:",
         "      2 inputs changed:",
-        "        `target/release/libkizz_core.rlib`: content changed; last written by something \
+        "        read  `target/release/libkizz_core.rlib`: content changed (hash differs); last \
+         written by something outside kizz",
+        "        read  `src/file1.rs`: content changed (hash differs); last written by something \
          outside kizz",
-        "        `src/file1.rs`: content changed; last written by something outside kizz",
         "  step 2  cc b.c  new  OK  1.0s",
         "    ran because:",
         "      never run: there is no record for this step",
@@ -1759,10 +1760,12 @@ fn changed_inputs_are_detailed_one_to_a_line() {
     assert_eq!(lines, [
         "ran because:",
         "  3 inputs changed:",
-        "    `target/release/libkizz_core.rlib`: content changed; last written by something \
+        "    read  `target/release/libkizz_core.rlib`: content changed (hash differs); last \
+         written by something outside kizz",
+        "    read  `src/file1.rs`: content changed (hash differs); last written by something \
          outside kizz",
-        "    `src/file1.rs`: content changed; last written by something outside kizz",
-        "    `src/file2.rs`: content changed; last written by something outside kizz",
+        "    read  `src/file2.rs`: content changed (hash differs); last written by something \
+         outside kizz",
     ]);
     assert_no_joined_list(&lines);
 }
@@ -1913,7 +1916,8 @@ fn every_uncacheable_reason_with_a_list_is_detailed_one_to_a_line() {
         "    `a.txt`: written by this command",
         "    `c.txt`: changed by something else while the command ran",
         "  1 input changed since:",
-        "    `a.txt`: content changed; last written by something outside kizz",
+        "    read  `a.txt`: content changed (hash differs); last written by something outside \
+         kizz",
     ]);
     assert_no_joined_list(&lines);
     let calls = full(

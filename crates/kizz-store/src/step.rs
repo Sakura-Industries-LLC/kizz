@@ -920,14 +920,14 @@ impl fmt::Display for Change {
             Self::Owner { old, new } => write!(f, "owner changed from {old} to {new}"),
             Self::Timestamps { old, new } => write_timestamps(f, old, new),
             Self::Size { old, new } => write!(f, "size changed from {old} to {new} bytes"),
-            Self::Content => f.write_str("content changed"),
+            Self::Content => f.write_str("content changed (hash differs)"),
             Self::Metadata { old, new } => write_metadata(f, old, new),
             Self::Entries {
                 appeared,
                 disappeared,
                 retyped,
             } => write_entries(f, appeared, disappeared, retyped),
-            Self::Order => f.write_str("the order of its entries changed"),
+            Self::Order => f.write_str("order of entries changed"),
             Self::Attributes {
                 appeared,
                 disappeared,
@@ -961,80 +961,74 @@ fn write_metadata(
     Ok(())
 }
 
-/// The most entry names an entries change shows for each of appeared,
-/// disappeared, and changed type; the rest are counted.
+/// The most names a change of entries or of extended attributes shows for each
+/// of its groups; the rest are counted.
 const SHOWN_ENTRY_NAMES: usize = 10;
 
-/// Write an entries change: the entries that appeared, disappeared, and changed
-/// type, each group when it is not empty, with at most [`SHOWN_ENTRY_NAMES`] names
-/// each.
+/// Write `what`, then the names of `groups`, each group when it is not empty:
+/// each name as `` <sign> `name` ``, all joined with `, `, with at most
+/// [`SHOWN_ENTRY_NAMES`] names of each group and then ` and N more`; `what`
+/// alone when every group is empty.
+fn write_names(
+    f: &mut fmt::Formatter<'_>,
+    what: &str,
+    groups: [(char, Vec<&[u8]>); 3],
+) -> fmt::Result {
+    f.write_str(what)?;
+    let mut separator = ": ";
+    for (sign, names) in groups {
+        for name in names.iter().take(SHOWN_ENTRY_NAMES) {
+            write!(f, "{separator}{sign} `{}`", String::from_utf8_lossy(name))?;
+            separator = ", ";
+        }
+        let more = names.len().saturating_sub(SHOWN_ENTRY_NAMES);
+        if more > 0 {
+            write!(f, " and {more} more")?;
+        }
+    }
+    Ok(())
+}
+
+/// Write an entries change: `entries changed: ` and each entry that appeared
+/// (`+`), disappeared (`-`) or changed type (`~`), as [`write_names`] writes them.
 fn write_entries(
     f: &mut fmt::Formatter<'_>,
     appeared: &[DirEntry],
     disappeared: &[DirEntry],
     retyped: &[DirEntry],
 ) -> fmt::Result {
-    f.write_str("directory entries changed")?;
-    let mut separator = ": ";
-    for (entries, what) in [
-        (appeared, "appeared"),
-        (disappeared, "disappeared"),
-        (retyped, "changed type"),
-    ] {
-        if entries.is_empty() {
-            continue;
-        }
-        f.write_str(separator)?;
-        separator = "; ";
-        for (index, entry) in entries.iter().take(SHOWN_ENTRY_NAMES).enumerate() {
-            if index > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "`{}`", String::from_utf8_lossy(&entry.name))?;
-        }
-        let more = entries.len().saturating_sub(SHOWN_ENTRY_NAMES);
-        if more > 0 {
-            write!(f, " and {more} more")?;
-        }
-        write!(f, " {what}")?;
+    /// The names of `entries`.
+    fn names(entries: &[DirEntry]) -> Vec<&[u8]> {
+        entries.iter().map(|entry| entry.name.as_slice()).collect()
     }
-    Ok(())
+    write_names(f, "entries changed", [
+        ('+', names(appeared)),
+        ('-', names(disappeared)),
+        ('~', names(retyped)),
+    ])
 }
 
-/// Write an extended-attribute change: the attributes that appeared, disappeared,
-/// and changed value, each group when it is not empty, with at most
-/// [`SHOWN_ENTRY_NAMES`] names each.
+/// Write an extended-attribute change: `extended attributes changed: ` and each
+/// attribute that appeared (`+`), disappeared (`-`) or changed value (`~`), as
+/// [`write_names`] writes them.
 fn write_attributes(
     f: &mut fmt::Formatter<'_>,
     appeared: &[Attribute],
     disappeared: &[Attribute],
     changed: &[Attribute],
 ) -> fmt::Result {
-    f.write_str("extended attributes changed")?;
-    let mut separator = ": ";
-    for (attributes, what) in [
-        (appeared, "appeared"),
-        (disappeared, "disappeared"),
-        (changed, "changed"),
-    ] {
-        if attributes.is_empty() {
-            continue;
-        }
-        f.write_str(separator)?;
-        separator = "; ";
-        for (index, attribute) in attributes.iter().take(SHOWN_ENTRY_NAMES).enumerate() {
-            if index > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "`{}`", String::from_utf8_lossy(&attribute.name))?;
-        }
-        let more = attributes.len().saturating_sub(SHOWN_ENTRY_NAMES);
-        if more > 0 {
-            write!(f, " and {more} more")?;
-        }
-        write!(f, " {what}")?;
+    /// The names of `attributes`.
+    fn names(attributes: &[Attribute]) -> Vec<&[u8]> {
+        attributes
+            .iter()
+            .map(|attribute| attribute.name.as_slice())
+            .collect()
     }
-    Ok(())
+    write_names(f, "extended attributes changed", [
+        ('+', names(appeared)),
+        ('-', names(disappeared)),
+        ('~', names(changed)),
+    ])
 }
 
 /// Write a timestamp change: each time that differs, old and new, or both times
@@ -2137,9 +2131,9 @@ mod tests {
             "permissions changed from 7777 to 0000",
             "owner changed from 1000:1000 to 0:0",
             "size changed from 1 to 2 bytes",
-            "content changed",
-            "directory entries changed",
-            "the order of its entries changed",
+            "content changed (hash differs)",
+            "entries changed",
+            "order of entries changed",
             "link target changed from a to b",
         ]);
         let difference = Difference {
@@ -2147,7 +2141,10 @@ mod tests {
             change: Change::Content,
             access: AccessBits(AccessBits::READ),
         };
-        assert_eq!(difference.to_string(), "/in: content changed");
+        assert_eq!(
+            difference.to_string(),
+            "/in: content changed (hash differs)"
+        );
         let whys: Vec<String> = [
             NotCachedReason::Signaled { signal: 9 },
             NotCachedReason::Interrupted { signal: 2 },
@@ -2468,16 +2465,15 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         let many_and_invalid = format!(
-            "directory entries changed: `f00`, `f01`, `f02`, `f03`, `f04`, `f05`, `f06`, `f07`, \
-             `f08`, `f09` and 2 more appeared; `x{}` changed type",
+            "entries changed: + `f00`, + `f01`, + `f02`, + `f03`, + `f04`, + `f05`, + `f06`, + \
+             `f07`, + `f08`, + `f09` and 2 more, ~ `x{}`",
             char::REPLACEMENT_CHARACTER
         );
         assert_eq!(shown, [
-            "directory entries changed: `b.txt` appeared; `a.txt`, `c.txt` disappeared; `d` \
-             changed type",
-            "directory entries changed: `gone` disappeared",
+            "entries changed: + `b.txt`, - `a.txt`, - `c.txt`, ~ `d`",
+            "entries changed: - `gone`",
             many_and_invalid.as_str(),
-            "the order of its entries changed",
+            "order of entries changed",
         ]);
     }
 
@@ -2878,16 +2874,15 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         let not_utf8 = format!(
-            "extended attributes changed: `user.new` appeared; `user.old` disappeared; `user.{}` \
-             changed",
+            "extended attributes changed: + `user.new`, - `user.old`, ~ `user.{}`",
             char::REPLACEMENT_CHARACTER
         );
         assert_eq!(shown, [
             not_utf8.as_str(),
             "extended attributes changed",
-            "extended attributes changed: `user.00`, `user.01`, `user.02`, `user.03`, `user.04`, \
-             `user.05`, `user.06`, `user.07`, `user.08`, `user.09` and 2 more disappeared; \
-             `user.x` changed",
+            "extended attributes changed: - `user.00`, - `user.01`, - `user.02`, - `user.03`, - \
+             `user.04`, - `user.05`, - `user.06`, - `user.07`, - `user.08`, - `user.09` and 2 \
+             more, ~ `user.x`",
         ]);
         assert_eq!(AccessBits::XATTR, 0b0010_0000);
     }

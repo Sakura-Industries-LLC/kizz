@@ -152,7 +152,10 @@ pub use preload::{
     cache_knowledge, edges_to_write, identities, rewrite, task_identity, usable_edges,
 };
 pub use project::{ConfigError, LoadError, Project, load};
-pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};
+pub use render::{
+    CACHED, Detail, Entry, InputKind, Render, VERBOSE_ENTRIES, access_kinds, change_text,
+    detail_lines, input_kinds, kinds_label, summary_kind,
+};
 pub use report::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, JsonField, Report, ReportFormat,
     ReportMode, TaskProgramInput,

@@ -723,7 +723,7 @@ fn changed_inputs_name_who_last_wrote_them() -> TestResult {
         lines(&[
             "ran because:",
             "  1 input changed:",
-            "    `gen.txt`: size changed from 3 to 5 bytes; last written by step 1 of \
+            "    read  `gen.txt`: size changed from 3 to 5 bytes; last written by step 1 of \
              kizz.md:3 (Generate) in this build",
         ])
     );
@@ -736,7 +736,7 @@ fn changed_inputs_name_who_last_wrote_them() -> TestResult {
         lines(&[
             "ran because:",
             "  1 input changed:",
-            "    `gen.txt`: size changed from 5 to 7 bytes; last written by step 1 of \
+            "    read  `gen.txt`: size changed from 5 to 7 bytes; last written by step 1 of \
              kizz.md:3 (Generate) in an earlier build",
         ])
     );
@@ -750,13 +750,13 @@ fn changed_inputs_name_who_last_wrote_them() -> TestResult {
         lines(&[
             "ran because:",
             "  1 input changed:",
-            "    `gen.txt`: size changed from 7 to 14 bytes; last written by something \
+            "    read  `gen.txt`: size changed from 7 to 14 bytes; last written by something \
              outside kizz",
         ])
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        "`gen.txt` changed (size changed from 7 to 14 bytes)"
+        "read `gen.txt`: size changed from 7 to 14 bytes"
     );
 
     // A path no step ever wrote.
@@ -868,8 +868,8 @@ fn permission_and_owner_changes_name_their_old_and_new_values() -> TestResult {
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let built = fixture.build(&tracer, &[(&task, &[&read])])?;
-    let input = "`mode.txt`: permissions changed from 0644 to 0600; last written by something \
-                 outside kizz";
+    let input = "read  `mode.txt`: permissions changed from 0644 to 0600; last written by \
+                 something outside kizz";
     assert_eq!(
         fixture.full(built.verdict(0, 0)?, false),
         lines(&[
@@ -880,7 +880,7 @@ fn permission_and_owner_changes_name_their_old_and_new_values() -> TestResult {
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        "`mode.txt` changed (permissions changed from 0644 to 0600)"
+        "read `mode.txt`: permissions changed from 0644 to 0600"
     );
     assert_eq!(fixture.why(false)?, why_for_one_changed_input(input));
 
@@ -910,7 +910,7 @@ fn permission_and_owner_changes_name_their_old_and_new_values() -> TestResult {
 
     let built = fixture.build(&tracer, &[(&task, &[&read])])?;
     let input = format!(
-        "`mode.txt`: owner changed from {other} to {current}; last written by something \
+        "read  `mode.txt`: owner changed from {other} to {current}; last written by something \
          outside kizz"
     );
     assert_eq!(
@@ -923,7 +923,7 @@ fn permission_and_owner_changes_name_their_old_and_new_values() -> TestResult {
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        format!("`mode.txt` changed (owner changed from {other} to {current})")
+        format!("read `mode.txt`: owner changed from {other} to {current}")
     );
     assert_eq!(fixture.why(false)?, why_for_one_changed_input(&input));
     assert_eq!(tracer.runs(), 3);
@@ -994,7 +994,7 @@ fn timestamp_changes_and_the_timestamps_option_are_explained() -> TestResult {
             seconds(new_ctime)
         )
     };
-    let input = format!("`mode.txt`: {change}; last written by something outside kizz");
+    let input = format!("read  `mode.txt`: {change}; last written by something outside kizz");
     assert_eq!(
         fixture.full(built.verdict(0, 0)?, false),
         lines(&[
@@ -1005,7 +1005,7 @@ fn timestamp_changes_and_the_timestamps_option_are_explained() -> TestResult {
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        format!("`mode.txt` changed ({change})")
+        format!("read `mode.txt`: {change}")
     );
     assert_eq!(fixture.why(false)?, why_for_one_changed_input(&input));
 
@@ -1100,7 +1100,7 @@ fn order_and_entries_changes_of_a_listed_directory_are_explained() -> TestResult
     store.close()?;
 
     let built = fixture.build(&tracer, &[(&task, &[&list])])?;
-    let input = "`listed`: the order of its entries changed; last written by something outside \
+    let input = "list  `listed`: order of entries changed; last written by something outside \
                  kizz";
     assert_eq!(
         fixture.full(built.verdict(0, 0)?, false),
@@ -1112,14 +1112,14 @@ fn order_and_entries_changes_of_a_listed_directory_are_explained() -> TestResult
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        "`listed` changed (the order of its entries changed)"
+        "list `listed`: order of entries changed"
     );
     assert_eq!(fixture.why(false)?, why_for_one_changed_listing(input));
 
     fixture.write("listed/d", "d")?;
     let built = fixture.build(&tracer, &[(&task, &[&list])])?;
-    let input = "`listed`: directory entries changed: `d` appeared; last written by something \
-                 outside kizz";
+    let input = "list  `listed`: entries changed: + `d`; last written by something outside \
+                 kizz";
     assert_eq!(
         fixture.full(built.verdict(0, 0)?, false),
         lines(&[
@@ -1130,7 +1130,7 @@ fn order_and_entries_changes_of_a_listed_directory_are_explained() -> TestResult
     );
     assert_eq!(
         fixture.render(false).one_line(built.verdict(0, 0)?),
-        "`listed` changed (directory entries changed: `d` appeared)"
+        "list `listed`: entries changed: + `d`"
     );
     assert_eq!(fixture.why(false)?, why_for_one_changed_listing(input));
 
@@ -1158,8 +1158,8 @@ fn a_step_that_writes_a_file_and_also_reads_it_is_explained_directly() -> TestRe
         lines(&[
             "ran because:",
             "  1 input changed:",
-            "    `state.txt`: size changed from 2 to 3 bytes; last written by this command on \
-             its previous run",
+            "    read+write  `state.txt`: size changed from 2 to 3 bytes; last written by this \
+             command on its previous run",
             "      re-ran because `state.txt` changed; this command writes that file and also \
              reads it",
         ])
@@ -1221,7 +1221,7 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
             REWROTE_STATE,
             REWROTE_STATE_FILE,
             "  1 input changed since:",
-            "    `state.txt`: size changed from 2 to 3 bytes; last written by something \
+            "    read  `state.txt`: size changed from 2 to 3 bytes; last written by something \
              outside kizz",
         ])
     );
@@ -1238,14 +1238,14 @@ fn consecutive_external_edits_of_a_file_a_step_writes_and_reads_are_not_self_inf
             REWROTE_STATE,
             REWROTE_STATE_FILE,
             "  1 input changed since:",
-            "    `state.txt`: size changed from 4 to 7 bytes; last written by something \
+            "    read  `state.txt`: size changed from 4 to 7 bytes; last written by something \
              outside kizz",
         ])
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
         "the previous run could not be cached: a file changed after the command read it; \
-         `state.txt` changed (size changed from 4 to 7 bytes)"
+         read `state.txt`: size changed from 4 to 7 bytes"
     );
     assert_eq!(self_inflicted(verdict)?, [None]);
     assert_eq!(third.warnings, Vec::<RepeatedWarning>::new());
@@ -1279,7 +1279,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
             REWROTE_STATE,
             REWROTE_STATE_FILE,
             "  1 input changed since:",
-            "    `state.txt`: size changed from 2 to 4 bytes; last written by step 1 of \
+            "    read  `state.txt`: size changed from 2 to 4 bytes; last written by step 1 of \
              kizz.md:3 (Other) in this build",
         ])
     );
@@ -1298,14 +1298,14 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
             REWROTE_STATE,
             REWROTE_STATE_FILE,
             "  1 input changed since:",
-            "    `state.txt`: size changed from 5 to 8 bytes; last written by step 1 of \
+            "    read  `state.txt`: size changed from 5 to 8 bytes; last written by step 1 of \
              kizz.md:3 (Other) in this build",
         ])
     );
     assert_eq!(
         fixture.render(false).one_line(verdict),
         "the previous run could not be cached: a file changed after the command read it; \
-         `state.txt` changed (size changed from 5 to 8 bytes)"
+         read `state.txt`: size changed from 5 to 8 bytes"
     );
     assert_eq!(self_inflicted(verdict)?, [None]);
     assert_eq!(third.warnings, Vec::<RepeatedWarning>::new());
@@ -1327,7 +1327,7 @@ fn another_writer_of_a_file_a_step_writes_and_reads_is_not_self_inflicted() -> T
             REWROTE_STATE,
             REWROTE_STATE_FILE,
             "  1 input changed since:",
-            "    `state.txt`: size changed from 10 to 2 bytes; last written by step 1 of \
+            "    read  `state.txt`: size changed from 10 to 2 bytes; last written by step 1 of \
              kizz.md:3 (Other) in an earlier build",
         ])
     );
@@ -1363,7 +1363,7 @@ fn consecutive_self_inflicted_reruns_get_a_loud_warning() -> TestResult {
         lines(&[
             "ran because:",
             "  1 input changed:",
-            "    `shared.txt`: size changed from 1 to 2 bytes; last written by step 1 of \
+            "    read  `shared.txt`: size changed from 1 to 2 bytes; last written by step 1 of \
              kizz.md:3 (Stamp) in this build",
             "      re-ran because `shared.txt` changed; step 1 of kizz.md:3 (Stamp) writes that \
              file on every build",
@@ -1381,7 +1381,7 @@ fn consecutive_self_inflicted_reruns_get_a_loud_warning() -> TestResult {
         lines(&[
             "ran because:",
             "  1 input changed:",
-            "    `shared.txt`: size changed from 2 to 3 bytes; last written by step 1 of \
+            "    read  `shared.txt`: size changed from 2 to 3 bytes; last written by step 1 of \
              kizz.md:3 (Stamp) in this build",
             "      re-ran because `shared.txt` changed; step 1 of kizz.md:3 (Stamp) writes that \
              file on every build",
