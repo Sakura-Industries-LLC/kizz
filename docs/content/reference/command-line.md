@@ -380,7 +380,7 @@ It is the short status kind alone, or the kind with one count, and never a path,
 | Status | When |
 | --- | --- |
 | `new` | The step has no record: it never ran. |
-| `changed (N files)` | Inputs changed: N changed paths. |
+| `changed (<counts>)` | Inputs changed: for each summary access kind with at least one changed path, in strength order, the count and the kind, such as `changed (2 read, 1 probe)` or `changed (1 missing)`. |
 | `program changed` | The task program changed. |
 | `args changed` | The arguments changed. |
 | `env changed (N variables)` | The environment changed: N variables were added, removed or changed. |
@@ -388,7 +388,7 @@ It is the short status kind alone, or the kind with one count, and never a path,
 | `machine changed (N names)` | The machine state that the step names changed: N values. |
 | `always` | The command is marked `always`, its task `cache=never`, or `kizz run --quiet --no-cache` was given. |
 | `untraced` | The command runs untraced. |
-| `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that changed after the command read them, or of the system calls that the tracer does not know. |
+| `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that something other than the command changed while it ran, after the command read them, or of the system calls that the tracer does not know. |
 | `failed before` | The task fails again from the cache without running a command. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
