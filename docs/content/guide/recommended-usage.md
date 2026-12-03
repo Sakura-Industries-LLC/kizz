@@ -148,9 +148,12 @@ run("rsync", "-a", "dist/", "server:/srv/app/", always=True, expect=[0])
 ## Ignore the caches of tools
 
 Kizz has no knowledge of tools, so it tracks a tool's own cache like any other files.
-When a tool keeps writing a cache that it also reads, its command can run again in every build,
-and kizz warns loudly about a step that keeps running again for such a self-inflicted reason.
-Then leave that cache out with an `ignore` pattern, kept in a variable that every task can share:
+A tool that rewrites a cache file it read with the same content stays cached.
+One that changes that file on every run runs again in the next pass, and the build fails as not settled by the early stop,
+naming the task and the paths that keep changing
+(see [a command that rewrites its own input](@/guide/caching.md#a-command-that-rewrites-its-own-input)).
+Kizz warns loudly when the build itself changes an input every time, such as a file another step writes in every build.
+Leave such a cache out with an `ignore` pattern, kept in a variable that every task can share:
 
 ```starlark
 GO_CACHE = ["~/.cache/go-build/**"]

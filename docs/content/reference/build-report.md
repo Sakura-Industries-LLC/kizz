@@ -80,7 +80,7 @@ The pass of the run, counting from 1; for a fully cached task, the pass of its l
 ### `task.status`
 
 The status of the run, from the fixed vocabulary of [the progress lines](@/reference/command-line.md#output-of-a-build),
-such as `"new"` or `"changed (4 files)"`, never a path or a name; `"unchanged"` for a fully cached task.
+such as `"new"` or `"changed (2 read, 1 probe)"`, never a path or a name; `"unchanged"` for a fully cached task.
 
 ### `task.ok`
 

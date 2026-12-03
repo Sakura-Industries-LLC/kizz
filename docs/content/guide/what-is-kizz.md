@@ -51,7 +51,8 @@ Kizz follows a few principles, which the [getting started](@/guide/getting-start
   A tool that makes itself uncacheable is reported, not special-cased.
 * The user drives exceptions, never dependencies.
   Kizz never leaves a path out on its own; a task leaves out paths with `ignore` patterns.
-* Every decision is explainable: kizz says what changed and why it ran a command.
+* Every decision is explainable: kizz says what changed, how the command used it, and why it ran a command.
+  Whether a changed path is safe to leave out is the user's call, never kizz's.
 * Discovery and build identity never depend on Git or on a repository.
   A build starts in the current directory and uses every `kizz.md` below it.
   Git is needed only by a build that fetches from a `git+` URL.

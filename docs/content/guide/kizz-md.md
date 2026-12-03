@@ -239,8 +239,15 @@ Planned: `kizz build --parallel`, to run independent tasks at once; today it is 
   A task whose recorded inputs changed runs again; one whose inputs did not change is a cache hit.
 * The build ends with a pass that runs nothing, and prints nothing for it.
   Without `--explain`, no line narrates the passes: a task that runs again in a later pass shows `pass N` on its line.
-* A build that has not settled after one more pass than it has tasks stops with an error that names the paths that keep changing
-  and who writes them.
+* A task is unsettled at the end of a pass when it does work in the next one, because of what that pass changed.
+  A build that does not settle stops with an error, by the first of two rules: the early stop, when two passes in a row,
+  from pass 3 on, did work in exactly the same tasks, so that a task that changes its own input on every run stops after pass 3;
+  or the limit of passes, 10 when the cache or `kizz.preload.json` knows every selected task,
+  and otherwise the larger of 10 and one more than the number of selected tasks,
+  which [`--max-passes`](@/reference/command-line.md#max-passes) replaces.
+  The error says which rule stopped the build, and names the tasks, the paths that keep changing and who writes them.
+* A command that rewrites a file that it read is cached, and runs again in the next pass only if the file's content changed,
+  as [Caching](@/guide/caching.md#a-command-that-rewrites-its-own-input) explains.
 
 So a first build may need extra passes when tasks are in the wrong order, and later builds usually settle in one.
 In this file, "Package" reads the file that "Generate" writes, but comes first:
@@ -271,7 +278,7 @@ Package  kizz.md:5  new  FAIL  0.0s
   step 1  cat gen/notes.txt  FAIL
 Generate  kizz.md:13  new  OK  0.0s
   step 1  sh -c mkdir -p gen; echo hi > gen/notes.txt  OK
-Package  kizz.md:5  pass 2  changed (1 file)  OK  0.0s
+Package  kizz.md:5  pass 2  changed (1 missing)  OK  0.0s
   step 1  cat gen/notes.txt  OK
 build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1  0.1s
 ```

@@ -122,9 +122,13 @@ The cache's learned order wins wherever the cache has one; the file fills in whe
   give the tasks it runs after.
 * An edge of the file that would close a cycle is left out, so an edge never reverses an order that the cache learned.
 
-The file never changes the exit status, a step key, a task program hash, a record of the cache or what a task does:
-only the order of the tasks in a pass, and so the number of passes.
-A wrong edge can cost a pass, and it never keeps a build that would settle from settling.
+The file never changes a step key, a task program hash, a record of the cache or what a task does:
+only the order of the tasks in a pass, the number of passes, and the default limit of passes.
+A wrong edge can cost a pass.
+When the file's edges name every selected task that the cache does not know, the order counts as learned,
+so the default [limit of passes](@/reference/command-line.md#max-passes) is 10, not the larger limit of a learning run:
+a build whose order in the file is wrong across a chain of more than nine tasks then stops at the limit and fails,
+and its failure names `--max-passes`, which raises the limit.
 Kizz's own read and write of the file are not traced, so they are never inputs or outputs of a task.
 A task whose commands read the file, or list the directory that holds it, depends on it like on any other file,
 so it runs again once in the build after kizz first writes or changes the file.

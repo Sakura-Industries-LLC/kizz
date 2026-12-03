@@ -116,12 +116,13 @@ The task program itself ran again, as it does in every build, but `run()` gave i
 Now change `notes.txt` to `one two three four` and build again:
 
 ```text
-Count the words  kizz.md:5  changed (1 file)  OK  0.1s
+Count the words  kizz.md:5  changed (1 read)  OK  0.1s
   step 1  wc -w notes.txt  OK  0.1s
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
-The status says how many inputs changed and never which: `kizz why`, `--explain` and `--verbose` name them.
+The status says how many inputs changed, counted by how the command used them, here one that it read, and never which: `kizz why`,
+`--explain` and `--verbose` name them.
 
 ## Asking why
 
@@ -139,7 +140,7 @@ kizz.md:5 (Count the words) [ci]
     exit: 0
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
@@ -160,7 +161,7 @@ kizz.md:5 (Count the words) [ci]
     exit: 0
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
@@ -169,8 +170,10 @@ kizz.md:5 (Count the words) [ci]
     stderr: none
 ```
 
+Each changed input begins with its access kind: `read` here, because `wc` read the file.
+A `probe` would mean that the command only checked the path's existence or metadata, and never read it.
 `kizz build --explain` prints the full reasons as the build runs, for cached commands too.
-[Caching](@/guide/caching.md) lists every reason.
+[Caching](@/guide/caching.md) lists every reason and every access kind.
 
 ## Where the cache lives
 

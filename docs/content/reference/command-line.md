@@ -404,46 +404,123 @@ It is the short status kind alone, or the kind with one count, and never a path,
 | `failed before` | The task fails again from the cache without running a command. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
-* The count is given whenever the reason has a list, in the singular for one, as in `changed (1 file)`.
+* The count is given whenever the reason has a list, in the singular for one, as in `changed (1 read)`.
+  The counts of `changed` are by summary access kind, as [Access kinds of a changed input](#access-kinds-of-a-changed-input) says;
+  a kind is never in a plural form, and a kind with no changed input is left out.
 * A step with several reasons shows the first, in the order of this table.
 * A task's status is the status of its first step that ran.
   A task that ran no command shows `program changed` when its program changed a file, or when it failed outside a command,
   such as with `fail()` or a `run()` that failed before its command started; `failed before` when it failed again from the cache;
-  and `changed (N files)`, with the files that its fetch changed, when only a fetch changed files.
+  and `changed (N files)`, with the files that its fetch changed, when only a fetch changed files:
+  that count is of files a fetch wrote, not of changed inputs.
 * The detail of a status is printed only with [`--verbose`](@/reference/command-line.md#v-verbose),
   [`--explain`](@/reference/command-line.md#explain) and [`kizz why`](#kizz-why).
 * With color ([`--color`](@/reference/command-line.md#color)), a status has the color of its kind, its count included:
   `new` and the `… changed` kinds cyan, `always` and `untraced` magenta, `uncacheable` and `failed before` yellow,
   `unchanged` and `cached` dim.
 
-A task whose one step rewrote 14 files that it read, so its previous run could not be cached, prints by default:
+A task during whose one step something else changed 2 files that the command had read, so that its previous run could not be cached,
+prints by default:
 
 ```text
-build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s
+build-release  kizz.md:12  uncacheable (2 files)  OK  41.2s
   step 1  cargo build --release  OK  41.2s
 ```
 
 With `--verbose`, after its `started` line, its step line and its output, the task line and the detail under it:
 
 ```text
-build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s
+build-release  kizz.md:12  uncacheable (2 files)  OK  41.2s
   ran because:
-    the previous run could not be cached: 14 files changed after the command read them:
-      `target/release/libkizz_core.rlib`: written by this command
-      `target/release/deps/libkizz_core-1a2b.rlib`: written by this command
+    the previous run could not be cached: 2 files changed after the command read them:
+      `src/lib.rs`: changed by something else while the command ran
+      `src/main.rs`: changed by something else while the command ran
 ```
 
-and twelve more lines, one for each of the other files.
+A file that the command itself read and then rewrote does not make its result uncacheable:
+[Access kinds of a changed input](#access-kinds-of-a-changed-input) shows how such a file is explained.
 
 #### Details
 
 The detail of a status, which `--verbose`, `--explain` and `kizz why` print, has one form: the reason on its own line,
 ended with `:` when a list follows, then each entry of the list on its own line, indented by two spaces more: the path in backticks,
-or the name, then a colon, a space and its note when it has one, such as `written by this command`.
+or the name, then a colon, a space and its note when it has one, such as `changed by something else while the command ran`.
+An entry of changed inputs begins with its access kinds, before its path, as the next section says.
 A list is never joined with commas on one line: changed inputs, files changed after the command read them,
 system calls that the tracer does not know, environment variables, machine values, options and patterns, and, in `kizz why`,
 untracked `/proc` and `/sys` accesses and connections each have one line per entry.
 Under `--verbose` a list longer than 20 shows its first 20 and then `… and N more`; `--explain` and `kizz why` show every entry.
+
+#### Access kinds of a changed input
+
+Every changed input in `kizz why`, `--explain` and the `--verbose` detail begins with how the command used the path,
+its access kinds, then the path in backticks, `:` and the change, then `; last written by` and who last wrote it:
+
+```text
+ran because:
+  2 inputs changed:
+    read   `src/lib.rs`: content changed (hash differs); last written by something outside kizz
+    probe  `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678, modified 1764756131.000000000 → 1764756463.000000000; last written by something outside kizz
+```
+
+* The kinds are `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write` and `unknown`, in that order of strength.
+  A path used several ways lists every kind in that order, joined with `+`, such as `read+probe`; the first is its summary kind,
+  which the status counts and the records name as `kind`.
+* `missing` is the one kind of a path that the command looked for and did not find, and that appeared since.
+* `write` is listed only for an input that the command also wrote, a self-inflicted one, or that it only wrote.
+* `unknown` is the one kind of an input whose record holds none; it never fails an explanation.
+* The kinds are padded with spaces to the width of the longest kinds of the list, then two spaces precede the path.
+
+The change reads:
+
+* `content changed (hash differs)`, or `the program changed (hash differs)` when the summary kind is `exec`;
+* for a file that was not read, `metadata only, not read, so not hashed:` and each field that differs as `name old → new`,
+  joined with `, `: `size`, `modified`, `changed`, `inode`, `device`, `mode`, the permission bits in four octal digits, and `owner`,
+  as `uid:gid`, in that order; a time is seconds since the Unix epoch with nine decimals;
+* for any other change of an input whose summary kind is `probe`, `not read, so not hashed:` and the change;
+* `looked for and not found, now appeared`;
+* ``entries changed: + `name`, - `name`, ~ `name` `` for entries that appeared, disappeared or changed type,
+  at most 10 of each and then `and N more`, `entries changed` alone when the names were not kept, or `order of entries changed`;
+* `extended attributes changed:` and the names in the same form, or alone when no name is known;
+* `type file → directory`, or `type changed` when kizz cannot name both;
+* otherwise, as before: `disappeared`, or what changed about the size, permissions, owner, timestamps or link target,
+  such as `size changed from 14 to 19 bytes`, for a file that was read and whose size changed.
+
+The one-line reason of `kizz run` names the first changed input as `` <kinds> `path`: <change> ``,
+such as `` read `src/lib.rs`: content changed (hash differs) ``, and counts the rest, as `, and 2 more inputs changed`.
+
+A command that reads or runs a file and then rewrites it in the same run is cached;
+kizz compares the file's content before the command's first write of it with its content after the run.
+The step's detail lists such files under `rewrote N of its own inputs:`, one entry for each:
+
+```text
+rewrote 2 of its own inputs:
+  read+write  `mise.toml`: rewritten by this command, content changed; runs again next pass
+  read+write  `mise.lock`: rewritten by this command with the same content
+```
+
+A changed one makes the step run once more when a pass next reaches it,
+with the status `changed (1 read)` and the entry
+`` read+write  `mise.toml`: rewritten by this command, content changed; last written by this command on its previous run ``.
+A file that something else changed between the command's read and its write is a race, and keeps the uncacheable reason above,
+`changed by something else while the command ran`.
+
+#### Access kinds and excluding a path
+
+Kizz reports how the command used each changed path, and never decides whether excluding it,
+with an [`ignore`](@/reference/starlark.md#ignore) pattern, is safe: only the user knows what the command does with it.
+This table is a guide to that decision:
+
+| Kind | What the command did with the path | What a change can mean for its result | What an ignore pattern gives up |
+| --- | --- | --- | --- |
+| `read` | Read its content. | The content reached the command, so its result can differ. | Rerunning when the content changes: the result can be stale. |
+| `exec` | Ran it as a program, or the kernel loaded it to run one. | Another program ran, so its result can differ. | Rerunning when the program changes, such as after an update of a tool. |
+| `list` | Read the directory's entries. | The command saw which entries exist, and can act on them, such as a glob or a search. | Rerunning when files are added to or removed from the directory. |
+| `xattr` | Read or listed its extended attributes. | The command saw the attributes, and can act on them. | Rerunning when an attribute changes. |
+| `probe` | Checked only that it exists, or its metadata, and never read it. | Often nothing; a change matters only if the command acts on the metadata, such as a size or a time. | Rerunning when the metadata changes; a change of content of a path that was only probed shows here as metadata. |
+| `missing` | Looked for it and did not find it. | Now that it exists, the command can find it and behave differently, such as reading a configuration file. | Rerunning when the path appears, so the command never sees the new file. |
+| `write` | Wrote it; listed for an input that it also read, probed or ran, a self-inflicted one, or alone for a path that it only wrote. | The build itself changes the path, the case of a self-inflicted rerun. | Rerunning after the command's own write, which is often the point of the pattern. |
+| `unknown` | Kizz cannot tell: the record holds no kind. | Anything that another kind can mean. | Whatever the command did with it, which kizz cannot tell. |
 
 #### Failures
 
@@ -594,11 +671,11 @@ kizz --no-banner build --explain ci
 ```
 
 ```text
-count  kizz.md:5  changed (1 file)  OK  0.1s
+count  kizz.md:5  changed (1 read)  OK  0.1s
   step 1  wc -w notes.txt  OK  0.1s
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
 pass 2: a command ran and a task program changed a file in pass 1, so every selected task is checked again
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
@@ -738,7 +815,7 @@ kizz.md:5 (Count the words) [ci]
     exit: 0
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
@@ -759,7 +836,7 @@ kizz.md:5 (Count the words) [ci]
     exit: 0
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
