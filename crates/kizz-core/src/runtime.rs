@@ -155,6 +155,8 @@ pub struct TaskInfo {
     /// Whether the block's `cache=never` option marks the task, so every command of
     /// the task runs as if it were marked `always`.
     pub cache_never: bool,
+    /// Whether the block's `interactive=true` option marks the task interactive.
+    pub interactive: bool,
     /// The block's Starlark source.
     pub source: String,
 }
@@ -184,6 +186,7 @@ impl TaskInfo {
             selected: selected.to_vec(),
             args: Vec::new(),
             cache_never: task.options.cache_never,
+            interactive: task.options.interactive,
             source: task.source.clone(),
         })
     }
@@ -3825,6 +3828,7 @@ mod tests {
             selected: vec!["ci".to_owned()],
             args: Vec::new(),
             cache_never: false,
+            interactive: false,
             source: source.to_owned(),
         }
     }
@@ -4180,6 +4184,7 @@ mod names_tests {
             selected: vec!["ci".to_owned()],
             args: Vec::new(),
             cache_never: false,
+            interactive: false,
             source: "print(json.encode([dir(env), dir(fs), dir(json), dir(task), \
                      dir(run(\"a\")), dir(run(\"a\", capture = \"merged\"))]))\n"
                 .to_owned(),

@@ -346,6 +346,7 @@ mod tests {
             options: TaskOptions {
                 name: name.map(str::to_owned),
                 cache_never: false,
+                interactive: false,
             },
             source: String::new(),
         }

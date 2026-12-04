@@ -352,6 +352,7 @@ impl Harness {
             selected: vec!["ci".to_owned()],
             args: Vec::new(),
             cache_never: false,
+            interactive: false,
             source: source.to_owned(),
         })
     }

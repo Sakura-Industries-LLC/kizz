@@ -633,6 +633,7 @@ fn task_names_come_from_the_name_option() -> TestResult {
     assert_eq!(task.name.as_deref(), Some("lint"));
     assert_eq!(task.heading.as_deref(), Some("Lint everything"));
     assert!(task.cache_never);
+    assert!(!task.interactive);
     assert_eq!(task.args, Vec::<String>::new());
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
@@ -642,9 +643,13 @@ fn task_names_come_from_the_name_option() -> TestResult {
     ]);
 
     let task = fixture.task("```starlark name=deploy\nprint(task.name, task.heading)\n```\n")?;
+    assert!(!task.interactive);
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
     assert_eq!(printed, ["deploy: deploy None"]);
+
+    let task = fixture.task("```starlark name=greet interactive=true\nprint(task.name)\n```\n")?;
+    assert!(task.interactive);
     Ok(())
 }
 

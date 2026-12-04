@@ -571,11 +571,53 @@ fn task_option_mistakes_are_configuration_errors() {
     assert_eq!(
         run.stderr,
         "\
-error: kizz.md:3 (Opts): unknown task option `color=red`: the task options are `name=<name>` \
-and `cache=never`
+error: kizz.md:3 (Opts): unknown task option `color=red`: the task options are `name=<name>`, \
+`cache=never` and `interactive=true`
 error: kizz.md:9 (Opts): task option `name=x` gives a name that the task at line 6 of this \
 file already has, and a name is unique within its kizz.md
 ",
         "{run:?}"
     );
+}
+
+/// `interactive=true` on a block with targets, or on a block without a name, is a
+/// configuration error that names the file, the line of the fence and the option,
+/// and `kizz list`, `kizz build` and `kizz run` exit with 2 on it.
+#[test]
+fn interactive_with_targets_or_without_a_name_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "kizz.md",
+        "# Shell\n\n```starlark ci name=shell interactive=true\n```\n\n\
+         ```starlark interactive=true\n```\n\n```starlark name=ok\n```\n",
+    )
+    .unwrap();
+    let expected = "\
+error: kizz.md:3 (Shell): task option `interactive=true` is on a block with targets, but an \
+interactive task has no targets, because it cannot run in a build
+error: kizz.md:6 (Shell): task option `interactive=true` is on a block without a name, but it \
+requires `name=`, because only `kizz run <name>` runs an interactive task
+";
+    let listed = list(dir.path(), &[]).unwrap();
+    assert_eq!(listed.status, Some(2), "{listed:?}");
+    assert_eq!(listed.stdout, "", "{listed:?}");
+    assert_eq!(listed.stderr, expected, "{listed:?}");
+    for args in [["build", "ci"], ["run", "ok"]] {
+        let cache = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+            .args(PLAIN)
+            .args(args)
+            .env_clear()
+            .env("KIZZ_CACHE_DIR", cache.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            expected.lines().all(|line| stderr.contains(line)),
+            "{args:?}: {stderr}"
+        );
+    }
 }
