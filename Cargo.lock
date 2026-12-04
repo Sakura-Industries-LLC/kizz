@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "kizz"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "bpaf",
  "build-info",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "kizz-fetch-net"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "blake3",
  "hmac",

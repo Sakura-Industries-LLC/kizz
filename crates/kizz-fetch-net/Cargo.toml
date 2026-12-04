@@ -1,6 +1,6 @@
 [package]
 name = "kizz-fetch-net"
-version = "0.0.1"
+version = "0.0.2"
 description = "The kizz fetchers that reach the network: the https and http fetcher, the GitHub fetcher, the git fetcher and the S3 fetcher."
 edition.workspace = true
 rust-version.workspace = true
