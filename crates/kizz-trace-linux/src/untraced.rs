@@ -9,6 +9,13 @@
 //! draining after exit, so escaped descendants cannot keep a run or its cache lock
 //! alive. Only the first process is set to die with kizz; other descendants may
 //! survive kizz's abrupt death, even when they stayed in the original group.
+//!
+//! A request that keeps the terminal ([`RunRequest::terminal`]), as `kizz run`
+//! sends for an interactive command, connects no pipe and moves into no group of
+//! its own: the command inherits kizz's standard input, output and error, stays in
+//! kizz's process group and session, and nothing is captured. Forwarded signals
+//! and a cancellation interrupt then reach the first process directly, since no
+//! group carries its ID.
 
 use std::{
     collections::BTreeSet,
@@ -290,17 +297,13 @@ fn nonblocking(pipe: &File) -> io::Result<()> {
 }
 
 /// Run without tracing, using the traced runner's exact child setup and execve.
+/// A request that keeps the terminal is run as the traced runner runs one: with
+/// kizz's standard streams and process group, and empty captured output.
 pub(crate) fn run(
     request: &RunRequest,
     echo: &dyn EchoSink,
     cancel: &Cancellation,
 ) -> Result<RunResult, TraceError> {
-    if request.terminal {
-        return Err(TraceError::Tracer {
-            message: "untraced execution requires captured standard streams".to_owned(),
-            source: None,
-        });
-    }
     let program = spawn::Program::prepare(request).map_err(|error| {
         TraceError::StartFailed {
             program: request.program.clone(),
@@ -311,18 +314,18 @@ pub(crate) fn run(
     })?;
     let (child_stdio, parent_stdio) = capture::pipes(request)
         .map_err(|error| tracer_error("could not create the standard streams", error))?;
-    let Some(child_stdio) = child_stdio else {
+    if child_stdio.is_none() && !request.terminal {
         return Err(TraceError::Tracer {
             message: "untraced execution has no child streams".to_owned(),
             source: None,
         });
-    };
+    }
     let mut streams = Streams::new(parent_stdio, request.stdin.as_deref().unwrap_or_default())
         .map_err(|error| tracer_error("could not prepare nonblocking streams", error))?;
     let (report_read, report_write) =
         sys::pipe().map_err(|error| tracer_error("could not create the failure pipe", error))?;
     let child = ChildGroup {
-        pid: spawn::start_untraced(request, &program, &child_stdio, report_write)?,
+        pid: spawn::start_untraced(request, &program, child_stdio.as_ref(), report_write)?,
     };
     drop(child_stdio);
     let echo = request.echo.then_some(echo);

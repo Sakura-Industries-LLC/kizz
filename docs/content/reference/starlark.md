@@ -66,6 +66,7 @@ result = run(
     cwd=None,
     capture="split",
     stream=False,
+    interactive=False,
     always=False,
     untraced=False,
     network=False,
@@ -241,6 +242,38 @@ Whether the command's output is also shown as it comes, under `kizz run`.
   so a `stream` argument that you add or remove keeps the step's cache entry, as long as the program hash does not change.
 * Tracks: nothing; the step record notes the value.
 * Side effects: under `kizz run`, output on kizz's standard output and standard error; none in a build.
+
+### `interactive`
+
+Give this one command the terminal, in a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true).
+
+* Type and default: a bool, `False` by default.
+* What it does: with `True`, the command has kizz's standard input, output and error, the terminal, and kizz captures nothing of it:
+  it reads what the user types and writes straight to the terminal.
+  It stays in kizz's process group and session, so the terminal's signals reach it, as the program of `kizz execute`.
+  Only `kizz run` runs an interactive task, and before any of its program runs it checks that kizz's standard input is a terminal;
+  without one, the task fails at once.
+* Errors: in a task that is not marked `interactive=true`, the call fails the task, names the call,
+  and says that the task is not marked `interactive=true`; nothing runs.
+  Together with `stdin`, it fails the task with
+  `run(): interactive=True and stdin cannot be used together: an interactive command reads the terminal`.
+  `stream`, `always` and `untraced` together with it are no error and change nothing.
+  `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
+  `ignore` and `track` as for any [`untraced`](@/reference/starlark.md#untraced) command.
+* Result: `stdout` and `stderr` with `capture = "split"`, or `output` with `capture = "merged"`, are each the empty string.
+  `rc`, `signal` and `expect` work as for any command, and `cached` is `False`.
+* Step key: part of it, so the same command with and without the mark has two step keys.
+* Tracks: nothing.
+  The command is untraced and never cached, and its record holds no observed path and no output.
+* Side effects: those of the command, every time its `run()` is reached.
+
+Every command of a task marked `interactive=true`, marked or not, is untraced and never cached,
+as if its `run()` had `untraced = True` and `always = True`: no cache check is made, no record is reused,
+also not that of an identical command earlier in the same run, and each runs every time the program reaches it,
+with `cached` always `False`.
+A command without the mark has `/dev/null`, or the text of `stdin`, as its standard input, never the terminal,
+and is captured as usual.
+`kizz why` shows each of them as untraced because the task is interactive.
 
 ### `always`
 

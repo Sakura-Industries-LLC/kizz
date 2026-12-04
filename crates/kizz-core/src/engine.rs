@@ -167,7 +167,9 @@ use std::{
     cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
-    fmt, mem,
+    fmt,
+    io::{self, IsTerminal as _},
+    mem,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -192,6 +194,7 @@ use kizz_trace::{
     FirstReads, MachineState, Observations, ProcessTree, RunRequest, RunResult, Termination,
     TraceError, Tracer,
 };
+use thiserror::Error;
 
 use crate::{
     cells,
@@ -409,6 +412,46 @@ pub struct Engine<'a> {
     /// The fetch cache of the build: the scheme registry, the memo of the fetched
     /// sources, the offline switch and the wall clock that ages their checks.
     fetch: FetchCache<'a>,
+    /// Answers whether an interactive task can have the terminal: kizz's own
+    /// standard input unless [`Engine::with_terminal_check`] sets another.
+    terminal: &'a dyn TerminalCheck,
+}
+
+/// Why an interactive task cannot have the terminal: the precondition that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{reason}")]
+pub struct NoTerminal {
+    /// The precondition that failed, as the task's failure names it, such as
+    /// "kizz's standard input is not a terminal".
+    pub reason: String,
+}
+
+/// Answers, before any of an interactive task's program runs, whether the task
+/// can have the terminal ("Interactive tasks", the terminal check).
+pub trait TerminalCheck: Sync {
+    /// `Ok` when every precondition holds, else the one that failed.
+    ///
+    /// # Errors
+    ///
+    /// A [`NoTerminal`] that names the precondition that failed.
+    fn check(&self) -> Result<(), NoTerminal>;
+}
+
+/// The terminal check of kizz itself: its standard input must be a terminal.
+/// Standard input that is closed, `/dev/null`, a pipe or a file fails it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandardInput;
+
+impl TerminalCheck for StandardInput {
+    fn check(&self) -> Result<(), NoTerminal> {
+        if io::stdin().is_terminal() {
+            Ok(())
+        } else {
+            Err(NoTerminal {
+                reason: "kizz's standard input is not a terminal".to_owned(),
+            })
+        }
+    }
 }
 
 impl fmt::Debug for Engine<'_> {
@@ -463,6 +506,11 @@ const CONNECTIONS: &str = "the build's runs that made connections";
 
 /// What the engine's field `machine_compared` holds, as a [`LockError`] names it.
 const MACHINE_COMPARED: &str = "the build's compared machine states";
+
+/// The error of an interactive step that reaches a step executor that may not run
+/// one, as in every build.
+const INTERACTIVE_REFUSED: &str = "an interactive command runs only under `kizz run`, in a task \
+                                   marked `interactive=true`, so it did not start";
 
 /// Lock `mutex`, which guards `what`, whether or not a thread panicked while
 /// holding it, with `kizz_threads::lock_within`, which never panics, waiting at
@@ -521,7 +569,26 @@ impl<'a> Engine<'a> {
             no_cache: false,
             live_output: LiveOutput::Nothing,
             report: ReportKeeping::Nothing,
+            terminal: &StandardInput,
         }
+    }
+
+    /// The engine, which asks `terminal` whether an interactive task can have the
+    /// terminal, instead of looking at kizz's own standard input
+    /// ([`StandardInput`]). Tests answer without a terminal.
+    #[must_use]
+    pub const fn with_terminal_check(
+        mut self,
+        terminal: &'a dyn TerminalCheck,
+    ) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    /// Whether an interactive task can have the terminal, as the engine's
+    /// [`TerminalCheck`] answers, once per run of such a task.
+    pub(crate) fn check_terminal(&self) -> Result<(), NoTerminal> {
+        self.terminal.check()
     }
 
     /// The engine, whose readers and steps wait at most `patience` for its shared
@@ -915,6 +982,7 @@ impl<'a> Engine<'a> {
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
             cache_never: false,
+            interactive: false,
             commands: Cell::new(Vec::new()),
             events: &NoStepEvents,
         }
@@ -939,6 +1007,7 @@ impl<'a> Engine<'a> {
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
             cache_never: false,
+            interactive: false,
             commands: Cell::new(Vec::new()),
             events: &NoStepEvents,
         }
@@ -1053,6 +1122,11 @@ pub struct TaskSteps<'a> {
     /// Whether the task is marked `cache=never`, so every step runs as if it were
     /// marked `always`.
     cache_never: bool,
+    /// Whether the steps are those of a task marked `interactive=true` that `kizz
+    /// run` runs: every step then runs untraced, never checks the cache and never
+    /// replays, and a step marked interactive may keep the terminal. Otherwise a
+    /// step marked interactive is refused and never run, as in every build.
+    interactive: bool,
     /// The command of each step of the run that reached a decision, and of each
     /// step whose bare program name has no `PATH`, in order, with its step key and
     /// the changed inputs that made it run, kept for the observation report only
@@ -1075,6 +1149,7 @@ impl fmt::Debug for TaskSteps<'_> {
             .field("keys", &cells::cloned(&self.keys))
             .field("decisions", &cells::cloned(&self.decisions))
             .field("cache_never", &self.cache_never)
+            .field("interactive", &self.interactive)
             .finish_non_exhaustive()
     }
 }
@@ -1354,10 +1429,25 @@ const fn step_exit(termination: Termination) -> StepExit {
     }
 }
 
+/// The output of `step` as its result and record keep it: `output`, or for a step
+/// marked interactive, which kept the terminal and captured nothing, the empty
+/// output of its capture mode, whatever the tracer gave.
+fn kept_output(
+    step: &StepSpec,
+    output: CapturedOutput,
+) -> CapturedOutput {
+    if step.interactive {
+        CapturedOutput::empty(step.capture)
+    } else {
+        output
+    }
+}
+
 /// The request that runs `step` with the found program `program`: its exact
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
-/// which a build never asks for and `kizz run --output` does.
+/// which a build never asks for and `kizz run --output` does. An interactive step
+/// keeps the terminal, with no `stdin` and no echo.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
@@ -1373,11 +1463,15 @@ fn run_request(
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect(),
         cwd: step.cwd.clone(),
-        stdin: step.stdin.as_ref().map(|text| text.as_bytes().to_vec()),
+        stdin: if step.interactive {
+            None
+        } else {
+            step.stdin.as_ref().map(|text| text.as_bytes().to_vec())
+        },
         capture: step.capture,
-        echo: live_output.echoes(),
+        echo: live_output.echoes() && !step.interactive,
         tree,
-        terminal: false,
+        terminal: step.interactive,
     }
 }
 
@@ -1485,6 +1579,20 @@ impl TaskSteps<'_> {
         never: bool,
     ) -> Self {
         self.cache_never = never;
+        self
+    }
+
+    /// The step executor of a task marked `interactive=true` that `kizz run` runs,
+    /// when `interactive` is set: every step runs untraced with the reason
+    /// [`RunReason::Interactive`], every time it is reached, and a step marked
+    /// interactive keeps the terminal. Without it, as in every build, a step marked
+    /// interactive is refused with an error and never run.
+    #[must_use]
+    pub const fn with_interactive(
+        mut self,
+        interactive: bool,
+    ) -> Self {
+        self.interactive = interactive;
         self
     }
 
@@ -1797,14 +1905,14 @@ impl TaskSteps<'_> {
         Ok(())
     }
 
-    /// Whether the step `step` runs as if it were marked `always`: it is, its task
-    /// is marked `cache=never`, or the engine runs every step (`kizz run
-    /// --no-cache`).
+    /// Whether the step `step` runs as if it were marked `always`: it is, it is
+    /// untraced, its task is interactive or marked `cache=never`, or the engine runs
+    /// every step (`kizz run --no-cache`).
     const fn runs_always(
         &self,
         step: &StepSpec,
     ) -> bool {
-        step.untraced || step.always || self.cache_never || self.engine.no_cache
+        step.untraced || step.always || self.interactive || self.cache_never || self.engine.no_cache
     }
 
     /// Decide whether the step `step`, whose key is `key`, runs; `marks` gains
@@ -1816,6 +1924,12 @@ impl TaskSteps<'_> {
         step: &StepSpec,
         marks: &mut Marks,
     ) -> Result<Decision, StepError> {
+        if self.interactive {
+            // Never a cache check and never a replay, also not of an earlier run of
+            // the same command in this run: every command of an interactive task
+            // runs every time it is reached.
+            return Ok(Decision::Run(RunReason::Interactive, None, None));
+        }
         let remembered = step_lock(
             &self.engine.not_cached,
             NOT_CACHED,
@@ -2231,13 +2345,28 @@ impl TaskSteps<'_> {
         replay(record)
     }
 
+    /// The accesses of the program lookup `checked` as the record of a run keeps
+    /// them: none for a command of an interactive task, whose record is never
+    /// reused and holds no observed access.
+    fn recorded_lookup(
+        &self,
+        checked: Accesses,
+    ) -> Accesses {
+        if self.interactive {
+            Accesses::new()
+        } else {
+            checked
+        }
+    }
+
     /// Select traced or explicit untraced execution and invalidate unknown writes.
+    /// Every command of an interactive task runs untraced.
     fn run_command(
         &self,
         step: &StepSpec,
         request: &RunRequest,
     ) -> Result<RunResult, TraceError> {
-        if step.untraced {
+        if step.untraced || self.interactive {
             let result =
                 self.engine
                     .tracer
@@ -2283,22 +2412,23 @@ impl TaskSteps<'_> {
             lookup_checked.as_deref(),
             lookup,
         );
-        let mut accesses = checked;
+        let mut accesses = self.recorded_lookup(checked);
         match result {
             Ok(result) => {
                 let why = self.not_cached_reason(&result);
                 accesses.merge(result.accesses);
                 self.engine.states.forget_written(&accesses);
+                let output = kept_output(step, result.output);
                 let outcome = StepOutcome {
                     termination: result.termination,
-                    output: result.output.clone(),
+                    output: output.clone(),
                     cached: false,
                 };
                 let finished = Finished {
                     program: Some(program),
                     accesses,
                     exit: step_exit(result.termination),
-                    output: result.output,
+                    output,
                     duration,
                     ran_at,
                     failure: None,
@@ -2762,6 +2892,9 @@ impl StepExecutor for TaskSteps<'_> {
         let Some(name) = step.argv.first() else {
             return Err(StepError::new("the step has no program"));
         };
+        if step.interactive && !self.interactive {
+            return Err(StepError::new(INTERACTIVE_REFUSED));
+        }
         let position =
             u32::try_from(cells::update(&self.keys, |keys| keys.len())).unwrap_or(u32::MAX);
         let (key, occurrence) = cells::update(&self.occurrences, |occurrences| {
@@ -2823,7 +2956,7 @@ impl StepExecutor for TaskSteps<'_> {
             Attempt::Ran(result) => result,
         };
         self.note_finished(position, &result);
-        if self.runs_always(step) {
+        if self.runs_always(step) && !self.interactive {
             self.engine.finish_always(key, &result)?;
         }
         result

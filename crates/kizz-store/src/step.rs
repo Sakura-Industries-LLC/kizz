@@ -1401,8 +1401,8 @@ pub enum RunReason {
     /// Tracing is disabled, so this command runs once per build and is never reused.
     #[n(6)]
     Untraced,
-    /// The command is interactive: it had the terminal, so it runs every time it is
-    /// reached and is never reused.
+    /// The command belongs to an interactive task: it is untraced, so it runs every
+    /// time it is reached and is never reused.
     #[n(7)]
     Interactive,
 }

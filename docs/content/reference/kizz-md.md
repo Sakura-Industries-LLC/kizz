@@ -190,8 +190,8 @@ of a captured pipe.
 * It requires `name=` and no targets, so an interactive task is never part of a build: only `kizz run <name>` runs it.
 * A block with `interactive=true` and neither a name nor a target gets the configuration error of a missing name,
   not the warning of an [untagged block](#untagged-blocks).
-* The mark only allows commands to get the terminal;
-  a `run()` without `interactive=True` in an interactive task is captured and cached as in any task.
+* Every command of an interactive task, marked or not, is untraced and never cached, and runs every time it is reached;
+  a `run()` without `interactive=True` has `/dev/null` or its `stdin` text as its standard input and is captured as usual.
 * Tracks: nothing; the option is not part of the task program or of any step key.
 * Side effects: none of its own.
 * Errors, each a [configuration error](#configuration-errors) with exit status 2 that names the file and the line:

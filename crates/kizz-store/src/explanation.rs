@@ -355,8 +355,8 @@ pub enum Reason {
         #[n(1)]
         new: bool,
     },
-    /// The command is interactive: it had the terminal, so it runs every time it is
-    /// reached and its output is never stored.
+    /// The command belongs to an interactive task: it is untraced, so it runs every
+    /// time it is reached and is never reused.
     #[n(19)]
     Interactive,
 }

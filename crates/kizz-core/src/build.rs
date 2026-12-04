@@ -117,7 +117,7 @@ use kizz_store::{
 use kizz_trace::{AbsolutePath, AccessKind, Accesses};
 
 use crate::{
-    engine::{Engine, NoStepEvents, StepEvents, TaskSteps},
+    engine::{Engine, NoStepEvents, NoTerminal, StepEvents, TaskSteps},
     explain::{StepDecision, TaskIdentity},
     observe::is_device,
     run::RunObservations,
@@ -519,6 +519,9 @@ struct Builder<'b> {
     /// The step keys under which the build ran a command so far, which only the
     /// builder's own `&mut self` methods change, so it needs no `RefCell`.
     ran: BTreeSet<StepKey>,
+    /// Whether the builder runs one task for `kizz run`, so that a task marked
+    /// `interactive=true` runs as an interactive task; never in a build.
+    runs_interactive: bool,
 }
 
 /// The step events of one task run in a build: each goes to the step events of
@@ -640,6 +643,7 @@ impl Builder<'_> {
                     .engine
                     .task_for(TaskIdentity::of(&program))
                     .with_cache_never(task.cache_never)
+                    .with_interactive(self.runs_interactive && task.interactive)
                     .with_events(&forward);
                 let executor = CancelGuard {
                     steps: &steps,
@@ -808,6 +812,7 @@ pub fn build(
         events,
         pass: 1,
         ran: BTreeSet::new(),
+        runs_interactive: false,
     };
     let limit = pass_limit(ordered.len(), known, max_passes);
     let mut passes: Vec<Pass> = Vec::new();
@@ -859,6 +864,12 @@ pub fn build(
 /// order. When the engine writes a report ([`Engine::with_report`]), it also
 /// returns the commands of the run and the outcomes of its program's accesses.
 ///
+/// A task marked `interactive=true` runs as an interactive task: first the
+/// engine's [`TerminalCheck`](crate::TerminalCheck) is asked, once, whether it can
+/// have the terminal, and when it cannot, the task fails before any of its program
+/// is loaded, and nothing is stored. Otherwise every command of the task runs
+/// untraced, every time it is reached ([`TaskSteps::with_interactive`]).
+///
 /// # Errors
 ///
 /// A [`StoreError`] when a record cannot be read or written.
@@ -877,13 +888,48 @@ pub(crate) fn run_task_once(
         events: &NoEvents,
         pass: 1,
         ran: BTreeSet::new(),
+        runs_interactive: true,
     };
+    if task.interactive
+        && let Err(no_terminal) = engine.check_terminal()
+    {
+        // Before any of the program is loaded or evaluated: nothing of the task
+        // runs, and nothing is stored or learned.
+        return Ok((no_terminal_result(task, &no_terminal), None));
+    }
     let (result, mut trace) = builder.run_task(task)?;
     let observed = trace.observed.take();
     if !engine.is_cancelled() {
         learn(engine.store(), &BTreeMap::from([(task_id(task), trace)]))?;
     }
     Ok((result, observed))
+}
+
+/// The result of the interactive task `task`, which failed the terminal check
+/// with `no_terminal` before any of its program ran ("Interactive tasks").
+fn no_terminal_result(
+    task: &TaskInfo,
+    no_terminal: &NoTerminal,
+) -> TaskResult {
+    TaskResult {
+        task: task.clone(),
+        decisions: Vec::new(),
+        result: Err(TaskFailure::Program {
+            message: format!(
+                "the task `{}` is interactive and needs a terminal, but {}",
+                task.display_name(),
+                no_terminal.reason
+            ),
+        }),
+        missing: Vec::new(),
+        changed: Vec::new(),
+        program_changed: false,
+        unchecked: Vec::new(),
+        fetches: Vec::new(),
+        fetch_nanos: Vec::new(),
+        duration_nanos: 0,
+        failed_step: None,
+    }
 }
 
 /// The outcome of a build whose pass `pass` did no work.

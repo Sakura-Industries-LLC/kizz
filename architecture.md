@@ -166,15 +166,19 @@ It should be an error if run sets interactive=true but the target isnt marked in
 And it should be an error if the target is interactive
 but also part of a kizz build group. kizz list should show you the runnable tasks and that they are interactive or not."
 On the terminal check: "it should immediately fail at the task level if it cant be interactive (no stdin, etc)".
+Later the same day: "oh, to be clear, interactive should DISABLE the tracer and caching for a task altogether."
+And: "run(interactive=true) means the run has control of stdin,
+and streams stdout. run without it has not stdin. the task being interactive allows this at all,
+and ALL run's within it are not tracked or cached."
 
 | Topic | Decision |
 | --- | --- |
 | Task option | `interactive=true` marks a task interactive. It requires `name=` and no targets; otherwise it is a configuration error, exit status 2, that names the file and the line. It accepts only `true`. An interactive task is never part of a build. |
-| Command mark | `run(..., interactive=True)` marks one command. In a task not marked interactive it fails the task and names the call. In an interactive task, an unmarked `run()` is captured and cached as in any task. |
+| Command mark | `run(..., interactive=True)` marks one command: it has the terminal as its standard input, output and error. In a task not marked interactive it fails the task and names the call. In an interactive task, an unmarked `run()` has `/dev/null` or the text of `stdin=` as its standard input and is captured as usual. |
 | The terminal | An interactive command has kizz's standard input, output and error, and kizz captures nothing of it. It stays in kizz's process group and session, so it is in the terminal's foreground group when kizz is; kizz never calls `tcsetpgrp`. Signals reach it as they reach the program of `kizz execute`, whose machinery it reuses. |
-| Tracing and caching | It is still traced. It is never cached: it runs on every `kizz run`, and it is recorded, so `kizz why` shows it. Its flag is a value of the step key. |
+| Tracing and caching | Every command of an interactive task, marked or not, is untraced and never cached, as with `untraced=True` and `always=True`: no cache check, no record reused, also not that of an identical command earlier in the same run. It runs every time it is reached and is recorded with no observed accesses, so `kizz why` shows it as untraced because the task is interactive. The flag of a marked command stays a value of the step key. |
 | Result | Empty output in the shape that `capture` gives; `rc`, `signal` and `expect` work; `cached` is always `False`. |
-| Refused combinations | `stdin=` or `untraced=True` with `interactive=True` fails the task. `kizz run --quiet` and `kizz run --output` are usage errors, exit status 2, for an interactive task. |
+| Refused combinations | `stdin=` with `interactive=True` fails the task. `untraced=True` and `always=True` in an interactive task are no error and change nothing. `kizz run --quiet` and `kizz run --output` are usage errors, exit status 2, for an interactive task. |
 | Terminal check | Made once, when `kizz run` has selected an interactive task, before any of its program runs. Standard input that is not a terminal fails the task with exit status 1, whether or not the program would reach an interactive command. |
 | Signals | While an interactive command runs, kizz drops `SIGINT` and `SIGQUIT` and forwards `SIGTERM` and `SIGHUP` once; a forwarded one interrupts the run, with exit status 130, once the command has ended. Outside an interactive command, signals are handled as in any run. |
 | `kizz list` | Every task with a name ends its line with `; runnable, interactive` or `; runnable, not interactive`. |
@@ -737,10 +741,17 @@ result = run(
 
 * It is allowed only in a task marked `interactive=true`.
   In any other task the call is an error that fails the task and names the call, and the command does not start.
-  In an interactive task, a `run()` without the mark behaves as in any task: captured and cached.
+  In an interactive task, a `run()` without the mark has `/dev/null`, or the text of `stdin=`, as its standard input,
+  never the terminal, and is captured as usual (`capture`, `stream`).
+* Every command of an interactive task, marked or not, is untraced and never cached,
+  as if its `run()` had `untraced = True` and `always = True`.
+  No cache check is made, no record is reused, also not that of an identical command earlier in the same run,
+  and the command runs every time its `run()` is reached.
+  `result.cached` is `False` for every command of the task.
+  `untraced = True` and `always = True` on a `run()` of an interactive task are no error and change nothing.
+  `network`, `ignore` and `track` mean what they mean for any untraced command,
+  and so do `--cache-unknown-syscalls` and `--offline`; `--no-cache` changes nothing for these commands.
 * `stdin=` together with `interactive = True` is an error that fails the task.
-  So is `untraced = True` together with it, because an interactive command is still traced,
-  and the tracer refuses an untraced command that keeps the terminal.
 * The command gets kizz's standard input, output and error, and kizz captures nothing of it.
   When kizz's standard output or standard error is redirected, the command inherits what kizz has.
 * It stays in kizz's process group and session, as the program of `kizz execute` does:
@@ -748,14 +759,15 @@ result = run(
   When kizz runs in the terminal's foreground, so does the command; a kizz in the background gives a command in the background,
   which the terminal stops when it reads, as any job.
 * Signals reach it as they reach the program of `kizz execute`, as [Interactive tasks](#interactive-tasks) says.
-* It is traced like any command, and its observations are recorded.
-* It is never cached: it runs every time its `run()` is reached, as with `always = True`, and it is recorded,
-  so that `kizz why` shows it.
+* It is untraced, as every command of its task: the untraced runner keeps the terminal for it,
+  and it is recorded with no observed accesses, so that `kizz why` shows it.
+* It is never cached: it runs every time its `run()` is reached.
 * Its result has empty output in the shape that `capture` gives: `stdout` and `stderr` with `"split"`, `output` with `"merged"`,
   each the empty string.
   `rc`, `signal` and `expect` work as for any command, and `cached` is always `False`.
-* `stream` and `always` change nothing for it and are no error.
-  `env`, `cwd`, `expect`, `network`, `ignore`, `track`, `timestamps` and `machine` work as for any command.
+* `stream`, `always` and `untraced` change nothing for it and are no error.
+  `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
+  `ignore` and `track` as for any untraced command.
 * It differs from `stream = True`, which shows the output live while kizz captures it from a pipe:
   an interactive command sees a terminal, reads what the user types, and nothing of it is captured or stored.
 
@@ -821,6 +833,12 @@ Cancellation escalation kills both the original group and the direct child, even
 After the direct child ends, stdin is closed and output is drained for at most one second or until cancellation.
 Any output pipes still open are closed, and the report marks output as possibly cut short.
 An explicit untraced step gets no incomplete-trace warning; its report still records the disabled tracing.
+Every command of an [interactive task](#interactive-tasks) runs this way, marked `untraced` or not.
+An [interactive command](#interactive-commands) is the one untraced command that keeps the terminal:
+the untraced runner then gives it kizz's standard input, output and error, captures nothing,
+and leaves it in kizz's process group and session, as a command that keeps the terminal runs under the tracer,
+so a forwarded signal reaches it and the terminal's own signals reach it directly.
+Every other untraced command has captured standard streams and a private process group, as above.
 Commands must keep their descendants in the group and wait for the work whose status matters.
 This mode is for explicit exceptions, not build commands whose dependencies need caching or automatic ordering.
 
@@ -990,10 +1008,11 @@ The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
   if kizz dies (`PTRACE_O_EXITKILL`).
 * A command of a build runs in a process group of its own, with pipes or `/dev/null` as its standard streams.
   A terminal's Ctrl-C then reaches only kizz, which interrupts the command exactly once.
-* A command that keeps the terminal, as `kizz execute` runs it and
-  as `kizz run` runs an [interactive command](#interactive-commands), uses kizz's standard input, output and error directly.
+* A command that keeps the terminal, as `kizz execute` runs it, uses kizz's standard input, output and error directly.
   It stays in kizz's process group and session, so the terminal's input and signals reach it as they would without kizz.
   Kizz captures none of its output.
+  An [interactive command](#interactive-commands) keeps the terminal the same way, but through the untraced runner,
+  because every command of an interactive task is untraced.
 * Every command starts with an empty signal mask and the default action for `SIGPIPE`, which kizz itself ignores.
 * A signal that kizz forwards goes to the command's first process while it lives, and then to each process still running.
 * The tracer resumes a process that a stop signal stopped, since it cannot tell when `SIGCONT` would end the stop.
@@ -1355,8 +1374,9 @@ so the same step always produces the same key.
 `always`, `stream`, `expect` and `network` are not in the key, because they change what kizz does with a step,
 not what the command does.
 `timestamps` is in the key, because a record made without it keeps the timestamps of its latest cache hit.
-`interactive` is in the key, because a record of an interactive run stores empty output: without the flag,
-a `run()` that loses `interactive = True` would have the key of that record and could replay its empty output.
+`interactive` is in the key, so that the key of a marked command differs from the key of the same command unmarked.
+No record of an interactive task is ever reused, because each of its commands is untraced, so the flag guards no replay;
+it stays because removing it would cost another round of new keys for no gain.
 Adding the flag raised the version of the context string, so every step got a new key once.
 
 ### Cache check
@@ -1464,9 +1484,10 @@ If it rewrites files with identical content, dependent steps see unchanged hashe
 If it changes content, dependent steps run again, as they should.
 Every command of a task marked `cache=never` runs as if it were marked `always`, and its reason names the task option.
 Nothing makes such a command cached.
-An [interactive command](#interactive-commands) runs on every `kizz run` that reaches it, also within one run,
-and is recorded like any other step, with the reason that it is interactive and so runs every time.
-Nothing makes it cached: no cache check is made for it, and `--no-cache` changes nothing for it.
+Every command of an [interactive task](#interactive-tasks), marked `interactive = True` or not, runs every time it is reached,
+also within one run, and is recorded as an untraced command that always runs is recorded, with no observed accesses,
+and with the reason that its task is interactive, so it is untraced and runs every time.
+Nothing makes it cached: no cache check is made for it, no record is reused, and `--no-cache` changes nothing for it.
 `kizz run --no-cache` runs every command of its task, also one that a cache hit would replay, and its reason says so.
 
 ### Cleaning up the cache
@@ -1971,7 +1992,7 @@ These are the reasons:
 * the machine state that the step names changed: each changed value, old and new
 * the command is marked `always`
 * its task is marked `cache=never`
-* the command is interactive, so it runs every time
+* the task is interactive, so the command is untraced and runs every time
 * `kizz run --no-cache` was given
 * the previous run could not be cached, and why: with each file that something other than the command changed while it ran,
   after the command read it, as `changed by something else while the command ran`, or each system call that the tracer does not know
@@ -2044,8 +2065,9 @@ It reads only what the store already holds.
 so the user can decide whether any should be tracked.
 It also lists each step's connections to the network and to Unix sockets, one to a line.
 It also lists the system calls that a step made and that the tracer does not know, when there are any, one to a line.
-For an interactive command, `kizz why` shows its command line, the reason that it is interactive and so runs every time,
-how it ended, and a statement that no output is stored because the command had the terminal.
+For every command of an interactive task, `kizz why` shows its command line, the reason that the task is interactive,
+so the command is untraced and runs every time, and how it ended, with no observed accesses.
+For a command marked `interactive = True` it also states that no output is stored because the command had the terminal.
 
 Kizz also records the fetches of each task's last run, remote modules included, with the task.
 When a task runs in several passes of a build, its record combines them:
@@ -2574,7 +2596,9 @@ Exit status:
 
 A task marked `interactive=true` is an interactive task, and `kizz run` is the only command that runs it.
 Its `run()` calls marked `interactive = True` give their command the terminal,
-as [Interactive commands](#interactive-commands) says; its other commands run as in any task.
+as [Interactive commands](#interactive-commands) says.
+Every command of the task, marked or not, is untraced and never cached, and runs every time it is reached;
+an unmarked one has `/dev/null` or the text of `stdin=` as its standard input and is captured as usual.
 
 The terminal check:
 
@@ -2603,8 +2627,8 @@ Options:
 * `--no-cache`, `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`,
   `--offline` and the global options work as for any task.
 
-Output: the `run` line of an interactive command prints before it starts, as for any command,
-with the reason that it is interactive and so runs every time.
+Output: the `run` line of every command of an interactive task prints before it starts, as for any command,
+with the reason that the task is interactive, so the command is untraced and runs every time.
 Kizz prints nothing while it runs, and the summary counts it among the commands that ran.
 
 Signals while an interactive command runs are handled as `kizz execute` handles them:
@@ -3482,8 +3506,9 @@ In this order:
 1. The task option `interactive=true`, with its configuration errors, as [Tasks](#tasks) says.
 2. The mark of `kizz list`, as [Interactive tasks](#interactive-tasks) shows.
 3. The flag in the step specification, the step key, with a new context version, and the store, with a new schema version.
-4. `run(..., interactive = True)` in the runtime and the engine: its errors, the terminal, no capture, the empty result,
-   and that it always runs and is recorded, as [Interactive commands](#interactive-commands) says.
+4. `run(..., interactive = True)` in the runtime and the engine: its errors, the terminal through the untraced runner, no capture,
+   the empty result, and that every command of an interactive task is untraced, never cached and recorded,
+   as [Interactive commands](#interactive-commands) says.
 5. `kizz run` for an interactive task: the refused options, the terminal check, the signals, and the pseudo-terminal tests.
 6. The guide and reference pages.
 
@@ -3498,6 +3523,8 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
 * A fake run that a test builds a report from has every reason, unknown system call and connection of the run in its tree.
 * The tracer's bookkeeping of processes has unit tests that replay forks, threads, `exec` calls, exits and reused IDs.
 * `kizz-trace-linux` tests run commands in both ways and check their process group, streams and forwarded signals.
+  The untraced runner is also tested with a request that keeps the terminal, on a pseudo-terminal that the test opens.
+* `kizz-core` tests show that every command of an interactive task reaches only the untraced runner and is never cached.
 * Tests repeat an `openat2` with `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH` at once while it fails with `EAGAIN`, up to 100 attempts.
 * End-to-end tests run the `kizz` binary on fixture trees with `KIZZ_CACHE_DIR` set to a temporary directory.
 * Tests make thread starts fail on purpose, through a test switch that release builds lack, to check the retries and errors.

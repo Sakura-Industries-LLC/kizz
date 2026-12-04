@@ -647,6 +647,18 @@ enum RunError {
         parts = MachinePart::names_text()
     )]
     MachinePart(String),
+    /// `interactive=True` in a task that is not marked `interactive=true`.
+    #[error(
+        "run(): interactive=True is allowed only in a task marked `interactive=true`, and the \
+         task `{0}` is not marked `interactive=true`"
+    )]
+    NotInteractiveTask(String),
+    /// `interactive=True` together with `stdin`, which it excludes.
+    #[error(
+        "run(): interactive=True and stdin cannot be used together: an interactive command reads \
+         the terminal"
+    )]
+    InteractiveStdin,
     /// The executor could not run the step.
     #[error("run(): {0}")]
     Step(#[from] StepError),
@@ -1861,6 +1873,9 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// fails when the exit code is not in it or a signal killed the command. A
     /// non-zero exit or a signal without `expect` is unchecked unless the program
     /// reads the result's `rc` or `signal`, or encodes the result, before it ends.
+    /// With `interactive = True`, allowed only in a task marked `interactive=true`,
+    /// the command gets the terminal, and nothing of its output is captured. Every
+    /// command of a task marked `interactive=true` is untraced and never cached.
     #[expect(
         clippy::too_many_arguments,
         reason = "run() takes every parameter that \"Running commands\" lists, as Starlark \
@@ -1875,6 +1890,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] cwd: NoneOr<&str>,
         #[starlark(require = named, default = "split")] capture: &str,
         #[starlark(require = named, default = false)] stream: bool,
+        #[starlark(require = named, default = false)] interactive: bool,
         #[starlark(require = named, default = false)] always: bool,
         #[starlark(require = named, default = false)] untraced: bool,
         #[starlark(require = named, default = false)] network: bool,
@@ -1894,6 +1910,16 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         else {
             return Err(outside_task(eval, "run()"));
         };
+        if interactive {
+            if !state.task.interactive {
+                return Err(starlark::Error::new_other(RunError::NotInteractiveTask(
+                    state.task.display_name(),
+                )));
+            }
+            if matches!(stdin, NoneOr::Other(_)) {
+                return Err(starlark::Error::new_other(RunError::InteractiveStdin));
+            }
+        }
         let argv = expand_arguments(&argv.items).map_err(starlark::Error::new_other)?;
         if argv.is_empty() {
             return Err(starlark::Error::new_other(RunError::NoProgram));
@@ -1941,8 +1967,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             capture,
             stream,
             always,
-            untraced,
-            interactive: false,
+            // Every command of an interactive task is untraced, whatever the call
+            // gave ("Interactive commands").
+            untraced: untraced || state.task.interactive,
+            interactive,
             network,
             ignore: ignore.items,
             track: track.items,
@@ -4240,6 +4268,7 @@ mod names_tests {
             "cwd",
             "capture",
             "stream",
+            "interactive",
             "always",
             "untraced",
             "network",

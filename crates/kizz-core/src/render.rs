@@ -1211,7 +1211,9 @@ impl Render {
                 )
             },
             Reason::RunNoCache => "`kizz run --no-cache` was given".to_owned(),
-            Reason::Interactive => "the command is interactive, so it runs every time".to_owned(),
+            Reason::Interactive => {
+                "the task is interactive, so the command is untraced and runs every time".to_owned()
+            },
             Reason::NotCached { why, inputs } => {
                 let why = self.not_cached(why).reason;
                 if inputs.is_empty() {

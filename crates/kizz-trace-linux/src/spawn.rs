@@ -543,13 +543,15 @@ fn fork_program(
 }
 
 /// Start an untraced child, preserving the same setup errors and exec semantics.
+/// `stdio` is `None` for a command that keeps the terminal, which then stays in
+/// the process group and session of kizz's process with its standard streams.
 pub(crate) fn start_untraced(
     request: &RunRequest,
     program: &Program,
-    stdio: &ChildStdio,
+    stdio: Option<&ChildStdio>,
     report: OwnedFd,
 ) -> Result<pid_t, TraceError> {
-    fork_program(request, program, &[], Some(stdio), report, false)
+    fork_program(request, program, &[], stdio, report, false)
 }
 
 /// Fork the child for `request`, bring it under `ptrace`, set the options, and
