@@ -48,7 +48,9 @@ A program runs in one of two places:
   as `run() cannot be called while the module /path/lib.star is being loaded, outside any task`.
   Functions that a module defines and a task calls act on that task, so their `run()`, `env` and `fs` calls belong to it.
 
-Every file access that a program makes, in the block or while a module loads, is recorded against its task.
+Every file access that a program makes, in the block or while a module loads, is recorded against its task,
+apart from accesses to the run directory's `.kizz.json`, which are left out,
+because it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 Kizz uses these records to learn the order of tasks, to list the paths that a failed task looked for and did not find,
 and for the report of `kizz run --output`.
 They do not decide whether a command runs: each `run()` call has its own cache check.
@@ -99,6 +101,8 @@ Each call goes through these stages:
    and every step under `kizz run --no-cache` get no cache check, so each runs again in every build or `kizz run` that reaches it.
 5. Otherwise it looks the program up and runs it.
    Unless `untraced = True`, it traces the command and records every path that the command's process tree touched,
+   apart from those that the step's `ignore` patterns match and the run directory's `.kizz.json`,
+   which is [never a dependency](@/reference/kizz-json.md#never-a-dependency),
    with the state of each path when the command finished.
    In a later pass of the same build, kizz returns the earlier result of an `untraced` or `always` step
    or of a step of a `cache=never` task instead, without running the command; `kizz run` runs its task once, with no later pass.
@@ -358,6 +362,9 @@ Paths that are not recorded as dependencies of this step.
   So ignore only what the command can rebuild by itself, such as a tool's own cache.
   Kizz counts the ignored accesses, and `kizz why` reports the count for each step.
   Kizz adds no pattern of its own.
+  Separately from the patterns, kizz always leaves out the accesses to the `.kizz.json` of the directory where kizz runs,
+  and counts them with the ignored accesses; no pattern undoes that,
+  as [the .kizz.json file](@/reference/kizz-json.md#never-a-dependency) explains.
 * Patterns are matched against absolute paths:
     * A pattern that starts with `re:` is a regular expression, in the syntax of the Rust `regex` crate,
       which matches anywhere in the path unless it is anchored with `^` and `$`.
@@ -792,10 +799,13 @@ Reads and writes files, and inspects the file system.
   Paths outside the project are allowed, because kizz is not a sandbox.
 * Every access is recorded against the task, with its kind: a read of a file's content is a `read`,
   an existence check or a path found missing is a `probe`, a directory read is a `list`, and a write is a `write`.
+  Accesses to the run directory's `.kizz.json` are left out,
+  because it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 * A write happens only when the content differs, so an unchanged file keeps its timestamps.
   A write that changes a file is a *change*: the task becomes the file's last writer, which orders the tasks of later builds,
   and the pass did work, so the build checks every selected task in another pass.
   `kizz run` runs no further pass.
+  A write of the run directory's `.kizz.json` makes no last writer and no edge of the learned order.
   A write to a device, a character or block device such as `/dev/null` or `/dev/tty` by the file type the system reports,
   is no change: it is still tracked as a `write`, but it makes no last writer and no further pass.
 * Text is UTF-8: bytes that are not valid UTF-8 are replaced with U+FFFD.
@@ -821,6 +831,8 @@ Reads and writes files, and inspects the file system.
 * Side effects: creates the missing parent directories, and replaces the file's content when it differs.
   Such a write is a change, which makes the task the file's last writer and gives the build another pass,
   unless the file is a device ([`fs`](@/reference/starlark.md#fs)).
+  A write of the run directory's `.kizz.json` makes no last writer and no edge of the learned order
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
 * Errors: a directory or file that cannot be created or written.
 
 ### `fs.read_json()`
@@ -1358,6 +1370,8 @@ Kizz fetches the content itself, keeps it in the fetch store of the cache, and w
   so the command runs again when the file changes and stays cached when it does not.
 * Side effects: creates the missing parent directories, and replaces the destination when its content differs.
   Such a write is a change, which makes the task the file's last writer and gives the build another pass.
+  A write of the run directory's `.kizz.json` makes no last writer and no edge of the learned order
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   A destination that already holds the content is not written, so it keeps its timestamps.
   A destination that is a symbolic link is written through the link to its target, as `fs.write()` writes,
   and a link whose target cannot be written fails the task, as it does for `fs.write()`.
@@ -1516,6 +1530,8 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
   Move or remove the files, and the next build mirrors the tree.
 * Deletions are recorded as writes and are changes, as written files are,
   so the task is the last writer of what it wrote and removed, and a pass that changed the mirror does work.
+  A write or removal of the run directory's `.kizz.json` makes no last writer and no edge of the learned order
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   The record of the mirror is written before the first change and again after the files,
   and a call that fails part way stores what it did, so the record names every file and directory that kizz wrote;
   after a call that was interrupted, with kizz stopped or killed, it may also name files that the call was about to write.

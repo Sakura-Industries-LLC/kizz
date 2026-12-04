@@ -22,7 +22,8 @@ Every time a command runs, kizz says why.
 
 A *step* is one command that a task runs with `run()`.
 For each step, kizz records every path that the command and its whole process tree touched,
-apart from those that the step's `ignore` patterns match, with how it touched it:
+apart from those that the step's `ignore` patterns match and the run directory's `.kizz.json`,
+which is [never a dependency](@/reference/kizz-json.md#never-a-dependency), with how it touched it:
 
 * read: content was read
 * probe: existence or metadata was checked, including lookups that found nothing
@@ -257,7 +258,9 @@ The patterns take the same forms as `ignore`.
 A pattern is a path, a glob, or a regular expression after `re:`, matched against absolute paths.
 A relative glob is anchored at the task directory, and a leading `~/` means the caller's home directory.
 Starlark variables make reusable sets, such as `GO_CACHE = ["~/.cache/go-build/**"]`.
-`kizz why` reports how many accesses each step ignored, and kizz never adds an exception of its own.
+`kizz why` reports how many accesses each step ignored.
+Kizz adds exactly one exception of its own: the run directory's `.kizz.json`,
+which is [never a dependency](@/reference/kizz-json.md#never-a-dependency) and which no pattern changes.
 
 ### cache=never
 
@@ -310,8 +313,13 @@ The file carries the order to a build without a cache, such as a fresh CI run, w
 Where the cache has learned the order of a task, the cache wins; the file is only a hint, and never fails a build.
 
 Kizz's own read and write of the file are not traced, so they are never a step's inputs.
-But a task whose commands read `.kizz.json`, or list the directory that holds it, depends on it like on any other file,
-so it runs again once in the build after kizz first writes or changes the file.
+The `.kizz.json` of the directory where kizz runs is never a dependency of any step or task either, in every target:
+every access to it is left out of the step's record and counted with the step's ignored accesses,
+a write of it makes no last writer and no edge of the learned order, and the listing of that directory, recorded and compared,
+leaves out its entry.
+So its appearing, changing or disappearing never makes a task run again.
+The rule is not configurable: no option, no `kizz.md` setting and no [ignore pattern](#ignore) turns it on or off.
+A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file.
 [The .kizz.json file](@/reference/kizz-json.md) describes the file,
 and [recommended usage](@/guide/recommended-usage.md#commit-kizz-json) how to use it.
 

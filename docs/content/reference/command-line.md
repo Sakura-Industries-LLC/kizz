@@ -184,6 +184,14 @@ A configuration error in any `kizz.md` under the current directory stops the bui
 A target that selects no task is a warning, printed whole before the final line, that lists the available targets,
 and the build succeeds with no task.
 
+The [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current directory is never a dependency of any step or task:
+every access to it is left out of the step's record and counted with the step's ignored accesses,
+a write of it makes no last writer and no edge of the learned order, and the listing of the current directory,
+recorded and compared, leaves out its entry.
+So its appearing, changing or disappearing never makes a task run again.
+The rule is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
+A `.kizz.json` in any other directory, a subdirectory of the current directory included, is an ordinary file.
+
 ### `TARGETS`
 
 One target, or several joined with `+`, such as `ci+check`.
@@ -509,6 +517,8 @@ A file that something else changed between the command's read and its write is a
 
 Kizz reports how the command used each changed path, and never decides whether excluding it,
 with an [`ignore`](@/reference/starlark.md#ignore) pattern, is safe: only the user knows what the command does with it.
+The `.kizz.json` of the directory where kizz runs is the one exception, left out by kizz itself and not by a pattern,
+as [`kizz build`](#kizz-build) says.
 This table is a guide to that decision:
 
 | Kind | What the command did with the path | What a change can mean for its result | What an ignore pattern gives up |
@@ -773,7 +783,9 @@ Prints the help of `kizz why` and exits with 0.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
-* How many accesses the step's `ignore` patterns left out.
+* How many accesses the step's `ignore` patterns left out,
+  together with its accesses to the `.kizz.json` of the directory where kizz ran,
+  which are [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 * The step's stored output.
   For a task selected by `<kizz.md>:<line>`, or with `--verbose`, the whole output, each line indented under a heading:
   `stdout:` and `stderr:` for `capture="split"`, `output:` for `capture="merged"`,
@@ -1153,6 +1165,8 @@ kizz execute --output=<file> [--compact] [--json] -- <program> [<arguments>...]
 
 It needs no `kizz.md` and no cache: it never opens the cache, never takes its lock, and never creates a cache directory.
 It never caches anything, so every run executes the program.
+It records no dependencies, so its report shows every path that the program touched,
+the [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current directory included.
 [Observing a command](@/guide/execute.md) explains what it is for and how to read its reports.
 
 * The program and its arguments come after the required `--`, and the program runs without a shell.
@@ -1304,6 +1318,8 @@ A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build,
 except a command marked `interactive=True` in a task marked `interactive=true`, which has the terminal:
 [interactive tasks](@/reference/command-line.md#interactive-tasks) below says how.
 `kizz run` neither reads nor writes [`.kizz.json`](@/reference/kizz-json.md), and has no option for it.
+As in a build, the `.kizz.json` of the current directory is never a dependency of the task's steps:
+accesses to it are ignored and counted with the ignored accesses, and the listing of the current directory leaves out its entry.
 
 ### `NAME`
 

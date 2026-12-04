@@ -275,6 +275,8 @@ kizz build --no-save-preload ci
 ```
 
 Build the same targets locally from the same directory, and commit the file when kizz changes it.
+A task needs no care to avoid that file: the `.kizz.json` of the directory where kizz runs is never a dependency,
+so a task that lists that directory or probes for files in it does not run again when kizz writes it.
 Give a name to each task that the order involves, since a `name=` makes a task preloadable for certain.
 [The .kizz.json file](@/reference/kizz-json.md) describes the file.
 

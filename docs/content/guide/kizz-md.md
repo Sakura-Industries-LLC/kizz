@@ -231,6 +231,8 @@ Paths are relative to the task directory, and absolute paths and paths outside t
 A write happens only when the content differs, so an unchanged file keeps its timestamps.
 Kizz records every file access of the program, missing files and directory listings included,
 and uses those records for the order of tasks and for explanations.
+Accesses to the run directory's `.kizz.json` are left out,
+because it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 The program's own reads always see current data, because the program runs in every build.
 
 ## The order of execution and passes

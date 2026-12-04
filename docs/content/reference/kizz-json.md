@@ -26,6 +26,28 @@ A project commits the file of the directory where its CI runs.
 Only `kizz build` reads or writes the file.
 `kizz run` runs one task and neither reads nor writes it, and `kizz list`, `kizz why`, `kizz cache clean`,
 `kizz cache reset` and `kizz execute` never read, write or delete it.
+A file named `kizz.preload.json`, an earlier name of this file, is neither read nor removed: it is an ordinary file.
+
+## Never a dependency
+
+The `.kizz.json` of the directory where kizz runs is never a dependency of any step or task, in every target.
+A build writes it, so a task that lists that directory or probes for files in it would otherwise run again after every such write.
+
+* Every access to it, whether a read, a probe, a write or an access to its extended attributes,
+  is left out of the step's record and counted with the step's ignored accesses, which `kizz why` reports.
+* A write of it, by a command or a task program, makes no last writer and no edge of the learned order.
+* The listing of the directory where kizz runs leaves out its entry,
+  both the listing that a step records and the one that a later cache check compares with it.
+
+So its appearing, changing or disappearing never makes a step or a task run again.
+The rule holds in `kizz build` and `kizz run`, the commands that record accesses.
+`kizz execute` records no dependencies, and its report shows every path that its program touched, that file included.
+
+The rule is not configurable: no option,
+no `kizz.md` setting and no [`ignore`](@/reference/starlark.md#ignore) pattern turns it on or off.
+It is separate from the ignore patterns, which can neither undo it nor widen it.
+A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file:
+a task that reads it depends on it, and a task that lists its directory sees its entry.
 
 ## Format
 
@@ -129,8 +151,7 @@ so the default [limit of passes](@/reference/command-line.md#max-passes) is 10, 
 a build whose order in the file is wrong across a chain of more than nine tasks then stops at the limit and fails,
 and its failure names `--max-passes`, which raises the limit.
 Kizz's own read and write of the file are not traced, so they are never inputs or outputs of a task.
-A task whose commands read the file, or list the directory that holds it, depends on it like on any other file,
-so it runs again once in the build after kizz first writes or changes the file.
+A task's own accesses to the file are [never a dependency](#never-a-dependency) either.
 
 ## Writing
 
