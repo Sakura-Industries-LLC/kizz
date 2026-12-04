@@ -95,8 +95,8 @@ Each call goes through these stages:
 4. It checks the cache.
    A step whose record holds a cached result, and whose recorded paths and named machine state are unchanged, is a cache hit:
    `run()` returns the recorded exit status and output, and nothing runs.
-   An `untraced` or `always` step, every step of a `cache=never` task and every step under `kizz run --no-cache` get no cache check,
-   so each runs again in every build or `kizz run` that reaches it.
+   An `untraced` or `always` step, every step of a `cache=never` or `interactive=true` task
+   and every step under `kizz run --no-cache` get no cache check, so each runs again in every build or `kizz run` that reaches it.
 5. Otherwise it looks the program up and runs it.
    Unless `untraced = True`, it traces the command and records every path that the command's process tree touched,
    with the state of each path when the command finished.
@@ -178,7 +178,8 @@ The text for the command's standard input.
 
 * Type and default: a string, or `None`, the default.
 * What it does: with a string, the command reads that text, encoded as UTF-8, from its standard input.
-  With `None`, its standard input is `/dev/null`.
+  With `None`, its standard input is `/dev/null`,
+  or the terminal for a command marked [`interactive = True`](@/reference/starlark.md#interactive).
   An empty string and `None` are different values.
 * Step key: part of it, so different text gives another step key.
 * Tracks: the text, through the step key.
@@ -220,7 +221,8 @@ How the command's output is captured.
 
 * Type and default: the string `"split"`, the default, or `"merged"`.
   Any other value fails the task with `run(): capture must be "split" or "merged", not "both"`, naming the value.
-* What it does: output is always captured.
+* What it does: output is always captured, except for a command marked [`interactive = True`](@/reference/starlark.md#interactive),
+  whose result has the empty string in the fields that `capture` gives.
   With `"split"`, standard output and standard error are kept apart, and the result has `stdout` and `stderr`.
   With `"merged"`, both go through one pipe, so their order is exact, and the result has `output`.
 * Step key: part of it.
@@ -238,6 +240,8 @@ Whether the command's output is also shown as it comes, under `kizz run`.
   its standard error on kizz's standard error, and its standard output or merged stream on kizz's standard output.
   `kizz run` replays the output of a cache hit.
   The output is captured either way, and the program receives it.
+  The command's standard input stays `/dev/null` or its `stdin` text;
+  [`interactive`](@/reference/starlark.md#interactive) is what gives a command the terminal instead.
 * Step key: not part of it, because it changes what kizz shows, not what the command does,
   so a `stream` argument that you add or remove keeps the step's cache entry, as long as the program hash does not change.
 * Tracks: nothing; the step record notes the value.
@@ -254,7 +258,9 @@ Give this one command the terminal, in a task marked [`interactive=true`](@/refe
   Only `kizz run` runs an interactive task, and before any of its program runs it checks that kizz's standard input is a terminal;
   without one, the task fails at once.
 * Errors: in a task that is not marked `interactive=true`, the call fails the task, names the call,
-  and says that the task is not marked `interactive=true`; nothing runs.
+  and says that the task is not marked `interactive=true`, such as
+  ``run(): interactive=True is allowed only in a task marked `interactive=true`, and the task `check` is not marked `interactive=true` ``;
+  nothing runs.
   Together with `stdin`, it fails the task with
   `run(): interactive=True and stdin cannot be used together: an interactive command reads the terminal`.
   `stream`, `always` and `untraced` together with it are no error and change nothing.
@@ -274,6 +280,8 @@ with `cached` always `False`.
 A command without the mark has `/dev/null`, or the text of `stdin`, as its standard input, never the terminal,
 and is captured as usual.
 `kizz why` shows each of them as untraced because the task is interactive.
+[Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
+and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check and the signals.
 
 ### `always`
 
@@ -304,6 +312,8 @@ Linux permits only one ptrace tracer per process.
   Later passes reuse only that build's result.
   Another build always runs it again, regardless of other cache options.
   Output capture, `stdin`, the exact environment, working directory, live echo and `expect` still work.
+  Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs this way,
+  with or without `untraced = True`.
 * Step key: part of it, so traced and untraced commands cannot share a cache entry.
 * Tracks: only the engine's program lookup.
   No command inputs, writes or child dependencies are learned.
@@ -311,7 +321,9 @@ Linux permits only one ptrace tracer per process.
 * Side effects: those of the command, once per build.
   There is no dependency-based ordering for its effects.
 
-The direct child determines the exit status and leads a private process group.
+The direct child determines the exit status and leads a private process group,
+except a command marked [`interactive = True`](@/reference/starlark.md#interactive), which has kizz's standard streams,
+with nothing captured, and stays in kizz's process group and session.
 Forwarded signals and cancellation reach that group; cancellation escalates to a kill after the normal grace period.
 Remaining group members are killed when the direct child ends.
 Commands must keep descendants in that group and wait for their work before exiting.

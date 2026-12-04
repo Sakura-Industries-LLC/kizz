@@ -654,7 +654,9 @@ if build.rc != 0:
   A block with `interactive=true` and neither a name nor a target is that configuration error, not the warning below.
 * An unknown option, an option given twice, or a value that the option does not accept is a configuration error.
 * A task with a name and no targets is selected only by `kizz run`, never by `kizz build`.
-* Task options are not part of the task program, so they change no step key.
+* Task options are not part of the task program, so they change no step key, with one exception:
+  `interactive=true` makes every command of the task untraced, and `untraced` is part of the step key,
+  so adding or removing it gives each command of the task without `untraced = True` another step key.
 * The nearest heading above the block is the task's heading, and output shows the task as `path/kizz.md:LINE (Heading)`.
 * A task is identified by the absolute path of its `kizz.md` and its position among the task blocks in that file.
 * A `starlark` block with neither targets nor a name is not a task, and kizz warns about it because it is probably a mistake.

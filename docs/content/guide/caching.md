@@ -14,6 +14,8 @@ or under `kizz run --no-cache`.
 And a command whose previous result could not be cached, such as one that a signal killed, runs again.
 An explicit [`untraced = True`](@/reference/starlark.md#untraced) command also runs once per build,
 but its dependencies are not observed and its result is never reused across builds.
+Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) is untraced and never cached:
+it runs every time `kizz run` reaches it.
 Every time a command runs, kizz says why.
 
 ## What kizz records
@@ -98,6 +100,7 @@ Each of these runs a command, and its explanation says which one did:
 * the machine state that the step names changed, with each old and new value;
 * the command is marked `always`;
 * its task is marked `cache=never`;
+* its task is marked `interactive=true`, so it is untraced and runs every time;
 * `kizz run --no-cache` was given;
 * the previous run could not be cached, and why.
 
@@ -150,7 +153,7 @@ what a change can mean for the command's result and what an ignore pattern for i
 
 Some results are never a cache hit in a later build: their commands run again in the next build that reaches them.
 The reason is that the previous run could not be cached, and why, except for a command marked `always`,
-a task marked `cache=never` and a step under `kizz run --no-cache`, whose reason is that marking or option,
+a task marked `cache=never` or `interactive=true` and a step under `kizz run --no-cache`, whose reason is that marking or option,
 because kizz checks it first.
 Within one build, a later pass runs such a command again only if a path that it touched changed:
 

@@ -11,6 +11,8 @@ This page explains `kizz run`, which runs one named task, with arguments, as a c
 It uses and updates the same cache as `kizz build`,
 so a command whose recorded inputs have not changed is normally replayed from the cache instead of running; `--no-cache`,
 `cache=never` and `always` make commands run anyway.
+A task marked `interactive=true` can give a command the terminal, so that you can type to it,
+as [Interactive tasks](#interactive-tasks) explains.
 
 ```text
 kizz run [--no-cache] [--explain] [--fail-unchecked] [--cache-unknown-syscalls]
@@ -140,6 +142,7 @@ The global `kizz --quiet run greet` only leaves out the banner and keeps the liv
 * Unchecked non-zero exits warn after the run, and `--fail-unchecked` makes them fail the task, as in a build.
 * `--cache-unknown-syscalls` caches the results of commands that made a system call the tracer does not know, as in a build.
 * Ctrl-C works as in a build: the running command receives the interrupt once, nothing new starts, and its result is not cached.
+  While a command marked `interactive = True` runs, Ctrl-C belongs to that command instead.
 
 ## No cache and cache=never
 
@@ -192,15 +195,86 @@ Without `--output`, `kizz run` writes no report, and shows only each command and
 
 ## Standard input
 
-A command's standard input is what its `run()` gives with `stdin`, or `/dev/null`, as in a build.
-So a command that reads the terminal interactively does not work under `kizz run`.
-Planned: interactive commands in `kizz run`, which [planned features](@/guide/planned.md) describes.
+A command's standard input is what its `run()` gives with `stdin`, or `/dev/null`, as in a build,
+except a command marked `interactive = True` in a task marked `interactive=true`, which has the terminal.
+
+## Interactive tasks
+
+A command such as a shell, an interpreter's prompt or a program that asks questions needs the terminal: it reads what you type.
+Two marks give it the terminal under `kizz run`:
+
+* the task option [`interactive=true`](@/reference/kizz-md.md#interactive-true) marks the task interactive;
+* [`run(..., interactive = True)`](@/reference/starlark.md#interactive) marks the one command that gets the terminal.
+
+````markdown
+## Talk
+
+```starlark name=talk interactive=true
+env.inherit("PATH")
+run("sh", "-c", 'printf "name? "; read n; echo "hello, $n"', interactive = True, expect = [0])
+```
+````
+
+```sh
+kizz --no-banner run talk
+```
+
+The command asks for a name, reads what you type, here `kizz`, and answers:
+
+```text
+run `sh -c printf "name? "; read n; echo "hello, $n"` (step 1): the task is interactive, so the command is untraced and runs every time
+name? kizz
+hello, kizz
+run succeeded: kizz.md:3 (Talk); 1 command ran, 0 cached
+```
+
+The rules:
+
+* An interactive task has a name and no targets; a target or a missing name is a configuration error, with status 2.
+  So it never runs in a build: only `kizz run <name>` runs it.
+* `run(..., interactive = True)` in a task that is not marked `interactive=true` fails the task, and the command never starts.
+  `stdin` together with `interactive = True` fails the task too.
+* A command marked `interactive = True` has kizz's standard input, output and error, and kizz captures nothing of it:
+  its result has empty output, while `rc`, `signal` and `expect` work as for any command.
+  It stays in kizz's process group, so it is in the terminal's foreground when kizz is.
+* A command of the task without the mark has `/dev/null`, or its `stdin` text, as its standard input, never the terminal,
+  and its output is captured and shown live, as for any task.
+* Every command of an interactive task, marked or not, is untraced and never cached,
+  as if its `run()` had `untraced = True` and `always = True`: it runs on every `kizz run`, and `result.cached` is always `False`.
+* Before any of the task's program runs, kizz checks that its own standard input is a terminal.
+  Without one, such as with `< /dev/null` or in a pipe, the task fails at once, with status 1, and nothing of it runs,
+  even when its program would reach no interactive command:
+
+```text
+error: kizz.md:3 (Talk) failed:
+  the task `talk` is interactive and needs a terminal, but kizz's standard input is not a terminal
+failed: kizz.md:3 (Talk)
+  it looked for no path that is missing
+run failed: kizz.md:3 (Talk); 0 commands ran, 0 cached
+```
+
+* `kizz run --quiet` and `kizz run --output` are errors for an interactive task, with status 2,
+  because its commands show their output on the terminal and none is traced.
+* While a command marked `interactive = True` runs, Ctrl-C and `SIGQUIT` belong to it,
+  as they do for the program of [`kizz execute`](@/guide/execute.md): the command decides what they do, and the run goes on.
+  A command that Ctrl-C kills ends by a signal, with `signal = 2`, and `expect` fails the task.
+  A `SIGTERM` or `SIGHUP` that kizz receives is forwarded to the command once, and the run ends with status 130 once it has ended.
+  Outside such a command, Ctrl-C interrupts the run as for any task.
+* `kizz list` ends the line of the task with `; runnable, interactive`.
+* [`kizz why`](@/reference/command-line.md#kizz-why) shows each command of the task as untraced because the task is interactive,
+  and for a command marked `interactive = True`, that no output is stored because it had the terminal.
+
+An interactive command differs from `stream = True`.
+`stream` shows a command's output live while kizz captures it from a pipe, stores it and replays it,
+and the command's standard input is still `/dev/null` or its `stdin` text.
+An interactive command sees a terminal, reads what you type, and nothing of what it reads or writes is captured or stored.
+[The `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives every rule.
 
 ## Exit statuses
 
 * 0 when the task succeeds.
-* 1 when it fails.
-* 2 for usage and configuration errors, such as an unknown or ambiguous name,
+* 1 when it fails, also when an interactive task fails the terminal check.
+* 2 for usage and configuration errors, such as an unknown or ambiguous name, `--quiet` or `--output` for an interactive task,
   and when the report cannot be written after a run that succeeded.
   An overflow of kizz's stack, such as one in a task program that nests values too deeply, also exits with 2.
-* 130 when interrupted.
+* 130 when interrupted, also when a `SIGTERM` or `SIGHUP` was forwarded to an interactive command.

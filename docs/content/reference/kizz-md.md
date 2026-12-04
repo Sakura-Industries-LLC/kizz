@@ -115,7 +115,10 @@ and [`interactive=true`](@/reference/kizz-md.md#interactive-true).
 
 * A block gives each key at most once.
 * Options are checked on every `starlark` block, an untagged one included, so a mistake in one is always a configuration error.
-* Options are not part of the task program, so changing them changes no step key.
+* Options are not part of the task program, so changing them changes no step key, with one exception:
+  [`interactive=true`](@/reference/kizz-md.md#interactive-true) makes every command of the task untraced,
+  and [`untraced`](@/reference/starlark.md#untraced) is part of the step key,
+  so adding or removing it gives each command of the task without `untraced = True` another step key.
 * `kizz list` shows each task's options after its targets, in the order `name=`, then `cache=`, then `interactive=`,
   and ends the line of a task with a name with `; runnable, interactive` or `; runnable, not interactive`:
 
@@ -192,8 +195,14 @@ of a captured pipe.
   not the warning of an [untagged block](#untagged-blocks).
 * Every command of an interactive task, marked or not, is untraced and never cached, and runs every time it is reached;
   a `run()` without `interactive=True` has `/dev/null` or its `stdin` text as its standard input and is captured as usual.
-* Tracks: nothing; the option is not part of the task program or of any step key.
+* Tracks: nothing; the option word is not part of the task program or a value of any step key,
+  but it makes every command of the task untraced, and `untraced` is part of the step key,
+  so adding or removing it gives each command of the task without `untraced = True` another step key.
 * Side effects: none of its own.
+* [Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
+  and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check,
+  the refused options and the signals; [`run(..., interactive = True)`](@/reference/starlark.md#interactive) gives the command the
+  terminal.
 * Errors, each a [configuration error](#configuration-errors) with exit status 2 that names the file and the line:
     * a block with targets, named or not: "task option `interactive=true` is on a block with targets,
       but an interactive task has no targets, because it cannot run in a build";
@@ -293,6 +302,7 @@ In a `run()` call:
   and [`capture`](@/reference/starlark.md#capture) are part of the step key, so a change to any of them gives another step key,
   and the record under that key decides: a key without a record runs, and a key that an earlier value left a valid record under,
   such as after an edit is undone, is a cache hit again.
+* [`interactive = True`](@/reference/starlark.md#interactive) is part of the step key, and its command is never cached.
 * [`stream`](@/reference/starlark.md#stream) and [`expect`](@/reference/starlark.md#expect) are not part of the step key
   and change no caching.
 * The task program's hash, which covers the block and every module that it [loads](@/reference/starlark.md#load),
@@ -302,6 +312,9 @@ In a `run()` call:
 In the info string:
 
 * [`cache=never`](@/reference/kizz-md.md#cache-never) runs every command of the task as if it had `always = True`.
+* [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs every command of the task untraced and never cached,
+  as if it had `untraced = True` and `always = True`,
+  so adding or removing it changes the step key of each command of the task that is not already untraced.
 * Targets, the name and the heading change no step key.
 
 On the command line:
@@ -314,7 +327,8 @@ On the command line:
   so their commands run again, and [`kizz cache clean`](@/reference/command-line.md#kizz-cache-clean) removes the entries about
   files that no longer exist.
 
-No option forces caching: a command marked `always`, or of a task marked `cache=never`, runs whatever else is given.
+No option forces caching: a command marked `always`, or of a task marked `cache=never` or `interactive=true`,
+runs whatever else is given.
 Some results are never a cache hit in a later build, such as that of a command killed by a signal.
 While no path that such a command touched has changed, a later pass of the same build does not run it again:
 it returns the same result, with `cached` set, and a command that could not start, which has no result,

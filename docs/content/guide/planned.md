@@ -38,9 +38,3 @@ Today kizz traces commands only on Linux on x86_64.
 
 Planned: a loud warning for each `kizz.md` that Git might ignore, which a fresh checkout would lack.
 Today discovery uses every `kizz.md` that it finds, including those that Git ignores, without a warning.
-
-## Interactive commands in kizz run
-
-Planned: `kizz run` will be able to give a command the terminal, so that it can read from it interactively.
-Today a command's standard input under `kizz run` is the `stdin` text of its `run()`, or `/dev/null`, as in a build.
-`kizz execute` already gives its program the terminal.

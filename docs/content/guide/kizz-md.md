@@ -70,14 +70,24 @@ After `starlark`, every word with `=` is a task option, in any order among the t
   as if each of its `run()` calls had `always = True`.
   `never` is the only value it accepts.
   [Caching](@/guide/caching.md) explains when to use it.
+* `interactive=true` marks the task interactive,
+  so that `kizz run <name>` can give its commands marked `run(..., interactive = True)` the terminal.
+  `true` is the only value it accepts.
+  It requires `name=` and no targets, so an interactive task never runs in a build; a block with targets, or without a name,
+  is a configuration error.
+  Every command of an interactive task is untraced and never cached.
+  [Interactive tasks](@/guide/run.md#interactive-tasks) explains them.
 
 An unknown option, an option given twice, an empty or invalid value, and a word that starts with `=` are configuration errors.
 Each names the file, the line, the heading and the option.
 A configuration error anywhere under the current directory stops `kizz build`, `kizz run` and `kizz list` with exit status 2.
 
-Task options are not part of the task program, so changing them changes no cache key.
+Task options are not part of the task program, so changing them changes no cache key, with one exception:
+`interactive=true` makes every command of the task untraced, and being untraced is part of a command's cache key,
+so adding or removing it changes the cache key of each command of the task that is not already untraced.
 A task with a name and no targets is selected only by `kizz run`, never by `kizz build`.
-`kizz list` shows each task's options after its targets, such as `[] name=deploy cache=never`.
+`kizz list` shows each task's options after its targets, such as `[] name=deploy cache=never`,
+and ends the line of each task with a name with `; runnable, interactive` or `; runnable, not interactive`.
 
 ## Headings
 
@@ -160,8 +170,10 @@ These members of `task` describe the running task:
   Without `PATH` in the task environment, a bare program name is an error that says to set or inherit `PATH`.
 * Every location the lookup checks is a dependency of the command, so a program that appears earlier in `PATH` runs it again.
 * The command runs in the task directory, or in `cwd`, relative to it.
-* Its standard input is the `stdin` text, or `/dev/null`.
-* Its output is always captured: `capture = "split"` keeps standard output and standard error apart,
+* Its standard input is the `stdin` text, or `/dev/null`; only a command marked `interactive = True`,
+  in a task marked `interactive=true`, has the terminal under `kizz run`.
+* Its output is captured, except that of a command marked `interactive = True`:
+  `capture = "split"` keeps standard output and standard error apart,
   and `capture = "merged"` keeps them in one stream in their exact order.
   A build never shows a command's output live; `stream = True` shows it live under `kizz run`, which streams every command anyway.
 * The result has `rc`, the exit code or `None` when a signal killed the command, and `signal`.
