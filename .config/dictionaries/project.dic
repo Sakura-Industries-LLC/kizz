@@ -290,6 +290,7 @@ mkfifo
 mknod
 mknodat
 mktree
+MLKEM
 mmap
 MMSG
 mmsghdr

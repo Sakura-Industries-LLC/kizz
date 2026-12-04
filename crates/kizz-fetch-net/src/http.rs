@@ -116,7 +116,8 @@ pub struct HttpFetcher {
     settings: Settings,
     /// The time limits.
     timeouts: Timeouts,
-    /// The cryptography of TLS: `ring`'s.
+    /// The cryptography of TLS: `aws-lc-rs`'s, which offers the post-quantum
+    /// hybrid key exchange X25519MLKEM768 first.
     provider: Arc<CryptoProvider>,
     /// The trusted certificates, read at the first request that needs them.
     roots: OnceLock<Arc<Vec<Certificate<'static>>>>,
@@ -154,7 +155,7 @@ impl HttpFetcher {
         Self {
             settings: Settings::new(environment),
             timeouts,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             roots: OnceLock::new(),
             lookup: system_lookup,
         }
@@ -705,5 +706,35 @@ fn duration_text(duration: Duration) -> String {
         format!("{} seconds", duration.as_secs())
     } else {
         format!("{} milliseconds", duration.as_millis())
+    }
+}
+
+/// Unit tests for the fetcher's cryptography, which open no connection.
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rustls::NamedGroup;
+
+    use super::HttpFetcher;
+
+    /// The provider that the fetcher hands to `rustls` offers the post-quantum
+    /// hybrid key exchange X25519MLKEM768, and offers it first.
+    #[test]
+    fn provider_offers_post_quantum_key_exchange_first() -> Result<(), String> {
+        let fetcher = HttpFetcher::new(&BTreeMap::new());
+        let groups: Vec<NamedGroup> = fetcher
+            .provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        if groups.first() == Some(&NamedGroup::X25519MLKEM768) {
+            Ok(())
+        } else {
+            Err(format!(
+                "X25519MLKEM768 is not the first key exchange group: {groups:?}"
+            ))
+        }
     }
 }

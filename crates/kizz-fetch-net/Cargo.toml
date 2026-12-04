@@ -23,7 +23,7 @@ blake3 = "1.8.2"
 hmac = "0.13.0"
 kizz-fetch = { path = "../kizz-fetch", version = "0.0.1" }
 libc = "0.2.191"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 sha2 = { version = "0.11.1", default-features = false }
 # `~`: the resolver and connector come from `ureq::unversioned`, which may change in a
 # minor version of `ureq`.

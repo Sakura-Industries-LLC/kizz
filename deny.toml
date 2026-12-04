@@ -34,8 +34,10 @@ allow = [
     "BSL-1.0",
     # Unicode data (used by ICU-based crates pulled in transitively)
     "Unicode-3.0",
-    # ISC (ring, whose license is "Apache-2.0 AND ISC", untrusted and rustls-webpki),
-    # used by rustls in the HTTP fetcher of kizz-fetch-net
+    # ISC: aws-lc-rs and aws-lc-sys (the TLS cryptography of rustls in the HTTP
+    # fetcher of kizz-fetch-net), rustls-webpki and untrusted. ring ("Apache-2.0
+    # AND ISC") is lock-only: in Cargo.lock through a weak dependency feature of
+    # rustls-webpki, never built.
     "ISC",
     # First-party: every kizz crate
     "AGPL-3.0-only",

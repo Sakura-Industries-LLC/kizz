@@ -1843,6 +1843,8 @@ fetch(
   Proxies come from `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`, `all_proxy`, `ALL_PROXY`, `no_proxy` and `NO_PROXY`;
   for each name, the lower-case form wins over the upper-case one when both are set.
   Certificates are checked against the system trust store, honoring `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+  The TLS cryptography is `aws-lc-rs`, not `ring`: `rustls` deprecates its `ring` provider, which has no post-quantum algorithms,
+  and with `aws-lc-rs` every connection that a fetcher makes offers the hybrid key exchange X25519MLKEM768 first.
 * S3: requests are anonymous when no key is set, and otherwise signed with SigV4, using `AWS_ACCESS_KEY_ID`,
   `AWS_SECRET_ACCESS_KEY` and the optional `AWS_SESSION_TOKEN`.
   An access key without its secret is an error that names the missing variable.
@@ -2682,7 +2684,7 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | URL percent-decoding and encoding | kizz's own, in `kizz-fetch` | none |
 | SHA-256, for `sha256=`, `.kizz.vendor` and SigV4 | `sha2`, without default features | 0.11.1 |
 | HTTP client | `ureq` with `rustls-no-provider` and `socks-proxy`, with kizz's own name resolver and TCP connector | 3.5.2 |
-| TLS | `rustls` with `ring`, `std` and `tls12` | 0.23.46 |
+| TLS | `rustls` with `aws-lc-rs`, `prefer-post-quantum`, `std` and `tls12` | 0.23.48 |
 | TLS trust store | kizz's own reader of `SSL_CERT_FILE`, `SSL_CERT_DIR` or the distribution's bundle, with the PEM parser of `ureq` | none |
 | HMAC, for SigV4 | `hmac` | 0.13.0 |
 | S3 listings | kizz's own reader of the small XML documents of S3 (a `ListObjectsV2` page and an error), in `kizz-fetch-net` | none |
