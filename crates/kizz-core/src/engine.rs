@@ -1993,6 +1993,7 @@ impl TaskSteps<'_> {
             RunReason::TaskCacheNever => vec![Reason::TaskCacheNever],
             RunReason::RunNoCache => vec![Reason::RunNoCache],
             RunReason::Untraced => vec![Reason::Untraced],
+            RunReason::Interactive => vec![Reason::Interactive],
             RunReason::InputsChanged {
                 differences,
                 machine,
@@ -2579,6 +2580,7 @@ impl TaskSteps<'_> {
             stream: step.stream,
             always: step.always,
             untraced: step.untraced,
+            interactive: step.interactive,
             ignore: step.ignore.clone(),
             track: step.track.clone(),
             timestamps: step.timestamps,

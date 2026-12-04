@@ -724,6 +724,7 @@ mod tests {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,

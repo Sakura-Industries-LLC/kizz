@@ -4407,6 +4407,7 @@ fn incomplete_step(
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,

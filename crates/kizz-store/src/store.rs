@@ -159,8 +159,11 @@ fn tree_options(path: PathBuf) -> Options {
 /// cache check and to the changed inputs of an explanation, the recorded and the
 /// current metadata to a metadata change, the old and new types to a type change,
 /// whether the content of a file the command wrote after reading it changed, and
-/// the files a run rewrote to its step record.
-pub const SCHEMA_VERSION: u32 = 26;
+/// the files a run rewrote to its step record. Version 27 adds whether a command is
+/// interactive to the step specification, and the reason of an interactive command,
+/// which runs every time it is reached, to step records and to the explanations of
+/// step positions.
+pub const SCHEMA_VERSION: u32 = 27;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1032,11 +1035,11 @@ mod tests {
         }
     }
 
-    /// Version 26 adds the access kinds and the old and new values of changes,
-    /// after version 25 added the fetches of a task's last build to its task record.
+    /// Version 27 adds whether a command is interactive and the interactive reason,
+    /// after version 26 added the access kinds and the old and new values of changes.
     #[test]
-    fn schema_version_26_records_access_kinds_and_change_values() {
-        assert_eq!(SCHEMA_VERSION, 26);
+    fn schema_version_27_records_the_interactive_flag_and_reason() {
+        assert_eq!(SCHEMA_VERSION, 27);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

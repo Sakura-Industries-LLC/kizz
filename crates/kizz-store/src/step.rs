@@ -197,6 +197,10 @@ pub struct StepSpecRecord {
     /// hits.
     #[n(14)]
     pub untraced: bool,
+    /// Whether the command was marked interactive: it had the terminal, nothing of
+    /// its output was captured, and it is never a cache hit.
+    #[n(15)]
+    pub interactive: bool,
 }
 
 /// The combined kinds of access a step made to one path, one bit per kind.
@@ -1397,6 +1401,10 @@ pub enum RunReason {
     /// Tracing is disabled, so this command runs once per build and is never reused.
     #[n(6)]
     Untraced,
+    /// The command is interactive: it had the terminal, so it runs every time it is
+    /// reached and is never reused.
+    #[n(7)]
+    Interactive,
 }
 
 /// What is recorded about one run of a step, by step key, and the tasks that own
@@ -1633,6 +1641,7 @@ mod tests {
                 stream: true,
                 always: false,
                 untraced: false,
+                interactive: false,
                 ignore: vec!["re:x".to_owned()],
                 track: vec!["/proc/cpuinfo".to_owned()],
                 timestamps: true,
@@ -1956,6 +1965,39 @@ mod tests {
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
     }
 
+    /// The interactive flag is the last field of the specification encoding, and
+    /// the reason of an interactive step encodes differently from every other run
+    /// reason; a record with both round-trips.
+    #[test]
+    fn the_interactive_flag_and_reason_encode_and_round_trip() {
+        let mut spec = record().spec;
+        let plain = minicbor::to_vec(&spec).unwrap();
+        spec.interactive = true;
+        let interactive = minicbor::to_vec(&spec).unwrap();
+        assert!(plain.ends_with(b"\xF4\xF4"), "{plain:x?}");
+        assert!(interactive.ends_with(b"\xF4\xF5"), "{interactive:x?}");
+        assert_eq!(
+            minicbor::decode::<StepSpecRecord>(&interactive).unwrap(),
+            spec
+        );
+        let reason = minicbor::to_vec(&RunReason::Interactive).unwrap();
+        assert_eq!(
+            minicbor::decode::<RunReason>(&reason).unwrap(),
+            RunReason::Interactive
+        );
+        for other in reasons()
+            .into_iter()
+            .chain([RunReason::RunNoCache, RunReason::Untraced])
+        {
+            assert_ne!(minicbor::to_vec(&other).unwrap(), reason, "{other:?}");
+        }
+        let mut record = record();
+        record.spec = spec;
+        record.reason = RunReason::Interactive;
+        let bytes = minicbor::to_vec(&record).unwrap();
+        assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+    }
+
     #[test]
     fn exits_and_not_cached_markers_round_trip() {
         let exits = [
@@ -2208,8 +2250,8 @@ mod tests {
     fn records_use_definite_lengths() {
         let bytes = minicbor::to_vec(record()).unwrap();
         // A definite-length array of seventeen fields, then the specification as a
-        // definite-length array of fifteen.
-        assert_eq!(bytes.get(..2), Some(&[0x91, 0x8F][..]));
+        // definite-length array of sixteen.
+        assert_eq!(bytes.get(..2), Some(&[0x91, 0x90][..]));
         // The environment is a definite-length map of two entries, sorted by name
         // whatever the insertion order.
         let encoded_env = minicbor::to_vec(&record().spec.env).unwrap();
@@ -2380,8 +2422,8 @@ mod tests {
         assert_eq!(PERMISSION_BITS, 0o7777);
     }
 
-    /// The `timestamps` option precedes the `machine` names and untraced flag;
-    /// both timestamp option values round-trip.
+    /// The `timestamps` option precedes the `machine` names, the untraced flag and
+    /// the interactive flag; both timestamp option values round-trip.
     #[test]
     fn the_timestamps_option_encodes_deterministically_and_round_trips() {
         for timestamps in [false, true] {
@@ -2390,32 +2432,32 @@ mod tests {
             spec.machine = Vec::new();
             let first = minicbor::to_vec(&spec).unwrap();
             assert_eq!(first, minicbor::to_vec(&spec).unwrap());
-            let expected = [if timestamps { 0xF5 } else { 0xF4 }, 0x80, 0xF4];
+            let expected = [if timestamps { 0xF5 } else { 0xF4 }, 0x80, 0xF4, 0xF4];
             assert_eq!(
-                first.get(first.len().saturating_sub(3)..),
+                first.get(first.len().saturating_sub(4)..),
                 Some(&expected[..])
             );
             assert_eq!(minicbor::decode::<StepSpecRecord>(&first).unwrap(), spec);
         }
     }
 
-    /// The `machine` names precede the untraced flag in the specification encoding,
-    /// as an array of text strings; and the machine state is the last field of the
-    /// record. Both encode deterministically and round-trip, a state whose parts
-    /// could not be read included.
+    /// The `machine` names precede the untraced and interactive flags in the
+    /// specification encoding, as an array of text strings; and the machine state is
+    /// the last field of the record. Both encode deterministically and round-trip, a
+    /// state whose parts could not be read included.
     #[test]
     fn machine_names_and_state_encode_deterministically_and_round_trip() {
         let mut spec = record().spec;
         let first = minicbor::to_vec(&spec).unwrap();
         assert_eq!(first, minicbor::to_vec(&spec).unwrap());
         assert!(
-            first.ends_with(b"\x82\x66kernel\x66memory\xF4"),
+            first.ends_with(b"\x82\x66kernel\x66memory\xF4\xF4"),
             "{first:x?}"
         );
         assert_eq!(minicbor::decode::<StepSpecRecord>(&first).unwrap(), spec);
         spec.machine = vec!["disk".to_owned()];
         let other = minicbor::to_vec(&spec).unwrap();
-        assert!(other.ends_with(b"\x81\x64disk\xF4"), "{other:x?}");
+        assert!(other.ends_with(b"\x81\x64disk\xF4\xF4"), "{other:x?}");
 
         let state = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();

@@ -355,6 +355,10 @@ pub enum Reason {
         #[n(1)]
         new: bool,
     },
+    /// The command is interactive: it had the terminal, so it runs every time it is
+    /// reached and its output is never stored.
+    #[n(19)]
+    Interactive,
 }
 
 impl Reason {
@@ -399,13 +403,14 @@ impl Explanation {
     }
 
     /// Whether the step runs on every build: it is marked `always`, its task is
-    /// marked `cache=never`, or one of its changed inputs is self-inflicted.
+    /// marked `cache=never`, it is untraced or interactive, or one of its changed
+    /// inputs is self-inflicted.
     #[must_use]
     pub fn runs_every_build(&self) -> bool {
         self.reasons.iter().any(|reason| {
             matches!(
                 reason,
-                Reason::Always | Reason::TaskCacheNever | Reason::Untraced
+                Reason::Always | Reason::TaskCacheNever | Reason::Untraced | Reason::Interactive
             ) || reason
                 .inputs()
                 .iter()
@@ -606,6 +611,7 @@ mod tests {
             Reason::Always,
             Reason::TaskCacheNever,
             Reason::RunNoCache,
+            Reason::Interactive,
             Reason::NotCached {
                 why: NotCachedReason::Signaled { signal: 9 },
                 inputs: Vec::new(),
@@ -696,6 +702,34 @@ mod tests {
             reasons: vec![Reason::RunNoCache],
             repeated: Vec::new(),
         });
+        let bytes = minicbor::to_vec(&verdict).unwrap();
+        assert_eq!(minicbor::decode::<Verdict>(&bytes).unwrap(), verdict);
+    }
+
+    /// The reason of an interactive command encodes differently from every other
+    /// reason, makes the step one that runs on every build, as `always` and
+    /// `cache=never` do, and an explanation that holds it round-trips.
+    #[test]
+    fn the_interactive_reason_encodes_runs_every_build_and_round_trips() {
+        let interactive = minicbor::to_vec(&Reason::Interactive).unwrap();
+        for other in reasons()
+            .into_iter()
+            .filter(|reason| *reason != Reason::Interactive)
+            .chain([Reason::Untraced])
+        {
+            assert_ne!(minicbor::to_vec(&other).unwrap(), interactive, "{other:?}");
+        }
+        assert_eq!(
+            minicbor::decode::<Reason>(&interactive).unwrap(),
+            Reason::Interactive
+        );
+        let explanation = Explanation {
+            reasons: vec![Reason::Interactive],
+            repeated: Vec::new(),
+        };
+        assert!(explanation.runs_every_build());
+        assert_eq!(explanation.self_inflicted(), Vec::<PathBuf>::new());
+        let verdict = Verdict::Ran(explanation);
         let bytes = minicbor::to_vec(&verdict).unwrap();
         assert_eq!(minicbor::decode::<Verdict>(&bytes).unwrap(), verdict);
     }

@@ -410,6 +410,31 @@ fn an_untraced_step_is_untraced() {
     assert_eq!(status(vec![Reason::Untraced]), "untraced");
 }
 
+/// An interactive command runs every time, so its status is `always`, and its
+/// reason renders as one line that says so, also where `kizz why` lists reasons.
+#[test]
+fn an_interactive_step_is_always_and_says_that_it_runs_every_time() {
+    assert_eq!(status(vec![Reason::Interactive]), "always");
+    let render = Render {
+        base: PathBuf::from("/w"),
+        home: None,
+        verbose: false,
+    };
+    let line = "the command is interactive, so it runs every time";
+    let verdict = Verdict::Ran(Explanation {
+        reasons: vec![Reason::Interactive],
+        repeated: Vec::new(),
+    });
+    assert_eq!(render.one_line(&verdict), line);
+    assert_eq!(render.reason_line(&Reason::Interactive), line);
+    let details = render.reason_details(&Reason::Interactive);
+    assert_eq!(details.len(), 1);
+    assert_eq!(
+        details.first().map(|detail| detail.reason.as_str()),
+        Some(line)
+    );
+}
+
 #[test]
 fn a_previous_run_that_was_not_cached_is_uncacheable_with_at_most_a_count() {
     let not_cached = |why: NotCachedReason| {

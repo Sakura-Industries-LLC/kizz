@@ -220,7 +220,7 @@ const fn status_rank(reason: &Reason) -> u8 {
         | Reason::MachineNamesChanged { .. }
         | Reason::TracingChanged { .. } => 5,
         Reason::MachineChanged { .. } => 6,
-        Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => 7,
+        Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache | Reason::Interactive => 7,
         Reason::Untraced => 8,
         Reason::NotCached { .. } => 9,
     }
@@ -249,7 +249,8 @@ const fn option_name(reason: &Reason) -> Option<&'static str> {
         | Reason::NotCached { .. }
         | Reason::TaskCacheNever
         | Reason::RunNoCache
-        | Reason::Untraced => None,
+        | Reason::Untraced
+        | Reason::Interactive => None,
     }
 }
 
@@ -1140,7 +1141,8 @@ impl Render {
             | Reason::TaskCacheNever
             | Reason::Untraced
             | Reason::TracingChanged { .. }
-            | Reason::RunNoCache => Detail::line(self.reason_line(reason)),
+            | Reason::RunNoCache
+            | Reason::Interactive => Detail::line(self.reason_line(reason)),
         };
         vec![detail]
     }
@@ -1209,6 +1211,7 @@ impl Render {
                 )
             },
             Reason::RunNoCache => "`kizz run --no-cache` was given".to_owned(),
+            Reason::Interactive => "the command is interactive, so it runs every time".to_owned(),
             Reason::NotCached { why, inputs } => {
                 let why = self.not_cached(why).reason;
                 if inputs.is_empty() {
@@ -1327,7 +1330,9 @@ impl Render {
                 counted("options changed", options, "option")
             },
             Reason::MachineChanged { changes } => counted("machine changed", changes.len(), "name"),
-            Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => "always".to_owned(),
+            Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache | Reason::Interactive => {
+                "always".to_owned()
+            },
             Reason::Untraced => "untraced".to_owned(),
             Reason::NotCached { why, .. } => {
                 match why {

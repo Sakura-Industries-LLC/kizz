@@ -1942,6 +1942,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             stream,
             always,
             untraced,
+            interactive: false,
             network,
             ignore: ignore.items,
             track: track.items,

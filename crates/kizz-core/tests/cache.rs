@@ -401,6 +401,7 @@ impl Fixture {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: Vec::new(),
             track: Vec::new(),
@@ -543,7 +544,8 @@ fn differences(record: &StepRecord) -> Vec<Difference> {
         | RunReason::Always
         | RunReason::TaskCacheNever
         | RunReason::Untraced
-        | RunReason::RunNoCache => Vec::new(),
+        | RunReason::RunNoCache
+        | RunReason::Interactive => Vec::new(),
     };
     differences
         .into_iter()

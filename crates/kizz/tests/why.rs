@@ -305,6 +305,7 @@ impl Fixture {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: vec!["*.tmp".to_owned()],
             track: Vec::new(),

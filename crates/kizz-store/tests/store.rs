@@ -61,6 +61,7 @@ fn step_record(n: u8) -> StepRecord {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: n % 2 == 1,
@@ -541,16 +542,17 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
     assert!(message.contains("kizz cache reset --all"), "{message}");
 }
 
-/// A cache of version 25, the version before changed inputs held their access
-/// kinds and changes held their old and new values, is refused by this kizz with
-/// the message that names both versions and the reset command, and it is kept.
+/// A cache of version 26, the version before step specifications held whether a
+/// command is interactive and runs had the interactive reason, is refused by this
+/// kizz with the message that names both versions and the reset command, and it is
+/// kept.
 #[test]
-fn a_version_25_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 26);
+fn a_version_26_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 27);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 25 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 26 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -559,8 +561,8 @@ fn a_version_25_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 25,
-            expected: 26,
+            found: 26,
+            expected: 27,
             ..
         }),
         "{error:?}"
@@ -568,14 +570,14 @@ fn a_version_25_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 25, but this kizz uses schema \
-             version 26; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 26, but this kizz uses schema \
+             version 27; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
     assert_eq!(
         Store::inventory(dir.path()).unwrap().schema_version,
-        Some(25)
+        Some(26)
     );
 }
 

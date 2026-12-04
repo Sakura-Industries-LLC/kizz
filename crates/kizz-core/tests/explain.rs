@@ -345,6 +345,7 @@ impl Fixture {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: Vec::new(),
             track: Vec::new(),
