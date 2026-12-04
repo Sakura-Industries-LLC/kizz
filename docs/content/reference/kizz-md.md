@@ -286,6 +286,8 @@ A Starlark error in a block is not a configuration error: it fails only that tas
 
 This list gathers everything that decides whether a command runs or comes from the cache.
 By default, kizz records what each command touched, and replays the command's recorded result while none of it has changed.
+The `.kizz.json` of the directory where kizz runs is never among those paths:
+it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 
 In a `run()` call:
 

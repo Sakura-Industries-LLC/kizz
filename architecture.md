@@ -2473,8 +2473,8 @@ In both cases the warning about the format is the only message.
 
 Kizz's own read and write of the file are not traced, so they make no step observation,
 no last-writer entry and no learned-order edge, and they are never task inputs or outputs.
-A task whose command reads the file or lists the directory that holds it depends on it like on any other file,
-so it runs again once in the build after kizz first writes or changes the file.
+The `.kizz.json` of the directory where kizz runs is never a dependency of any task: a command that reads, probes or rewrites it,
+or lists the directory that holds it, records nothing for it, so writing or changing the file never makes a task run again.
 
 ### Options and commands
 

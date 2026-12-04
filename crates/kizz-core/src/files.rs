@@ -682,6 +682,21 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Fail with [`FileError::KizzOwned`] when `path`, followed through a final
+    /// symbolic link, is the file that kizz owns, without touching anything. A
+    /// `fetch()` checks its destination with this before it fetches, so it fails
+    /// online and offline alike.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FileError::KizzOwned`] when `path` is the owned file.
+    pub fn refuse_owned_destination(
+        &self,
+        path: &AbsolutePath,
+    ) -> Result<(), FileError> {
+        self.refuse_owned(path, true)
+    }
+
     /// Record that an operation touched `path` in the way `kind` names, and note
     /// that it failed with `error`, or succeeded when it is `None`, when the
     /// outcomes are noted.

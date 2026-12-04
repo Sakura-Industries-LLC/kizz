@@ -1268,24 +1268,27 @@ fn entries(dir: &Path) -> TestResult<Vec<String>> {
 }
 
 /// A `fetch()` whose destination is the run directory's `.kizz.json`, which kizz
-/// owns, fails the task, by every spelling of the path, and leaves the file as it
-/// was, absent or present, with no temporary file beside it; a `.kizz.json` in a
-/// subdirectory is fetched normally.
+/// owns, fails the task, online and offline, by every spelling of the path, and
+/// leaves the file as it was, absent or present, with no temporary file beside
+/// it; a `.kizz.json` in a subdirectory is fetched normally.
 #[test]
 fn fetch_never_writes_the_run_directory_file() -> TestResult {
     let harness = Harness::new()?;
     harness.fake.set_file("https://h/data.txt", "data\n")?;
     let owned = AbsolutePath::new(harness.path(".kizz.json"))?;
-    let engine = harness.engine();
+    let online = harness.engine();
+    let offline = harness.engine().with_offline(true);
     let absolute = owned.to_string();
     for present in [false, true] {
         if present {
             harness.write(".kizz.json", "{}\n")?;
         }
         let before = entries(harness.project.path())?;
-        for to in [".kizz.json", "./.kizz.json", absolute.as_str()] {
+        for (engine, to) in [&online, &offline].into_iter().flat_map(|engine| {
+            [".kizz.json", "./.kizz.json", absolute.as_str()].map(|to| (engine, to))
+        }) {
             let block = format!("fetch(\"https://h/data.txt\", \"{to}\")\nprint(\"after\")\n");
-            let Err(message) = run_owning(&engine, harness.task(&block)?, Some(owned.clone()))
+            let Err(message) = run_owning(engine, harness.task(&block)?, Some(owned.clone()))
             else {
                 return Err(format!("the fetch to {to} succeeded").into());
             };
@@ -1298,7 +1301,7 @@ fn fetch_never_writes_the_run_directory_file() -> TestResult {
         }
     }
     run_owning(
-        &engine,
+        &online,
         harness.task("fetch(\"https://h/data.txt\", \"sub/.kizz.json\")\n")?,
         Some(owned),
     )?;

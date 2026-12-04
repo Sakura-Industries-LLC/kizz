@@ -5,7 +5,8 @@ weight = 0
 
 Kizz is a build engine for Linux.
 It runs small [Starlark][starlark-spec] programs that it finds in `kizz.md` files.
-It traces every command those programs run, and records what each command touched as that command's dependencies.
+It traces every command those programs run, and records what each command touched as that command's dependencies,
+apart from the `.kizz.json` that kizz keeps in the directory where it runs.
 So nobody writes dependency lists by hand: kizz observes them, and runs a command again only when it has a reason to.
 
 ## A first example

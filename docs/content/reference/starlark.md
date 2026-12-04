@@ -1117,7 +1117,9 @@ The module is a local file, or a remote module that kizz fetches, when the targe
   are part of the task program's hash, and so of every step key of the task.
   Editing a module, or loading it from another path or URL, gives every task that loads it other step keys,
   so each of their commands runs again unless a record under its new key is still valid, as one from an earlier version can be.
-  The accesses of a module's top-level code, through `fs` and `env.read()`, are recorded against the task.
+  The accesses of a module's top-level code, through `fs` and `env.read()`, are recorded against the task,
+  apart from accesses to the run directory's `.kizz.json`,
+  which is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 * Side effects: those of the module's top-level code, such as files that `fs.write()` changes and lines that `print()` prints.
 * Errors: a module that cannot be read or fetched, a module with a syntax error, a load cycle,
   a name that the module does not export, and an error of the module's top-level code, such as a call of `run()`,

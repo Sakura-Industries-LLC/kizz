@@ -1343,6 +1343,14 @@ fn fetch_file(
         );
     }
     let (path, name) = fetch_destination(dir, to, &source).map_err(starlark::Error::new_other)?;
+    with_files(eval, "fetch()", |files| {
+        files.refuse_owned_destination(&path).map_err(|error| {
+            RunError::File {
+                call: "fetch()",
+                error,
+            }
+        })
+    })?;
     let site = fetch_site(eval);
     fetch
         .claim_destination(path.as_path(), &source, &site)
