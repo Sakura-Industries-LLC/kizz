@@ -886,7 +886,11 @@ Prints the help of `kizz list` and exits with 0.
 ### Output
 
 * One line for each task, in discovery order: its `kizz.md` and line, its heading in parentheses when a heading is above it,
-  its targets in brackets, and its task options, such as `name=count` or `cache=never`.
+  its targets in brackets, and its task options, such as `name=count`, `cache=never` or `interactive=true`.
+* At the end of the line of every task that has a name, which [`kizz run`](#kizz-run) can run,
+  `; runnable, interactive` for a task marked `interactive=true`, or `; runnable, not interactive`.
+  The line of a task without a name has no addition.
+  An interactive task has no target, so a target expression never lists it.
 * A summary: the number of tasks and of `kizz.md` files, or, with targets, how many of the tasks they select.
 * Discovery warnings, such as the one for a block with neither a target nor a name, on standard error.
 
@@ -903,8 +907,8 @@ kizz --no-banner list
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count
-kizz.md:13 (Greet) [] name=greet
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:13 (Greet) [] name=greet; runnable, not interactive
 2 tasks in 1 kizz.md file.
 ```
 
@@ -913,8 +917,30 @@ kizz --no-banner list ci
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
 1 of 2 tasks selected by `ci`.
+```
+
+With an interactive task added at the end of the `kizz.md`:
+
+````markdown
+## Shell
+
+```starlark name=shell interactive=true
+env.inherit("PATH")
+run("sh", interactive = True)
+```
+````
+
+```sh
+kizz --no-banner list
+```
+
+```text
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:13 (Greet) [] name=greet; runnable, not interactive
+kizz.md:21 (Shell) [] name=shell interactive=true; runnable, interactive
+3 tasks in 1 kizz.md file.
 ```
 
 ## `kizz cache`

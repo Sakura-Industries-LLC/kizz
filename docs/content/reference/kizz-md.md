@@ -116,12 +116,13 @@ and [`interactive=true`](@/reference/kizz-md.md#interactive-true).
 * A block gives each key at most once.
 * Options are checked on every `starlark` block, an untagged one included, so a mistake in one is always a configuration error.
 * Options are not part of the task program, so changing them changes no step key.
-* `kizz list` shows each task's options after its targets, in the order `name=`, then `cache=`, then `interactive=`:
+* `kizz list` shows each task's options after its targets, in the order `name=`, then `cache=`, then `interactive=`,
+  and ends the line of a task with a name with `; runnable, interactive` or `; runnable, not interactive`:
 
 ```text
-kizz.md:5 (Lint the sources) [ci, check] name=lint
-kizz.md:12 (Deploy) [] name=deploy cache=never
-kizz.md:19 (Shell) [] name=shell interactive=true
+kizz.md:5 (Lint the sources) [ci, check] name=lint; runnable, not interactive
+kizz.md:12 (Deploy) [] name=deploy cache=never; runnable, not interactive
+kizz.md:19 (Shell) [] name=shell interactive=true; runnable, interactive
 ```
 
 These are the problems of a task option, each a [configuration error](#configuration-errors) with its own message:

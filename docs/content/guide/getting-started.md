@@ -70,7 +70,8 @@ The [kizz.md page](@/guide/kizz-md.md) explains every part of the file.
 
 ## Listing the tasks
 
-`kizz list` shows every task under the current directory, with its file, line, heading, targets and options:
+`kizz list` shows every task under the current directory, with its file, line, heading, targets and options,
+and marks each task with a name as one that `kizz run` can run, interactive or not:
 
 ```sh
 kizz --no-banner list
@@ -78,7 +79,7 @@ kizz --no-banner list
 
 ```text
 kizz.md:5 (Count the words) [ci]
-kizz.md:13 (Greet) [] name=greet
+kizz.md:13 (Greet) [] name=greet; runnable, not interactive
 2 tasks in 1 kizz.md file.
 ```
 

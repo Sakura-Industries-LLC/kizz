@@ -638,19 +638,27 @@ pub(crate) fn print_warning_summary(warnings: &[String]) {
 
 /// Print one task as `path/kizz.md:LINE (Heading) [targets]`, followed by its task
 /// options in their info-string form, such as `name=lint cache=never`, when it has
-/// any; a task without targets shows `[]`.
+/// any; a task without targets shows `[]`. A task with a name, which `kizz run`
+/// can run, ends with `; runnable, interactive` or `; runnable, not interactive`
+/// by `interactive`; `interactive` is `None` for a task without a name.
 pub(crate) fn print_task(
     location: &str,
     targets: &[String],
     options: &[String],
+    interactive: Option<bool>,
 ) {
     let options = if options.is_empty() {
         String::new()
     } else {
         format!(" {}", style(options.join(" ")).magenta())
     };
+    let mark = match interactive {
+        None => String::new(),
+        Some(true) => format!("; {}", style("runnable, interactive").green()),
+        Some(false) => format!("; {}", style("runnable, not interactive").green()),
+    };
     out(format_args!(
-        "{} {}{options}\n",
+        "{} {}{options}{mark}\n",
         style(location).bold(),
         style(format!("[{}]", targets.join(", "))).cyan()
     ));
