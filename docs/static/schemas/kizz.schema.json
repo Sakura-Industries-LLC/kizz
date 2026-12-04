@@ -1,7 +1,7 @@
 {
-  "$id": "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json",
+  "$id": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "kizz.preload.json preloads kizz with what it learns about a project, starting with the build order of its tasks. Kizz generates and rewrites this file after a build that succeeds; it is not configuration and is not edited by hand. It is only a hint: kizz ignores an invalid file or section with a warning, and a build never fails because of it. Kizz reads and writes only the file of the directory where it runs, so a project commits the file of the directory where its CI runs. This schema describes format 1 and accepts newer formats, unknown sections and unknown $ keys.",
+  "description": ".kizz.json preloads kizz with what it learns about a project, starting with the build order of its tasks. Kizz generates and rewrites this file after a build that succeeds; it is not configuration and is not edited by hand. It is only a hint: kizz ignores an invalid file or section with a warning, and a build never fails because of it. Kizz reads and writes only the file of the directory where it runs, so a project commits the file of the directory where its CI runs. This schema describes format 1 and accepts newer formats, unknown sections and unknown $ keys.",
   "properties": {
     "$comment": {
       "description": "A note that kizz writes: the file is generated, is not edited, and is only a hint. Kizz never rejects a file because this note is missing or differs.",
@@ -19,7 +19,7 @@
     "$schema": {
       "description": "The address of this schema, which kizz writes so that an editor can validate and document the file.",
       "examples": [
-        "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json"
+        "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json"
       ],
       "format": "uri",
       "readOnly": true,
@@ -80,6 +80,6 @@
   "required": [
     "$format"
   ],
-  "title": "kizz.preload.json",
+  "title": ".kizz.json",
   "type": "object"
 }

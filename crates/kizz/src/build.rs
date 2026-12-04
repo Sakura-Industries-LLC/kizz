@@ -105,7 +105,7 @@
 //! standard error, and repeats them in a summary.
 //!
 //! Preload file ([`kizz_core::preload`]): after the project is loaded, under the cache
-//! lock, the build reads `kizz.preload.json` of the current directory, never of
+//! lock, the build reads `.kizz.json` of the current directory, never of
 //! another. An absent file is nothing. A file that cannot be read, or whose content
 //! or `order` section is ignored, gives one held loose warning that names the file,
 //! the reason and "ignored". The usable edges order the selected tasks that the cache
@@ -119,7 +119,7 @@
 //! cache's learned order of each task it knows, and the file's usable edges of each
 //! task it does not know. A failed, unsettled or interrupted build, a build that
 //! ends with a cache error, and `kizz run` never write it. A write that fails holds
-//! the loose warning "`kizz.preload.json` was not saved: `<system error>`" and leaves
+//! the loose warning "`.kizz.json` was not saved: `<system error>`" and leaves
 //! the exit status as it was. With `--no-preload` the build does not read the file
 //! for the order and reports nothing about it; a build that succeeds still saves it,
 //! reading it then only to compare and to preserve, with each order from the cache
@@ -234,7 +234,7 @@ pub(crate) struct Records {
     pub output: Option<PathBuf>,
 }
 
-/// What `kizz build` does with `kizz.preload.json`, and how many passes it may
+/// What `kizz build` does with `.kizz.json`, and how many passes it may
 /// take: none of it is in a step key, a program hash or a record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Preload {
@@ -599,7 +599,7 @@ fn build_selected(
     }
 }
 
-/// Read the `kizz.preload.json` of `cwd`, the directory where kizz runs, and of no
+/// Read the `.kizz.json` of `cwd`, the directory where kizz runs, and of no
 /// other directory: return what it held and its usable edges as positions in
 /// `project.tasks`. An absent file is nothing. The warning of each reason the file or
 /// its `order` section is ignored is pushed to `loose`; a file that exists and
@@ -629,7 +629,7 @@ fn read_preload(
     }
 }
 
-/// After a build that succeeded, under the cache lock, write the `kizz.preload.json`
+/// After a build that succeeded, under the cache lock, write the `.kizz.json`
 /// of `cwd` when [`preload::rewrite`] says so: the edges of [`edges_to_write`] for
 /// the tasks of `project`, from what `store` knows now and the usable edges `usable`
 /// read before the build, over the file that held `found`. The text goes to a new

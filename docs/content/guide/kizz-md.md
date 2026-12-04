@@ -105,8 +105,8 @@ So a short, descriptive heading above each task makes kizz's output easy to read
 A task is identified by the absolute path of its `kizz.md` and its position among the task blocks of that file.
 The cache keeps each task's program hash, the commands it ran at each step and its learned order under that identity.
 Two tasks are never confused, even when they have the same heading or name in different files.
-`kizz.preload.json`, which is kept with the project, names a task by its file and its name or heading instead,
-as [its page](@/reference/kizz-preload-json.md#task-identity) explains.
+`.kizz.json`, which is kept with the project, names a task by its file and its name or heading instead,
+as [its page](@/reference/kizz-json.md#task-identity) explains.
 
 ## Untagged blocks
 
@@ -244,8 +244,8 @@ Planned: `kizz build --parallel`, to run independent tasks at once; today it is 
 * After each build, kizz records which tasks consumed paths that another task wrote,
   through its commands or through `fs.write` and `fs.write_json`.
   The next build runs those producers before their consumers, and keeps the default order elsewhere.
-  A build that succeeds also saves that order in `kizz.preload.json`, which carries it to a build without a cache,
-  as [the kizz.preload.json file](@/reference/kizz-preload-json.md) explains.
+  A build that succeeds also saves that order in `.kizz.json`, which carries it to a build without a cache,
+  as [the .kizz.json file](@/reference/kizz-json.md) explains.
 * Every pass tries every selected task, and a failed task does not stop the pass.
 * When a command ran in a pass, or a task program changed a file, kizz checks every selected task again in another pass.
   A task whose recorded inputs changed runs again; one whose inputs did not change is a cache hit.
@@ -254,7 +254,7 @@ Planned: `kizz build --parallel`, to run independent tasks at once; today it is 
 * A task is unsettled at the end of a pass when it does work in the next one, because of what that pass changed.
   A build that does not settle stops with an error, by the first of two rules: the early stop, when two passes in a row,
   from pass 3 on, did work in exactly the same tasks, so that a task that changes its own input on every run stops after pass 3;
-  or the limit of passes, 10 when the cache or `kizz.preload.json` knows every selected task,
+  or the limit of passes, 10 when the cache or `.kizz.json` knows every selected task,
   and otherwise the larger of 10 and one more than the number of selected tasks,
   which [`--max-passes`](@/reference/command-line.md#max-passes) replaces.
   The error says which rule stopped the build, and names the tasks, the paths that keep changing and who writes them.

@@ -366,20 +366,20 @@ pub enum Command {
         #[bpaf(long, argument("FILE"))]
         output: Option<PathBuf>,
 
-        /// Do not read kizz.preload.json for the build order, and report nothing
+        /// Do not read .kizz.json for the build order, and report nothing
         /// about it. A build that succeeds still saves the file, its order learned
         /// from the cache alone, unless --no-save-preload is given too.
         #[bpaf(long)]
         no_preload: bool,
 
-        /// Never write, create or replace kizz.preload.json; recommended in CI, so
+        /// Never write, create or replace .kizz.json; recommended in CI, so
         /// that a build never changes the checkout. The file is still read.
         #[bpaf(long)]
         no_save_preload: bool,
 
         /// Stop a build that has not settled after this many passes, the confirming
         /// one included; N is at least 1. The default is 10 when every selected
-        /// task is known from the cache or kizz.preload.json, and otherwise the
+        /// task is known from the cache or .kizz.json, and otherwise the
         /// larger of 10 and one more than the number of selected tasks.
         #[bpaf(long, argument("N"))]
         max_passes: Option<NonZeroUsize>,

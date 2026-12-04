@@ -65,9 +65,9 @@
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
 //!   through `kizz_threads`, so `rayon`'s global pool never starts.
-//! * [`preload`]: `kizz.preload.json`, the file that preloads a build with the order it
-//!   learned: its format, its warnings, the identities of tasks in it, and the text that
-//!   a successful build writes.
+//! * [`preload`]: `.kizz.json`, the file that preloads a build with the order it learned:
+//!   its format, its warnings, the identities of tasks in it, and the text that a
+//!   successful build writes.
 //!
 //! State that one thread changes through shared references lives in a `Cell`, which
 //! the private `cells` module takes out, changes and puts back, where a `RefCell`

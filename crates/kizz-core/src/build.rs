@@ -13,7 +13,7 @@
 //! selected tasks runs after them, and every other task keeps its default place
 //! ([`learned_order`]).
 //!
-//! Where the cache has learned nothing, the preload fills in (`kizz.preload.json`,
+//! Where the cache has learned nothing, the preload fills in (`.kizz.json`,
 //! [`crate::preload`]). The cache knows a task when it holds a [`TaskRecord`] for it;
 //! the absence of a [`LearnedOrder`] says nothing, because a task that consumed
 //! nothing has none. A selected task that the cache knows takes its producers from
@@ -780,7 +780,7 @@ impl Builder<'_> {
 
 /// Build `tasks`, the selected tasks in the default order, with `engine`, in
 /// passes until a pass does no work, or until a rule stops a build that does not
-/// settle; `preload` holds the usable edges of `kizz.preload.json` as
+/// settle; `preload` holds the usable edges of `.kizz.json` as
 /// `(after, before)` pairs, sorted by the tasks' identities, which order the tasks
 /// that the cache does not know; `max_passes` replaces the default pass limit
 /// ([`pass_limit`]); `caller` is the caller environment, the lines task programs

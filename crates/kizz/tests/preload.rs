@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! End-to-end tests of how `kizz build` reads `kizz.preload.json`: only the file of
+//! End-to-end tests of how `kizz build` reads `.kizz.json`: only the file of
 //! the directory where it runs, as a hint whose problems are held warnings and never
 //! change the outcome of the build, and whose edges order the tasks that the cache
 //! does not know.
@@ -38,7 +38,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const PATH: &str = "/usr/bin:/bin";
 
 /// The start of the warning about a whole file that is ignored.
-const FILE_IGNORED: &str = "warning: `kizz.preload.json` is ignored: ";
+const FILE_IGNORED: &str = "warning: `.kizz.json` is ignored: ";
 
 /// What one run of `kizz` produced.
 #[derive(Debug)]
@@ -193,7 +193,7 @@ fn warning_messages(stdout: &str) -> TestResult<Vec<String>> {
     Ok(messages)
 }
 
-/// Build `ci` in a project of [`TASKS`] whose `kizz.preload.json` holds `content`,
+/// Build `ci` in a project of [`TASKS`] whose `.kizz.json` holds `content`,
 /// and in the same project without the file, each with a new cache; assert that the
 /// builds end alike, with the same output but for exactly one warning `warning`, also
 /// in the records of `--json`, and that a second build leaves the same records.
@@ -202,7 +202,7 @@ fn assert_one_warning(
     warning: &str,
 ) -> TestResult {
     let with = Project::new(&TASKS)?;
-    with.write("kizz.preload.json", content)?;
+    with.write(".kizz.json", content)?;
     let without = Project::new(&TASKS)?;
     let hinted = with.run("", &["build", "ci"])?;
     let plain = without.run("", &["build", "ci"])?;
@@ -244,7 +244,7 @@ fn assert_one_warning(
 fn a_file_that_is_not_json_is_ignored_with_a_warning() -> TestResult {
     assert_one_warning(
         b"{ not json",
-        "`kizz.preload.json` is ignored: it is not valid JSON: key must be a string at line 1 \
+        "`.kizz.json` is ignored: it is not valid JSON: key must be a string at line 1 \
          column 3",
     )
 }
@@ -254,7 +254,7 @@ fn a_file_that_is_not_json_is_ignored_with_a_warning() -> TestResult {
 fn a_file_of_a_newer_format_is_ignored_with_a_warning() -> TestResult {
     assert_one_warning(
         b"{\"$format\": 2, \"order\": {\"$format\": 1, \"edges\": []}}",
-        "`kizz.preload.json` is ignored: its `$format` is 2, and this kizz reads format 1",
+        "`.kizz.json` is ignored: its `$format` is 2, and this kizz reads format 1",
     )
 }
 
@@ -263,7 +263,7 @@ fn a_file_of_a_newer_format_is_ignored_with_a_warning() -> TestResult {
 fn a_malformed_order_section_is_ignored_with_a_warning() -> TestResult {
     assert_one_warning(
         b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#test\"}]}}",
-        "the `order` section of `kizz.preload.json` is ignored: edge 1 is not an object with \
+        "the `order` section of `.kizz.json` is ignored: edge 1 is not an object with \
          the strings `after` and `before`",
     )
 }
@@ -273,7 +273,7 @@ fn a_malformed_order_section_is_ignored_with_a_warning() -> TestResult {
 #[test]
 fn a_file_that_cannot_be_read_is_ignored_with_a_warning() -> TestResult {
     let project = Project::new(&TASKS)?;
-    fs::create_dir(project.root.join("kizz.preload.json"))?;
+    fs::create_dir(project.root.join(".kizz.json"))?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
     assert_eq!(
@@ -295,7 +295,7 @@ fn a_valid_or_absent_file_gives_no_warning() -> TestResult {
     assert_eq!(absent.status, Some(1), "{absent:?}");
     assert_eq!(absent.warnings(), Vec::<&str>::new(), "{absent:?}");
     project.write(
-        "kizz.preload.json",
+        ".kizz.json",
         b"{\"$comment\": \"edited\", \"$format\": 1, \"$schema\": 4, \"later\": [], \"order\": \
           {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#test\", \"before\": \
           \"kizz.md#generate\"}, {\"after\": \"kizz.md#gone\", \"before\": \"kizz.md#test\"}]}}",
@@ -312,7 +312,7 @@ fn a_valid_or_absent_file_gives_no_warning() -> TestResult {
 fn only_the_file_of_the_current_directory_is_read() -> TestResult {
     let project = Project::new(&[("top", "x = 1")])?;
     project.kizz_md("sub", &[("inner", "y = 1")])?;
-    project.write("sub/kizz.preload.json", b"[]")?;
+    project.write("sub/.kizz.json", b"[]")?;
     let root = project.run("", &["build", "ci"])?;
     assert_eq!(root.status, Some(0), "{root:?}");
     assert_eq!(root.warnings(), Vec::<&str>::new(), "{root:?}");
@@ -326,21 +326,30 @@ fn only_the_file_of_the_current_directory_is_read() -> TestResult {
     Ok(())
 }
 
+/// The unreleased old name `kizz.preload.json` is an ordinary file: a build that
+/// succeeds neither reads, warns about, changes nor removes it.
+#[test]
+fn the_old_name_is_an_ordinary_file() -> TestResult {
+    let project = Project::new(&[("top", "x = 1")])?;
+    project.write("kizz.preload.json", b"[]")?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.warnings(), Vec::<&str>::new(), "{run:?}");
+    assert!(!run.stdout.contains("kizz.preload.json"), "{run:?}");
+    assert!(!run.stderr.contains("kizz.preload.json"), "{run:?}");
+    assert_eq!(fs::read(project.root.join("kizz.preload.json"))?, b"[]");
+    Ok(())
+}
+
 /// The other commands never read the file: an invalid one gives them no warning.
 #[test]
 fn other_commands_do_not_read_the_file() -> TestResult {
     let project = Project::new(&[("top", "x = 1")])?;
-    project.write("kizz.preload.json", b"[]")?;
+    project.write(".kizz.json", b"[]")?;
     for args in [&["run", "top"][..], &["list"], &["why", "kizz.md:3"]] {
         let run = project.run("", args)?;
-        assert!(
-            !run.stdout.contains("kizz.preload.json"),
-            "{args:?}: {run:?}"
-        );
-        assert!(
-            !run.stderr.contains("kizz.preload.json"),
-            "{args:?}: {run:?}"
-        );
+        assert!(!run.stdout.contains(".kizz.json"), "{args:?}: {run:?}");
+        assert!(!run.stderr.contains(".kizz.json"), "{args:?}: {run:?}");
     }
     Ok(())
 }
@@ -404,7 +413,7 @@ fn a_committed_file_orders_a_build_with_an_empty_cache() -> TestResult {
 
     fs::remove_file(project.root.join("out.txt"))?;
     project.write(
-        "kizz.preload.json",
+        ".kizz.json",
         b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#test\", \
           \"before\": \"kizz.md#generate\"}]}}",
     )?;
@@ -437,7 +446,7 @@ const LEARNING: [(&str, &str); 2] = [
 const LEARNED: &str = r#"{
   "$comment": "Generated by kizz to preload what it learns about this project, such as the build order. Do not edit: kizz rewrites this file. It is only a hint; delete it, or pass --no-preload, to start without it.",
   "$format": 1,
-  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json",
+  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
     "$format": 1,
     "edges": [
@@ -455,22 +464,22 @@ const LEARNED: &str = r#"{
 const NO_EDGE: &[u8] = b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": []}}";
 
 impl Project {
-    /// The bytes of the project's `kizz.preload.json`, `None` when there is none.
+    /// The bytes of the project's `.kizz.json`, `None` when there is none.
     fn preload(&self) -> TestResult<Option<Vec<u8>>> {
-        match fs::read(self.root.join("kizz.preload.json")) {
+        match fs::read(self.root.join(".kizz.json")) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 
-    /// The names of the temporary files of `kizz.preload.json` that kizz left in the
-    /// project directory, such as `.kizz.preload.json.kizz-4242-0.tmp`.
+    /// The names of the temporary files of `.kizz.json` that kizz left in the
+    /// project directory, such as `..kizz.json.kizz-4242-0.tmp`.
     fn temporary_files(&self) -> TestResult<Vec<String>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".kizz.preload.json.") {
+            if name.starts_with("..kizz.json.") {
                 names.push(name);
             }
         }
@@ -522,12 +531,12 @@ fn a_successful_build_writes_the_learned_order() -> TestResult {
     }
     assert_eq!(project.temporary_files()?, Vec::<String>::new());
 
-    let modified = fs::metadata(project.root.join("kizz.preload.json"))?.modified()?;
+    let modified = fs::metadata(project.root.join(".kizz.json"))?.modified()?;
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(project.preload()?, Some(bytes));
     assert_eq!(
-        fs::metadata(project.root.join("kizz.preload.json"))?.modified()?,
+        fs::metadata(project.root.join(".kizz.json"))?.modified()?,
         modified
     );
     Ok(())
@@ -545,7 +554,7 @@ fn assert_no_write(
     assert_eq!(run.status, status, "{run:?}");
     assert_eq!(without.preload()?, None, "{run:?}");
     let with = Project::new(tasks)?;
-    with.write("kizz.preload.json", NO_EDGE)?;
+    with.write(".kizz.json", NO_EDGE)?;
     let run = with.run("", &["build", "ci"])?;
     assert_eq!(run.status, status, "{run:?}");
     assert_eq!(with.preload()?.as_deref(), Some(NO_EDGE), "{run:?}");
@@ -604,8 +613,8 @@ fn an_interrupted_build_writes_nothing() -> TestResult {
         assert_eq!(project.preload()?.as_deref(), Some(LEARNED.as_bytes()));
         project.kizz_md("", &tasks)?;
         match content {
-            Some(content) => project.write("kizz.preload.json", content)?,
-            None => fs::remove_file(project.root.join("kizz.preload.json"))?,
+            Some(content) => project.write(".kizz.json", content)?,
+            None => fs::remove_file(project.root.join(".kizz.json"))?,
         }
         let child = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(["--color", "never", "--no-banner", "build", "ci"])
@@ -649,7 +658,7 @@ fn a_build_of_one_target_keeps_the_edges_of_tasks_it_did_not_run() -> TestResult
           \"out.txt\")\n```\n\n# other\n\n```starlark b name=other\nx = 1\n```\n",
     )?;
     project.write(
-        "kizz.preload.json",
+        ".kizz.json",
         b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#other\", \
           \"before\": \"kizz.md#gen\"}, {\"after\": \"kizz.md#use\", \"before\": \
           \"kizz.md#other\"}, {\"after\": \"kizz.md#gone\", \"before\": \"kizz.md#gen\"}]}}",
@@ -670,7 +679,7 @@ fn a_build_of_one_target_keeps_the_edges_of_tasks_it_did_not_run() -> TestResult
 fn unknown_keys_survive_a_save() -> TestResult {
     let project = Project::new(&LEARNING)?;
     project.write(
-        "kizz.preload.json",
+        ".kizz.json",
         b"{\"$format\": 1, \"$extra\": 1, \"later\": {\"$format\": 3, \"data\": [1, 2]}, \
           \"note\": \"kept\", \"order\": {\"$format\": 1, \"edges\": []}}",
     )?;
@@ -693,7 +702,7 @@ fn unknown_keys_survive_a_save() -> TestResult {
 fn a_file_of_a_newer_format_is_never_changed() -> TestResult {
     let project = Project::new(&LEARNING)?;
     let newer = b"{\"$format\": 2, \"order\": {\"$format\": 1, \"edges\": []}}";
-    project.write("kizz.preload.json", newer)?;
+    project.write(".kizz.json", newer)?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(project.preload()?.as_deref(), Some(&newer[..]));
@@ -706,18 +715,18 @@ fn a_file_of_a_newer_format_is_never_changed() -> TestResult {
 #[test]
 fn a_failed_write_is_a_warning() -> TestResult {
     let project = Project::new(&LEARNING)?;
-    fs::create_dir(project.root.join("kizz.preload.json"))?;
+    fs::create_dir(project.root.join(".kizz.json"))?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
         run.warnings(),
         [
             format!("{FILE_IGNORED}it cannot be read: Is a directory (os error 21)"),
-            "warning: `kizz.preload.json` was not saved: Is a directory (os error 21)".to_owned(),
+            "warning: `.kizz.json` was not saved: Is a directory (os error 21)".to_owned(),
         ],
         "{run:?}"
     );
-    assert!(project.root.join("kizz.preload.json").is_dir());
+    assert!(project.root.join(".kizz.json").is_dir());
     assert_eq!(project.temporary_files()?, Vec::<String>::new());
     Ok(())
 }
@@ -747,7 +756,7 @@ fn no_preload_does_not_read_the_file_and_still_saves() -> TestResult {
           \"before\": \"kizz.md#generate\"}]}}";
     for content in [hint, &b"{ not json"[..]] {
         let project = Project::new(&[test, generate])?;
-        project.write("kizz.preload.json", content)?;
+        project.write(".kizz.json", content)?;
         let run = project.run("", &["build", "--no-preload", "--json", "ci"])?;
         assert_eq!(run.status, Some(0), "{run:?}");
         assert_eq!(last_pass_that_ran(&run.stdout)?, 2, "{run:?}");
@@ -764,7 +773,7 @@ fn no_preload_does_not_read_the_file_and_still_saves() -> TestResult {
 fn no_preload_keeps_unknown_sections() -> TestResult {
     let project = Project::new(&LEARNING)?;
     project.write(
-        "kizz.preload.json",
+        ".kizz.json",
         b"{\"$format\": 1, \"later\": {\"$format\": 3, \"data\": [1, 2]}, \"note\": \"kept\", \
           \"order\": {\"$format\": 1, \"edges\": []}}",
     )?;
@@ -789,8 +798,8 @@ fn no_preload_keeps_unknown_sections() -> TestResult {
 #[test]
 fn no_save_preload_never_writes() -> TestResult {
     let with = Project::new(&LEARNING)?;
-    with.write("kizz.preload.json", NO_EDGE)?;
-    let path = with.root.join("kizz.preload.json");
+    with.write(".kizz.json", NO_EDGE)?;
+    let path = with.root.join(".kizz.json");
     let modified = fs::metadata(&path)?.modified()?;
     let run = with.run("", &["build", "--no-save-preload", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
@@ -811,7 +820,7 @@ fn no_save_preload_never_writes() -> TestResult {
 fn both_options_leave_an_invalid_file_alone() -> TestResult {
     let invalid: &[u8] = b"{ not json";
     let project = Project::new(&LEARNING)?;
-    project.write("kizz.preload.json", invalid)?;
+    project.write(".kizz.json", invalid)?;
     let read = project.run("", &["build", "--no-save-preload", "ci"])?;
     assert_eq!(read.status, Some(0), "{read:?}");
     assert_eq!(read.warnings().len(), 1, "{read:?}");
@@ -819,7 +828,7 @@ fn both_options_leave_an_invalid_file_alone() -> TestResult {
     assert_eq!(project.preload()?.as_deref(), Some(invalid));
 
     let project = Project::new(&LEARNING)?;
-    project.write("kizz.preload.json", invalid)?;
+    project.write(".kizz.json", invalid)?;
     let run = project.run("", &["build", "--no-preload", "--no-save-preload", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(run.warnings(), Vec::<&str>::new(), "{run:?}");
@@ -827,10 +836,10 @@ fn both_options_leave_an_invalid_file_alone() -> TestResult {
     Ok(())
 }
 
-/// The JSON Schema of `kizz.preload.json`, as the site publishes it.
+/// The JSON Schema of `.kizz.json`, as the site publishes it.
 const SCHEMA_FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/static/schemas/kizz-preload.schema.json"
+    "/../../docs/static/schemas/kizz.schema.json"
 );
 
 /// The address of the 2020-12 dialect of JSON Schema.
@@ -841,7 +850,7 @@ const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 const EXAMPLE: &str = r#"{
   "$comment": "Generated by kizz to preload what it learns about this project, such as the build order. Do not edit: kizz rewrites this file. It is only a hint; delete it, or pass --no-preload, to start without it.",
   "$format": 1,
-  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json",
+  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
     "$format": 1,
     "edges": [

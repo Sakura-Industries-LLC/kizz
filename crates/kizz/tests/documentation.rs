@@ -2848,7 +2848,7 @@ fn check_every_sidebar(
 /// and member, a link inside a closed group to every option, positional argument,
 /// `run()` parameter and result attribute, and a link to every level 2, 3 and 4
 /// heading of the two reference pages. It also publishes the committed JSON Schema
-/// of `kizz.preload.json` at `schemas/kizz-preload.schema.json`, byte for byte.
+/// of `.kizz.json` at `schemas/kizz.schema.json`, byte for byte.
 #[test]
 fn the_sidebar_links_every_command_global_and_member() -> io::Result<()> {
     let output = tempfile::tempdir()?;
@@ -2859,13 +2859,9 @@ fn the_sidebar_links_every_command_global_and_member() -> io::Result<()> {
     );
     assert_none(&check_sidebars(&pages));
     assert_eq!(
-        fs::read(
-            output
-                .path()
-                .join("public/schemas/kizz-preload.schema.json")
-        )?,
-        fs::read(site_dir().join("static/schemas/kizz-preload.schema.json"))?,
-        "the built site does not publish the committed schema of kizz.preload.json"
+        fs::read(output.path().join("public/schemas/kizz.schema.json"))?,
+        fs::read(site_dir().join("static/schemas/kizz.schema.json"))?,
+        "the built site does not publish the committed schema of .kizz.json"
     );
     let helps = all_helps()?;
     let names = program_names();
