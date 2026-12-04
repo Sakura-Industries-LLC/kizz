@@ -148,9 +148,12 @@ run("rsync", "-a", "dist/", "server:/srv/app/", always=True, expect=[0])
 ## Ignore the caches of tools
 
 Kizz has no knowledge of tools, so it tracks a tool's own cache like any other files.
-When a tool keeps writing a cache that it also reads, its command can run again in every build,
-and kizz warns loudly about a step that keeps running again for such a self-inflicted reason.
-Then leave that cache out with an `ignore` pattern, kept in a variable that every task can share:
+A tool that rewrites a cache file it read with the same content stays cached.
+One that changes that file on every run runs again in the next pass, and the build fails as not settled by the early stop,
+naming the task and the paths that keep changing
+(see [a command that rewrites its own input](@/guide/caching.md#a-command-that-rewrites-its-own-input)).
+Kizz warns loudly when the build itself changes an input every time, such as a file another step writes in every build.
+Leave such a cache out with an `ignore` pattern, kept in a variable that every task can share:
 
 ```starlark
 GO_CACHE = ["~/.cache/go-build/**"]
@@ -259,6 +262,23 @@ KIZZ_CACHE_DIR=/var/cache/kizz-job-1 kizz build ci
 ```
 
 `KIZZ_CACHE_DIR` must be an absolute path.
+
+## Commit .kizz.json
+
+A successful `kizz build` saves the build order that it learned in `.kizz.json`, in the directory where it runs,
+so that a build without a cache, such as a fresh CI run, runs the tasks in the right order from the start.
+Commit the `.kizz.json` of the directory where CI runs, and pass `--no-save-preload` in CI,
+so that a build never dirties a checkout:
+
+```sh
+kizz build --no-save-preload ci
+```
+
+Build the same targets locally from the same directory, and commit the file when kizz changes it.
+A task needs no care to avoid that file: the `.kizz.json` of the directory where kizz runs is never a dependency,
+so a task that lists that directory or probes for files in it does not run again when kizz writes it.
+Give a name to each task that the order involves, since a `name=` makes a task preloadable for certain.
+[The .kizz.json file](@/reference/kizz-json.md) describes the file.
 
 ## Use containers for isolation
 

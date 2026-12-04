@@ -100,6 +100,13 @@
 //! Before it records them, it notes the first-read metadata of each regular file
 //! that the call opened for reading or ran, unless the run wrote that path earlier
 //! or already noted it (see [`decode::Call::first_reads`]).
+//! At the entry, for each path that the call writes and that has a first read and
+//! no state before a write yet, the loop also reads the file's metadata and the
+//! hash of its content, the content before the write; at the call's exit it notes
+//! that state in the first reads, unless the call failed, which wrote nothing. A
+//! call that both reads a file first and opens it for writing, such as an open for
+//! reading and writing, gets that state at its exit, when the command has not yet
+//! written through the descriptor.
 //! A call that a signal interrupts reaches that stop too, with `EINTR` or one of the
 //! kernel's internal restart errors, and is recorded like a failed call, so a call
 //! that returns `EINTR` without restarting keeps its lookup; a call that restarts
@@ -166,7 +173,8 @@ use std::{
 };
 
 use kizz_trace::{
-    Accesses, Connection, FirstReads, IncompleteReason, ProcessTree, RunRequest, Termination,
+    AbsolutePath, Accesses, BeforeWrite, Connection, FirstReads, IncompleteReason, ProcessTree,
+    RunRequest, Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -460,7 +468,7 @@ pub(crate) struct Outcome {
     /// Why the trace is incomplete, if it is.
     pub incomplete: Option<IncompleteReason>,
     /// The first-read metadata of the regular files the tree read or ran before it
-    /// wrote them.
+    /// wrote them, and the state of each before the tree's first write of it.
     pub first_reads: FirstReads,
     /// The numbers of the native system calls outside the known table that the
     /// tree made, as the filter saw them.
@@ -484,6 +492,10 @@ struct Pending {
     /// With the process tree, the argument vector of an `execve` or `execveat`,
     /// read at the entry.
     arguments: Vec<OsString>,
+    /// The state, at the entry, of each path that the call writes and that had a
+    /// first read and no state before a write yet; noted when the call did not
+    /// fail.
+    before_writes: Vec<(AbsolutePath, BeforeWrite)>,
 }
 
 /// What the loop knows about one traced thread.
@@ -733,7 +745,11 @@ impl<'a> Tree<'a> {
     ///
     /// The first-read metadata of the files the call opened for reading or ran is
     /// noted first, while the accesses hold only the calls that returned earlier,
-    /// so a write by the call itself does not count as an earlier write.
+    /// so a write by the call itself does not count as an earlier write. Before
+    /// that, unless the call failed, the state that each path it writes had at its
+    /// entry is noted as the state before the first write; and a file that the call
+    /// both reads first and writes, such as one opened for reading and writing,
+    /// gets that state now, before the command can write through the descriptor.
     fn finish(
         &mut self,
         pid: pid_t,
@@ -741,14 +757,26 @@ impl<'a> Tree<'a> {
         result: Option<i64>,
     ) {
         let Pending {
-            mut call, caller, ..
+            mut call,
+            caller,
+            before_writes,
+            ..
         } = pending;
         let thread = sys::Thread(pid);
         call.loaded(result, &thread);
+        if !decode::Call::failed(result) {
+            for (path, state) in before_writes {
+                self.outcome.first_reads.note_before_write(&path, state);
+            }
+        }
         for (path, metadata) in call.first_reads(result, &thread) {
-            self.outcome
+            let noted = self
+                .outcome
                 .first_reads
                 .note(&path, metadata, &self.outcome.accesses);
+            if noted && call.written().any(|written| *written == path) {
+                self.outcome.first_reads.note_before_write_at(&path);
+            }
         }
         let connections = call.connections(result);
         if let (Some(processes), Some(caller)) = (self.processes.as_mut(), caller) {
@@ -981,10 +1009,17 @@ impl<'a> Tree<'a> {
         } else {
             (None, Vec::new())
         };
+        // The content that the call may overwrite, before it runs.
+        let before_writes = call
+            .written()
+            .filter(|path| self.outcome.first_reads.wants_before_write(path))
+            .map(|path| (path.clone(), BeforeWrite::at(path.as_path())))
+            .collect();
         let pending = Pending {
             call,
             caller,
             arguments: vector,
+            before_writes,
         };
         let earlier = self
             .tracees

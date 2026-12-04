@@ -214,9 +214,9 @@ pub fn step_line_with(
 }
 
 /// The detail of the step `decision` under a progress line, as `--verbose` prints
-/// it: the full reasons of a step that ran, each list cut at
-/// [`VERBOSE_ENTRIES`] entries ([`Render::detail`]), each line indented by
-/// `indent`; none for a step from the cache.
+/// it: the full reasons of a step that ran, then the files its run rewrote itself,
+/// each list cut at [`VERBOSE_ENTRIES`] entries ([`Render::decision_detail`]),
+/// each line indented by `indent`; none for a step from the cache.
 #[must_use]
 pub fn verbose_detail(
     render: &Render,
@@ -227,7 +227,7 @@ pub fn verbose_detail(
         return Vec::new();
     }
     render
-        .detail(&decision.verdict, Some(VERBOSE_ENTRIES))
+        .decision_detail(decision, Some(VERBOSE_ENTRIES))
         .into_iter()
         .map(|line| format!("{indent}{line}"))
         .collect()
@@ -275,12 +275,14 @@ pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u6
 }
 
 /// The status of a run of a task ("Statuses"): the status of its first step that
-/// ran; for a run that ran no command, `program changed` when its program changed
-/// a file other than through a fetch, else `changed (N files)` with the files that
-/// its first fetch that changed files changed, else `failed before` when it failed
-/// again from the cache (the step it failed at was cached), else `program changed`
-/// when it failed outside a command, a `run()` that failed before starting its
-/// command included, and `unchanged` when nothing ran and nothing failed.
+/// ran, so `changed (2 read, 1 probe)`, which counts the step's changed inputs by
+/// access kind, for a step that ran because inputs changed; for a run that ran no
+/// command, `program changed` when its program changed a file other than through
+/// a fetch, else `changed (N files)`, which counts the files that its first fetch
+/// that changed files wrote, else `failed before` when it failed again from the
+/// cache (the step it failed at was cached), else `program changed` when it
+/// failed outside a command, a `run()` that failed before starting its command
+/// included, and `unchanged` when nothing ran and nothing failed.
 #[must_use]
 pub fn task_status(
     render: &Render,

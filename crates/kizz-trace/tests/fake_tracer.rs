@@ -156,10 +156,13 @@ impl Tracer for FakeTracer {
             }
         }
         for (path, kind) in &script.accesses {
-            // A read or a run notes the file's metadata first, as the Linux tracer
-            // does.
+            // A read or a run notes the file's metadata first, and a write the
+            // file's state before it, as the Linux tracer does.
             if matches!(kind, AccessKind::Read | AccessKind::Exec) {
                 first_reads.note_at(path, &accesses);
+            }
+            if *kind == AccessKind::Write {
+                first_reads.note_before_write_at(path);
             }
             accesses.record(path.clone(), *kind);
         }

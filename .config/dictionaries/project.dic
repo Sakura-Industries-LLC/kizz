@@ -20,6 +20,7 @@ CLOEXEC
 cmark
 cmdline
 codegen
+containerenv
 cowextsize
 cpus
 creat
@@ -256,8 +257,10 @@ inotify
 interp
 iovec
 isdigit
+isnt
 JSET
 jsonl
+jsonschema
 kibibytes
 kizz
 kwargs
@@ -278,6 +281,7 @@ MAXIOV
 MAXSYMLINKS
 memlock
 memtable
+metaschema
 minicbor
 minio
 MINSIGSTKSZ
@@ -287,6 +291,7 @@ mkfifo
 mknod
 mknodat
 mktree
+MLKEM
 mmap
 MMSG
 mmsghdr
@@ -341,6 +346,7 @@ pollfd
 POLLIN
 POLLOUT
 prctl
+preloadable
 PRIVS
 prlimit
 projid
@@ -452,6 +458,7 @@ startswith
 statfs
 statvfs
 statx
+stdinput
 stylesheet
 subsec
 subshell
@@ -462,6 +469,7 @@ symlinkat
 SYSCALL
 syscalls
 sysconf
+tcsetpgrp
 Tgid
 tgkill
 thiserror

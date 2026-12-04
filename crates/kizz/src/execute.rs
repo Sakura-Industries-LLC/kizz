@@ -51,11 +51,10 @@ use std::{
     ffi::{OsStr, OsString, c_int},
     fs::{self, OpenOptions},
     io::{self, Write as _},
-    mem,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::{self, ExitCode},
-    ptr, thread,
+    thread,
 };
 
 use kizz_core::{
@@ -66,20 +65,16 @@ use kizz_threads::StartError;
 use kizz_trace::{AbsolutePath, Cancellation, Signal};
 use kizz_trace_linux::LinuxTracer;
 use signal_hook::{
-    consts::{FORBIDDEN, SIGHUP, SIGINT, SIGQUIT, SIGTERM},
+    consts::{SIGHUP, SIGTERM},
     iterator::Signals,
 };
 
 use crate::{
-    build::{CloseOnDrop, SIGNAL_LIMIT, SIGNAL_POLL},
+    build::{CloseOnDrop, SIGNAL_POLL},
     cli::USAGE_ERROR,
+    signals::{check_signal, not_ignored},
     ui,
 };
-
-/// The signals that `kizz execute` handles while the program runs, unless they
-/// were ignored when it started: `SIGINT` and `SIGQUIT`, which it drops, and
-/// `SIGTERM` and `SIGHUP`, which it forwards.
-const HANDLED: [c_int; 4] = [SIGINT, SIGQUIT, SIGTERM, SIGHUP];
 
 /// How many names a temporary report file tries before kizz gives up, when each
 /// is taken.
@@ -196,17 +191,6 @@ pub(crate) fn checked_output(
     Ok(path)
 }
 
-/// Whether `signal` is ignored in this process: its action is `SIG_IGN`. A signal
-/// whose action cannot be read counts as not ignored.
-fn is_ignored(signal: c_int) -> bool {
-    // SAFETY: an all-zero `sigaction` is a valid value of the plain C structure.
-    let mut action: libc::sigaction = unsafe { mem::zeroed() };
-    // SAFETY: with a null new action, `sigaction` only writes the current action of
-    // `signal` into `action`, which is valid for writing, and changes nothing.
-    let read = unsafe { libc::sigaction(signal, ptr::null(), &raw mut action) };
-    read == 0 && action.sa_sigaction == libc::SIG_IGN
-}
-
 /// The delivery of `signals`, or the error of a signal that cannot be handled.
 ///
 /// `Signals::new` panics for a signal that `signal_hook` forbids or that is out of
@@ -218,11 +202,8 @@ fn is_ignored(signal: c_int) -> bool {
 /// A message for a signal that `signal_hook` would panic on, or the error of
 /// `Signals::new`.
 fn delivery(signals: &[c_int]) -> Result<Signals, String> {
-    if let Some(signal) = signals
-        .iter()
-        .find(|signal| **signal <= 0 || **signal >= SIGNAL_LIMIT || FORBIDDEN.contains(*signal))
-    {
-        return Err(format!("signal {signal} cannot be handled"));
+    for signal in signals {
+        check_signal(*signal)?;
     }
     Signals::new(signals).map_err(|error| error.to_string())
 }
@@ -232,10 +213,7 @@ fn delivery(signals: &[c_int]) -> Result<Signals, String> {
 /// it gave; when the signals cannot be handled, the command never runs and is
 /// `failed`.
 fn traced(request: ExecuteRequest) -> Executed {
-    let handled: Vec<c_int> = HANDLED
-        .into_iter()
-        .filter(|signal| !is_ignored(*signal))
-        .collect();
+    let handled = not_ignored();
     let signals = match delivery(&handled) {
         Ok(signals) => signals,
         Err(error) => return not_executed(request, format!("cannot handle signals: {error}")),

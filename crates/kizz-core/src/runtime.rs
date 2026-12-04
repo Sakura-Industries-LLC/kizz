@@ -155,6 +155,8 @@ pub struct TaskInfo {
     /// Whether the block's `cache=never` option marks the task, so every command of
     /// the task runs as if it were marked `always`.
     pub cache_never: bool,
+    /// Whether the block's `interactive=true` option marks the task interactive.
+    pub interactive: bool,
     /// The block's Starlark source.
     pub source: String,
 }
@@ -184,6 +186,7 @@ impl TaskInfo {
             selected: selected.to_vec(),
             args: Vec::new(),
             cache_never: task.options.cache_never,
+            interactive: task.options.interactive,
             source: task.source.clone(),
         })
     }
@@ -644,6 +647,18 @@ enum RunError {
         parts = MachinePart::names_text()
     )]
     MachinePart(String),
+    /// `interactive=True` in a task that is not marked `interactive=true`.
+    #[error(
+        "run(): interactive=True is allowed only in a task marked `interactive=true`, and the \
+         task `{0}` is not marked `interactive=true`"
+    )]
+    NotInteractiveTask(String),
+    /// `interactive=True` together with `stdin`, which it excludes.
+    #[error(
+        "run(): interactive=True and stdin cannot be used together: an interactive command reads \
+         the terminal"
+    )]
+    InteractiveStdin,
     /// The executor could not run the step.
     #[error("run(): {0}")]
     Step(#[from] StepError),
@@ -751,6 +766,9 @@ struct TaskState<'a> {
     fetches: Cell<Vec<FetchExplanation>>,
     /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
     fetch_nanos: Cell<Vec<u64>>,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// program may not write, when the build named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 /// A step that is unchecked unless the program checks its result before it ends:
@@ -787,6 +805,9 @@ struct LoadingModule<'a> {
     fetches: Cell<Vec<FetchExplanation>>,
     /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
     fetch_nanos: Cell<Vec<u64>>,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// module's top-level code may not write, when the build named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 /// The error for `call`, a function that needs the running task, when `eval`
@@ -839,7 +860,7 @@ fn with_files<R>(
     f: impl FnOnce(&mut Files<'_>) -> Result<R, RunError>,
 ) -> starlark::Result<R> {
     let extra = eval.extra;
-    let (dir, accesses, changes, outcomes) = if let Some(state) =
+    let (dir, accesses, changes, outcomes, owned) = if let Some(state) =
         extra.and_then(|extra| extra.downcast_ref::<TaskState>())
     {
         (
@@ -847,6 +868,7 @@ fn with_files<R>(
             &state.accesses,
             &state.changes,
             &state.outcomes,
+            state.owned,
         )
     } else if let Some(loading) = extra.and_then(|extra| extra.downcast_ref::<LoadingModule>()) {
         (
@@ -854,6 +876,7 @@ fn with_files<R>(
             &loading.accesses,
             &loading.changes,
             &loading.outcomes,
+            loading.owned,
         )
     } else {
         return Err(outside_task(eval, call));
@@ -862,7 +885,9 @@ fn with_files<R>(
         cells::update(changes, |changes| {
             let start = changes.len();
             let result = cells::update(outcomes, |outcomes| {
-                f(&mut Files::new(dir, accesses, changes).noting(outcomes.as_mut()))
+                f(&mut Files::new(dir, accesses, changes)
+                    .noting(outcomes.as_mut())
+                    .owning(owned))
             });
             if call == "fetch()" {
                 changes.fetched_after(start);
@@ -1318,6 +1343,14 @@ fn fetch_file(
         );
     }
     let (path, name) = fetch_destination(dir, to, &source).map_err(starlark::Error::new_other)?;
+    with_files(eval, "fetch()", |files| {
+        files.refuse_owned_destination(&path).map_err(|error| {
+            RunError::File {
+                call: "fetch()",
+                error,
+            }
+        })
+    })?;
     let site = fetch_site(eval);
     fetch
         .claim_destination(path.as_path(), &source, &site)
@@ -1858,6 +1891,9 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// fails when the exit code is not in it or a signal killed the command. A
     /// non-zero exit or a signal without `expect` is unchecked unless the program
     /// reads the result's `rc` or `signal`, or encodes the result, before it ends.
+    /// With `interactive = True`, allowed only in a task marked `interactive=true`,
+    /// the command gets the terminal, and nothing of its output is captured. Every
+    /// command of a task marked `interactive=true` is untraced and never cached.
     #[expect(
         clippy::too_many_arguments,
         reason = "run() takes every parameter that \"Running commands\" lists, as Starlark \
@@ -1872,6 +1908,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] cwd: NoneOr<&str>,
         #[starlark(require = named, default = "split")] capture: &str,
         #[starlark(require = named, default = false)] stream: bool,
+        #[starlark(require = named, default = false)] interactive: bool,
         #[starlark(require = named, default = false)] always: bool,
         #[starlark(require = named, default = false)] untraced: bool,
         #[starlark(require = named, default = false)] network: bool,
@@ -1891,6 +1928,16 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         else {
             return Err(outside_task(eval, "run()"));
         };
+        if interactive {
+            if !state.task.interactive {
+                return Err(starlark::Error::new_other(RunError::NotInteractiveTask(
+                    state.task.display_name(),
+                )));
+            }
+            if matches!(stdin, NoneOr::Other(_)) {
+                return Err(starlark::Error::new_other(RunError::InteractiveStdin));
+            }
+        }
         let argv = expand_arguments(&argv.items).map_err(starlark::Error::new_other)?;
         if argv.is_empty() {
             return Err(starlark::Error::new_other(RunError::NoProgram));
@@ -1938,7 +1985,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             capture,
             stream,
             always,
-            untraced,
+            // Every command of an interactive task is untraced, whatever the call
+            // gave ("Interactive commands").
+            untraced: untraced || state.task.interactive,
+            interactive,
             network,
             ignore: ignore.items,
             track: track.items,
@@ -2347,7 +2397,8 @@ fn env_functions(builder: &mut GlobalsBuilder) {
                 cells::update(&state.changes, |changes| {
                     cells::update(&state.outcomes, |outcomes| {
                         let mut files = Files::new(&state.task.dir, accesses, changes)
-                            .noting(outcomes.as_mut());
+                            .noting(outcomes.as_mut())
+                            .owning(state.owned);
                         if required {
                             require_dotenv(&mut files, call, path).map(Some)
                         } else {
@@ -3072,6 +3123,9 @@ struct ModuleLoader<'a> {
     fetches: Vec<FetchExplanation>,
     /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
     fetch_nanos: Vec<u64>,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// modules' top-level code may not write, when the build named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 impl ModuleLoader<'_> {
@@ -3268,6 +3322,7 @@ impl ModuleLoader<'_> {
             self.remote.map(|remote| remote.fetch),
             &mut self.fetches,
             &mut self.fetch_nanos,
+            self.owned,
         )
     }
 
@@ -3290,7 +3345,8 @@ impl ModuleLoader<'_> {
 /// Evaluate and freeze one module, named `name` in messages, outside any task,
 /// recording the file accesses of its top-level code in `accesses`, the files it
 /// changed in `changes`, and, when `outcomes` is `Some`, how each access ended in
-/// it; its `fetch()` calls reach upstream through `fetch`, the build's fetch cache.
+/// it; its `fetch()` calls reach upstream through `fetch`, the build's fetch cache,
+/// and it may not write `owned`, the file that kizz owns, when it is `Some`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a separate part of the loading context"
@@ -3308,6 +3364,7 @@ fn evaluate_module(
     fetch: Option<&FetchCache<'_>>,
     fetches: &mut Vec<FetchExplanation>,
     fetch_nanos: &mut Vec<u64>,
+    owned: Option<&AbsolutePath>,
 ) -> Result<FrozenModule, TaskFailure> {
     let marker = LoadingModule {
         module: name.to_owned(),
@@ -3319,6 +3376,7 @@ fn evaluate_module(
         fetch,
         fetches: Cell::new(Vec::new()),
         fetch_nanos: Cell::new(Vec::new()),
+        owned,
     };
     let result = Module::with_temp_heap(|module| {
         set_task_value(&module, task);
@@ -3444,6 +3502,9 @@ pub struct TaskProgram {
     parts: ProgramParts,
     /// Whether its run notes how each file access ended, as the load did.
     noting: bool,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// program may not write, when the build named it.
+    owned: Option<AbsolutePath>,
 }
 
 impl fmt::Debug for TaskProgram {
@@ -3524,6 +3585,23 @@ impl TaskProgram {
         noting: bool,
         remote: Option<RemoteLoads<'_>>,
     ) -> ProgramLoad {
+        Self::load_owning(task, print, noting, remote, None)
+    }
+
+    /// Load the task program as [`TaskProgram::load_noting`] does, in a build that
+    /// kizz runs in the directory whose preload file is `owned`, when it is given:
+    /// kizz owns that file, so the program, the top-level code of its modules
+    /// included, may not write, create or remove it. Every `fs` function or
+    /// `fetch()` that would fails the task at once with [`FileError::KizzOwned`],
+    /// before anything is written ("Never a dependency" in the architecture).
+    #[must_use]
+    pub fn load_owning(
+        task: TaskInfo,
+        print: &dyn PrintSink,
+        noting: bool,
+        remote: Option<RemoteLoads<'_>>,
+        owned: Option<AbsolutePath>,
+    ) -> ProgramLoad {
         let globals = globals();
         let printer = TaskPrinter::new(&task, print);
         let mut loader = ModuleLoader {
@@ -3539,6 +3617,7 @@ impl TaskProgram {
             sources: Vec::new(),
             fetches: Vec::new(),
             fetch_nanos: Vec::new(),
+            owned: owned.as_ref(),
         };
         let file_name = task.relative_file.display().to_string();
         // Blank lines before the source make Starlark's line numbers those of the
@@ -3571,6 +3650,7 @@ impl TaskProgram {
                 hash,
                 parts,
                 noting,
+                owned,
             }
         });
         ProgramLoad {
@@ -3641,6 +3721,7 @@ impl TaskProgram {
             ast,
             imports,
             noting,
+            owned,
             ..
         } = self;
         let globals = globals();
@@ -3661,6 +3742,7 @@ impl TaskProgram {
             fetch,
             fetches: Cell::new(Vec::new()),
             fetch_nanos: Cell::new(Vec::new()),
+            owned: owned.as_ref(),
         };
         let result = Module::with_temp_heap(|module| {
             set_task_value(&module, &task);
@@ -3825,6 +3907,7 @@ mod tests {
             selected: vec!["ci".to_owned()],
             args: Vec::new(),
             cache_never: false,
+            interactive: false,
             source: source.to_owned(),
         }
     }
@@ -4180,6 +4263,7 @@ mod names_tests {
             selected: vec!["ci".to_owned()],
             args: Vec::new(),
             cache_never: false,
+            interactive: false,
             source: "print(json.encode([dir(env), dir(fs), dir(json), dir(task), \
                      dir(run(\"a\")), dir(run(\"a\", capture = \"merged\"))]))\n"
                 .to_owned(),
@@ -4234,6 +4318,7 @@ mod names_tests {
             "cwd",
             "capture",
             "stream",
+            "interactive",
             "always",
             "untraced",
             "network",

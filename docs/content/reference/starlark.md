@@ -48,7 +48,9 @@ A program runs in one of two places:
   as `run() cannot be called while the module /path/lib.star is being loaded, outside any task`.
   Functions that a module defines and a task calls act on that task, so their `run()`, `env` and `fs` calls belong to it.
 
-Every file access that a program makes, in the block or while a module loads, is recorded against its task.
+Every file access that a program makes, in the block or while a module loads, is recorded against its task,
+apart from accesses to the run directory's `.kizz.json`, which are left out,
+because it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 Kizz uses these records to learn the order of tasks, to list the paths that a failed task looked for and did not find,
 and for the report of `kizz run --output`.
 They do not decide whether a command runs: each `run()` call has its own cache check.
@@ -66,6 +68,7 @@ result = run(
     cwd=None,
     capture="split",
     stream=False,
+    interactive=False,
     always=False,
     untraced=False,
     network=False,
@@ -94,10 +97,12 @@ Each call goes through these stages:
 4. It checks the cache.
    A step whose record holds a cached result, and whose recorded paths and named machine state are unchanged, is a cache hit:
    `run()` returns the recorded exit status and output, and nothing runs.
-   An `untraced` or `always` step, every step of a `cache=never` task and every step under `kizz run --no-cache` get no cache check,
-   so each runs again in every build or `kizz run` that reaches it.
+   An `untraced` or `always` step, every step of a `cache=never` or `interactive=true` task
+   and every step under `kizz run --no-cache` get no cache check, so each runs again in every build or `kizz run` that reaches it.
 5. Otherwise it looks the program up and runs it.
    Unless `untraced = True`, it traces the command and records every path that the command's process tree touched,
+   apart from those that the step's `ignore` patterns match and the run directory's `.kizz.json`,
+   which is [never a dependency](@/reference/kizz-json.md#never-a-dependency),
    with the state of each path when the command finished.
    In a later pass of the same build, kizz returns the earlier result of an `untraced` or `always` step
    or of a step of a `cache=never` task instead, without running the command; `kizz run` runs its task once, with no later pass.
@@ -177,7 +182,8 @@ The text for the command's standard input.
 
 * Type and default: a string, or `None`, the default.
 * What it does: with a string, the command reads that text, encoded as UTF-8, from its standard input.
-  With `None`, its standard input is `/dev/null`.
+  With `None`, its standard input is `/dev/null`,
+  or the terminal for a command marked [`interactive = True`](@/reference/starlark.md#interactive).
   An empty string and `None` are different values.
 * Step key: part of it, so different text gives another step key.
 * Tracks: the text, through the step key.
@@ -219,7 +225,8 @@ How the command's output is captured.
 
 * Type and default: the string `"split"`, the default, or `"merged"`.
   Any other value fails the task with `run(): capture must be "split" or "merged", not "both"`, naming the value.
-* What it does: output is always captured.
+* What it does: output is always captured, except for a command marked [`interactive = True`](@/reference/starlark.md#interactive),
+  whose result has the empty string in the fields that `capture` gives.
   With `"split"`, standard output and standard error are kept apart, and the result has `stdout` and `stderr`.
   With `"merged"`, both go through one pipe, so their order is exact, and the result has `output`.
 * Step key: part of it.
@@ -237,10 +244,48 @@ Whether the command's output is also shown as it comes, under `kizz run`.
   its standard error on kizz's standard error, and its standard output or merged stream on kizz's standard output.
   `kizz run` replays the output of a cache hit.
   The output is captured either way, and the program receives it.
+  The command's standard input stays `/dev/null` or its `stdin` text;
+  [`interactive`](@/reference/starlark.md#interactive) is what gives a command the terminal instead.
 * Step key: not part of it, because it changes what kizz shows, not what the command does,
   so a `stream` argument that you add or remove keeps the step's cache entry, as long as the program hash does not change.
 * Tracks: nothing; the step record notes the value.
 * Side effects: under `kizz run`, output on kizz's standard output and standard error; none in a build.
+
+### `interactive`
+
+Give this one command the terminal, in a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true).
+
+* Type and default: a bool, `False` by default.
+* What it does: with `True`, the command has kizz's standard input, output and error, the terminal, and kizz captures nothing of it:
+  it reads what the user types and writes straight to the terminal.
+  It stays in kizz's process group and session, so the terminal's signals reach it, as the program of `kizz execute`.
+  Only `kizz run` runs an interactive task, and before any of its program runs it checks that kizz's standard input is a terminal;
+  without one, the task fails at once.
+* Errors: in a task that is not marked `interactive=true`, the call fails the task, names the call,
+  and says that the task is not marked `interactive=true`, such as
+  ``run(): interactive=True is allowed only in a task marked `interactive=true`, and the task `check` is not marked `interactive=true` ``;
+  nothing runs.
+  Together with `stdin`, it fails the task with
+  `run(): interactive=True and stdin cannot be used together: an interactive command reads the terminal`.
+  `stream`, `always` and `untraced` together with it are no error and change nothing.
+  `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
+  `ignore` and `track` as for any [`untraced`](@/reference/starlark.md#untraced) command.
+* Result: `stdout` and `stderr` with `capture = "split"`, or `output` with `capture = "merged"`, are each the empty string.
+  `rc`, `signal` and `expect` work as for any command, and `cached` is `False`.
+* Step key: part of it, so the same command with and without the mark has two step keys.
+* Tracks: nothing.
+  The command is untraced and never cached, and its record holds no observed path and no output.
+* Side effects: those of the command, every time its `run()` is reached.
+
+Every command of a task marked `interactive=true`, marked or not, is untraced and never cached,
+as if its `run()` had `untraced = True` and `always = True`: no cache check is made, no record is reused,
+also not that of an identical command earlier in the same run, and each runs every time the program reaches it,
+with `cached` always `False`.
+A command without the mark has `/dev/null`, or the text of `stdin`, as its standard input, never the terminal,
+and is captured as usual.
+`kizz why` shows each of them as untraced because the task is interactive.
+[Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
+and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check and the signals.
 
 ### `always`
 
@@ -271,6 +316,8 @@ Linux permits only one ptrace tracer per process.
   Later passes reuse only that build's result.
   Another build always runs it again, regardless of other cache options.
   Output capture, `stdin`, the exact environment, working directory, live echo and `expect` still work.
+  Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs this way,
+  with or without `untraced = True`.
 * Step key: part of it, so traced and untraced commands cannot share a cache entry.
 * Tracks: only the engine's program lookup.
   No command inputs, writes or child dependencies are learned.
@@ -278,7 +325,9 @@ Linux permits only one ptrace tracer per process.
 * Side effects: those of the command, once per build.
   There is no dependency-based ordering for its effects.
 
-The direct child determines the exit status and leads a private process group.
+The direct child determines the exit status and leads a private process group,
+except a command marked [`interactive = True`](@/reference/starlark.md#interactive), which has kizz's standard streams,
+with nothing captured, and stays in kizz's process group and session.
 Forwarded signals and cancellation reach that group; cancellation escalates to a kill after the normal grace period.
 Remaining group members are killed when the direct child ends.
 Commands must keep descendants in that group and wait for their work before exiting.
@@ -313,6 +362,9 @@ Paths that are not recorded as dependencies of this step.
   So ignore only what the command can rebuild by itself, such as a tool's own cache.
   Kizz counts the ignored accesses, and `kizz why` reports the count for each step.
   Kizz adds no pattern of its own.
+  Separately from the patterns, kizz always leaves out the accesses to the `.kizz.json` of the directory where kizz runs,
+  and counts them with the ignored accesses; no pattern undoes that,
+  as [the .kizz.json file](@/reference/kizz-json.md#never-a-dependency) explains.
 * Patterns are matched against absolute paths:
     * A pattern that starts with `re:` is a regular expression, in the syntax of the Rust `regex` crate,
       which matches anywhere in the path unless it is anchored with `^` and `$`.
@@ -747,10 +799,15 @@ Reads and writes files, and inspects the file system.
   Paths outside the project are allowed, because kizz is not a sandbox.
 * Every access is recorded against the task, with its kind: a read of a file's content is a `read`,
   an existence check or a path found missing is a `probe`, a directory read is a `list`, and a write is a `write`.
+  Accesses to the run directory's `.kizz.json` are left out,
+  because it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 * A write happens only when the content differs, so an unchanged file keeps its timestamps.
   A write that changes a file is a *change*: the task becomes the file's last writer, which orders the tasks of later builds,
   and the pass did work, so the build checks every selected task in another pass.
   `kizz run` runs no further pass.
+  A task program may not write the run directory's `.kizz.json`, which kizz owns: a write,
+  creation or removal of it by any `fs` function or by `fetch()` fails the task at that call, and nothing is written
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   A write to a device, a character or block device such as `/dev/null` or `/dev/tty` by the file type the system reports,
   is no change: it is still tracked as a `write`, but it makes no last writer and no further pass.
 * Text is UTF-8: bytes that are not valid UTF-8 are replaced with U+FFFD.
@@ -777,6 +834,9 @@ Reads and writes files, and inspects the file system.
   Such a write is a change, which makes the task the file's last writer and gives the build another pass,
   unless the file is a device ([`fs`](@/reference/starlark.md#fs)).
 * Errors: a directory or file that cannot be created or written.
+  A write of the run directory's `.kizz.json` fails the task at once,
+  by any spelling of its path and even when the file already holds exactly `text`, because kizz owns that file; nothing is written
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
 
 ### `fs.read_json()`
 
@@ -803,6 +863,9 @@ Reads and writes files, and inspects the file system.
 * Side effects: as for `fs.write()`.
 * Errors: a value that has no JSON form, such as a function, a negative `indent`,
   and a directory or file that cannot be created or written.
+  A write of the run directory's `.kizz.json` fails the task at once, as for `fs.write()`,
+  also when the file already holds exactly that text, because kizz owns that file
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
 
 ```starlark
 fs.write_json("out/data.json", {"b": [1, 2], "a": True})
@@ -1054,7 +1117,9 @@ The module is a local file, or a remote module that kizz fetches, when the targe
   are part of the task program's hash, and so of every step key of the task.
   Editing a module, or loading it from another path or URL, gives every task that loads it other step keys,
   so each of their commands runs again unless a record under its new key is still valid, as one from an earlier version can be.
-  The accesses of a module's top-level code, through `fs` and `env.read()`, are recorded against the task.
+  The accesses of a module's top-level code, through `fs` and `env.read()`, are recorded against the task,
+  apart from accesses to the run directory's `.kizz.json`,
+  which is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 * Side effects: those of the module's top-level code, such as files that `fs.write()` changes and lines that `print()` prints.
 * Errors: a module that cannot be read or fetched, a module with a syntax error, a load cycle,
   a name that the module does not export, and an error of the module's top-level code, such as a call of `run()`,
@@ -1313,6 +1378,8 @@ Kizz fetches the content itself, keeps it in the fetch store of the cache, and w
   so the command runs again when the file changes and stays cached when it does not.
 * Side effects: creates the missing parent directories, and replaces the destination when its content differs.
   Such a write is a change, which makes the task the file's last writer and gives the build another pass.
+  A destination that is the run directory's `.kizz.json` fails the task at once, and nothing is written, because kizz owns that file
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   A destination that already holds the content is not written, so it keeps its timestamps.
   A destination that is a symbolic link is written through the link to its target, as `fs.write()` writes,
   and a link whose target cannot be written fails the task, as it does for `fs.write()`.
@@ -1471,6 +1538,8 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
   Move or remove the files, and the next build mirrors the tree.
 * Deletions are recorded as writes and are changes, as written files are,
   so the task is the last writer of what it wrote and removed, and a pass that changed the mirror does work.
+  A mirror that would write or remove the run directory's `.kizz.json` fails the task at that file, because kizz owns it
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   The record of the mirror is written before the first change and again after the files,
   and a call that fails part way stores what it did, so the record names every file and directory that kizz wrote;
   after a call that was interrupted, with kizz stopped or killed, it may also name files that the call was about to write.

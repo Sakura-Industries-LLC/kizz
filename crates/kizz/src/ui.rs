@@ -638,19 +638,27 @@ pub(crate) fn print_warning_summary(warnings: &[String]) {
 
 /// Print one task as `path/kizz.md:LINE (Heading) [targets]`, followed by its task
 /// options in their info-string form, such as `name=lint cache=never`, when it has
-/// any; a task without targets shows `[]`.
+/// any; a task without targets shows `[]`. A task with a name, which `kizz run`
+/// can run, ends with `; runnable, interactive` or `; runnable, not interactive`
+/// by `interactive`; `interactive` is `None` for a task without a name.
 pub(crate) fn print_task(
     location: &str,
     targets: &[String],
     options: &[String],
+    interactive: Option<bool>,
 ) {
     let options = if options.is_empty() {
         String::new()
     } else {
         format!(" {}", style(options.join(" ")).magenta())
     };
+    let mark = match interactive {
+        None => String::new(),
+        Some(true) => format!("; {}", style("runnable, interactive").green()),
+        Some(false) => format!("; {}", style("runnable, not interactive").green()),
+    };
     out(format_args!(
-        "{} {}{options}\n",
+        "{} {}{options}{mark}\n",
         style(location).bold(),
         style(format!("[{}]", targets.join(", "))).cyan()
     ));
@@ -895,7 +903,7 @@ mod tests {
     };
 
     /// A task line with `OK` (P1's example), as a build pipes it.
-    const TASK_OK: &str = "test  kizz.md:258  changed (4 files)  OK  41.2s / 1m12s";
+    const TASK_OK: &str = "test  kizz.md:258  changed (4 read)  OK  41.2s / 1m12s";
 
     /// A task line with `FAIL`, in pass 2, as a build pipes it.
     const TASK_FAIL: &str = "lint  kizz.md:180  pass 2  new  FAIL  3.4s";
@@ -941,7 +949,7 @@ mod tests {
         for line in [
             TASK_OK,
             TASK_FAIL,
-            "  step 1  cargo test --workspace  changed (1 file)  OK  41.2s",
+            "  step 1  cargo test --workspace  changed (1 read)  OK  41.2s",
             "  step 1  cargo test --workspace  OK  41.2s",
             "  step 2  sh -c exit 3  new  FAIL",
             "ok: 14 tasks unchanged  0.3s",
@@ -969,7 +977,7 @@ mod tests {
         assert_eq!(
             progress_text(TASK_OK, STYLED),
             format!(
-                "test  {DIM}kizz.md:258{RESET}  {CYAN}changed (4 files){RESET}  \
+                "test  {DIM}kizz.md:258{RESET}  {CYAN}changed (4 read){RESET}  \
                  {GREEN}OK{RESET}  {DIM}41.2s / 1m12s{RESET}"
             )
         );
@@ -1027,6 +1035,8 @@ mod tests {
             ("new", "36"),
             ("changed (3 files)", "36"),
             ("changed (1 file)", "36"),
+            ("changed (2 read, 1 probe)", "36"),
+            ("changed (1 missing)", "36"),
             ("program changed", "36"),
             ("args changed", "36"),
             ("env changed (2 variables)", "36"),

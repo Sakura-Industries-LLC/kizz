@@ -897,6 +897,8 @@ fn check_json_reports(
             ("/commands/1/complete", Value::Bool(true)),
             ("/commands/1/outcome/kind", Value::from("exited")),
             ("/task_program/task", Value::from("kizz.md:3 (Report)")),
+            ("/commands/0/changed_inputs", serde_json::json!([])),
+            ("/commands/1/changed_inputs", serde_json::json!([])),
         ] {
             assert_eq!(at(report, pointer), &expected, "{pointer} in {report}");
         }
@@ -924,6 +926,89 @@ fn check_json_reports(
     let combined = at(&compact, "/observations");
     assert_eq!(outcomes(combined, in_file, "read"), set(&["ok"]));
     assert_eq!(outcomes(combined, missing, "probe"), set(&["ENOENT"]));
+    Ok(())
+}
+
+/// A task named `changed` that runs `echo cached`, which stays cached, and then
+/// `cat in.txt`, which runs again when `in.txt` changes; its block opens on line 3.
+const CHANGED: &str = "# Changed
+
+```starlark name=changed
+env.inherit(\"PATH\")
+run(\"echo\", \"cached\")
+run(\"cat\", \"in.txt\")
+```
+";
+
+/// `kizz run --output` with `--json`, in both modes, gives a command that ran
+/// because an input changed its `changed_inputs`, each with the members of the
+/// `input` records of `kizz build --json`, the kind and the change text those of
+/// the one-line reason that `kizz run` prints; a cached command has an empty
+/// list. The text report lists the input under its command, as an explanation
+/// shows it.
+#[test]
+fn run_output_lists_the_changed_inputs_of_a_command() -> TestResult {
+    let project = Project::new()?;
+    project.write("kizz.md", CHANGED)?;
+    project.write("in.txt", "aaa\n")?;
+    let first = project.run("", &["run", "changed"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    let in_file = project.root.join("in.txt");
+    let expected = serde_json::json!([{
+        "path": in_file.to_string_lossy(),
+        "kind": "read",
+        "kinds": ["read"],
+        "change": "content",
+        "detail": "content changed (hash differs)",
+        "fields": [],
+        "added": [],
+        "removed": [],
+        "retyped": [],
+        "writer": "something outside kizz",
+        "self_inflicted": false,
+    }]);
+    for (content, flags, name) in [
+        ("bbb\n", &["--json"][..], "hierarchical.json"),
+        ("ccc\n", &["--json", "--compact"][..], "compact.json"),
+    ] {
+        project.write("in.txt", content)?;
+        let output = format!("--output={name}");
+        let args: Vec<&str> = ["run"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain([output.as_str(), "changed"])
+            .collect();
+        let run = project.run("", &args)?;
+        assert_eq!(run.status, Some(0), "{name}: {run:?}");
+        assert!(
+            run.stdout.contains(
+                "\nrun `cat in.txt` (step 2): read `in.txt`: content changed (hash differs)"
+            ),
+            "{name}: {run:?}"
+        );
+        let report: Value = serde_json::from_str(&fs::read_to_string(project.root.join(name))?)?;
+        assert_eq!(at(&report, "/commands/0/cached"), &Value::Bool(true));
+        assert_eq!(
+            at(&report, "/commands/0/changed_inputs"),
+            &serde_json::json!([])
+        );
+        assert_eq!(
+            at(&report, "/commands/1/changed_inputs"),
+            &expected,
+            "{name}"
+        );
+    }
+    project.write("in.txt", "ddd\n")?;
+    let run = project.run("", &["run", "--output=report.txt", "changed"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let text = fs::read_to_string(project.root.join("report.txt"))?;
+    let entry = format!(
+        "\n  trace: complete\n  1 input changed:\n    read  `{}`: content changed (hash differs); last \
+         written by something outside kizz\n",
+        in_file.display()
+    );
+    assert!(text.contains(&entry), "{entry:?} in {text}");
     Ok(())
 }
 

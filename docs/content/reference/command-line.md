@@ -122,7 +122,7 @@ The banner is the name kizz in large letters, a line that says what kizz is, and
 |   <| |/ / / /
 |_|\_\_/___/___|
 Traced, cached builds from kizz.md files
-v0.0.4 (d5186af) - Copyright (c) 2026, Sakura Industries LLC - AGPLv3 Only
+v0.0.9 (d5186af) - Copyright (c) 2026, Sakura Industries LLC - AGPLv3 Only
 
 ```
 
@@ -153,7 +153,7 @@ Each command also has its own `-h` and `--help`, such as `kizz build --help`.
 
 ### `-V`, `--version`
 
-Prints kizz's version, such as `Version: 0.0.4`, to standard output, and exits with 0; no command runs.
+Prints kizz's version, such as `Version: 0.0.9`, to standard output, and exits with 0; no command runs.
 It works only before a command.
 
 ## `kizz build`
@@ -162,7 +162,8 @@ Runs the tasks of the given targets that kizz discovers in the current directory
 
 ```text
 kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
-           [--json] [--output=<file>] [--sequential | --parallel] <targets>
+           [--json] [--output=<file>] [--no-preload] [--no-save-preload] [--max-passes=<N>]
+           [--sequential | --parallel] <targets>
 ```
 
 1. Without a target, `kizz build` discovers the tasks, prints an error that lists the available targets, and exits with 2.
@@ -170,15 +171,26 @@ kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
    While another kizz command holds it, `kizz build` prints `waiting for the kizz cache, which is in use by` and the holder,
    and waits.
 3. It opens the cache, discovers every `kizz.md` under the current directory, and selects the tasks of the targets.
+   It reads the [`.kizz.json`](@/reference/kizz-json.md) of the current directory, if there is one,
+   for the order of the tasks that the cache does not know yet.
 4. It runs the selected tasks in passes until a pass runs no command and no task program changes a file,
    as [the kizz.md page](@/guide/kizz-md.md) explains.
    A failed task does not stop the build: every pass tries every selected task.
-5. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
+5. When the build succeeded, it saves the learned order in `.kizz.json` if the order differs from the file's.
+6. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
    then releases and deletes the lock file.
 
 A configuration error in any `kizz.md` under the current directory stops the build before any task runs.
 A target that selects no task is a warning, printed whole before the final line, that lists the available targets,
 and the build succeeds with no task.
+
+The [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current directory is never a dependency of any step or task:
+every access to it is left out of the step's record and counted with the step's ignored accesses,
+a command's write of it makes no last writer and no edge of the learned order, a task program's write of it fails the task,
+because kizz owns it, and the listing of the current directory, recorded and compared, leaves out its entry.
+So its appearing, changing or disappearing never makes a task run again.
+The rule is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
+A `.kizz.json` in any other directory, a subdirectory of the current directory included, is an ordinary file.
 
 ### `TARGETS`
 
@@ -261,6 +273,36 @@ An `--output` that names a directory, or a file in a directory that does not exi
 checked before the cache lock is taken, so nothing waits and nothing runs.
 A file that cannot be written is an error: a build that otherwise succeeded then exits with 2, and any other status stays.
 [The kizz build records](@/reference/build-report.md) lists every record and field.
+
+### `--no-preload`
+
+Does not read [`.kizz.json`](@/reference/kizz-json.md) for the order of the tasks, and reports nothing about it,
+not even when it is invalid.
+A build with an empty cache then takes the passes of the order in which the tasks are discovered.
+A build that succeeds still saves the file, unless `--no-save-preload` is given too:
+the order of each task comes from the cache alone,
+and kizz reads the file then only to compare and to keep the sections it does not know; an invalid file is replaced silently.
+The option is off by default, and it is not part of a step's key, a program hash or a record.
+
+### `--no-save-preload`
+
+Never writes [`.kizz.json`](@/reference/kizz-json.md): a build that succeeds neither creates nor replaces it.
+The file is still read for the order of the tasks, and its warnings are still reported.
+It is recommended in CI, so that a build never changes the checkout.
+With `--no-preload` too, the file is not opened at all.
+The option is off by default, and it is not part of a step's key, a program hash or a record.
+
+### `--max-passes`
+
+`--max-passes=N` stops a build that has not settled once pass N still did work, the pass that confirms nothing changed included,
+so with `--max-passes=1` a build succeeds only if it runs nothing.
+N is a whole number of at least 1; `0`, a negative number or anything else is a usage error with status 2, and nothing runs.
+Without it, the limit is 10 when every selected task is known,
+by a task record in the cache or by an edge of [`.kizz.json`](@/reference/kizz-json.md) that names it, and otherwise,
+on a learning run, the larger of 10 and one more than the number of selected tasks.
+The option replaces either default, smaller or larger.
+A build can also stop earlier, when two passes in a row leave the same tasks unsettled: [Failures](#failures) gives both rules.
+It is not part of a step's key, a program hash or a record, and `kizz run` has no such option.
 
 ### `--sequential`
 
@@ -358,7 +400,7 @@ It is the short status kind alone, or the kind with one count, and never a path,
 | Status | When |
 | --- | --- |
 | `new` | The step has no record: it never ran. |
-| `changed (N files)` | Inputs changed: N changed paths. |
+| `changed (<counts>)` | Inputs changed: for each summary access kind with at least one changed path, in strength order, the count and the kind, such as `changed (2 read, 1 probe)` or `changed (1 missing)`. |
 | `program changed` | The task program changed. |
 | `args changed` | The arguments changed. |
 | `env changed (N variables)` | The environment changed: N variables were added, removed or changed. |
@@ -366,50 +408,129 @@ It is the short status kind alone, or the kind with one count, and never a path,
 | `machine changed (N names)` | The machine state that the step names changed: N values. |
 | `always` | The command is marked `always`, its task `cache=never`, or `kizz run --quiet --no-cache` was given. |
 | `untraced` | The command runs untraced. |
-| `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that changed after the command read them, or of the system calls that the tracer does not know. |
+| `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that something other than the command changed while it ran, after the command read them, or of the system calls that the tracer does not know. |
 | `failed before` | The task fails again from the cache without running a command. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
-* The count is given whenever the reason has a list, in the singular for one, as in `changed (1 file)`.
+* The count is given whenever the reason has a list, in the singular for one, as in `changed (1 read)`.
+  The counts of `changed` are by summary access kind, as [Access kinds of a changed input](#access-kinds-of-a-changed-input) says;
+  a kind is never in a plural form, and a kind with no changed input is left out.
 * A step with several reasons shows the first, in the order of this table.
 * A task's status is the status of its first step that ran.
   A task that ran no command shows `program changed` when its program changed a file, or when it failed outside a command,
   such as with `fail()` or a `run()` that failed before its command started; `failed before` when it failed again from the cache;
-  and `changed (N files)`, with the files that its fetch changed, when only a fetch changed files.
+  and `changed (N files)`, with the files that its fetch changed, when only a fetch changed files:
+  that count is of files a fetch wrote, not of changed inputs.
 * The detail of a status is printed only with [`--verbose`](@/reference/command-line.md#v-verbose),
   [`--explain`](@/reference/command-line.md#explain) and [`kizz why`](#kizz-why).
 * With color ([`--color`](@/reference/command-line.md#color)), a status has the color of its kind, its count included:
   `new` and the `… changed` kinds cyan, `always` and `untraced` magenta, `uncacheable` and `failed before` yellow,
   `unchanged` and `cached` dim.
 
-A task whose one step rewrote 14 files that it read, so its previous run could not be cached, prints by default:
+A task during whose one step something else changed 2 files that the command had read, so that its previous run could not be cached,
+prints by default:
 
 ```text
-build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s
+build-release  kizz.md:12  uncacheable (2 files)  OK  41.2s
   step 1  cargo build --release  OK  41.2s
 ```
 
 With `--verbose`, after its `started` line, its step line and its output, the task line and the detail under it:
 
 ```text
-build-release  kizz.md:12  uncacheable (14 files)  OK  41.2s
+build-release  kizz.md:12  uncacheable (2 files)  OK  41.2s
   ran because:
-    the previous run could not be cached: 14 files changed after the command read them:
-      `target/release/libkizz_core.rlib`: written by this command
-      `target/release/deps/libkizz_core-1a2b.rlib`: written by this command
+    the previous run could not be cached: 2 files changed after the command read them:
+      `src/lib.rs`: changed by something else while the command ran
+      `src/main.rs`: changed by something else while the command ran
 ```
 
-and twelve more lines, one for each of the other files.
+A file that the command itself read and then rewrote does not make its result uncacheable:
+[Access kinds of a changed input](#access-kinds-of-a-changed-input) shows how such a file is explained.
 
 #### Details
 
 The detail of a status, which `--verbose`, `--explain` and `kizz why` print, has one form: the reason on its own line,
 ended with `:` when a list follows, then each entry of the list on its own line, indented by two spaces more: the path in backticks,
-or the name, then a colon, a space and its note when it has one, such as `written by this command`.
+or the name, then a colon, a space and its note when it has one, such as `changed by something else while the command ran`.
+An entry of changed inputs begins with its access kinds, before its path, as the next section says.
 A list is never joined with commas on one line: changed inputs, files changed after the command read them,
 system calls that the tracer does not know, environment variables, machine values, options and patterns, and, in `kizz why`,
 untracked `/proc` and `/sys` accesses and connections each have one line per entry.
 Under `--verbose` a list longer than 20 shows its first 20 and then `… and N more`; `--explain` and `kizz why` show every entry.
+
+#### Access kinds of a changed input
+
+Every changed input in `kizz why`, `--explain` and the `--verbose` detail begins with how the command used the path,
+its access kinds, then the path in backticks, `:` and the change, then `; last written by` and who last wrote it:
+
+```text
+ran because:
+  2 inputs changed:
+    read   `src/lib.rs`: content changed (hash differs); last written by something outside kizz
+    probe  `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678, modified 1764756131.000000000 → 1764756463.000000000; last written by something outside kizz
+```
+
+* The kinds are `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write` and `unknown`, in that order of strength.
+  A path used several ways lists every kind in that order, joined with `+`, such as `read+probe`; the first is its summary kind,
+  which the status counts and the records name as `kind`.
+* `missing` is the one kind of a path that the command looked for and did not find, and that appeared since.
+* `write` is listed only for an input that the command also wrote, a self-inflicted one, or that it only wrote.
+* `unknown` is the one kind of an input whose record holds none; it never fails an explanation.
+* The kinds are padded with spaces to the width of the longest kinds of the list, then two spaces precede the path.
+
+The change reads:
+
+* `content changed (hash differs)`, or `the program changed (hash differs)` when the summary kind is `exec`;
+* for a file that was not read, `metadata only, not read, so not hashed:` and each field that differs as `name old → new`,
+  joined with `, `: `size`, `modified`, `changed`, `inode`, `device`, `mode`, the permission bits in four octal digits, and `owner`,
+  as `uid:gid`, in that order; a time is seconds since the Unix epoch with nine decimals;
+* for any other change of an input whose summary kind is `probe`, `not read, so not hashed:` and the change;
+* `looked for and not found, now appeared`;
+* ``entries changed: + `name`, - `name`, ~ `name` `` for entries that appeared, disappeared or changed type,
+  at most 10 of each and then `and N more`, `entries changed` alone when the names were not kept, or `order of entries changed`;
+* `extended attributes changed:` and the names in the same form, or alone when no name is known;
+* `type file → directory`, or `type changed` when kizz cannot name both;
+* otherwise, as before: `disappeared`, or what changed about the size, permissions, owner, timestamps or link target,
+  such as `size changed from 14 to 19 bytes`, for a file that was read and whose size changed.
+
+The one-line reason of `kizz run` names the first changed input as `` <kinds> `path`: <change> ``,
+such as `` read `src/lib.rs`: content changed (hash differs) ``, and counts the rest, as `, and 2 more inputs changed`.
+
+A command that reads or runs a file and then rewrites it in the same run is cached;
+kizz compares the file's content before the command's first write of it with its content after the run.
+The step's detail lists such files under `rewrote N of its own inputs:`, one entry for each:
+
+```text
+rewrote 2 of its own inputs:
+  read+write  `mise.toml`: rewritten by this command, content changed; runs again next pass
+  read+write  `mise.lock`: rewritten by this command with the same content
+```
+
+A changed one makes the step run once more when a pass next reaches it,
+with the status `changed (1 read)` and the entry
+`` read+write  `mise.toml`: rewritten by this command, content changed; last written by this command on its previous run ``.
+A file that something else changed between the command's read and its write is a race, and keeps the uncacheable reason above,
+`changed by something else while the command ran`.
+
+#### Access kinds and excluding a path
+
+Kizz reports how the command used each changed path, and never decides whether excluding it,
+with an [`ignore`](@/reference/starlark.md#ignore) pattern, is safe: only the user knows what the command does with it.
+The `.kizz.json` of the directory where kizz runs is the one exception, left out by kizz itself and not by a pattern,
+as [`kizz build`](#kizz-build) says.
+This table is a guide to that decision:
+
+| Kind | What the command did with the path | What a change can mean for its result | What an ignore pattern gives up |
+| --- | --- | --- | --- |
+| `read` | Read its content. | The content reached the command, so its result can differ. | Rerunning when the content changes: the result can be stale. |
+| `exec` | Ran it as a program, or the kernel loaded it to run one. | Another program ran, so its result can differ. | Rerunning when the program changes, such as after an update of a tool. |
+| `list` | Read the directory's entries. | The command saw which entries exist, and can act on them, such as a glob or a search. | Rerunning when files are added to or removed from the directory. |
+| `xattr` | Read or listed its extended attributes. | The command saw the attributes, and can act on them. | Rerunning when an attribute changes. |
+| `probe` | Checked only that it exists, or its metadata, and never read it. | Often nothing; a change matters only if the command acts on the metadata, such as a size or a time. | Rerunning when the metadata changes; a change of content of a path that was only probed shows here as metadata. |
+| `missing` | Looked for it and did not find it. | Now that it exists, the command can find it and behave differently, such as reading a configuration file. | Rerunning when the path appears, so the command never sees the new file. |
+| `write` | Wrote it; listed for an input that it also read, probed or ran, a self-inflicted one, or alone for a path that it only wrote. | The build itself changes the path, the case of a self-inflicted rerun. | Rerunning after the command's own write, which is often the point of the pattern. |
+| `unknown` | Kizz cannot tell: the record holds no kind. | Anything that another kind can mean. | Whatever the command did with it, which kizz cannot tell. |
 
 #### Failures
 
@@ -450,8 +571,15 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
-When the build has not settled after one more pass than it has tasks, kizz stops, says what the last pass still did,
-and names the inputs that kept changing and who wrote them, the files that task programs kept changing,
+A build that does not settle stops by one of two rules, and its first line says which.
+The tasks that a pass leaves unsettled are the tasks that do work in the next pass.
+The early stop: when pass K, for K of at least 3, did work in exactly the tasks that worked in pass K-1,
+kizz stops with `the build did not settle: pass K left the same tasks unsettled as pass K-1`.
+The limit: when pass N, the last that [`--max-passes`](@/reference/command-line.md#max-passes) allows, still did work,
+kizz stops with `the build did not settle: it reached the limit of N passes (--max-passes), and pass N` and what
+that pass still did.
+When both apply at the same pass, the early stop is the one reported.
+Under either line, kizz names the inputs that kept changing and who wrote them, the files that task programs kept changing,
 or else the tasks that kept running commands, on standard output, where the blocks are.
 
 #### Warnings
@@ -459,7 +587,8 @@ or else the tasks that kept running commands, on standard output, where the bloc
 Warnings are held too, never printed while the build runs.
 When it ends, after the failure blocks and before the final line, on standard output,
 each warning that belongs to no task is printed whole, `warning: <message>`: the discovery warnings,
-such as the one for a block with neither a target nor a name, and a target expression that selects no task.
+such as the one for a block with neither a target nor a name, a target expression that selects no task,
+and those about [`.kizz.json`](@/reference/kizz-json.md#reading): a file or section that is ignored, or a file that was not saved.
 Then each kind of warning that occurred has one line, in this order:
 
 ```text
@@ -551,11 +680,11 @@ kizz --no-banner build --explain ci
 ```
 
 ```text
-count  kizz.md:5  changed (1 file)  OK  0.1s
+count  kizz.md:5  changed (1 read)  OK  0.1s
   step 1  wc -w notes.txt  OK  0.1s
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
 pass 2: a command ran and a task program changed a file in pass 1, so every selected task is checked again
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
@@ -654,12 +783,18 @@ Prints the help of `kizz why` and exits with 0.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
-* How many accesses the step's `ignore` patterns left out.
+* How many accesses the step's `ignore` patterns left out,
+  together with its accesses to the `.kizz.json` of the directory where kizz ran,
+  which are [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 * The step's stored output.
   For a task selected by `<kizz.md>:<line>`, or with `--verbose`, the whole output, each line indented under a heading:
   `stdout:` and `stderr:` for `capture="split"`, `output:` for `capture="merged"`,
   and the heading followed by `none` for an empty stream.
   Otherwise one line with the number of lines of each stream, such as `stdout: 1 line, stderr: 0 lines` or `output: 60 lines`.
+  A command marked `interactive = True` had the terminal, so none of its output is stored:
+  its step shows `output: none stored, the command was interactive and had the terminal` instead.
+  Every command of a task marked `interactive=true` ran
+  because `the task is interactive, so the command is untraced and runs every time`, and has no observed access.
 * A step whose record is no longer in the cache says so in place of its command, and has no ending and no output.
 * After the steps, each fetch of the task, remote modules included, in the order its program made them: its kind and canonical URL,
   how kizz decided (checked and changed, checked and unchanged, fresh by `ttl` with its age, reused from this build,
@@ -695,7 +830,7 @@ kizz.md:5 (Count the words) [ci]
     exit: 0
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
@@ -716,7 +851,7 @@ kizz.md:5 (Count the words) [ci]
     exit: 0
     ran because:
       1 input changed:
-        `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
+        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
@@ -766,7 +901,11 @@ Prints the help of `kizz list` and exits with 0.
 ### Output
 
 * One line for each task, in discovery order: its `kizz.md` and line, its heading in parentheses when a heading is above it,
-  its targets in brackets, and its task options, such as `name=count` or `cache=never`.
+  its targets in brackets, and its task options, such as `name=count`, `cache=never` or `interactive=true`.
+* At the end of the line of every task that has a name, which [`kizz run`](#kizz-run) can run,
+  `; runnable, interactive` for a task marked `interactive=true`, or `; runnable, not interactive`.
+  The line of a task without a name has no addition.
+  An interactive task has no target, so a target expression never lists it.
 * A summary: the number of tasks and of `kizz.md` files, or, with targets, how many of the tasks they select.
 * Discovery warnings, such as the one for a block with neither a target nor a name, on standard error.
 
@@ -783,8 +922,8 @@ kizz --no-banner list
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count
-kizz.md:13 (Greet) [] name=greet
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:13 (Greet) [] name=greet; runnable, not interactive
 2 tasks in 1 kizz.md file.
 ```
 
@@ -793,8 +932,30 @@ kizz --no-banner list ci
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
 1 of 2 tasks selected by `ci`.
+```
+
+With an interactive task added at the end of the `kizz.md`:
+
+````markdown
+## Shell
+
+```starlark name=shell interactive=true
+env.inherit("PATH")
+run("sh", interactive = True)
+```
+````
+
+```sh
+kizz --no-banner list
+```
+
+```text
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:13 (Greet) [] name=greet; runnable, not interactive
+kizz.md:21 (Shell) [] name=shell interactive=true; runnable, interactive
+3 tasks in 1 kizz.md file.
 ```
 
 ## `kizz cache`
@@ -811,6 +972,7 @@ They change cache entries only, never project files, with one exception:
 `kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 `kizz cache` without one of them is a command-line error, with status 2.
 [Caching](@/guide/caching.md) explains what the cache holds.
+Neither reads, writes nor deletes [`.kizz.json`](@/reference/kizz-json.md).
 
 ### `-h`, `--help`
 
@@ -1003,6 +1165,8 @@ kizz execute --output=<file> [--compact] [--json] -- <program> [<arguments>...]
 
 It needs no `kizz.md` and no cache: it never opens the cache, never takes its lock, and never creates a cache directory.
 It never caches anything, so every run executes the program.
+It records no dependencies, so its report shows every path that the program touched,
+the [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current directory included.
 [Observing a command](@/guide/execute.md) explains what it is for and how to read its reports.
 
 * The program and its arguments come after the required `--`, and the program runs without a shell.
@@ -1150,8 +1314,12 @@ kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-
 5. It prints the unchecked exits, how the run ended and a summary, writes the report when `--output` is given,
    and releases and deletes the lock file.
 
-A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build.
-Planned: interactive commands, which would read the terminal; [planned features](@/guide/planned.md) describes them.
+A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build,
+except a command marked `interactive=True` in a task marked `interactive=true`, which has the terminal:
+[interactive tasks](@/reference/command-line.md#interactive-tasks) below says how.
+`kizz run` neither reads nor writes [`.kizz.json`](@/reference/kizz-json.md), and has no option for it.
+As in a build, the `.kizz.json` of the current directory is never a dependency of the task's steps:
+accesses to it are ignored and counted with the ignored accesses, and the listing of the current directory leaves out its entry.
 
 ### `NAME`
 
@@ -1195,6 +1363,13 @@ A `--quiet` after `--` is an argument of the task.
 `--output`, `--compact` and `--json` still shape the observation report, with or without it.
 Exit statuses do not change.
 
+For a task marked `interactive=true`, `--quiet` is an error, with status 2,
+because its interactive commands have the terminal and show their output as they run, which `--quiet` would hold.
+The error names the option and the task, such as ``--quiet cannot run the interactive task `talk`: …``.
+It is found once the task is selected, after the cache lock is taken, and before the terminal check; nothing of the task runs,
+and the lock file is deleted.
+The global `kizz --quiet run <name>` runs an interactive task.
+
 ### `--explain`
 
 Prints the full reasons under the line of each command, instead of the one-line reason, as for `kizz build`,
@@ -1235,6 +1410,11 @@ By default no report is written.
 * The report is written whether the run succeeded, failed or was interrupted, through a new hidden file renamed over `<file>`.
   It is not written when kizz could not run the task at all, such as for an unknown name.
 * A report that cannot be written is an error; a run that otherwise succeeded then exits with 2, and any other status stays.
+* For a task marked `interactive=true`, `--output` is an error, with status 2, because every command of the task runs untraced,
+  so there is nothing to observe.
+  The error names the option and the task, such as ``--output cannot run the interactive task `talk`: …``.
+  It is found after `--quiet`'s, once the task is selected, and before the terminal check; nothing of the task runs,
+  no report is written, and the lock file is deleted.
 
 Only with `--output` does kizz ask the tracer for each command's process tree.
 
@@ -1252,6 +1432,75 @@ It needs `--output`, and it is off by default, so the report is text.
 ### `-h`, `--help`
 
 Prints the help of `kizz run` and exits with 0.
+
+### Interactive tasks
+
+A task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs only under `kizz run`.
+Every command of such a task is untraced and runs every time,
+and its `run` line gives the reason `the task is interactive, so the command is untraced and runs every time`;
+the summary counts it among the commands that ran.
+A command marked [`interactive = True`](@/reference/starlark.md#interactive) has the terminal as its standard input,
+output and error; kizz captures and prints nothing of it while it runs.
+
+* `--quiet` and `--output` are errors for the task, with status 2, as their entries above say.
+* The terminal check: before any of the task's program runs, kizz checks that its own standard input is a terminal.
+  Standard input that is closed, `/dev/null`, a pipe or a file fails the task, with status 1,
+  before any command starts and without storing anything:
+  ``the task `talk` is interactive and needs a terminal, but kizz's standard input is not a terminal``.
+  The check depends on the mark of the task alone, also when its program would reach no interactive command.
+  Standard output and standard error may be redirected; an interactive command then has what kizz has.
+* The command stays in kizz's process group, which is the terminal's foreground group when kizz runs in the foreground.
+* Signals while a command marked interactive runs, as [`kizz execute`](@/reference/command-line.md#kizz-execute) handles them:
+  Ctrl-C and `SIGQUIT` belong to the command, which the terminal sends them to; kizz drops them, and the run goes on.
+  `SIGTERM` and `SIGHUP` that kizz receives are forwarded to the command once; once the command has ended, nothing new starts,
+  and kizz releases the lock and exits with 130.
+  A signal that was ignored when kizz started stays ignored and is not forwarded.
+  Ctrl-Z stops kizz with the command.
+* A command that Ctrl-C kills ended by a signal like any other: its result has `rc = None` and `signal = 2`,
+  `expect` fails the task with status 1, and the run is not interrupted.
+* Outside a command marked interactive, also in an interactive task, signals act as for every task: Ctrl-C interrupts the run,
+  with status 130, and `SIGTERM`, `SIGHUP` and `SIGQUIT` keep their default action.
+* [`kizz why`](@/reference/command-line.md#kizz-why) shows each command of the task with that reason and how it ended,
+  and for a command marked interactive, `output: none stored, the command was interactive and had the terminal`.
+* A [`run(..., interactive = True)`](@/reference/starlark.md#interactive) in a task not marked `interactive=true` fails that task,
+  with status 1, under `kizz run` and in a build alike:
+  the message names the call and says that the task is not marked `interactive=true`, and the command never runs.
+
+With this task:
+
+````markdown
+## Talk
+
+```starlark name=talk interactive=true
+env.inherit("PATH")
+run("sh", "-c", 'printf "name? "; read n; echo "hello, $n"', interactive = True, expect = [0])
+```
+````
+
+```sh
+kizz --no-banner run talk
+```
+
+```text
+run `sh -c printf "name? "; read n; echo "hello, $n"` (step 1): the task is interactive, so the command is untraced and runs every time
+name? kizz
+hello, kizz
+run succeeded: kizz.md:3 (Talk); 1 command ran, 0 cached
+```
+
+Without a terminal:
+
+```sh
+kizz --no-banner run talk < /dev/null
+```
+
+```text
+error: kizz.md:3 (Talk) failed:
+  the task `talk` is interactive and needs a terminal, but kizz's standard input is not a terminal
+failed: kizz.md:3 (Talk)
+  it looked for no path that is missing
+run failed: kizz.md:3 (Talk); 0 commands ran, 0 cached
+```
 
 ### Output
 
@@ -1279,15 +1528,17 @@ Without it:
 
 On Ctrl-C, the run stops as a build does: nothing new starts, the running command receives the interrupt once,
 its result is not cached, and kizz exits with 130.
+While a command marked interactive runs, Ctrl-C belongs to that command instead,
+as [interactive tasks](@/reference/command-line.md#interactive-tasks) says.
 
 ### Exit statuses
 
 * 0 when the task succeeds.
-* 1 when it fails.
+* 1 when it fails, also when a task marked `interactive=true` fails the terminal check.
 * 2 for a command-line or configuration error, an unknown or ambiguous name, a cache that cannot be used,
-  and a report that cannot be written after a run that succeeded.
+  `--quiet` or `--output` for a task marked `interactive=true`, and a report that cannot be written after a run that succeeded.
   An overflow of kizz's stack, such as one in a task program that nests values too deeply, also exits with 2.
-* 130 when Ctrl-C interrupts the run.
+* 130 when Ctrl-C interrupts the run, or when a `SIGTERM` or `SIGHUP` was forwarded to a command marked interactive.
 
 ### Examples
 

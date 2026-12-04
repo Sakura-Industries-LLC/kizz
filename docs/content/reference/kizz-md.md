@@ -110,22 +110,29 @@ error: invalid target expression `ci+`: a target is missing; join targets with `
 ## Task options
 
 A task option is a `key=value` word of the info string, after `starlark`.
-There are two, [`name=`](#name) and [`cache=never`](@/reference/kizz-md.md#cache-never).
+There are three, [`name=`](#name), [`cache=never`](@/reference/kizz-md.md#cache-never)
+and [`interactive=true`](@/reference/kizz-md.md#interactive-true).
 
 * A block gives each key at most once.
 * Options are checked on every `starlark` block, an untagged one included, so a mistake in one is always a configuration error.
-* Options are not part of the task program, so changing them changes no step key.
-* `kizz list` shows each task's options after its targets, in the order `name=`, then `cache=`:
+* Options are not part of the task program, so changing them changes no step key, with one exception:
+  [`interactive=true`](@/reference/kizz-md.md#interactive-true) makes every command of the task untraced,
+  and [`untraced`](@/reference/starlark.md#untraced) is part of the step key,
+  so adding or removing it gives each command of the task without `untraced = True` another step key.
+* `kizz list` shows each task's options after its targets, in the order `name=`, then `cache=`, then `interactive=`,
+  and ends the line of a task with a name with `; runnable, interactive` or `; runnable, not interactive`:
 
 ```text
-kizz.md:5 (Lint the sources) [ci, check] name=lint
-kizz.md:12 (Deploy) [] name=deploy cache=never
+kizz.md:5 (Lint the sources) [ci, check] name=lint; runnable, not interactive
+kizz.md:12 (Deploy) [] name=deploy cache=never; runnable, not interactive
+kizz.md:19 (Shell) [] name=shell interactive=true; runnable, interactive
 ```
 
 These are the problems of a task option, each a [configuration error](#configuration-errors) with its own message:
 
 * a word that starts with `=`, which has no key: "task option `=x` has no key: a task option is a `key=value` word";
-* a key other than `name` and `cache`: "unknown task option `color=red`: the task options are `name=<name>` and `cache=never`";
+* a key other than `name`, `cache` and `interactive`: "unknown task option `color=red`: the task options are `name=<name>`,
+  `cache=never` and `interactive=true`";
 * a key that the block already gave: "task option `name=b` gives the key `name` again, which a block gives once";
 * nothing after `=`: "task option `name=` has an empty value".
 
@@ -175,6 +182,35 @@ run `echo deploying production` (step 1): its task is marked `cache=never`
 * Errors: any other value, such as "invalid value in task option `cache=sometimes`: `cache` accepts only `never`",
   and an empty value.
 
+### `interactive=true`
+
+`interactive=true` marks the task interactive,
+so that under [`kizz run`](@/reference/command-line.md#kizz-run) its commands marked `interactive=True` may get the terminal instead
+of a captured pipe.
+
+* Values: `true`, the only value that `interactive` accepts; any other value, `false` included, is a configuration error.
+  Without the option, the task is not interactive.
+* It requires `name=` and no targets, so an interactive task is never part of a build: only `kizz run <name>` runs it.
+* A block with `interactive=true` and neither a name nor a target gets the configuration error of a missing name,
+  not the warning of an [untagged block](#untagged-blocks).
+* Every command of an interactive task, marked or not, is untraced and never cached, and runs every time it is reached;
+  a `run()` without `interactive=True` has `/dev/null` or its `stdin` text as its standard input and is captured as usual.
+* Tracks: nothing; the option word is not part of the task program or a value of any step key,
+  but it makes every command of the task untraced, and `untraced` is part of the step key,
+  so adding or removing it gives each command of the task without `untraced = True` another step key.
+* Side effects: none of its own.
+* [Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
+  and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check,
+  the refused options and the signals; [`run(..., interactive = True)`](@/reference/starlark.md#interactive) gives the command the
+  terminal.
+* Errors, each a [configuration error](#configuration-errors) with exit status 2 that names the file and the line:
+    * a block with targets, named or not: "task option `interactive=true` is on a block with targets,
+      but an interactive task has no targets, because it cannot run in a build";
+    * a block without a name: "task option `interactive=true` is on a block without a name, but it requires `name=`,
+      because only `kizz run <name>` runs an interactive task";
+    * any other value: "invalid value in task option `interactive=false`: `interactive` accepts only `true`";
+    * an empty value, and the key given twice.
+
 ## The heading
 
 The task's heading is the nearest Markdown heading above its block.
@@ -215,8 +251,9 @@ warning: kizz.md:3 (Notes): this starlark block has neither targets nor a name, 
 ```
 
 * Its content is not run.
-* Its task options are still checked, so a block with only `cache=never` warns,
-  and one with `cache=sometimes` is a configuration error.
+* Its task options are still checked, so a block with only `cache=never` warns, one with `cache=sometimes` is a configuration error,
+  and one with `interactive=true` is the configuration error of [`interactive=true`](@/reference/kizz-md.md#interactive-true)
+  without a name, and gets no warning.
 * It takes no position among the tasks of its file.
 
 ## Configuration errors
@@ -230,7 +267,7 @@ For a file whose blocks have several mistakes, the output starts:
 error: kizz.md:5 (One): invalid value in task option `cache=sometimes`: `cache` accepts only `never`
 error: kizz.md:10 (Two): invalid target name `ci!`: target names use only letters, digits, `_`, `.` and `-`
 error: kizz.md:10 (Two): task option `=x` has no key: a task option is a `key=value` word
-error: kizz.md:10 (Two): unknown task option `color=red`: the task options are `name=<name>` and `cache=never`
+error: kizz.md:10 (Two): unknown task option `color=red`: the task options are `name=<name>`, `cache=never` and `interactive=true`
 error: kizz.md:10 (Two): task option `name=b` gives the key `name` again, which a block gives once
 ```
 
@@ -238,8 +275,8 @@ The configuration errors are:
 
 * a `kizz.md` that cannot be read, or that is not valid UTF-8: "could not read path/kizz.md: ...";
 * an invalid target name;
-* each problem of a [task option](#task-options),
-  and the errors of [`name=`](#name) and [`cache=never`](@/reference/kizz-md.md#cache-never);
+* each problem of a [task option](#task-options), and the errors of [`name=`](#name),
+  [`cache=never`](@/reference/kizz-md.md#cache-never) and [`interactive=true`](@/reference/kizz-md.md#interactive-true);
 * more task blocks in one file than a 32-bit position can number: "path/kizz.md: more task blocks than kizz can number".
 
 A block with a configuration error is not a task.
@@ -249,6 +286,8 @@ A Starlark error in a block is not a configuration error: it fails only that tas
 
 This list gathers everything that decides whether a command runs or comes from the cache.
 By default, kizz records what each command touched, and replays the command's recorded result while none of it has changed.
+The `.kizz.json` of the directory where kizz runs is never among those paths:
+it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 
 In a `run()` call:
 
@@ -265,6 +304,7 @@ In a `run()` call:
   and [`capture`](@/reference/starlark.md#capture) are part of the step key, so a change to any of them gives another step key,
   and the record under that key decides: a key without a record runs, and a key that an earlier value left a valid record under,
   such as after an edit is undone, is a cache hit again.
+* [`interactive = True`](@/reference/starlark.md#interactive) is part of the step key, and its command is never cached.
 * [`stream`](@/reference/starlark.md#stream) and [`expect`](@/reference/starlark.md#expect) are not part of the step key
   and change no caching.
 * The task program's hash, which covers the block and every module that it [loads](@/reference/starlark.md#load),
@@ -274,6 +314,9 @@ In a `run()` call:
 In the info string:
 
 * [`cache=never`](@/reference/kizz-md.md#cache-never) runs every command of the task as if it had `always = True`.
+* [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs every command of the task untraced and never cached,
+  as if it had `untraced = True` and `always = True`,
+  so adding or removing it changes the step key of each command of the task that is not already untraced.
 * Targets, the name and the heading change no step key.
 
 On the command line:
@@ -286,7 +329,8 @@ On the command line:
   so their commands run again, and [`kizz cache clean`](@/reference/command-line.md#kizz-cache-clean) removes the entries about
   files that no longer exist.
 
-No option forces caching: a command marked `always`, or of a task marked `cache=never`, runs whatever else is given.
+No option forces caching: a command marked `always`, or of a task marked `cache=never` or `interactive=true`,
+runs whatever else is given.
 Some results are never a cache hit in a later build, such as that of a command killed by a signal.
 While no path that such a command touched has changed, a later pass of the same build does not run it again:
 it returns the same result, with `cached` set, and a command that could not start, which has no result,

@@ -16,7 +16,9 @@
 //!   shell and then runs `cc` and `ld` through `exec`, and a grandchild that inherits
 //!   `cc`. Between them they have failed probes with error names, an outcome `unknown`,
 //!   every access kind, connections of the three kinds, a reason of every tracer kind and
-//!   an unknown system call, and a path and an argument that are not valid UTF-8;
+//!   an unknown system call, and a path and an argument that are not valid UTF-8; it ran
+//!   because two inputs changed: a probed file, with one differing field, and a listed
+//!   directory, self-inflicted, with an entry added and one removed;
 //! * `cc --version`, which came from the cache;
 //! * `missing-tool x`, which the lookup did not find, with its placeholder process;
 //! * `/bin/true`, whose tracer failed before it started;
@@ -43,8 +45,8 @@ use std::{
 };
 
 use kizz_core::{
-    CommandInput, CommandOutcome, Execution, JSON_FIELDS, Report, ReportFormat, ReportMode,
-    TaskProgramInput,
+    ChangedField, CommandInput, CommandOutcome, Execution, InputFacts, InputKind, JSON_FIELDS,
+    Report, ReportFormat, ReportMode, TaskProgramInput,
 };
 use kizz_store::{FetchDecision, FetchExplanation, FetchKind};
 use kizz_trace::{
@@ -379,11 +381,55 @@ fn full_fetches() -> Vec<FetchExplanation> {
     ]
 }
 
+/// The changed inputs that made the full fixture's first command run: a probed
+/// file that was replaced, with one differing field, and a listed directory,
+/// self-inflicted, with an entry added and one removed.
+fn full_changed_inputs() -> Vec<Vec<InputFacts>> {
+    vec![vec![
+        InputFacts {
+            path: "/run/.containerenv".into(),
+            kind: InputKind::Probe,
+            kinds: vec![InputKind::Probe],
+            change: "metadata",
+            detail: "metadata only, not read, so not hashed: inode 1234 → 5678".to_owned(),
+            fields: vec![ChangedField {
+                name: "inode".to_owned(),
+                old: "1234".to_owned(),
+                new: "5678".to_owned(),
+            }],
+            added: Vec::new(),
+            removed: Vec::new(),
+            retyped: Vec::new(),
+            writer: "something outside kizz".to_owned(),
+            self_inflicted: None,
+        },
+        InputFacts {
+            path: "/work/src".into(),
+            kind: InputKind::List,
+            kinds: vec![InputKind::List, InputKind::Write],
+            change: "entries",
+            detail: "entries changed: + `c`, - `a`".to_owned(),
+            fields: Vec::new(),
+            added: vec!["c".to_owned()],
+            removed: vec!["a".to_owned()],
+            retyped: Vec::new(),
+            writer: "this command on its previous run".to_owned(),
+            self_inflicted: Some(
+                "re-ran because `/work/src` changed; this command writes that file and also \
+                 reads it"
+                    .to_owned(),
+            ),
+        },
+    ]]
+}
+
 /// The report of the full fixture, as `kizz run` writes it, with its task's
-/// fetches.
+/// fetches and the changed inputs of its first command.
 fn full_report(reversed: bool) -> TestResult<Report> {
     let (commands, task_program) = full_fixture(reversed)?;
-    Ok(Report::new(commands, task_program).with_fetches(full_fetches()))
+    Ok(Report::new(commands, task_program)
+        .with_fetches(full_fetches())
+        .with_changed_inputs(full_changed_inputs()))
 }
 
 /// The one command of a report that `kizz execute` writes for `cc -c main.c`:
@@ -602,6 +648,10 @@ command 1: sh build.sh 'two words' '' 'caf�'
     unknown system call, process 2: the tracer does not know system call 335
     non-native system call, process 3: int 0x80 call 5
     untraceable system call, process 3: process 102 called `chroot`
+  2 inputs changed:
+    probe       `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678; last written by something outside kizz
+    list+write  `/work/src`: entries changed: + `c`, - `a`; last written by this command on its previous run
+      re-ran because `/work/src` changed; this command writes that file and also reads it
   process 1, pid 100, signaled with 15
     program /bin/sh: sh build.sh 'two words' '' 'caf�'
       read:
@@ -711,6 +761,10 @@ command 1: sh build.sh 'two words' '' 'caf�'
     unknown system call: the tracer does not know system call 335
     non-native system call: int 0x80 call 5
     untraceable system call: process 102 called `chroot`
+  2 inputs changed:
+    probe       `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678; last written by something outside kizz
+    list+write  `/work/src`: entries changed: + `c`, - `a`; last written by this command on its previous run
+      re-ran because `/work/src` changed; this command writes that file and also reads it
 
 command 2: cc --version
   program: /usr/bin/cc
@@ -841,6 +895,49 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
           "detail": "process 102 called `chroot`",
           "number": null,
           "process": 3
+        }
+      ],
+      "changed_inputs": [
+        {
+          "path": "/run/.containerenv",
+          "kind": "probe",
+          "kinds": [
+            "probe"
+          ],
+          "change": "metadata",
+          "detail": "metadata only, not read, so not hashed: inode 1234 → 5678",
+          "fields": [
+            {
+              "name": "inode",
+              "old": "1234",
+              "new": "5678"
+            }
+          ],
+          "added": [],
+          "removed": [],
+          "retyped": [],
+          "writer": "something outside kizz",
+          "self_inflicted": false
+        },
+        {
+          "path": "/work/src",
+          "kind": "list",
+          "kinds": [
+            "list",
+            "write"
+          ],
+          "change": "entries",
+          "detail": "entries changed: + `c`, - `a`",
+          "fields": [],
+          "added": [
+            "c"
+          ],
+          "removed": [
+            "a"
+          ],
+          "retyped": [],
+          "writer": "this command on its previous run",
+          "self_inflicted": true
         }
       ],
       "processes": [
@@ -1092,6 +1189,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
       },
       "complete": null,
       "incomplete": [],
+      "changed_inputs": [],
       "processes": []
     },
     {
@@ -1108,6 +1206,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
       },
       "complete": true,
       "incomplete": [],
+      "changed_inputs": [],
       "processes": [
         {
           "id": 4,
@@ -1166,6 +1265,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
           "process": 5
         }
       ],
+      "changed_inputs": [],
       "processes": [
         {
           "id": 5,
@@ -1323,6 +1423,49 @@ const FULL_COMPACT_JSON: &str = r#"{
           "detail": "process 102 called `chroot`",
           "number": null
         }
+      ],
+      "changed_inputs": [
+        {
+          "path": "/run/.containerenv",
+          "kind": "probe",
+          "kinds": [
+            "probe"
+          ],
+          "change": "metadata",
+          "detail": "metadata only, not read, so not hashed: inode 1234 → 5678",
+          "fields": [
+            {
+              "name": "inode",
+              "old": "1234",
+              "new": "5678"
+            }
+          ],
+          "added": [],
+          "removed": [],
+          "retyped": [],
+          "writer": "something outside kizz",
+          "self_inflicted": false
+        },
+        {
+          "path": "/work/src",
+          "kind": "list",
+          "kinds": [
+            "list",
+            "write"
+          ],
+          "change": "entries",
+          "detail": "entries changed: + `c`, - `a`",
+          "fields": [],
+          "added": [
+            "c"
+          ],
+          "removed": [
+            "a"
+          ],
+          "retyped": [],
+          "writer": "this command on its previous run",
+          "self_inflicted": true
+        }
       ]
     },
     {
@@ -1338,7 +1481,8 @@ const FULL_COMPACT_JSON: &str = r#"{
         "code": 0
       },
       "complete": null,
-      "incomplete": []
+      "incomplete": [],
+      "changed_inputs": []
     },
     {
       "argv": [
@@ -1353,7 +1497,8 @@ const FULL_COMPACT_JSON: &str = r#"{
         "error": "missing-tool: not found in PATH"
       },
       "complete": true,
-      "incomplete": []
+      "incomplete": [],
+      "changed_inputs": []
     },
     {
       "argv": [
@@ -1373,7 +1518,8 @@ const FULL_COMPACT_JSON: &str = r#"{
           "detail": "cannot trace: ptrace failed",
           "number": null
         }
-      ]
+      ],
+      "changed_inputs": []
     }
   ],
   "task_program": {
@@ -1678,6 +1824,7 @@ const EXECUTE_HIERARCHICAL_JSON: &str = r#"{
       },
       "complete": true,
       "incomplete": [],
+      "changed_inputs": [],
       "processes": [
         {
           "id": 1,
@@ -1822,7 +1969,8 @@ const EXECUTE_COMPACT_JSON: &str = r#"{
         "code": 0
       },
       "complete": true,
-      "incomplete": []
+      "incomplete": [],
+      "changed_inputs": []
     }
   ],
   "task_program": null,
@@ -2013,6 +2161,7 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
           "process": 1
         }
       ],
+      "changed_inputs": [],
       "processes": [
         {
           "id": 1,
@@ -2109,6 +2258,7 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
       },
       "complete": true,
       "incomplete": [],
+      "changed_inputs": [],
       "processes": [
         {
           "id": 2,
@@ -2200,7 +2350,8 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
           "detail": "lost\nprocess\\",
           "number": null
         }
-      ]
+      ],
+      "changed_inputs": []
     },
     {
       "argv": [
@@ -2214,7 +2365,8 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
         "error": "miss<LS>ing: not found\nin PATH"
       },
       "complete": true,
-      "incomplete": []
+      "incomplete": [],
+      "changed_inputs": []
     }
   ],
   "task_program": {

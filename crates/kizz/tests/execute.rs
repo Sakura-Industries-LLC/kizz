@@ -300,7 +300,8 @@ fn outcomes(
 
 /// The program's standard output and error and its exit code reach kizz's own
 /// streams, and only they: kizz adds nothing, exits with the program's code, and
-/// its report says `exited` with that code.
+/// its report says `exited` with that code. `kizz execute` has no cache, so its
+/// command has no changed input.
 #[test]
 fn the_program_keeps_the_streams_and_its_exit_code() -> TestResult {
     let fixture = Fixture::new()?;
@@ -322,6 +323,7 @@ fn the_program_keeps_the_streams_and_its_exit_code() -> TestResult {
     let report = fixture.json("report.json")?;
     assert_eq!(command(&report, 0)["outcome"]["kind"], "exited");
     assert_eq!(command(&report, 0)["outcome"]["code"], 3);
+    assert_eq!(command(&report, 0)["changed_inputs"], serde_json::json!([]));
     Ok(())
 }
 

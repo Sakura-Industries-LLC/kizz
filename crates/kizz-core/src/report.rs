@@ -47,6 +47,8 @@ use kizz_trace::{
     Program, Termination, TraceError,
 };
 
+use crate::render::InputFacts;
+
 /// The name of the JSON format, its `format` field.
 pub const FORMAT: &str = "kizz-execute";
 
@@ -194,6 +196,21 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("commands[].incomplete[].detail"),
     JsonField::both("commands[].incomplete[].number"),
     JsonField::hierarchical("commands[].incomplete[].process"),
+    JsonField::both("commands[].changed_inputs"),
+    JsonField::both("commands[].changed_inputs[].path"),
+    JsonField::both("commands[].changed_inputs[].kind"),
+    JsonField::both("commands[].changed_inputs[].kinds"),
+    JsonField::both("commands[].changed_inputs[].change"),
+    JsonField::both("commands[].changed_inputs[].detail"),
+    JsonField::both("commands[].changed_inputs[].fields"),
+    JsonField::both("commands[].changed_inputs[].fields[].name"),
+    JsonField::both("commands[].changed_inputs[].fields[].old"),
+    JsonField::both("commands[].changed_inputs[].fields[].new"),
+    JsonField::both("commands[].changed_inputs[].added"),
+    JsonField::both("commands[].changed_inputs[].removed"),
+    JsonField::both("commands[].changed_inputs[].retyped"),
+    JsonField::both("commands[].changed_inputs[].writer"),
+    JsonField::both("commands[].changed_inputs[].self_inflicted"),
     JsonField::hierarchical("commands[].processes"),
     JsonField::hierarchical("commands[].processes[].id"),
     JsonField::hierarchical("commands[].processes[].pid"),
@@ -536,6 +553,10 @@ pub struct ReportCommand {
     pub incomplete: Vec<Reason>,
     /// Its processes, in the order they started; none for a cached command.
     pub processes: Vec<ReportProcess>,
+    /// The changed inputs that made it run, in the order of its reasons; none for
+    /// a cached command, for one that ran for another reason, and under
+    /// `kizz execute`, which has no cache.
+    pub changed_inputs: Vec<InputFacts>,
 }
 
 impl ReportCommand {
@@ -572,6 +593,7 @@ impl ReportCommand {
                     outcome,
                     incomplete: Vec::new(),
                     processes: Vec::new(),
+                    changed_inputs: Vec::new(),
                 };
             },
             Execution::Ran {
@@ -617,6 +639,7 @@ impl ReportCommand {
             outcome,
             incomplete,
             processes,
+            changed_inputs: Vec::new(),
         }
     }
 }
@@ -850,6 +873,20 @@ impl Report {
         fetches: Vec<FetchExplanation>,
     ) -> Self {
         self.fetches = Some(fetches);
+        self
+    }
+
+    /// The report with the changed inputs `inputs` of its commands, the first list
+    /// for the first command, in order, as `kizz run` reports them; a command
+    /// without a list keeps none.
+    #[must_use]
+    pub fn with_changed_inputs(
+        mut self,
+        inputs: Vec<Vec<InputFacts>>,
+    ) -> Self {
+        for (command, inputs) in self.commands.iter_mut().zip(inputs) {
+            command.changed_inputs = inputs;
+        }
         self
     }
 
@@ -1259,10 +1296,52 @@ fn text_command(
     for reason in &command.incomplete {
         line(&mut text, 2, &reason_line(reason, mode));
     }
+    text_changed_inputs(&mut text, &command.changed_inputs);
     if mode == ReportMode::Hierarchical {
         text_processes(&mut text, &command.processes);
     }
     text
+}
+
+/// Append the changed inputs `inputs` of a command to `text`, when it has any:
+/// a line that counts them, then each as an explanation shows it, its kinds label
+/// padded to the longest of the list, two spaces, the path in backticks, then the
+/// text of its change and who last wrote it, and under a self-inflicted one its
+/// direct explanation; every string escaped as [`escape_text`] escapes it.
+fn text_changed_inputs(
+    text: &mut String,
+    inputs: &[InputFacts],
+) {
+    if inputs.is_empty() {
+        return;
+    }
+    let width = inputs
+        .iter()
+        .map(|input| input.label().len())
+        .max()
+        .unwrap_or(0);
+    let head = if inputs.len() == 1 {
+        "1 input changed:".to_owned()
+    } else {
+        format!("{} inputs changed:", inputs.len())
+    };
+    line(text, 1, &head);
+    for input in inputs {
+        line(
+            text,
+            2,
+            &format!(
+                "{:<width$}  `{}`: {}; last written by {}",
+                input.label(),
+                text_path(&input.path),
+                escape_text(&input.detail),
+                escape_text(&input.writer)
+            ),
+        );
+        if let Some(direct) = &input.self_inflicted {
+            line(text, 3, &escape_text(direct));
+        }
+    }
 }
 
 /// The text block of the task's fetches: a line that counts them, then each fetch
@@ -1682,6 +1761,10 @@ fn json_command(
                     .collect(),
             ),
         ),
+        (
+            "changed_inputs",
+            Json::Array(command.changed_inputs.iter().map(json_input).collect()),
+        ),
     ];
     if mode == ReportMode::Hierarchical {
         members.push((
@@ -1690,6 +1773,50 @@ fn json_command(
         ));
     }
     Json::Object(members)
+}
+
+/// The JSON of the changed input `input`, with the members of
+/// `commands[].changed_inputs[]`.
+fn json_input(input: &InputFacts) -> Json {
+    let texts =
+        |values: &[String]| Json::Array(values.iter().map(|value| Json::text(value)).collect());
+    Json::Object(vec![
+        ("path", Json::String(lossy_path(&input.path))),
+        ("kind", Json::text(input.kind.name())),
+        (
+            "kinds",
+            Json::Array(
+                input
+                    .kinds
+                    .iter()
+                    .map(|kind| Json::text(kind.name()))
+                    .collect(),
+            ),
+        ),
+        ("change", Json::text(input.change)),
+        ("detail", Json::text(&input.detail)),
+        (
+            "fields",
+            Json::Array(
+                input
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        Json::Object(vec![
+                            ("name", Json::text(&field.name)),
+                            ("old", Json::text(&field.old)),
+                            ("new", Json::text(&field.new)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("added", texts(&input.added)),
+        ("removed", texts(&input.removed)),
+        ("retyped", texts(&input.retyped)),
+        ("writer", Json::text(&input.writer)),
+        ("self_inflicted", Json::Bool(input.self_inflicted.is_some())),
+    ])
 }
 
 /// Unit tests of the report's private helpers.

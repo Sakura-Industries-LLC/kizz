@@ -33,7 +33,7 @@ use minicbor::{Decode, Encode};
 use crate::{
     machine::MachineChange,
     records::{ModuleName, TaskId},
-    step::{Capture, Change, NotCachedReason, path_bytes, path_list},
+    step::{AccessBits, Capture, Change, NotCachedReason, path_bytes, path_list},
 };
 
 /// The identity of one build: when it started, in nanoseconds since the Unix
@@ -127,7 +127,8 @@ pub enum SelfInflicted {
     },
 }
 
-/// One changed input: the path, what changed about it, and who last wrote it.
+/// One changed input: the path, how the command used it, what changed about it,
+/// and who last wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct ChangedInput {
     /// The absolute path.
@@ -142,6 +143,11 @@ pub struct ChangedInput {
     /// Whether the change is self-inflicted, and how.
     #[n(3)]
     pub self_inflicted: Option<SelfInflicted>,
+    /// The combined kinds of access the step made to the path, as its record
+    /// holds them: `Some` for every explanation this kizz makes, and `None` where
+    /// they are not known, which renders as the kind `unknown`.
+    #[n(4)]
+    pub access: Option<AccessBits>,
 }
 
 /// How a loaded module changed.
@@ -349,6 +355,10 @@ pub enum Reason {
         #[n(1)]
         new: bool,
     },
+    /// The command belongs to an interactive task: it is untraced, so it runs every
+    /// time it is reached and is never reused.
+    #[n(19)]
+    Interactive,
 }
 
 impl Reason {
@@ -393,13 +403,14 @@ impl Explanation {
     }
 
     /// Whether the step runs on every build: it is marked `always`, its task is
-    /// marked `cache=never`, or one of its changed inputs is self-inflicted.
+    /// marked `cache=never`, it is untraced or interactive, or one of its changed
+    /// inputs is self-inflicted.
     #[must_use]
     pub fn runs_every_build(&self) -> bool {
         self.reasons.iter().any(|reason| {
             matches!(
                 reason,
-                Reason::Always | Reason::TaskCacheNever | Reason::Untraced
+                Reason::Always | Reason::TaskCacheNever | Reason::Untraced | Reason::Interactive
             ) || reason
                 .inputs()
                 .iter()
@@ -460,6 +471,55 @@ mod tests {
         ]
     }
 
+    /// Changed inputs of a path that was only checked, with the values of its
+    /// metadata change, and of paths whose type changed, one with access kinds that
+    /// are not known and one with no kind.
+    fn probed_and_retyped_inputs() -> Vec<ChangedInput> {
+        let meta = |inode| {
+            crate::step::FileMeta {
+                size: 14,
+                mtime_nanos: 1,
+                ctime_nanos: 2,
+                inode,
+                device: 3,
+                mode: 0o100_644,
+                owner: crate::step::Owner { uid: 1, gid: 2 },
+            }
+        };
+        vec![
+            ChangedInput {
+                path: PathBuf::from("/run/.containerenv"),
+                change: Change::Metadata {
+                    old: meta(1234),
+                    new: meta(5678),
+                },
+                writer: Writer::Outside,
+                self_inflicted: None,
+                access: Some(AccessBits(AccessBits::PROBE)),
+            },
+            ChangedInput {
+                path: PathBuf::from("/w/d"),
+                change: Change::Type {
+                    old: Some(crate::step::PathType::File),
+                    new: Some(crate::step::PathType::Directory),
+                },
+                writer: Writer::Outside,
+                self_inflicted: None,
+                access: None,
+            },
+            ChangedInput {
+                path: PathBuf::from("/w/e"),
+                change: Change::Type {
+                    old: None,
+                    new: None,
+                },
+                writer: Writer::Outside,
+                self_inflicted: None,
+                access: Some(AccessBits(0)),
+            },
+        ]
+    }
+
     /// One reason of each kind.
     fn reasons() -> Vec<Reason> {
         let input = |writer, self_inflicted| {
@@ -468,8 +528,33 @@ mod tests {
                 change: Change::Content,
                 writer,
                 self_inflicted,
+                access: Some(AccessBits(AccessBits::READ | AccessBits::WRITE)),
             }
         };
+        let mut inputs = vec![
+            input(Writer::ThisCommand, Some(SelfInflicted::WritesAndReads)),
+            input(
+                Writer::ThisBuild {
+                    task: label(),
+                    position: 2,
+                },
+                Some(SelfInflicted::WrittenEveryBuild {
+                    task: label(),
+                    position: 2,
+                }),
+            ),
+            input(
+                Writer::EarlierBuild {
+                    task: label(),
+                    position: 0,
+                },
+                None,
+            ),
+            input(Writer::Outside, None),
+        ];
+        inputs.extend(probed_and_retyped_inputs());
+        inputs.push(input(Writer::ProgramThisBuild { task: label() }, None));
+        inputs.push(input(Writer::ProgramEarlierBuild { task: label() }, None));
         vec![
             Reason::NeverRun,
             Reason::ProgramChanged {
@@ -515,31 +600,7 @@ mod tests {
                 old: Vec::new(),
                 new: vec!["kernel".to_owned()],
             },
-            Reason::InputsChanged {
-                inputs: vec![
-                    input(Writer::ThisCommand, Some(SelfInflicted::WritesAndReads)),
-                    input(
-                        Writer::ThisBuild {
-                            task: label(),
-                            position: 2,
-                        },
-                        Some(SelfInflicted::WrittenEveryBuild {
-                            task: label(),
-                            position: 2,
-                        }),
-                    ),
-                    input(
-                        Writer::EarlierBuild {
-                            task: label(),
-                            position: 0,
-                        },
-                        None,
-                    ),
-                    input(Writer::Outside, None),
-                    input(Writer::ProgramThisBuild { task: label() }, None),
-                    input(Writer::ProgramEarlierBuild { task: label() }, None),
-                ],
-            },
+            Reason::InputsChanged { inputs },
             Reason::MachineChanged {
                 changes: vec![MachineChange {
                     value: "kernel release".to_owned(),
@@ -550,6 +611,7 @@ mod tests {
             Reason::Always,
             Reason::TaskCacheNever,
             Reason::RunNoCache,
+            Reason::Interactive,
             Reason::NotCached {
                 why: NotCachedReason::Signaled { signal: 9 },
                 inputs: Vec::new(),
@@ -640,6 +702,34 @@ mod tests {
             reasons: vec![Reason::RunNoCache],
             repeated: Vec::new(),
         });
+        let bytes = minicbor::to_vec(&verdict).unwrap();
+        assert_eq!(minicbor::decode::<Verdict>(&bytes).unwrap(), verdict);
+    }
+
+    /// The reason of an interactive command encodes differently from every other
+    /// reason, makes the step one that runs on every build, as `always` and
+    /// `cache=never` do, and an explanation that holds it round-trips.
+    #[test]
+    fn the_interactive_reason_encodes_runs_every_build_and_round_trips() {
+        let interactive = minicbor::to_vec(&Reason::Interactive).unwrap();
+        for other in reasons()
+            .into_iter()
+            .filter(|reason| *reason != Reason::Interactive)
+            .chain([Reason::Untraced])
+        {
+            assert_ne!(minicbor::to_vec(&other).unwrap(), interactive, "{other:?}");
+        }
+        assert_eq!(
+            minicbor::decode::<Reason>(&interactive).unwrap(),
+            Reason::Interactive
+        );
+        let explanation = Explanation {
+            reasons: vec![Reason::Interactive],
+            repeated: Vec::new(),
+        };
+        assert!(explanation.runs_every_build());
+        assert_eq!(explanation.self_inflicted(), Vec::<PathBuf>::new());
+        let verdict = Verdict::Ran(explanation);
         let bytes = minicbor::to_vec(&verdict).unwrap();
         assert_eq!(minicbor::decode::<Verdict>(&bytes).unwrap(), verdict);
     }

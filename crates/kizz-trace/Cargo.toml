@@ -1,6 +1,6 @@
 [package]
 name = "kizz-trace"
-version = "0.0.2"
+version = "0.0.3"
 description = "The kizz tracer interface: run requests, results, access kinds, and the tracer trait."
 edition.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,5 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = "1.8.2"
 thiserror = "2.0.21"

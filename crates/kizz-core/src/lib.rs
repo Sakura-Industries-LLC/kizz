@@ -65,6 +65,9 @@
 //!   and the entries `kizz cache reset` wipes for the tasks under a path.
 //! * [`pool`]: the worker pool that runs a command's parallel work, whose threads start
 //!   through `kizz_threads`, so `rayon`'s global pool never starts.
+//! * [`preload`]: `.kizz.json`, the file that preloads a build with the order it learned:
+//!   its format, its warnings, the identities of tasks in it, and the text that a
+//!   successful build writes.
 //!
 //! State that one thread changes through shared references lives in a `Cell`, which
 //! the private `cells` module takes out, changes and puts back, where a `RefCell`
@@ -88,6 +91,7 @@ pub mod mirror;
 pub mod observe;
 pub mod patterns;
 pub mod pool;
+pub mod preload;
 pub mod progress;
 pub mod project;
 pub mod records;
@@ -104,8 +108,9 @@ pub mod warning;
 pub mod why;
 
 pub use build::{
-    BuildEvents, BuildOutcome, BuildReport, ChangingInput, FailedTask, INTERRUPTED, NoEvents, Pass,
-    ProgramWrite, TaskResult, UncheckedStep, build, learned_order, pass_limit, task_id, task_label,
+    BuildEvents, BuildOutcome, BuildReport, ChangingInput, FailedTask, INTERRUPTED,
+    LEARNED_PASS_LIMIT, NoEvents, Pass, ProgramWrite, TaskResult, UncheckedStep, Unsettled, build,
+    learned_order, pass_limit, task_id, task_label,
 };
 pub use check::{Checked, RACY_WINDOW_NANOS, check};
 pub use cleanup::{
@@ -114,14 +119,18 @@ pub use cleanup::{
 };
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
 pub use dotenv::DotenvError;
-pub use engine::{Engine, NoStepEvents, StepConnections, StepEvents, TaskSteps, UnknownCalls};
+pub use engine::{
+    Engine, NoStepEvents, NoTerminal, StandardInput, StepConnections, StepEvents, TaskSteps,
+    TerminalCheck, UnknownCalls,
+};
 pub use execute::{
     ExecuteRequest, Executed, STATUS_FAILED, STATUS_NOT_EXECUTABLE, STATUS_NOT_FOUND, execute,
     exit_status, not_executed,
 };
 pub use explain::{
-    Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-    changed_inputs, combine_fetches, spec_reasons,
+    Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
+    carried_from, changed_inputs, combine_fetches, rewrite_differences, rewritten_inputs,
+    spec_reasons,
 };
 pub use fetch::{
     AtCommit, Decision, FetchCache, FetchCacheError, FetchOptions, FetchWarning, Fetched,
@@ -142,8 +151,18 @@ pub use observe::{
 };
 pub use patterns::{PathPatterns, PatternError, REGEX_PREFIX};
 pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
+pub use preload::{
+    Edge, FileReason, Found, ORDER_FORMAT, ORDER_SECTION, OrderSection, PRELOAD_COMMENT,
+    PRELOAD_FILE_NAME, PRELOAD_FORMAT, PRELOAD_SCHEMA, Preload, SectionReason, build_edges,
+    cache_knowledge, edges_to_write, identities, rewrite, task_identity, usable_edges,
+};
 pub use project::{ConfigError, LoadError, Project, load};
-pub use render::{CACHED, Detail, Entry, Render, VERBOSE_ENTRIES, access_kinds, detail_lines};
+pub use render::{
+    CACHED, ChangedField, Detail, Entry, InputFacts, InputKind, REWRITTEN_CHANGED, REWRITTEN_SAME,
+    RUNS_AGAIN, Render, VERBOSE_ENTRIES, access_kinds, change_text, change_word, changed_fields,
+    changed_names, detail_lines, input_kinds, is_own_rewrite, kind_counts, kinds_label,
+    summary_kind,
+};
 pub use report::{
     CommandInput, CommandOutcome, Execution, JSON_FIELDS, JsonField, Report, ReportFormat,
     ReportMode, TaskProgramInput,

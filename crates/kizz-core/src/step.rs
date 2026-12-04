@@ -40,6 +40,9 @@ pub struct StepSpec {
     pub always: bool,
     /// Run without observing dependencies; implies one uncached execution per build.
     pub untraced: bool,
+    /// Whether the command was marked interactive: it gets the terminal, nothing of
+    /// its output is captured, and it is never cached.
+    pub interactive: bool,
     /// Whether socket activity is expected and needs no warning.
     pub network: bool,
     /// The user exceptions: patterns of paths not recorded as dependencies.

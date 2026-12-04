@@ -22,12 +22,16 @@
 use std::path::{Path, PathBuf};
 
 use kizz_store::{
-    AccessBits, Capture, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
-    FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason, Reason, SelfInflicted,
-    TaskLabel, Verdict, Writer, changed_reads_head, unknown_calls_head,
+    AccessBits, Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision,
+    FetchExplanation, FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason,
+    Reason, SelfInflicted, TaskLabel, Verdict, Writer, changed_reads_head, permission_bits,
+    time_text, unknown_calls_head,
 };
 
-use crate::{explain::RepeatedWarning, warning::location};
+use crate::{
+    explain::{RepeatedWarning, RewrittenInput, StepDecision},
+    warning::location,
+};
 
 /// The one-line reason of a step that was cached.
 pub const CACHED: &str = "cached: no recorded input changed";
@@ -216,7 +220,7 @@ const fn status_rank(reason: &Reason) -> u8 {
         | Reason::MachineNamesChanged { .. }
         | Reason::TracingChanged { .. } => 5,
         Reason::MachineChanged { .. } => 6,
-        Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => 7,
+        Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache | Reason::Interactive => 7,
         Reason::Untraced => 8,
         Reason::NotCached { .. } => 9,
     }
@@ -245,7 +249,8 @@ const fn option_name(reason: &Reason) -> Option<&'static str> {
         | Reason::NotCached { .. }
         | Reason::TaskCacheNever
         | Reason::RunNoCache
-        | Reason::Untraced => None,
+        | Reason::Untraced
+        | Reason::Interactive => None,
     }
 }
 
@@ -280,6 +285,387 @@ pub fn access_kinds(bits: AccessBits) -> String {
     .map(|(_, name)| name)
     .collect::<Vec<_>>()
     .join(", ")
+}
+
+/// How a command used a changed input, as an explanation names it ("Access kinds
+/// of a changed input"), in strength order: the order in which an input lists its
+/// kinds, the first of which is its summary kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputKind {
+    /// The command read the content.
+    Read,
+    /// The command ran the path as a program, or the kernel loaded it to run one.
+    Exec,
+    /// The command read the directory's entries.
+    List,
+    /// The command read or listed the extended attributes.
+    Xattr,
+    /// The command checked only existence or metadata, and never read the path.
+    Probe,
+    /// The command looked for the path and did not find it; now it exists.
+    Missing,
+    /// The command wrote the path.
+    Write,
+    /// The input holds no access kind.
+    Unknown,
+}
+
+impl InputKind {
+    /// Every kind, in strength order.
+    pub const ALL: [Self; 8] = [
+        Self::Read,
+        Self::Exec,
+        Self::List,
+        Self::Xattr,
+        Self::Probe,
+        Self::Missing,
+        Self::Write,
+        Self::Unknown,
+    ];
+
+    /// The kind as output names it, such as `read`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Exec => "exec",
+            Self::List => "list",
+            Self::Xattr => "xattr",
+            Self::Probe => "probe",
+            Self::Missing => "missing",
+            Self::Write => "write",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The kinds that an explanation lists for `input`, in strength order: `missing`
+/// alone for an input that appeared, whatever its access; `unknown` alone for an
+/// input without access or with none of the known kinds; otherwise each recorded
+/// kind, with `write` only when the input is self-inflicted or write is its only
+/// kind.
+#[must_use]
+pub fn input_kinds(input: &ChangedInput) -> Vec<InputKind> {
+    if input.change == Change::Appeared {
+        return vec![InputKind::Missing];
+    }
+    let Some(bits) = input.access else {
+        return vec![InputKind::Unknown];
+    };
+    let write_only = bits.0 == AccessBits::WRITE;
+    let kinds: Vec<InputKind> = [
+        (AccessBits::READ, InputKind::Read),
+        (AccessBits::EXEC, InputKind::Exec),
+        (AccessBits::LIST, InputKind::List),
+        (AccessBits::XATTR, InputKind::Xattr),
+        (AccessBits::PROBE, InputKind::Probe),
+        (AccessBits::WRITE, InputKind::Write),
+    ]
+    .into_iter()
+    .filter(|(bit, kind)| {
+        bits.contains(*bit)
+            && (*kind != InputKind::Write || write_only || input.self_inflicted.is_some())
+    })
+    .map(|(_, kind)| kind)
+    .collect();
+    if kinds.is_empty() {
+        vec![InputKind::Unknown]
+    } else {
+        kinds
+    }
+}
+
+/// The summary kind of `input`: the first, strongest, of its [`input_kinds`].
+#[must_use]
+pub fn summary_kind(input: &ChangedInput) -> InputKind {
+    input_kinds(input)
+        .first()
+        .copied()
+        .unwrap_or(InputKind::Unknown)
+}
+
+/// The kinds label of `input`: its [`input_kinds`] joined with `+`, such as
+/// `read+probe`.
+#[must_use]
+pub fn kinds_label(input: &ChangedInput) -> String {
+    input_kinds(input)
+        .iter()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// The counts of `inputs` by summary kind, as the status of a step that ran
+/// because inputs changed shows them: `<n> <kind>` for each summary kind with at
+/// least one input, in strength order, joined with `, `, such as `2 read, 1
+/// probe`. An input with several kinds counts once, under its summary kind.
+#[must_use]
+pub fn kind_counts(inputs: &[ChangedInput]) -> String {
+    let summaries: Vec<InputKind> = inputs.iter().map(summary_kind).collect();
+    InputKind::ALL
+        .iter()
+        .filter_map(|kind| {
+            let count = summaries.iter().filter(|summary| *summary == kind).count();
+            (count > 0).then(|| format!("{count} {}", kind.name()))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The change of a file that the command rewrote itself after it read it, with
+/// other content.
+pub const REWRITTEN_CHANGED: &str = "rewritten by this command, content changed";
+
+/// The change of a file that the command rewrote itself after it read it, with
+/// the same content.
+pub const REWRITTEN_SAME: &str = "rewritten by this command with the same content";
+
+/// What follows [`REWRITTEN_CHANGED`] under the run that rewrote the file: the
+/// step runs again, to read what it wrote.
+pub const RUNS_AGAIN: &str = "runs again next pass";
+
+/// Whether `input` is a file that this command rewrote itself after it read it,
+/// as the run that follows such a rewrite holds it: changed content, last written
+/// by this command, which writes it and also reads it.
+#[must_use]
+pub fn is_own_rewrite(input: &ChangedInput) -> bool {
+    input.change == Change::Content
+        && input.writer == Writer::ThisCommand
+        && input.self_inflicted == Some(SelfInflicted::WritesAndReads)
+}
+
+/// The text of the change of `input`, as an entry of changed inputs shows it
+/// before the writer: `rewritten by this command, content changed` for an input
+/// that this command rewrote itself after it read it ([`is_own_rewrite`]);
+/// `content changed (hash differs)`, or `the program changed (hash differs)` for
+/// an input whose summary kind is `exec`; `metadata only, not read, so not
+/// hashed: ` and each differing field as `name old → new`; `looked for and not
+/// found, now appeared`; for any other change of an input whose summary kind is
+/// `probe`, `not read, so not hashed: ` and the change; and otherwise the change
+/// as it reads.
+#[must_use]
+pub fn change_text(input: &ChangedInput) -> String {
+    let summary = summary_kind(input);
+    match &input.change {
+        Change::Content if is_own_rewrite(input) => REWRITTEN_CHANGED.to_owned(),
+        Change::Content if summary == InputKind::Exec => {
+            "the program changed (hash differs)".to_owned()
+        },
+        Change::Metadata { old, new } => {
+            let fields: Vec<String> = old
+                .changed_fields(new)
+                .into_iter()
+                .map(|field| format!("{} {} → {}", field.name, field.old, field.new))
+                .collect();
+            let head = "metadata only, not read, so not hashed";
+            if fields.is_empty() {
+                head.to_owned()
+            } else {
+                format!("{head}: {}", fields.join(", "))
+            }
+        },
+        Change::Appeared => "looked for and not found, now appeared".to_owned(),
+        change if summary == InputKind::Probe => format!("not read, so not hashed: {change}"),
+        change => change.to_string(),
+    }
+}
+
+/// The fixed word of a change, as machine output names it: `content`,
+/// `metadata`, `size`, `permissions`, `owner`, `timestamps`, `type`, `appeared`,
+/// `disappeared`, `entries`, `order`, `attributes` or `link_target`.
+#[must_use]
+pub const fn change_word(change: &Change) -> &'static str {
+    match change {
+        Change::Content => "content",
+        Change::Metadata { .. } => "metadata",
+        Change::Size { .. } => "size",
+        Change::Permissions { .. } => "permissions",
+        Change::Owner { .. } => "owner",
+        Change::Timestamps { .. } => "timestamps",
+        Change::Type { .. } => "type",
+        Change::Appeared => "appeared",
+        Change::Disappeared => "disappeared",
+        Change::Entries { .. } => "entries",
+        Change::Order => "order",
+        Change::Attributes { .. } => "attributes",
+        Change::LinkTarget { .. } => "link_target",
+    }
+}
+
+/// One field of a change with its old and new value, as machine output holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedField {
+    /// The field's name, such as `inode`.
+    pub name: String,
+    /// The recorded value.
+    pub old: String,
+    /// The current value.
+    pub new: String,
+}
+
+/// Each field of `change` that differs, with its old and new value: every
+/// differing field of a metadata change, in the order of
+/// [`kizz_store::FileMeta::changed_fields`]; `mode` of a permissions change;
+/// `owner`; `size`; `modified` and `changed` of a timestamps change, each when it
+/// differs; `type` when both types are known; `target` of a link. None for any
+/// other change.
+#[must_use]
+pub fn changed_fields(change: &Change) -> Vec<ChangedField> {
+    let field = |name: &str, old: String, new: String| {
+        ChangedField {
+            name: name.to_owned(),
+            old,
+            new,
+        }
+    };
+    match change {
+        Change::Metadata { old, new } => {
+            old.changed_fields(new)
+                .into_iter()
+                .map(|changed| field(changed.name, changed.old, changed.new))
+                .collect()
+        },
+        Change::Permissions { old, new } => {
+            vec![field(
+                "mode",
+                format!("{:04o}", permission_bits(*old)),
+                format!("{:04o}", permission_bits(*new)),
+            )]
+        },
+        Change::Owner { old, new } => vec![field("owner", old.to_string(), new.to_string())],
+        Change::Size { old, new } => vec![field("size", old.to_string(), new.to_string())],
+        Change::Timestamps { old, new } => {
+            let mut fields = Vec::new();
+            if old.mtime_nanos != new.mtime_nanos {
+                fields.push(field(
+                    "modified",
+                    time_text(old.mtime_nanos),
+                    time_text(new.mtime_nanos),
+                ));
+            }
+            if old.ctime_nanos != new.ctime_nanos {
+                fields.push(field(
+                    "changed",
+                    time_text(old.ctime_nanos),
+                    time_text(new.ctime_nanos),
+                ));
+            }
+            fields
+        },
+        Change::Type {
+            old: Some(old),
+            new: Some(new),
+        } => vec![field("type", old.to_string(), new.to_string())],
+        Change::LinkTarget { old, new } => {
+            vec![field(
+                "target",
+                old.display().to_string(),
+                new.display().to_string(),
+            )]
+        },
+        Change::Content
+        | Change::Type { .. }
+        | Change::Appeared
+        | Change::Disappeared
+        | Change::Entries { .. }
+        | Change::Order
+        | Change::Attributes { .. } => Vec::new(),
+    }
+}
+
+/// The names that a change of entries or of extended attributes adds, removes
+/// and retypes (or changes the value of), in the order the change keeps them,
+/// every name whole; three empty lists for any other change.
+#[must_use]
+pub fn changed_names(change: &Change) -> (Vec<String>, Vec<String>, Vec<String>) {
+    /// Each name as text.
+    fn texts<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+        names
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    }
+    match change {
+        Change::Entries {
+            appeared,
+            disappeared,
+            retyped,
+        } => {
+            (
+                texts(appeared.iter().map(|entry| entry.name.as_slice())),
+                texts(disappeared.iter().map(|entry| entry.name.as_slice())),
+                texts(retyped.iter().map(|entry| entry.name.as_slice())),
+            )
+        },
+        Change::Attributes {
+            appeared,
+            disappeared,
+            changed,
+        } => {
+            (
+                texts(appeared.iter().map(|attribute| attribute.name.as_slice())),
+                texts(
+                    disappeared
+                        .iter()
+                        .map(|attribute| attribute.name.as_slice()),
+                ),
+                texts(changed.iter().map(|attribute| attribute.name.as_slice())),
+            )
+        },
+        Change::Content
+        | Change::Metadata { .. }
+        | Change::Size { .. }
+        | Change::Permissions { .. }
+        | Change::Owner { .. }
+        | Change::Timestamps { .. }
+        | Change::Type { .. }
+        | Change::Appeared
+        | Change::Disappeared
+        | Change::Order
+        | Change::LinkTarget { .. } => (Vec::new(), Vec::new(), Vec::new()),
+    }
+}
+
+/// One changed input as machine output holds it: the `input` record of
+/// `kizz build --json` and an element of `commands[].changed_inputs` of the
+/// observation report. Its kinds and texts are those that the explanation's entry
+/// shows, from the same functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputFacts {
+    /// The absolute path.
+    pub path: PathBuf,
+    /// The summary kind ([`summary_kind`]).
+    pub kind: InputKind,
+    /// Every listed kind ([`input_kinds`]), in strength order.
+    pub kinds: Vec<InputKind>,
+    /// The fixed word of the change ([`change_word`]).
+    pub change: &'static str,
+    /// The text of the change ([`change_text`]), without the writer.
+    pub detail: String,
+    /// Each differing field ([`changed_fields`]).
+    pub fields: Vec<ChangedField>,
+    /// The names that appeared ([`changed_names`]).
+    pub added: Vec<String>,
+    /// The names that disappeared.
+    pub removed: Vec<String>,
+    /// The names whose type or value changed.
+    pub retyped: Vec<String>,
+    /// Who last wrote it, the text after "last written by".
+    pub writer: String,
+    /// The direct explanation of a self-inflicted input, such as "re-ran because
+    /// `out` changed; this command writes that file and also reads it", or `None`.
+    pub self_inflicted: Option<String>,
+}
+
+impl InputFacts {
+    /// The kinds label, the listed kinds joined with `+`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.kinds
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
 }
 
 impl Render {
@@ -443,17 +829,66 @@ impl Render {
         )
     }
 
-    /// One changed input as an entry: the path, then what changed and who last
-    /// wrote it, and under it the direct explanation of a self-inflicted one.
+    /// The machine form of the changed input `input` ([`InputFacts`]), from the
+    /// same kinds and texts as its entry in an explanation.
+    #[must_use]
+    pub fn input_facts(
+        &self,
+        input: &ChangedInput,
+    ) -> InputFacts {
+        let kinds = input_kinds(input);
+        let (added, removed, retyped) = changed_names(&input.change);
+        InputFacts {
+            path: input.path.clone(),
+            kind: kinds.first().copied().unwrap_or(InputKind::Unknown),
+            kinds,
+            change: change_word(&input.change),
+            detail: change_text(input),
+            fields: changed_fields(&input.change),
+            added,
+            removed,
+            retyped,
+            writer: self.writer(&input.writer),
+            self_inflicted: input
+                .self_inflicted
+                .as_ref()
+                .map(|how| self.direct(input, how)),
+        }
+    }
+
+    /// The machine form of every changed input of `explanation`, in the order of
+    /// its reasons, each reason's inputs in their order.
+    #[must_use]
+    pub fn explanation_inputs(
+        &self,
+        explanation: &Explanation,
+    ) -> Vec<InputFacts> {
+        explanation
+            .reasons
+            .iter()
+            .flat_map(Reason::inputs)
+            .map(|input| self.input_facts(input))
+            .collect()
+    }
+
+    /// One changed input as an entry: its kinds label ([`kinds_label`]) padded with
+    /// spaces to `width`, two spaces and the path, then the text of its change
+    /// ([`change_text`]) and who last wrote it, and under it the direct
+    /// explanation of a self-inflicted one.
     fn input(
         &self,
         input: &ChangedInput,
+        width: usize,
     ) -> Entry {
         let mut entry = Entry::noted(
-            self.quoted_path(&input.path),
+            format!(
+                "{:<width$}  {}",
+                kinds_label(input),
+                self.quoted_path(&input.path)
+            ),
             format!(
                 "{}; last written by {}",
-                input.change,
+                change_text(input),
                 self.writer(&input.writer)
             ),
         );
@@ -480,9 +915,10 @@ impl Render {
             .or_else(|| {
                 inputs.first().map(|input| {
                     format!(
-                        "{} changed ({})",
+                        "{} {}: {}",
+                        kinds_label(input),
                         self.quoted_path(&input.path),
-                        input.change
+                        change_text(input)
                     )
                 })
             });
@@ -495,15 +931,25 @@ impl Render {
         }
     }
 
-    /// The detail of changed inputs: `reason`, then one entry for each input.
+    /// The detail of changed inputs: `reason`, then one entry for each input, each
+    /// kinds label padded to the longest label of all the inputs, also of those
+    /// that a cap leaves out.
     fn inputs_detail(
         &self,
         reason: String,
         inputs: &[ChangedInput],
     ) -> Detail {
+        let width = inputs
+            .iter()
+            .map(|input| kinds_label(input).len())
+            .max()
+            .unwrap_or(0);
         Detail {
             reason,
-            entries: inputs.iter().map(|input| self.input(input)).collect(),
+            entries: inputs
+                .iter()
+                .map(|input| self.input(input, width))
+                .collect(),
         }
     }
 
@@ -695,7 +1141,8 @@ impl Render {
             | Reason::TaskCacheNever
             | Reason::Untraced
             | Reason::TracingChanged { .. }
-            | Reason::RunNoCache => Detail::line(self.reason_line(reason)),
+            | Reason::RunNoCache
+            | Reason::Interactive => Detail::line(self.reason_line(reason)),
         };
         vec![detail]
     }
@@ -764,6 +1211,9 @@ impl Render {
                 )
             },
             Reason::RunNoCache => "`kizz run --no-cache` was given".to_owned(),
+            Reason::Interactive => {
+                "the task is interactive, so the command is untraced and runs every time".to_owned()
+            },
             Reason::NotCached { why, inputs } => {
                 let why = self.not_cached(why).reason;
                 if inputs.is_empty() {
@@ -847,8 +1297,9 @@ impl Render {
 
     /// The status of a step that ran for the reasons of `explanation`: the short
     /// kind of its reason that comes first in the order of the status table, with
-    /// the count of that reason's list when it has one, such as `changed (3
-    /// files)` or `uncacheable (14 files)`, and never a path, a name or a value.
+    /// the count of that reason's list when it has one, such as `changed (2 read,
+    /// 1 probe)`, which counts changed inputs by summary kind ([`kind_counts`]),
+    /// or `uncacheable (14 files)`, and never a path, a name or a value.
     /// Every changed run option counts toward `options changed`. An explanation
     /// without a reason reads `new`.
     #[must_use]
@@ -862,7 +1313,8 @@ impl Render {
         };
         match first {
             Reason::NeverRun => "new".to_owned(),
-            Reason::InputsChanged { inputs } => counted("changed", inputs.len(), "file"),
+            Reason::InputsChanged { inputs } if inputs.is_empty() => "changed".to_owned(),
+            Reason::InputsChanged { inputs } => format!("changed ({})", kind_counts(inputs)),
             Reason::ProgramChanged { .. } => "program changed".to_owned(),
             Reason::ArgumentsChanged { .. } => "args changed".to_owned(),
             Reason::EnvironmentChanged { changes } => {
@@ -880,7 +1332,9 @@ impl Render {
                 counted("options changed", options, "option")
             },
             Reason::MachineChanged { changes } => counted("machine changed", changes.len(), "name"),
-            Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache => "always".to_owned(),
+            Reason::Always | Reason::TaskCacheNever | Reason::RunNoCache | Reason::Interactive => {
+                "always".to_owned()
+            },
             Reason::Untraced => "untraced".to_owned(),
             Reason::NotCached { why, .. } => {
                 match why {
@@ -939,6 +1393,94 @@ impl Render {
                 &self.repeated_detail(&explanation.repeated),
                 cap,
             ));
+        }
+        lines
+    }
+
+    /// The detail of the files that a run rewrote itself after it first read them,
+    /// `rewritten`: `rewrote N of its own inputs`, then one entry for each file,
+    /// its kinds label, such as `read+write`, padded to the longest label of the
+    /// list, two spaces and the path, then `rewritten by this command, content
+    /// changed; runs again next pass` or `rewritten by this command with the same
+    /// content`; `None` for no file.
+    #[must_use]
+    pub fn rewrote(
+        &self,
+        rewritten: &[RewrittenInput],
+    ) -> Option<Detail> {
+        if rewritten.is_empty() {
+            return None;
+        }
+        let labels: Vec<String> = rewritten
+            .iter()
+            .map(|input| {
+                kinds_label(&ChangedInput {
+                    path: input.file.path.clone(),
+                    change: Change::Content,
+                    writer: Writer::ThisCommand,
+                    self_inflicted: Some(SelfInflicted::WritesAndReads),
+                    access: Some(input.access),
+                })
+            })
+            .collect();
+        let width = labels.iter().map(String::len).max().unwrap_or(0);
+        let entries = rewritten
+            .iter()
+            .zip(labels)
+            .map(|(input, label)| {
+                let note = if input.file.content == Some(false) {
+                    REWRITTEN_SAME.to_owned()
+                } else {
+                    format!("{REWRITTEN_CHANGED}; {RUNS_AGAIN}")
+                };
+                Entry::noted(
+                    format!("{label:<width$}  {}", self.quoted_path(&input.file.path)),
+                    note,
+                )
+            })
+            .collect();
+        Some(Detail {
+            reason: format!("rewrote {} of its own inputs", rewritten.len()),
+            entries,
+        })
+    }
+
+    /// The detail of the step `decision`, as [`Render::detail`] gives the detail
+    /// of its verdict, followed for a step that ran by the files its run rewrote
+    /// itself ([`Render::rewrote`]), whose list `cap` cuts the same way.
+    #[must_use]
+    pub fn decision_detail(
+        &self,
+        decision: &StepDecision,
+        cap: Option<usize>,
+    ) -> Vec<String> {
+        self.verdict_detail(&decision.verdict, &decision.rewritten, cap)
+    }
+
+    /// The full detail of the step `decision`, as `--explain` prints it
+    /// ([`Render::decision_detail`] without a cap).
+    #[must_use]
+    pub fn decision_full(
+        &self,
+        decision: &StepDecision,
+    ) -> Vec<String> {
+        self.decision_detail(decision, None)
+    }
+
+    /// The detail of `verdict` ([`Render::detail`]), followed, when it ran, by the
+    /// files `rewritten` that its run rewrote itself ([`Render::rewrote`]).
+    #[must_use]
+    pub fn verdict_detail(
+        &self,
+        verdict: &Verdict,
+        rewritten: &[RewrittenInput],
+        cap: Option<usize>,
+    ) -> Vec<String> {
+        let mut lines = self.detail(verdict, cap);
+        if matches!(verdict, Verdict::Ran(_))
+            && let Some(detail) = self.rewrote(rewritten)
+        {
+            lines.extend(detail_lines(&detail, cap));
         }
         lines
     }
@@ -1113,5 +1655,149 @@ mod tests {
             "word 2: `-O0` became `-O2`",
             "word 4 removed: `-g`"
         ]);
+    }
+
+    /// A changed input of `path` with `change` and `access`, last written outside
+    /// kizz.
+    fn changed(
+        path: &str,
+        change: Change,
+        access: Option<u8>,
+    ) -> ChangedInput {
+        ChangedInput {
+            path: PathBuf::from(path),
+            change,
+            writer: Writer::Outside,
+            self_inflicted: None,
+            access: access.map(AccessBits),
+        }
+    }
+
+    #[test]
+    fn an_input_used_several_ways_lists_every_kind_in_strength_order() {
+        let every = AccessBits::PROBE
+            | AccessBits::XATTR
+            | AccessBits::LIST
+            | AccessBits::EXEC
+            | AccessBits::READ
+            | AccessBits::WRITE;
+        let mut input = changed("/w/a", Change::Content, Some(every));
+        assert_eq!(input_kinds(&input), [
+            InputKind::Read,
+            InputKind::Exec,
+            InputKind::List,
+            InputKind::Xattr,
+            InputKind::Probe,
+        ]);
+        assert_eq!(summary_kind(&input), InputKind::Read);
+        assert_eq!(kinds_label(&input), "read+exec+list+xattr+probe");
+        input.self_inflicted = Some(SelfInflicted::WritesAndReads);
+        assert_eq!(kinds_label(&input), "read+exec+list+xattr+probe+write");
+
+        let probe_list = changed(
+            "/w/b",
+            Change::Order,
+            Some(AccessBits::PROBE | AccessBits::LIST),
+        );
+        assert_eq!(kinds_label(&probe_list), "list+probe");
+        assert_eq!(summary_kind(&probe_list), InputKind::List);
+        assert_eq!(change_text(&probe_list), "order of entries changed");
+
+        let written = changed("/w/c", Change::Disappeared, Some(AccessBits::WRITE));
+        assert_eq!(kinds_label(&written), "write");
+        let appeared = changed("/w/d", Change::Appeared, Some(AccessBits::PROBE));
+        assert_eq!(input_kinds(&appeared), [InputKind::Missing]);
+        assert_eq!(
+            change_text(&appeared),
+            "looked for and not found, now appeared"
+        );
+        let program = changed("/w/e", Change::Content, Some(AccessBits::EXEC));
+        assert_eq!(change_text(&program), "the program changed (hash differs)");
+        let probed = changed("/w/f", Change::Disappeared, Some(AccessBits::PROBE));
+        assert_eq!(change_text(&probed), "not read, so not hashed: disappeared");
+
+        let render = render(false);
+        let detail = render.inputs_detail("3 inputs changed".to_owned(), &[
+            changed("/w/src/lib.rs", Change::Content, Some(AccessBits::READ)),
+            probe_list,
+            written,
+        ]);
+        assert_eq!(detail_lines(&detail, Some(1)), [
+            "3 inputs changed:",
+            "  read        `src/lib.rs`: content changed (hash differs); last written by \
+             something outside kizz",
+            "  … and 2 more",
+        ]);
+    }
+
+    #[test]
+    fn an_input_without_access_renders_unknown() {
+        let render = render(false);
+        for access in [None, Some(0)] {
+            let input = changed("/w/old", Change::Content, access);
+            assert_eq!(input_kinds(&input), [InputKind::Unknown]);
+            assert_eq!(summary_kind(&input), InputKind::Unknown);
+            let explanation = Explanation {
+                reasons: vec![Reason::InputsChanged {
+                    inputs: vec![input],
+                }],
+                repeated: Vec::new(),
+            };
+            let verdict = Verdict::Ran(explanation);
+            assert_eq!(render.full(&verdict), [
+                "ran because:",
+                "  1 input changed:",
+                "    unknown  `old`: content changed (hash differs); last written by something \
+                 outside kizz",
+            ]);
+            assert_eq!(
+                render.one_line(&verdict),
+                "unknown `old`: content changed (hash differs)"
+            );
+            assert_eq!(render.status(&verdict), "changed (1 unknown)");
+        }
+    }
+
+    /// The status of a run because inputs changed counts the inputs by summary
+    /// kind, in strength order whatever the order of the inputs, without a kind
+    /// of count zero, and holds no path, name or value.
+    #[test]
+    fn the_status_counts_changed_inputs_by_summary_kind() {
+        let status = |inputs: Vec<ChangedInput>| {
+            Render::explanation_status(&Explanation {
+                reasons: vec![Reason::InputsChanged { inputs }],
+                repeated: Vec::new(),
+            })
+        };
+        let read = |path: &str| changed(path, Change::Content, Some(AccessBits::READ));
+        let probe = changed(
+            "/w/p",
+            Change::Size { old: 1, new: 2 },
+            Some(AccessBits::PROBE),
+        );
+        assert_eq!(
+            status(vec![probe.clone(), read("/w/a"), read("/w/b")]),
+            "changed (2 read, 1 probe)"
+        );
+        assert_eq!(status(vec![read("/w/a")]), "changed (1 read)");
+        // A path used several ways counts once, under its summary kind.
+        let several = changed(
+            "/w/s",
+            Change::Content,
+            Some(AccessBits::PROBE | AccessBits::LIST | AccessBits::READ),
+        );
+        assert_eq!(status(vec![probe, several]), "changed (1 read, 1 probe)");
+        assert_eq!(
+            status(vec![changed(
+                "/w/m",
+                Change::Appeared,
+                Some(AccessBits::PROBE)
+            )]),
+            "changed (1 missing)"
+        );
+        assert_eq!(
+            status(vec![changed("/w/u", Change::Content, None)]),
+            "changed (1 unknown)"
+        );
     }
 }

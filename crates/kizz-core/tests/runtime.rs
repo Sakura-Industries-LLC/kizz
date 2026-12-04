@@ -375,6 +375,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: vec![],
             track: vec![],
@@ -391,6 +392,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             stream: true,
             always: true,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: vec!["*.log".to_owned(), "tmp/**".to_owned()],
             track: vec!["/proc/cpuinfo".to_owned()],
@@ -407,6 +409,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: vec![],
             track: vec![],
@@ -633,6 +636,7 @@ fn task_names_come_from_the_name_option() -> TestResult {
     assert_eq!(task.name.as_deref(), Some("lint"));
     assert_eq!(task.heading.as_deref(), Some("Lint everything"));
     assert!(task.cache_never);
+    assert!(!task.interactive);
     assert_eq!(task.args, Vec::<String>::new());
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
@@ -642,9 +646,13 @@ fn task_names_come_from_the_name_option() -> TestResult {
     ]);
 
     let task = fixture.task("```starlark name=deploy\nprint(task.name, task.heading)\n```\n")?;
+    assert!(!task.interactive);
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
     assert_eq!(printed, ["deploy: deploy None"]);
+
+    let task = fixture.task("```starlark name=greet interactive=true\nprint(task.name)\n```\n")?;
+    assert!(task.interactive);
     Ok(())
 }
 

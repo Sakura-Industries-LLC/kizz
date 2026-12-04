@@ -6,17 +6,21 @@
 //! `kizz build --json` writes to standard output and `kizz build --output=FILE`
 //! writes to a file, as JSON Lines, one JSON object on each line.
 //!
-//! Every record has a `type`: `build`, `task`, `step`, `failure`, `warning` or
-//! `summary`. The first record is the `build` record, with [`FORMAT`] and
-//! [`VERSION`], and the last is the `summary` record. [`RECORD_FIELDS`] lists the
-//! fields of each type, in the order every record of that type writes them; a
-//! field without a value is `null`, never left out.
+//! Every record has a `type`: `build`, `task`, `step`, `input`, `failure`,
+//! `warning` or `summary`. The first record is the `build` record, with
+//! [`FORMAT`] and [`VERSION`], and the last is the `summary` record.
+//! [`RECORD_FIELDS`] lists the fields of each type, in the order every record of
+//! that type writes them, and the members of a field that holds objects by their
+//! path, such as `fields[].name`; a field without a value is `null`, never left
+//! out.
 //!
 //! The records come from the same model as the progress lines of
 //! [`crate::progress`], so the statuses and counts cannot differ from the text: a
 //! `task` record and its `step` records for each run that has a progress line
-//! ([`progress::progress_runs`]), then one `task` record, with status
-//! `unchanged`, and its `step` records, with status `cached`, for each fully cached
+//! ([`progress::progress_runs`]), each `step` record of a step that ran followed
+//! by an `input` record for each changed input of its reasons, then one `task`
+//! record, with status `unchanged`, and its `step` records, with status `cached`,
+//! for each fully cached
 //! task, in the build's order; a `failure` record for each task failing when the
 //! build ends, in failure order ([`progress::held_failures`]), which holds what
 //! its block holds; a `warning` record for each kind of held warning; and the
@@ -28,7 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kizz_store::TaskId;
+use kizz_store::{TaskId, Verdict};
 use kizz_trace::{CapturedOutput, Termination};
 
 use crate::{
@@ -37,7 +41,7 @@ use crate::{
         self, BLOCK_MISSING_PATHS, BLOCK_OUTPUT_LINES, BuildCounts, HeldFailure, changed_fetches,
         message_lines,
     },
-    render::Render,
+    render::{InputFacts, Render},
     report::write_json_string,
     runtime::{TaskFailure, unchecked_headline},
     why::{signal_name, text_lines},
@@ -97,6 +101,31 @@ pub const RECORD_FIELDS: &[RecordFields] = &[
             "ok",
             "seconds",
             "last_seconds",
+        ],
+    },
+    RecordFields {
+        record: "input",
+        fields: &[
+            "type",
+            "task",
+            "file",
+            "line",
+            "pass",
+            "step",
+            "path",
+            "kind",
+            "kinds",
+            "change",
+            "detail",
+            "fields",
+            "fields[].name",
+            "fields[].old",
+            "fields[].new",
+            "added",
+            "removed",
+            "retyped",
+            "writer",
+            "self_inflicted",
         ],
     },
     RecordFields {
@@ -163,13 +192,21 @@ pub fn field_paths() -> Vec<String> {
         .collect()
 }
 
-/// The fields of the records of type `record`, or `None` for an unknown type.
+/// The fields of the records of type `record`, in order, without the members of a
+/// field that holds objects, or `None` for an unknown type.
 #[must_use]
-pub fn fields_of(record: &str) -> Option<&'static [&'static str]> {
+pub fn fields_of(record: &str) -> Option<Vec<&'static str>> {
     RECORD_FIELDS
         .iter()
         .find(|fields| fields.record == record)
-        .map(|fields| fields.fields)
+        .map(|fields| {
+            fields
+                .fields
+                .iter()
+                .copied()
+                .filter(|field| !field.contains('.'))
+                .collect()
+        })
 }
 
 /// The value of one field of a record.
@@ -191,6 +228,8 @@ pub enum Field {
     Texts(Vec<String>),
     /// An array of exit codes.
     Integers(Vec<i64>),
+    /// An array of objects, each with its string members in order.
+    Objects(Vec<Vec<(&'static str, String)>>),
 }
 
 impl Field {
@@ -235,6 +274,25 @@ impl Field {
                 let values: Vec<String> = values.iter().map(ToString::to_string).collect();
                 text.push('[');
                 text.push_str(&values.join(","));
+                text.push(']');
+            },
+            Self::Objects(objects) => {
+                text.push('[');
+                for (index, members) in objects.iter().enumerate() {
+                    if index > 0 {
+                        text.push(',');
+                    }
+                    text.push('{');
+                    for (position, (name, value)) in members.iter().enumerate() {
+                        if position > 0 {
+                            text.push(',');
+                        }
+                        write_json_string(text, name);
+                        text.push(':');
+                        write_json_string(text, value);
+                    }
+                    text.push('}');
+                }
                 text.push(']');
             },
         }
@@ -448,38 +506,92 @@ fn cached_records(
 }
 
 /// A `step` record for each step of the run `result` in pass `pass`, in order,
-/// with its status as its step line shows it.
+/// with its status as its step line shows it, each of a step that ran followed by
+/// its `input` records.
 fn step_records(
     render: &Render,
     pass: usize,
     result: &TaskResult,
 ) -> Vec<Record> {
-    result
-        .decisions
-        .iter()
-        .map(|decision| {
-            let mut fields = task_fields(render, pass, result);
-            fields.extend([
-                (
-                    "step",
-                    Field::Number(u64::from(decision.position).saturating_add(1)),
-                ),
-                ("kind", Field::Text("command".to_owned())),
-                ("command", Field::Text(decision.command.clone())),
-                ("status", Field::Text(render.status(&decision.verdict))),
-                (
-                    "ok",
-                    Field::Bool(result.failed_step != Some(decision.position)),
-                ),
-                ("seconds", Field::seconds(decision.duration_nanos)),
-                (
-                    "last_seconds",
-                    Field::seconds(decision.previous_duration_nanos),
-                ),
-            ]);
-            Record::new("step", fields)
-        })
-        .collect()
+    let mut records = Vec::new();
+    for decision in &result.decisions {
+        let step = Field::Number(u64::from(decision.position).saturating_add(1));
+        let mut fields = task_fields(render, pass, result);
+        fields.extend([
+            ("step", step.clone()),
+            ("kind", Field::Text("command".to_owned())),
+            ("command", Field::Text(decision.command.clone())),
+            ("status", Field::Text(render.status(&decision.verdict))),
+            (
+                "ok",
+                Field::Bool(result.failed_step != Some(decision.position)),
+            ),
+            ("seconds", Field::seconds(decision.duration_nanos)),
+            (
+                "last_seconds",
+                Field::seconds(decision.previous_duration_nanos),
+            ),
+        ]);
+        records.push(Record::new("step", fields));
+        if let Verdict::Ran(explanation) = &decision.verdict {
+            for input in render.explanation_inputs(explanation) {
+                let mut fields = task_fields(render, pass, result);
+                fields.push(("step", step.clone()));
+                fields.extend(input_fields(render, &input));
+                records.push(Record::new("input", fields));
+            }
+        }
+    }
+    records
+}
+
+/// The fields of the `input` record of `input` after `step`: `path`, as paths
+/// show, `kind`, `kinds`, `change`, `detail`, `fields`, `added`, `removed`,
+/// `retyped`, `writer` and `self_inflicted`.
+fn input_fields(
+    render: &Render,
+    input: &InputFacts,
+) -> Vec<(&'static str, Field)> {
+    vec![
+        ("path", Field::Text(render.path(&input.path))),
+        ("kind", Field::Text(input.kind.name().to_owned())),
+        (
+            "kinds",
+            Field::Texts(
+                input
+                    .kinds
+                    .iter()
+                    .map(|kind| kind.name().to_owned())
+                    .collect(),
+            ),
+        ),
+        ("change", Field::Text(input.change.to_owned())),
+        ("detail", Field::Text(input.detail.clone())),
+        (
+            "fields",
+            Field::Objects(
+                input
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        vec![
+                            ("name", field.name.clone()),
+                            ("old", field.old.clone()),
+                            ("new", field.new.clone()),
+                        ]
+                    })
+                    .collect(),
+            ),
+        ),
+        ("added", Field::Texts(input.added.clone())),
+        ("removed", Field::Texts(input.removed.clone())),
+        ("retyped", Field::Texts(input.retyped.clone())),
+        ("writer", Field::Text(input.writer.clone())),
+        (
+            "self_inflicted",
+            Field::Bool(input.self_inflicted.is_some()),
+        ),
+    ]
 }
 
 /// What a failure record says of the command of a failure, when it has one.
@@ -681,10 +793,15 @@ fn warning_record(group: &WarningGroup) -> Record {
 #[cfg(test)]
 #[allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 mod tests {
+    use std::path::PathBuf;
+
+    use kizz_store::{AccessBits, Change, ChangedInput, DirEntry, EntryKind, Owner, Writer};
+
     use super::{
-        Field, RECORD_FIELDS, Record, WarningGroup, field_paths, fields_of, seconds_text,
-        warning_record,
+        Field, RECORD_FIELDS, Record, WarningGroup, field_paths, fields_of, input_fields,
+        seconds_text, warning_record,
     };
+    use crate::render::{Render, change_text, kinds_label};
 
     /// The names of the fields of `record`.
     fn names(record: &Record) -> Vec<&'static str> {
@@ -707,7 +824,7 @@ mod tests {
     fn every_record_type_lists_type_first() {
         let types: Vec<&str> = RECORD_FIELDS.iter().map(|fields| fields.record).collect();
         assert_eq!(types, [
-            "build", "task", "step", "failure", "warning", "summary"
+            "build", "task", "step", "input", "failure", "warning", "summary"
         ]);
         for fields in RECORD_FIELDS {
             assert_eq!(fields.fields.first(), Some(&"type"), "{fields:?}");
@@ -717,6 +834,11 @@ mod tests {
             Some("build.type")
         );
         assert_eq!(fields_of("nothing"), None);
+        assert!(field_paths().contains(&"input.fields[].name".to_owned()));
+        assert_eq!(
+            fields_of("input").unwrap().get(11..15),
+            Some(&["fields", "added", "removed", "retyped"][..])
+        );
     }
 
     /// A warning record has the fields of its type, in order, and its line is
@@ -728,7 +850,7 @@ mod tests {
             first: Some(("kizz.md".to_owned(), 17)),
             messages: vec!["a \"quoted\"\nline".to_owned()],
         });
-        assert_eq!(Some(names(&record).as_slice()), fields_of("warning"));
+        assert_eq!(fields_of("warning"), Some(names(&record)));
         let line = record.line();
         assert!(!line.contains('\n'), "{line}");
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -764,6 +886,13 @@ mod tests {
                 ("text", Field::Text("x".to_owned())),
                 ("texts", Field::Texts(vec!["a".to_owned(), "b".to_owned()])),
                 ("integers", Field::Integers(vec![0, 1])),
+                (
+                    "objects",
+                    Field::Objects(vec![vec![
+                        ("name", "a".to_owned()),
+                        ("old", "\"".to_owned()),
+                    ]]),
+                ),
             ],
         };
         let mut value: serde_json::Value = serde_json::from_str(&record.line()).unwrap();
@@ -781,7 +910,80 @@ mod tests {
                 "text": "x",
                 "texts": ["a", "b"],
                 "integers": [0, 1],
+                "objects": [{"name": "a", "old": "\""}],
             })
         );
+    }
+
+    /// An input record's fields hold the kinds, the change word and text, the
+    /// differing fields and the names, from the same functions as the entry of an
+    /// explanation, with the path as paths show.
+    #[test]
+    fn an_input_record_holds_the_kinds_and_changes_of_its_input() {
+        let render = Render {
+            base: PathBuf::from("/p"),
+            home: None,
+            verbose: false,
+        };
+        let user = |uid| Owner { uid, gid: 0 };
+        let input = ChangedInput {
+            path: PathBuf::from("/p/dir"),
+            change: Change::Entries {
+                appeared: vec![DirEntry {
+                    name: b"c".to_vec(),
+                    kind: EntryKind::File,
+                }],
+                disappeared: vec![DirEntry {
+                    name: b"a".to_vec(),
+                    kind: EntryKind::File,
+                }],
+                retyped: Vec::new(),
+            },
+            writer: Writer::Outside,
+            self_inflicted: None,
+            access: Some(AccessBits(AccessBits::LIST | AccessBits::PROBE)),
+        };
+        let record = Record {
+            fields: input_fields(&render, &render.input_facts(&input)),
+        };
+        let value: serde_json::Value = serde_json::from_str(&record.line()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "path": "dir",
+                "kind": "list",
+                "kinds": ["list", "probe"],
+                "change": "entries",
+                "detail": change_text(&input),
+                "fields": [],
+                "added": ["c"],
+                "removed": ["a"],
+                "retyped": [],
+                "writer": "something outside kizz",
+                "self_inflicted": false,
+            })
+        );
+        assert_eq!(kinds_label(&input), "list+probe");
+        let owned = ChangedInput {
+            change: Change::Owner {
+                old: user(1),
+                new: user(2),
+            },
+            access: Some(AccessBits(AccessBits::READ)),
+            ..input
+        };
+        let facts = render.input_facts(&owned);
+        assert_eq!(facts.change, "owner");
+        assert_eq!(facts.detail, change_text(&owned));
+        let fields: Vec<(String, String, String)> = facts
+            .fields
+            .into_iter()
+            .map(|field| (field.name, field.old, field.new))
+            .collect();
+        assert_eq!(fields, [(
+            "owner".to_owned(),
+            "1:0".to_owned(),
+            "2:0".to_owned()
+        )]);
     }
 }

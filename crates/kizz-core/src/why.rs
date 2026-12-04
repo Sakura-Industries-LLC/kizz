@@ -32,7 +32,7 @@ use kizz_store::{
 };
 
 use crate::{
-    explain::RepeatedWarning,
+    explain::{RepeatedWarning, RewrittenInput, rewritten_inputs},
     render::{Detail, Entry, Render, detail_lines},
 };
 
@@ -68,6 +68,14 @@ pub struct WhyStep {
     pub exit: Option<StepExit>,
     /// The raw captured output, or `None` when the step record is gone.
     pub output: Option<RecordedOutput>,
+    /// The files that the step's run rewrote itself after it first read them, as
+    /// its record lists them, with their access kinds; empty when the step record
+    /// is gone.
+    pub rewritten: Vec<RewrittenInput>,
+    /// Whether the command was marked interactive, `run(..., interactive=True)`:
+    /// it had the terminal, so no output of it is stored; false when the step
+    /// record is gone.
+    pub interactive: bool,
 }
 
 impl WhyStep {
@@ -271,6 +279,8 @@ fn step(
             machine: MachineStateRecord::default(),
             exit: None,
             output: None,
+            rewritten: Vec::new(),
+            interactive: false,
         };
     };
     let untracked = record
@@ -283,6 +293,7 @@ fn step(
         position,
         key: stored.step,
         verdict: stored.verdict,
+        rewritten: rewritten_inputs(&record.rewritten, &record.observations),
         argv: Some(record.spec.argv),
         untracked,
         ignored: record.ignored,
@@ -292,6 +303,7 @@ fn step(
         machine: record.machine,
         exit: Some(record.exit),
         output: Some(record.output),
+        interactive: record.spec.interactive,
     }
 }
 
@@ -303,8 +315,9 @@ impl Render {
     /// any, the recorded machine state of each part it names, or with `--verbose` of
     /// every part, one line for each, how many accesses it ignored, and its stored
     /// output: whole with `--verbose` or for a report of `<kizz.md>:<line>`, and
-    /// otherwise the number of lines of each stream; then each fetch of the task,
-    /// remote modules included, with its full decision.
+    /// otherwise the number of lines of each stream, or, for a command marked
+    /// interactive, that no output is stored because it had the terminal; then
+    /// each fetch of the task, remote modules included, with its full decision.
     #[must_use]
     pub fn why(
         &self,
@@ -354,7 +367,7 @@ impl Render {
                     lines.push(format!("    {}", exit_text(exit)));
                 }
                 lines.extend(
-                    self.full(&step.verdict)
+                    self.verdict_detail(&step.verdict, &step.rewritten, None)
                         .into_iter()
                         .map(|line| format!("    {line}")),
                 );
@@ -391,9 +404,7 @@ impl Render {
                     );
                 }
                 lines.push(format!("    ignored accesses: {}", step.ignored));
-                if let Some(output) = &step.output {
-                    lines.extend(output_lines(output, whole));
-                }
+                lines.extend(stored_output(step, whole));
             }
             for (index, fetch) in task.record.fetches.iter().enumerate() {
                 lines.push(format!(
@@ -550,6 +561,23 @@ fn line_count(count: usize) -> String {
     } else {
         format!("{count} lines")
     }
+}
+
+/// The output lines of `step`, as [`output_lines`] gives them with `whole`, or,
+/// for a command marked interactive, the line that says that none is stored
+/// because it had the terminal; none when the step record is gone.
+fn stored_output(
+    step: &WhyStep,
+    whole: bool,
+) -> Vec<String> {
+    if step.interactive {
+        return vec![
+            "    output: none stored, the command was interactive and had the terminal".to_owned(),
+        ];
+    }
+    step.output
+        .as_ref()
+        .map_or_else(Vec::new, |output| output_lines(output, whole))
 }
 
 /// A step's stored output, indented under its step: with `whole`, each stream

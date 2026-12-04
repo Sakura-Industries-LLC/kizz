@@ -296,6 +296,7 @@ Decision: the tracer gets no fast path in version 1.
 
 A traced `cargo build --offline` was never cached: every following build ran it again, because "`/dev/fd/3` changed
 (content changed)" and "`/dev/fd/5`: link target changed".
+These quotations are the output of the kizz of that phase; kizz now begins each changed input with its access kind.
 The command had read and written its inherited descriptors through `/dev/fd`, which is a link to `/proc/self/fd`.
 Kizz recorded and checked those paths in its own process, so it compared its own descriptors, which differ on every run,
 instead of treating them as the `/proc` accesses they are.

@@ -10,16 +10,25 @@
 //! performs the file operations that a step's arguments name on real files, in
 //! order, and reports them; as the Linux tracer does, it notes the metadata of each
 //! file that the command reads or runs before it writes it, at the moment of the
-//! read:
+//! read, and the file's metadata and content hash right before the command's first
+//! write of it:
 //!
 //! * `read:PATH` reads a file;
 //! * `write:PATH=TEXT` writes `TEXT` to a file;
+//! * `touch:PATH` sets the modification time of a file to the Unix epoch, a write that
+//!   leaves its content as it was;
 //! * `remove:PATH` removes a file, if it is there;
 //! * `relink:LINK=TARGET` points the symbolic link `LINK` at `TARGET`;
 //! * `outside:PATH=TEXT` writes `TEXT` to a file without reporting a write, as an edit by
 //!   something else while the command runs.
 //!
 //! Relative paths are relative to the project directory.
+//!
+//! A file that something else changed while the command ran, also between the
+//! command's read and its own first write, leaves a result that is not cached. A
+//! file that the command rewrote itself is compared by content: the same content
+//! leaves an ordinary cached result, and other content a cached result that the
+//! next check runs again, once.
 
 #![allow(
     clippy::disallowed_macros,
@@ -36,12 +45,15 @@ use std::{
     os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::UNIX_EPOCH,
 };
 
 use kizz_core::{
     Engine, ProgramHash, Render, StepDecision, StepExecutor as _, StepSpec, WorkerPool, step_key,
 };
-use kizz_store::{ChangedRead, NotCachedReason, RunReason, StepKey, StepRecord, Store, Verdict};
+use kizz_store::{
+    Change, ChangedRead, NotCachedReason, RunReason, StepKey, StepRecord, Store, Verdict,
+};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, EchoSink,
     FirstReads, OutputStream, ProcessTree, RunRequest, RunResult, Termination, TraceError, Tracer,
@@ -84,10 +96,21 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
                 accesses.record(absolute, AccessKind::Read);
             },
             "write" => {
+                first_reads.note_before_write_at(&absolute);
                 fs::write(&path, text).map_err(failed)?;
                 accesses.record(absolute, AccessKind::Write);
             },
+            "touch" => {
+                first_reads.note_before_write_at(&absolute);
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| file.set_modified(UNIX_EPOCH))
+                    .map_err(failed)?;
+                accesses.record(absolute, AccessKind::Write);
+            },
             "remove" => {
+                first_reads.note_before_write_at(&absolute);
                 match fs::remove_file(&path) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                         return Err(failed(error));
@@ -97,6 +120,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
                 accesses.record(absolute, AccessKind::Write);
             },
             "relink" => {
+                first_reads.note_before_write_at(&absolute);
                 fs::remove_file(&path).map_err(failed)?;
                 symlink(text, &path).map_err(failed)?;
                 accesses.record(absolute, AccessKind::Write);
@@ -251,6 +275,7 @@ impl Fixture {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: ignore.iter().map(|&pattern| pattern.to_owned()).collect(),
             track: Vec::new(),
@@ -307,8 +332,8 @@ impl Fixture {
     }
 
     /// The full reasons of `decision`, as `--explain` and `kizz why` print them, one
-    /// line each, with paths relative to the project; and its one-line reason,
-    /// which names no file of the list.
+    /// line each, with the files its run rewrote itself, with paths relative to the
+    /// project; and its one-line reason, which names no file of the list.
     fn reason(
         &self,
         decision: &StepDecision,
@@ -319,24 +344,34 @@ impl Fixture {
             verbose: false,
         };
         (
-            render.full(&decision.verdict).join("\n"),
+            render.decision_full(decision).join("\n"),
             render.one_line(&decision.verdict),
         )
     }
 }
 
-/// The reason for the files `files`, each with whether the command wrote it.
-fn changed(files: &[(&Path, bool)]) -> NotCachedReason {
+/// The reason for the files `files`, each with whether the change is the
+/// command's own rewrite and, if so, whether its content changed.
+fn changed(files: &[(&Path, bool, Option<bool>)]) -> NotCachedReason {
     NotCachedReason::ChangedAfterRead {
         files: files
             .iter()
-            .map(|(path, written)| {
-                ChangedRead {
-                    path: path.to_path_buf(),
-                    written: *written,
-                }
-            })
+            .map(|(path, written, content)| rewrite(path, *written, *content))
             .collect(),
+    }
+}
+
+/// The changed file `path`, with whether the change is the command's own rewrite
+/// and whether its content changed.
+fn rewrite(
+    path: &Path,
+    written: bool,
+    content: Option<bool>,
+) -> ChangedRead {
+    ChangedRead {
+        path: path.to_path_buf(),
+        written,
+        content,
     }
 }
 
@@ -354,7 +389,9 @@ fn runs_again(
     assert!(!built.cached);
     let key = step_key(PROGRAM, step, 0)?;
     assert_eq!(built.not_cached, vec![(key, why.clone())]);
-    assert_eq!(fixture.record(step)?.not_cached.as_ref(), Some(why));
+    let record = fixture.record(step)?;
+    assert_eq!(record.not_cached.as_ref(), Some(why));
+    assert_eq!(record.rewritten, Vec::new());
     let runs = tracer.runs();
     let next = fixture.build(tracer, step)?;
     assert!(!next.cached);
@@ -376,11 +413,55 @@ fn runs_again(
     Ok(full)
 }
 
-/// The review's case: a command that reads a file and then rewrites it leaves a
-/// result that is not cached, whose reason names the file and says that the command
-/// wrote it, and the next build runs it again with that reason.
+/// Check that `step`, whose run in the build `built` rewrote the files
+/// `rewritten` itself, was cached with them in its record, and that the next build
+/// runs it again, once, for a change of content of each file whose content changed:
+/// the build after that is a cache hit. Return the full reasons of the first run
+/// and of the next one.
+fn runs_again_once(
+    fixture: &Fixture,
+    tracer: &FakeTracer,
+    step: &StepSpec,
+    built: &Built,
+    rewritten: &[ChangedRead],
+) -> TestResult<(String, String)> {
+    assert!(!built.cached);
+    assert_eq!(built.not_cached, Vec::new());
+    let record = fixture.record(step)?;
+    assert_eq!(record.not_cached, None);
+    assert_eq!(record.rewritten, rewritten);
+    let runs = tracer.runs();
+    let next = fixture.build(tracer, step)?;
+    assert!(!next.cached);
+    assert_eq!(tracer.runs(), runs.saturating_add(1));
+    let RunReason::InputsChanged { differences, .. } = fixture.record(step)?.reason else {
+        return Err("the next run must say that inputs changed".into());
+    };
+    let found: Vec<(PathBuf, Change)> = differences
+        .into_iter()
+        .map(|difference| (difference.path, difference.change))
+        .collect();
+    let expected: Vec<(PathBuf, Change)> = rewritten
+        .iter()
+        .filter(|file| file.content == Some(true))
+        .map(|file| (file.path.clone(), Change::Content))
+        .collect();
+    assert_eq!(found, expected);
+    let last = fixture.build(tracer, step)?;
+    assert!(last.cached);
+    assert_eq!(tracer.runs(), runs.saturating_add(1));
+    Ok((
+        fixture.reason(&built.decision).0,
+        fixture.reason(&next.decision).0,
+    ))
+}
+
+/// The review's case: a command that reads a file and then rewrites it with other
+/// content leaves a cached result that lists the file as rewritten by this command,
+/// and that runs again next pass; the next build runs it again for that file, last
+/// written by this command, and the build after that is a cache hit.
 #[test]
-fn a_command_that_rewrites_a_file_it_read_is_not_cached() -> TestResult {
+fn a_command_that_rewrites_a_file_it_read_with_other_content_runs_again_once() -> TestResult {
     let fixture = Fixture::new()?;
     let input = fixture.write("in.txt", "old\n")?;
     let tracer = FakeTracer::default();
@@ -394,15 +475,78 @@ fn a_command_that_rewrites_a_file_it_read_is_not_cached() -> TestResult {
         &[],
     )?;
     let built = fixture.build(&tracer, &step)?;
-    let why = changed(&[(&input, true)]);
-    let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
-    assert!(
-        reason.starts_with(
-            "ran because:\n  the previous run could not be cached: a file changed after the \
-             command read it:\n    `in.txt`: written by this command"
-        ),
-        "{reason}"
+    let (first, next) = runs_again_once(&fixture, &tracer, &step, &built, &[rewrite(
+        &input,
+        true,
+        Some(true),
+    )])?;
+    assert_eq!(
+        first,
+        "ran because:\n  never run: there is no record for this step\nrewrote 1 of its own \
+         inputs:\n  read+write  `in.txt`: rewritten by this command, content changed; runs \
+         again next pass"
     );
+    assert!(
+        next.starts_with(
+            "ran because:\n  1 input changed:\n    read+write  `in.txt`: rewritten by this \
+             command, content changed; last written by this command on its previous run\n      \
+             re-ran because `in.txt` changed; this command writes that file and also reads it"
+        ),
+        "{next}"
+    );
+    Ok(())
+}
+
+/// A command that reads files and then rewrites them with the same content, or
+/// only sets a new time on one, leaves an ordinary cached result, whose record
+/// lists the files with the same content, and the next build is a cache hit.
+#[test]
+fn a_rewrite_with_the_same_content_or_only_a_new_time_is_cached() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("in.txt", "old\n")?;
+    let touched = fixture.write("touched.txt", "kept\n")?;
+    let tracer = FakeTracer::default();
+    let step = fixture.step(
+        &[
+            "tool",
+            "read:in.txt",
+            "read:touched.txt",
+            "write:in.txt=old\n",
+            "touch:touched.txt",
+        ],
+        &[],
+    )?;
+    let built = fixture.build(&tracer, &step)?;
+    assert!(!built.cached);
+    assert_eq!(built.not_cached, Vec::new());
+    let record = fixture.record(&step)?;
+    assert_eq!(record.not_cached, None);
+    // A rewrite within the clock's resolution may leave the metadata as it was, so
+    // `in.txt` is listed only when it changed; `touched.txt` always is.
+    assert!(
+        record
+            .rewritten
+            .iter()
+            .all(|file| file.written && file.content == Some(false)),
+        "{:?}",
+        record.rewritten
+    );
+    assert!(
+        record
+            .rewritten
+            .contains(&rewrite(&touched, true, Some(false)))
+    );
+    let (full, _) = fixture.reason(&built.decision);
+    assert!(
+        full.contains(
+            "\n  read+write  `touched.txt`: rewritten by this command with the same content"
+        ),
+        "{full}"
+    );
+    assert!(!full.contains("runs again next pass"), "{full}");
+    let next = fixture.build(&tracer, &step)?;
+    assert!(next.cached);
+    assert_eq!(tracer.runs(), 1);
     Ok(())
 }
 
@@ -416,7 +560,37 @@ fn a_file_changed_by_something_else_during_the_run_is_not_cached() -> TestResult
     let tracer = FakeTracer::default();
     let step = fixture.step(&["tool", "read:in.txt", "outside:in.txt=edited\n"], &[])?;
     let built = fixture.build(&tracer, &step)?;
-    let why = changed(&[(&input, false)]);
+    let why = changed(&[(&input, false, None)]);
+    let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
+    assert!(
+        reason.starts_with(
+            "ran because:\n  the previous run could not be cached: a file changed after the \
+             command read it:\n    `in.txt`: changed by something else while the command ran"
+        ),
+        "{reason}"
+    );
+    Ok(())
+}
+
+/// A file that something outside the command changes between the command's read
+/// and its own first write of it is a change by something else: the result is not
+/// cached, whatever the command wrote, and the reason says so.
+#[test]
+fn a_file_changed_between_the_read_and_the_commands_own_write_is_not_cached() -> TestResult {
+    let fixture = Fixture::new()?;
+    let input = fixture.write("in.txt", "old\n")?;
+    let tracer = FakeTracer::default();
+    let step = fixture.step(
+        &[
+            "tool",
+            "read:in.txt",
+            "outside:in.txt=edited\n",
+            "write:in.txt=mine\n",
+        ],
+        &[],
+    )?;
+    let built = fixture.build(&tracer, &step)?;
+    let why = changed(&[(&input, false, None)]);
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
         reason.starts_with(
@@ -446,7 +620,9 @@ fn a_file_the_command_writes_and_then_reads_is_cached() -> TestResult {
     let built = fixture.build(&tracer, &step)?;
     assert!(!built.cached);
     assert_eq!(built.not_cached, Vec::new());
-    assert_eq!(fixture.record(&step)?.not_cached, None);
+    let record = fixture.record(&step)?;
+    assert_eq!(record.not_cached, None);
+    assert_eq!(record.rewritten, Vec::new());
     let next = fixture.build(&tracer, &step)?;
     assert!(next.cached);
     assert_eq!(tracer.runs(), 1);
@@ -481,45 +657,53 @@ fn an_ignored_path_that_changes_during_the_run_is_never_compared() -> TestResult
 }
 
 /// A first read through a symbolic link whose target the command changes
-/// afterwards is not cached: the link is compared through its final target.
+/// afterwards is compared through its final target: a target with other content
+/// is a rewrite with changed content, which runs again once.
 #[test]
-fn a_link_retargeted_after_its_first_read_is_not_cached() -> TestResult {
+fn a_link_retargeted_after_its_first_read_runs_again_once() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write("a.txt", "same")?;
-    fixture.write("b.txt", "same")?;
+    fixture.write("b.txt", "other")?;
     let link = fixture.path("current");
     symlink("a.txt", &link)?;
     let tracer = FakeTracer::default();
     let step = fixture.step(&["tool", "read:current", "relink:current=b.txt"], &[])?;
     let built = fixture.build(&tracer, &step)?;
-    let why = changed(&[(&link, true)]);
-    let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
+    let (first, _) = runs_again_once(&fixture, &tracer, &step, &built, &[rewrite(
+        &link,
+        true,
+        Some(true),
+    )])?;
     assert!(
-        reason.contains("\n    `current`: written by this command"),
-        "{reason}"
+        first.contains(
+            "\n  read+write  `current`: rewritten by this command, content changed; runs again \
+             next pass"
+        ),
+        "{first}"
     );
     Ok(())
 }
 
-/// A file removed after its first read is not cached.
+/// A file removed after its first read has no content after the run, so its
+/// content changed: the result is cached and runs again once.
 #[test]
-fn a_file_removed_after_its_first_read_is_not_cached() -> TestResult {
+fn a_file_removed_after_its_first_read_runs_again_once() -> TestResult {
     let fixture = Fixture::new()?;
     let input = fixture.write("in.txt", "gone soon")?;
     let tracer = FakeTracer::default();
     let step = fixture.step(&["tool", "read:in.txt", "remove:in.txt"], &[])?;
     let built = fixture.build(&tracer, &step)?;
-    let why = changed(&[(&input, true)]);
-    let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
-    assert!(
-        reason.contains("\n    `in.txt`: written by this command"),
-        "{reason}"
-    );
+    runs_again_once(&fixture, &tracer, &step, &built, &[rewrite(
+        &input,
+        true,
+        Some(true),
+    )])?;
     Ok(())
 }
 
 /// Several changed files are listed sorted by path, each with who changed it, and
-/// a file that the command read and did not change is not listed.
+/// a file that the command read and did not change is not listed; with one change
+/// by something else, the command's own rewrite does not keep the result cached.
 #[test]
 fn several_changed_files_are_listed_sorted_with_who_changed_each() -> TestResult {
     let fixture = Fixture::new()?;
@@ -539,7 +723,7 @@ fn several_changed_files_are_listed_sorted_with_who_changed_each() -> TestResult
         &[],
     )?;
     let built = fixture.build(&tracer, &step)?;
-    let why = changed(&[(&first, true), (&last, false)]);
+    let why = changed(&[(&first, true, Some(true)), (&last, false, None)]);
     let reason = runs_again(&fixture, &tracer, &step, &built, &why)?;
     assert!(
         reason.starts_with(

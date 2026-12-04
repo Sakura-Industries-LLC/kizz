@@ -167,9 +167,11 @@ use std::{
     cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
-    fmt, mem,
+    fmt,
+    io::{self, IsTerminal as _},
+    mem,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -179,7 +181,7 @@ use std::{
 
 use kizz_fetch::Registry;
 use kizz_store::{
-    AccessBits, BuildId, Capture, Connection, ContentHash, DiskRecord, Explanation,
+    AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
     MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
     PositionKey, ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition,
@@ -192,14 +194,16 @@ use kizz_trace::{
     FirstReads, MachineState, Observations, ProcessTree, RunRequest, RunResult, Termination,
     TraceError, Tracer,
 };
+use thiserror::Error;
 
 use crate::{
     cells,
     check::{Checked, check},
     execute::run_tree,
     explain::{
-        Baseline, InputContext, RepeatedWarning, StepDecision, TaskIdentity, carried_from,
-        changed_inputs, combine_fetches, spec_reasons,
+        Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
+        carried_from, changed_inputs, combine_fetches, rewrite_differences, rewritten_inputs,
+        spec_reasons,
     },
     fetch::{FetchCache, FetchWarning, LoadNotice, WallClock},
     files::FileChanges,
@@ -408,6 +412,46 @@ pub struct Engine<'a> {
     /// The fetch cache of the build: the scheme registry, the memo of the fetched
     /// sources, the offline switch and the wall clock that ages their checks.
     fetch: FetchCache<'a>,
+    /// Answers whether an interactive task can have the terminal: kizz's own
+    /// standard input unless [`Engine::with_terminal_check`] sets another.
+    terminal: &'a dyn TerminalCheck,
+}
+
+/// Why an interactive task cannot have the terminal: the precondition that failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{reason}")]
+pub struct NoTerminal {
+    /// The precondition that failed, as the task's failure names it, such as
+    /// "kizz's standard input is not a terminal".
+    pub reason: String,
+}
+
+/// Answers, before any of an interactive task's program runs, whether the task
+/// can have the terminal ("Interactive tasks", the terminal check).
+pub trait TerminalCheck: Sync {
+    /// `Ok` when every precondition holds, else the one that failed.
+    ///
+    /// # Errors
+    ///
+    /// A [`NoTerminal`] that names the precondition that failed.
+    fn check(&self) -> Result<(), NoTerminal>;
+}
+
+/// The terminal check of kizz itself: its standard input must be a terminal.
+/// Standard input that is closed, `/dev/null`, a pipe or a file fails it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandardInput;
+
+impl TerminalCheck for StandardInput {
+    fn check(&self) -> Result<(), NoTerminal> {
+        if io::stdin().is_terminal() {
+            Ok(())
+        } else {
+            Err(NoTerminal {
+                reason: "kizz's standard input is not a terminal".to_owned(),
+            })
+        }
+    }
 }
 
 impl fmt::Debug for Engine<'_> {
@@ -462,6 +506,11 @@ const CONNECTIONS: &str = "the build's runs that made connections";
 
 /// What the engine's field `machine_compared` holds, as a [`LockError`] names it.
 const MACHINE_COMPARED: &str = "the build's compared machine states";
+
+/// The error of an interactive step that reaches a step executor that may not run
+/// one, as in every build.
+const INTERACTIVE_REFUSED: &str = "an interactive command runs only under `kizz run`, in a task \
+                                   marked `interactive=true`, so it did not start";
 
 /// Lock `mutex`, which guards `what`, whether or not a thread panicked while
 /// holding it, with `kizz_threads::lock_within`, which never panics, waiting at
@@ -520,7 +569,44 @@ impl<'a> Engine<'a> {
             no_cache: false,
             live_output: LiveOutput::Nothing,
             report: ReportKeeping::Nothing,
+            terminal: &StandardInput,
         }
+    }
+
+    /// The engine, which asks `terminal` whether an interactive task can have the
+    /// terminal, instead of looking at kizz's own standard input
+    /// ([`StandardInput`]). Tests answer without a terminal.
+    #[must_use]
+    pub const fn with_terminal_check(
+        mut self,
+        terminal: &'a dyn TerminalCheck,
+    ) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    /// Whether an interactive task can have the terminal, as the engine's
+    /// [`TerminalCheck`] answers, once per run of such a task.
+    pub(crate) fn check_terminal(&self) -> Result<(), NoTerminal> {
+        self.terminal.check()
+    }
+
+    /// The engine, for a build that kizz runs in the directory `dir`: the preload
+    /// file `dir/.kizz.json` is never a dependency of any step or task ("Never a
+    /// dependency" in the architecture). Every access to it is left out of step
+    /// records and counted with the ignored ones, its entry is left out of the
+    /// listings of `dir` that are recorded and compared, and a task program may not
+    /// write it: a build's task programs fail at such a write ([`FileStates::run_file`]).
+    /// A command's write of it makes no last writer and no learned-order edge. A
+    /// `.kizz.json` anywhere else is an ordinary file. No option, setting, or
+    /// pattern changes this.
+    #[must_use]
+    pub fn with_run_directory(
+        mut self,
+        dir: &Path,
+    ) -> Self {
+        self.states = self.states.with_run_directory(dir);
+        self
     }
 
     /// The engine, whose readers and steps wait at most `patience` for its shared
@@ -824,7 +910,8 @@ impl<'a> Engine<'a> {
     /// build, with the time of each change, and drop their cached hashes. A file
     /// whose last writer wrote it later, such as a step that the program ran after
     /// its write, keeps that writer, and a device gets no last writer (see
-    /// [`is_device_state`]).
+    /// [`is_device_state`]). The preload file of the directory where kizz runs is
+    /// never among `changes`, because a task program may not write it.
     ///
     /// # Errors
     ///
@@ -914,6 +1001,7 @@ impl<'a> Engine<'a> {
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
             cache_never: false,
+            interactive: false,
             commands: Cell::new(Vec::new()),
             events: &NoStepEvents,
         }
@@ -938,6 +1026,7 @@ impl<'a> Engine<'a> {
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
             cache_never: false,
+            interactive: false,
             commands: Cell::new(Vec::new()),
             events: &NoStepEvents,
         }
@@ -1052,11 +1141,16 @@ pub struct TaskSteps<'a> {
     /// Whether the task is marked `cache=never`, so every step runs as if it were
     /// marked `always`.
     cache_never: bool,
+    /// Whether the steps are those of a task marked `interactive=true` that `kizz
+    /// run` runs: every step then runs untraced, never checks the cache and never
+    /// replays, and a step marked interactive may keep the terminal. Otherwise a
+    /// step marked interactive is refused and never run, as in every build.
+    interactive: bool,
     /// The command of each step of the run that reached a decision, and of each
-    /// step whose bare program name has no `PATH`, in order, with its step key,
-    /// kept for the observation report only when the engine writes one
-    /// ([`Engine::with_report`]).
-    commands: Cell<Vec<(StepKey, CommandInput)>>,
+    /// step whose bare program name has no `PATH`, in order, with its step key and
+    /// the changed inputs that made it run, kept for the observation report only
+    /// when the engine writes one ([`Engine::with_report`]).
+    commands: Cell<Vec<(StepKey, CommandInput, Vec<ChangedInput>)>>,
     /// Follows the steps as they start or come from the cache.
     events: &'a dyn StepEvents,
 }
@@ -1074,6 +1168,7 @@ impl fmt::Debug for TaskSteps<'_> {
             .field("keys", &cells::cloned(&self.keys))
             .field("decisions", &cells::cloned(&self.decisions))
             .field("cache_never", &self.cache_never)
+            .field("interactive", &self.interactive)
             .finish_non_exhaustive()
     }
 }
@@ -1353,10 +1448,25 @@ const fn step_exit(termination: Termination) -> StepExit {
     }
 }
 
+/// The output of `step` as its result and record keep it: `output`, or for a step
+/// marked interactive, which kept the terminal and captured nothing, the empty
+/// output of its capture mode, whatever the tracer gave.
+fn kept_output(
+    step: &StepSpec,
+    output: CapturedOutput,
+) -> CapturedOutput {
+    if step.interactive {
+        CapturedOutput::empty(step.capture)
+    } else {
+        output
+    }
+}
+
 /// The request that runs `step` with the found program `program`: its exact
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
-/// which a build never asks for and `kizz run --output` does.
+/// which a build never asks for and `kizz run --output` does. An interactive step
+/// keeps the terminal, with no `stdin` and no echo.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
@@ -1372,11 +1482,15 @@ fn run_request(
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect(),
         cwd: step.cwd.clone(),
-        stdin: step.stdin.as_ref().map(|text| text.as_bytes().to_vec()),
+        stdin: if step.interactive {
+            None
+        } else {
+            step.stdin.as_ref().map(|text| text.as_bytes().to_vec())
+        },
         capture: step.capture,
-        echo: live_output.echoes(),
+        echo: live_output.echoes() && !step.interactive,
         tree,
-        terminal: false,
+        terminal: step.interactive,
     }
 }
 
@@ -1487,6 +1601,20 @@ impl TaskSteps<'_> {
         self
     }
 
+    /// The step executor of a task marked `interactive=true` that `kizz run` runs,
+    /// when `interactive` is set: every step runs untraced with the reason
+    /// [`RunReason::Interactive`], every time it is reached, and a step marked
+    /// interactive keeps the terminal. Without it, as in every build, a step marked
+    /// interactive is refused with an error and never run.
+    #[must_use]
+    pub const fn with_interactive(
+        mut self,
+        interactive: bool,
+    ) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
     /// The key of each step so far, in order.
     #[must_use]
     pub fn keys(&self) -> Vec<StepKey> {
@@ -1512,7 +1640,22 @@ impl TaskSteps<'_> {
         cells::update(&self.commands, |commands| {
             commands
                 .iter()
-                .map(|(_, command)| command.clone())
+                .map(|(_, command, _)| command.clone())
+                .collect()
+        })
+    }
+
+    /// The command of each step so far, as [`TaskSteps::commands`] gives them,
+    /// each with the changed inputs that made it run, in the order of the step's
+    /// reasons; none for a command that came from the cache, that ran for a
+    /// reason without changed inputs, or that started no process for a missing
+    /// `PATH`.
+    #[must_use]
+    pub fn kept(&self) -> Vec<(CommandInput, Vec<ChangedInput>)> {
+        cells::update(&self.commands, |commands| {
+            commands
+                .iter()
+                .map(|(_, command, inputs)| (command.clone(), inputs.clone()))
                 .collect()
         })
     }
@@ -1526,7 +1669,32 @@ impl TaskSteps<'_> {
     ) {
         if self.engine.reports() {
             let command = command();
-            cells::update(&self.commands, |commands| commands.push((key, command)));
+            cells::update(&self.commands, |commands| {
+                commands.push((key, command, Vec::new()));
+            });
+        }
+    }
+
+    /// Keep the command that `command` makes, the command of the step of
+    /// `pending`, which ran, for the observation report, as [`TaskSteps::keep`]
+    /// does, with the changed inputs of its explanation.
+    fn keep_ran(
+        &self,
+        pending: &Pending,
+        command: impl FnOnce() -> CommandInput,
+    ) {
+        if self.engine.reports() {
+            let command = command();
+            let inputs = pending
+                .explanation
+                .reasons
+                .iter()
+                .flat_map(Reason::inputs)
+                .cloned()
+                .collect();
+            cells::update(&self.commands, |commands| {
+                commands.push((pending.key, command, inputs));
+            });
         }
     }
 
@@ -1545,8 +1713,8 @@ impl TaskSteps<'_> {
             commands
                 .iter()
                 .rev()
-                .find(|(kept, _)| *kept == key)
-                .map(|(_, command)| command.clone())
+                .find(|(kept, ..)| *kept == key)
+                .map(|(_, command, _)| command.clone())
         });
         let (program, outcome) = match earlier {
             Some(CommandInput {
@@ -1756,14 +1924,14 @@ impl TaskSteps<'_> {
         Ok(())
     }
 
-    /// Whether the step `step` runs as if it were marked `always`: it is, its task
-    /// is marked `cache=never`, or the engine runs every step (`kizz run
-    /// --no-cache`).
+    /// Whether the step `step` runs as if it were marked `always`: it is, it is
+    /// untraced, its task is interactive or marked `cache=never`, or the engine runs
+    /// every step (`kizz run --no-cache`).
     const fn runs_always(
         &self,
         step: &StepSpec,
     ) -> bool {
-        step.untraced || step.always || self.cache_never || self.engine.no_cache
+        step.untraced || step.always || self.interactive || self.cache_never || self.engine.no_cache
     }
 
     /// Decide whether the step `step`, whose key is `key`, runs; `marks` gains
@@ -1775,6 +1943,12 @@ impl TaskSteps<'_> {
         step: &StepSpec,
         marks: &mut Marks,
     ) -> Result<Decision, StepError> {
+        if self.interactive {
+            // Never a cache check and never a replay, also not of an earlier run of
+            // the same command in this run: every command of an interactive task
+            // runs every time it is reached.
+            return Ok(Decision::Run(RunReason::Interactive, None, None));
+        }
         let remembered = step_lock(
             &self.engine.not_cached,
             NOT_CACHED,
@@ -1826,12 +2000,19 @@ impl TaskSteps<'_> {
             return Ok(Decision::Run(RunReason::NeverRun, None, None));
         };
         let checked_at_nanos = now_nanos();
-        let checked = check(
+        let mut checked = check(
             &record.observations,
             record.recorded_at_nanos,
             record.spec.timestamps,
             &self.engine.states,
             self.engine.tracer,
+        );
+        // A run that changed the content of what it read is no cache hit: the step
+        // runs again, to read what it wrote.
+        let rewritten = rewrite_differences(
+            &record.rewritten,
+            &record.observations,
+            &mut checked.differences,
         );
         if let Some(why) = record.not_cached {
             // The record of a run of an earlier build whose result was not cached:
@@ -1861,10 +2042,10 @@ impl TaskSteps<'_> {
                     differences: checked.differences,
                     machine,
                 },
-                Some(Baseline::new(
-                    &record.observations,
-                    record.recorded_at_nanos,
-                )),
+                Some(
+                    Baseline::new(&record.observations, record.recorded_at_nanos)
+                        .with_rewritten(rewritten),
+                ),
                 Some(record.duration_nanos),
             )
         })
@@ -1945,6 +2126,7 @@ impl TaskSteps<'_> {
             RunReason::TaskCacheNever => vec![Reason::TaskCacheNever],
             RunReason::RunNoCache => vec![Reason::RunNoCache],
             RunReason::Untraced => vec![Reason::Untraced],
+            RunReason::Interactive => vec![Reason::Interactive],
             RunReason::InputsChanged {
                 differences,
                 machine,
@@ -2035,6 +2217,8 @@ impl TaskSteps<'_> {
             verdict: Verdict::Cached,
             duration_nanos: None,
             previous_duration_nanos: previous,
+            rewritten: Vec::new(),
+            interactive: step.interactive,
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2097,6 +2281,8 @@ impl TaskSteps<'_> {
             verdict: Verdict::Ran(pending.explanation.clone()),
             duration_nanos: None,
             previous_duration_nanos: pending.previous_duration_nanos,
+            rewritten: Vec::new(),
+            interactive: step.interactive,
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2117,6 +2303,27 @@ impl TaskSteps<'_> {
                 .find(|decision| decision.position == position)
             {
                 decision.duration_nanos = Some(nanos(duration));
+            }
+        });
+    }
+
+    /// Note in the decision of the step at `position` the files that its command
+    /// rewrote itself after it first read them, `rewritten`.
+    fn note_rewritten(
+        &self,
+        position: u32,
+        rewritten: Vec<RewrittenInput>,
+    ) {
+        if rewritten.is_empty() {
+            return;
+        }
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == position)
+            {
+                decision.rewritten = rewritten;
             }
         });
     }
@@ -2159,13 +2366,28 @@ impl TaskSteps<'_> {
         replay(record)
     }
 
+    /// The accesses of the program lookup `checked` as the record of a run keeps
+    /// them: none for a command of an interactive task, whose record is never
+    /// reused and holds no observed access.
+    fn recorded_lookup(
+        &self,
+        checked: Accesses,
+    ) -> Accesses {
+        if self.interactive {
+            Accesses::new()
+        } else {
+            checked
+        }
+    }
+
     /// Select traced or explicit untraced execution and invalidate unknown writes.
+    /// Every command of an interactive task runs untraced.
     fn run_command(
         &self,
         step: &StepSpec,
         request: &RunRequest,
     ) -> Result<RunResult, TraceError> {
-        if step.untraced {
+        if step.untraced || self.interactive {
             let result =
                 self.engine
                     .tracer
@@ -2211,22 +2433,23 @@ impl TaskSteps<'_> {
             lookup_checked.as_deref(),
             lookup,
         );
-        let mut accesses = checked;
+        let mut accesses = self.recorded_lookup(checked);
         match result {
             Ok(result) => {
                 let why = self.not_cached_reason(&result);
                 accesses.merge(result.accesses);
                 self.engine.states.forget_written(&accesses);
+                let output = kept_output(step, result.output);
                 let outcome = StepOutcome {
                     termination: result.termination,
-                    output: result.output.clone(),
+                    output: output.clone(),
                     cached: false,
                 };
                 let finished = Finished {
                     program: Some(program),
                     accesses,
                     exit: step_exit(result.termination),
-                    output: result.output,
+                    output,
                     duration,
                     ran_at,
                     failure: None,
@@ -2321,7 +2544,7 @@ impl TaskSteps<'_> {
         checked: Option<&str>,
         lookup: Observations,
     ) {
-        self.keep(pending.key, || {
+        self.keep_ran(pending, || {
             let (outcome, tree) = match result {
                 Ok(result) => {
                     (
@@ -2389,13 +2612,18 @@ impl TaskSteps<'_> {
     /// and its task.
     ///
     /// The result is not cached for the reason `why`, or, when there is none, when
-    /// a file changed after the command first read it or ran it, as the comparison
-    /// of the first-read metadata with the recorded states finds. Such a record is
-    /// marked with the reason and replaces any older record of its key, so no older
-    /// result is replayed, and the result is kept in memory for the rest of the
-    /// build, with the states of the paths it touched. A run that made system calls
-    /// that the tracer does not know, and a run that made connections, is kept for
-    /// the build's warnings, with whether its result was cached.
+    /// something else changed a file while the command ran, after the command first
+    /// read it or ran it, as the comparison of the first reads with the recorded
+    /// states finds ([`changed_after_read`]). Such a record is marked with the
+    /// reason, listing every changed file, and replaces any older record of its key,
+    /// so no older result is replayed, and the result is kept in memory for the rest
+    /// of the build, with the states of the paths it touched. Files that the command
+    /// rewrote itself, and nothing else changed, keep the result cached: the record
+    /// lists them in [`StepRecord::rewritten`], and one whose content changed makes
+    /// the record no cache hit at its next check ([`TaskSteps::decide`]). A run that
+    /// made system calls that the tracer does not know, and a run that made
+    /// connections, is kept for the build's warnings, with whether its result was
+    /// cached.
     fn finish_run(
         &self,
         step: &StepSpec,
@@ -2406,10 +2634,22 @@ impl TaskSteps<'_> {
     ) -> Result<(), StepError> {
         let first_reads = mem::take(&mut finished.first_reads);
         let mut record = self.record_of(step, pending, finished);
+        let changed = changed_after_read(&record.observations, &first_reads);
+        let raced = changed.iter().any(|file| !file.written);
         let why = why.or_else(|| {
-            let files = changed_after_read(&record.observations, &first_reads);
-            (!files.is_empty()).then_some(NotCachedReason::ChangedAfterRead { files })
+            raced.then(|| {
+                NotCachedReason::ChangedAfterRead {
+                    files: changed.clone(),
+                }
+            })
         });
+        if why.is_none() {
+            record.rewritten = changed;
+            self.note_rewritten(
+                pending.position,
+                rewritten_inputs(&record.rewritten, &record.observations),
+            );
+        }
         if !record.unknown_system_calls.is_empty() {
             step_lock(
                 &self.engine.unknown_calls,
@@ -2491,6 +2731,7 @@ impl TaskSteps<'_> {
             stream: step.stream,
             always: step.always,
             untraced: step.untraced,
+            interactive: step.interactive,
             ignore: step.ignore.clone(),
             track: step.track.clone(),
             timestamps: step.timestamps,
@@ -2536,6 +2777,7 @@ impl TaskSteps<'_> {
             unknown_system_calls: finished.unknown_system_calls,
             connections: finished.connections,
             machine: finished.machine,
+            rewritten: Vec::new(),
         }
     }
 
@@ -2628,7 +2870,7 @@ impl TaskSteps<'_> {
             ProgramLookup::NotExecutable { .. } => StepExit::ProgramNotExecutable,
         };
         let message = missing_program_message(name, &lookup);
-        self.keep(pending.key, || {
+        self.keep_ran(pending, || {
             let (program, outcome) = match &lookup {
                 ProgramLookup::NotExecutable { candidate, .. } => {
                     (
@@ -2671,6 +2913,9 @@ impl StepExecutor for TaskSteps<'_> {
         let Some(name) = step.argv.first() else {
             return Err(StepError::new("the step has no program"));
         };
+        if step.interactive && !self.interactive {
+            return Err(StepError::new(INTERACTIVE_REFUSED));
+        }
         let position =
             u32::try_from(cells::update(&self.keys, |keys| keys.len())).unwrap_or(u32::MAX);
         let (key, occurrence) = cells::update(&self.occurrences, |occurrences| {
@@ -2732,7 +2977,7 @@ impl StepExecutor for TaskSteps<'_> {
             Attempt::Ran(result) => result,
         };
         self.note_finished(position, &result);
-        if self.runs_always(step) {
+        if self.runs_always(step) && !self.interactive {
             self.engine.finish_always(key, &result)?;
         }
         result

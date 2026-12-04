@@ -22,7 +22,7 @@
 //! cannot. In builds with `debug_assertions` only, the variable `KIZZ_TEST_FAULT`
 //! then makes kizz fault outside every stack guard, for the end-to-end test.
 
-use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode, str::FromStr};
+use std::{ffi::OsString, fmt, num::NonZeroUsize, path::PathBuf, process::ExitCode, str::FromStr};
 
 use bpaf::{Args, Bpaf, ParseFailure, Parser};
 
@@ -180,6 +180,9 @@ fn build(
             offline,
             json,
             output,
+            no_preload,
+            no_save_preload,
+            max_passes,
             ..
         } => {
             crate::build::run(
@@ -194,6 +197,11 @@ fn build(
                     },
                 },
                 &crate::build::Records { json, output },
+                crate::build::Preload {
+                    read: !no_preload,
+                    save: !no_save_preload,
+                    max_passes,
+                },
             )
         },
         Command::Why { .. }
@@ -357,6 +365,24 @@ pub enum Command {
         /// standard output keeps the text.
         #[bpaf(long, argument("FILE"))]
         output: Option<PathBuf>,
+
+        /// Do not read .kizz.json for the build order, and report nothing
+        /// about it. A build that succeeds still saves the file, its order learned
+        /// from the cache alone, unless --no-save-preload is given too.
+        #[bpaf(long)]
+        no_preload: bool,
+
+        /// Never write, create or replace .kizz.json; recommended in CI, so
+        /// that a build never changes the checkout. The file is still read.
+        #[bpaf(long)]
+        no_save_preload: bool,
+
+        /// Stop a build that has not settled after this many passes, the confirming
+        /// one included; N is at least 1. The default is 10 when every selected
+        /// task is known from the cache or .kizz.json, and otherwise the
+        /// larger of 10 and one more than the number of selected tasks.
+        #[bpaf(long, argument("N"))]
+        max_passes: Option<NonZeroUsize>,
 
         /// How tasks are scheduled.
         #[bpaf(external(execution), fallback(Execution::Sequential))]
@@ -645,7 +671,7 @@ impl FromStr for ColorMode {
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _, path::PathBuf};
+    use std::{ffi::OsString, num::NonZeroUsize, os::unix::ffi::OsStringExt as _, path::PathBuf};
 
     use super::{CacheCommand, Cli, ColorMode, Command, Execution, USAGE_ERROR, cli};
 
@@ -691,9 +717,13 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
+                max_passes,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload && max_passes.is_none());
                 assert!(!explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -709,9 +739,13 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
+                max_passes,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload && max_passes.is_none());
                 assert!(explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Parallel);
@@ -727,9 +761,13 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
+                max_passes,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload && max_passes.is_none());
                 assert!(!explain && cache_unknown_syscalls && !fail_unchecked && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -772,9 +810,13 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
+                max_passes,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload && max_passes.is_none());
                 assert!(fail_unchecked && !explain && !cache_unknown_syscalls && !offline);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -797,9 +839,13 @@ mod tests {
                 offline,
                 json,
                 output,
+                no_preload,
+                no_save_preload,
+                max_passes,
                 execution,
                 targets,
             } => {
+                assert!(!no_preload && !no_save_preload && max_passes.is_none());
                 assert!(offline && !explain && !cache_unknown_syscalls && !fail_unchecked);
                 assert!(!json && output.is_none());
                 assert_eq!(execution, Execution::Sequential);
@@ -831,6 +877,93 @@ mod tests {
         for args in [
             &["execute", "--offline", "--output=out.txt", "--", "make"][..],
             &["execute", "--output=out.txt", "--offline", "--", "make"][..],
+        ] {
+            let failure = cli().run_inner(args).unwrap_err();
+            assert_eq!(
+                super::parse_failure_status(&failure),
+                USAGE_ERROR,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// `kizz build --no-preload` and `--no-save-preload` parse, each alone and both
+    /// together, and each is off unless given; `kizz run` has neither, so giving
+    /// either there is a usage error.
+    #[test]
+    fn parses_preload_options() {
+        for (args, read_off, save_off) in [
+            (&["build", "ci"][..], false, false),
+            (&["build", "--no-preload", "ci"][..], true, false),
+            (&["build", "--no-save-preload", "ci"][..], false, true),
+            (
+                &["build", "--no-preload", "--no-save-preload", "ci"][..],
+                true,
+                true,
+            ),
+        ] {
+            match parse(args).command {
+                Command::Build {
+                    no_preload,
+                    no_save_preload,
+                    targets,
+                    ..
+                } => {
+                    assert_eq!(
+                        (no_preload, no_save_preload),
+                        (read_off, save_off),
+                        "{args:?}"
+                    );
+                    assert_eq!(targets.as_deref(), Some("ci"));
+                },
+                other => panic!("expected build, got {other:?}"),
+            }
+        }
+        for args in [
+            &["run", "--no-preload", "lint"][..],
+            &["run", "--no-save-preload", "lint"][..],
+        ] {
+            let failure = cli().run_inner(args).unwrap_err();
+            assert_eq!(
+                super::parse_failure_status(&failure),
+                USAGE_ERROR,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// `kizz build --max-passes=N` parses a whole number of at least 1, and is
+    /// unset unless given; `0`, a negative number or anything else is a usage
+    /// error, and `kizz run` has no such option.
+    #[test]
+    fn parses_max_passes() {
+        for (args, expected) in [
+            (&["build", "--max-passes=1", "ci"][..], 1),
+            (&["build", "--max-passes=4", "ci"][..], 4),
+            (&["build", "--max-passes", "50", "ci"][..], 50),
+        ] {
+            match parse(args).command {
+                Command::Build {
+                    max_passes,
+                    targets,
+                    ..
+                } => {
+                    assert_eq!(
+                        max_passes.map(NonZeroUsize::get),
+                        Some(expected),
+                        "{args:?}"
+                    );
+                    assert_eq!(targets.as_deref(), Some("ci"));
+                },
+                other => panic!("expected build, got {other:?}"),
+            }
+        }
+        for args in [
+            &["build", "--max-passes=0", "ci"][..],
+            &["build", "--max-passes=-1", "ci"][..],
+            &["build", "--max-passes=x", "ci"][..],
+            &["build", "--max-passes=", "ci"][..],
+            &["run", "--max-passes=4", "lint"][..],
         ] {
             let failure = cli().run_inner(args).unwrap_err();
             assert_eq!(

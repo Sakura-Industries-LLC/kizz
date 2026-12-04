@@ -273,7 +273,15 @@ impl Harness {
         .with_wall_clock(clock)
         .with_offline(offline);
         let printed = Printed::default();
-        let report = build(&engine, &tasks, &BTreeMap::new(), &printed, &NoEvents)?;
+        let report = build(
+            &engine,
+            &tasks,
+            &[],
+            None,
+            &BTreeMap::new(),
+            &printed,
+            &NoEvents,
+        )?;
         assert!(report.succeeded(), "{:?}", report.outcome);
         let warnings = engine
             .fetch_warnings()?

@@ -197,6 +197,10 @@ pub struct StepSpecRecord {
     /// hits.
     #[n(14)]
     pub untraced: bool,
+    /// Whether the command was marked interactive: it had the terminal, nothing of
+    /// its output was captured, and it is never a cache hit.
+    #[n(15)]
+    pub interactive: bool,
 }
 
 /// The combined kinds of access a step made to one path, one bit per kind.
@@ -278,14 +282,33 @@ fn write_time(
     f: &mut fmt::Formatter<'_>,
     nanos: i64,
 ) -> fmt::Result {
+    f.write_str(&time_text(nanos))
+}
+
+/// A time in nanoseconds since the Unix epoch as seconds with nine decimals, such
+/// as `1764756131.000000000`.
+#[must_use]
+pub fn time_text(nanos: i64) -> String {
     let sign = if nanos < 0 { "-" } else { "" };
     let magnitude = nanos.unsigned_abs();
-    write!(
-        f,
+    format!(
         "{sign}{}.{:09}",
         magnitude / 1_000_000_000,
         magnitude % 1_000_000_000
     )
+}
+
+/// One field of a regular file's metadata that differs between a recorded and a
+/// current [`FileMeta`], with both values as text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FieldChange {
+    /// The field's name: `size`, `modified`, `changed`, `inode`, `device`, `mode`,
+    /// or `owner`.
+    pub name: &'static str,
+    /// The recorded value.
+    pub old: String,
+    /// The current value.
+    pub new: String,
 }
 
 /// The metadata of a regular file that a cache check compares.
@@ -322,6 +345,67 @@ impl FileMeta {
             mtime_nanos: self.mtime_nanos,
             ctime_nanos: self.ctime_nanos,
         }
+    }
+
+    /// The fields that differ from this recorded metadata to `new`, in a fixed
+    /// order: `size`, `modified`, `changed`, `inode`, `device`, `mode` (the
+    /// permission bits, four octal digits), and `owner` (`uid:gid`). Times are
+    /// written as [`time_text`] writes them. No field differs when both are equal.
+    #[must_use]
+    pub fn changed_fields(
+        &self,
+        new: &Self,
+    ) -> Vec<FieldChange> {
+        let mut fields = Vec::new();
+        let mut push = |name: &'static str, differs: bool, old: String, new: String| {
+            if differs {
+                fields.push(FieldChange { name, old, new });
+            }
+        };
+        push(
+            "size",
+            self.size != new.size,
+            self.size.to_string(),
+            new.size.to_string(),
+        );
+        push(
+            "modified",
+            self.mtime_nanos != new.mtime_nanos,
+            time_text(self.mtime_nanos),
+            time_text(new.mtime_nanos),
+        );
+        push(
+            "changed",
+            self.ctime_nanos != new.ctime_nanos,
+            time_text(self.ctime_nanos),
+            time_text(new.ctime_nanos),
+        );
+        push(
+            "inode",
+            self.inode != new.inode,
+            self.inode.to_string(),
+            new.inode.to_string(),
+        );
+        push(
+            "device",
+            self.device != new.device,
+            self.device.to_string(),
+            new.device.to_string(),
+        );
+        let (old_bits, new_bits) = (permission_bits(self.mode), permission_bits(new.mode));
+        push(
+            "mode",
+            old_bits != new_bits,
+            format!("{old_bits:04o}"),
+            format!("{new_bits:04o}"),
+        );
+        push(
+            "owner",
+            self.owner != new.owner,
+            self.owner.to_string(),
+            new.owner.to_string(),
+        );
+        fields
     }
 }
 
@@ -424,6 +508,106 @@ pub enum SpecialKind {
     /// A type that is none of the others.
     #[n(4)]
     Other,
+}
+
+/// What is at a path, as a type change names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum PathType {
+    /// A regular file.
+    #[n(0)]
+    File,
+    /// A directory.
+    #[n(1)]
+    Directory,
+    /// A symbolic link.
+    #[n(2)]
+    Symlink,
+    /// A block device.
+    #[n(3)]
+    BlockDevice,
+    /// A character device.
+    #[n(4)]
+    CharDevice,
+    /// A FIFO.
+    #[n(5)]
+    Fifo,
+    /// A socket.
+    #[n(6)]
+    Socket,
+    /// A type that is none of the others.
+    #[n(7)]
+    Other,
+    /// Something whose state could not be read.
+    #[n(8)]
+    Unreadable,
+}
+
+impl PathType {
+    /// Every type, in the order of their names below.
+    pub const ALL: [Self; 9] = [
+        Self::File,
+        Self::Directory,
+        Self::Symlink,
+        Self::BlockDevice,
+        Self::CharDevice,
+        Self::Fifo,
+        Self::Socket,
+        Self::Other,
+        Self::Unreadable,
+    ];
+
+    /// The name of the type: `file`, `directory`, `symlink`, `block device`,
+    /// `character device`, `fifo`, `socket`, `other`, or `unreadable`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::BlockDevice => "block device",
+            Self::CharDevice => "character device",
+            Self::Fifo => "fifo",
+            Self::Socket => "socket",
+            Self::Other => "other",
+            Self::Unreadable => "unreadable",
+        }
+    }
+
+    /// The type of a device, FIFO, or socket.
+    #[must_use]
+    pub const fn of_special(kind: SpecialKind) -> Self {
+        match kind {
+            SpecialKind::BlockDevice => Self::BlockDevice,
+            SpecialKind::CharDevice => Self::CharDevice,
+            SpecialKind::Fifo => Self::Fifo,
+            SpecialKind::Socket => Self::Socket,
+            SpecialKind::Other => Self::Other,
+        }
+    }
+
+    /// The type of a recorded state, or `None` for nothing at the path and for an
+    /// untracked path.
+    #[must_use]
+    pub const fn of_state(state: &PathState) -> Option<Self> {
+        match state {
+            PathState::Absent | PathState::Untracked => None,
+            PathState::File { .. } => Some(Self::File),
+            PathState::Directory { .. } => Some(Self::Directory),
+            PathState::Symlink { .. } => Some(Self::Symlink),
+            PathState::Special { kind } => Some(Self::of_special(*kind)),
+            PathState::Inaccessible { .. } => Some(Self::Unreadable),
+        }
+    }
+}
+
+impl fmt::Display for PathType {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// The state of a touched path when its step finished.
@@ -605,9 +789,17 @@ pub enum Change {
     #[n(1)]
     Disappeared,
     /// The type changed, such as a file that became a directory, or the path can or
-    /// can no longer be read.
+    /// can no longer be read. Both types are named when the check knows them;
+    /// otherwise, as when a listing or a hash fails, both are `None`.
     #[n(2)]
-    Type,
+    Type {
+        /// What was at the path.
+        #[n(0)]
+        old: Option<PathType>,
+        /// What is at the path now.
+        #[n(1)]
+        new: Option<PathType>,
+    },
     /// A regular file's or a directory's permission bits changed, found without
     /// hashing.
     #[n(8)]
@@ -654,10 +846,18 @@ pub enum Change {
     /// by hashing.
     #[n(4)]
     Content,
-    /// A regular file that was not read, and so has no hash, has the same size and
-    /// different metadata.
+    /// A regular file that was neither read nor run, and so has no hash, and that
+    /// is not a tracked `/proc` or `/sys` path, has different metadata: every field
+    /// is compared, and both the recorded and the current metadata are kept.
     #[n(5)]
-    Metadata,
+    Metadata {
+        /// The recorded metadata.
+        #[n(0)]
+        old: FileMeta,
+        /// The current metadata.
+        #[n(1)]
+        new: FileMeta,
+    },
     /// The entries of a listed directory changed. The entries that appeared,
     /// disappeared, or changed type are named when both listings kept their
     /// entries; otherwise all three lists are empty.
@@ -713,21 +913,25 @@ impl fmt::Display for Change {
         match self {
             Self::Appeared => f.write_str("appeared"),
             Self::Disappeared => f.write_str("disappeared"),
-            Self::Type => f.write_str("type changed"),
+            Self::Type {
+                old: Some(old),
+                new: Some(new),
+            } => write!(f, "type {old} → {new}"),
+            Self::Type { .. } => f.write_str("type changed"),
             Self::Permissions { old, new } => {
                 write!(f, "permissions changed from {old:04o} to {new:04o}")
             },
             Self::Owner { old, new } => write!(f, "owner changed from {old} to {new}"),
             Self::Timestamps { old, new } => write_timestamps(f, old, new),
             Self::Size { old, new } => write!(f, "size changed from {old} to {new} bytes"),
-            Self::Content => f.write_str("content changed"),
-            Self::Metadata => f.write_str("metadata changed"),
+            Self::Content => f.write_str("content changed (hash differs)"),
+            Self::Metadata { old, new } => write_metadata(f, old, new),
             Self::Entries {
                 appeared,
                 disappeared,
                 retyped,
             } => write_entries(f, appeared, disappeared, retyped),
-            Self::Order => f.write_str("the order of its entries changed"),
+            Self::Order => f.write_str("order of entries changed"),
             Self::Attributes {
                 appeared,
                 disappeared,
@@ -745,80 +949,90 @@ impl fmt::Display for Change {
     }
 }
 
-/// The most entry names an entries change shows for each of appeared,
-/// disappeared, and changed type; the rest are counted.
+/// Write a metadata change: `metadata changed: ` and each differing field as
+/// `name old → new`, joined with `, `, or `metadata changed` when none differs.
+fn write_metadata(
+    f: &mut fmt::Formatter<'_>,
+    old: &FileMeta,
+    new: &FileMeta,
+) -> fmt::Result {
+    f.write_str("metadata changed")?;
+    let mut separator = ": ";
+    for field in old.changed_fields(new) {
+        write!(f, "{separator}{} {} → {}", field.name, field.old, field.new)?;
+        separator = ", ";
+    }
+    Ok(())
+}
+
+/// The most names a change of entries or of extended attributes shows for each
+/// of its groups; the rest are counted.
 const SHOWN_ENTRY_NAMES: usize = 10;
 
-/// Write an entries change: the entries that appeared, disappeared, and changed
-/// type, each group when it is not empty, with at most [`SHOWN_ENTRY_NAMES`] names
-/// each.
+/// Write `what`, then the names of `groups`, each group when it is not empty:
+/// each name as `` <sign> `name` ``, all joined with `, `, with at most
+/// [`SHOWN_ENTRY_NAMES`] names of each group and then ` and N more`; `what`
+/// alone when every group is empty.
+fn write_names(
+    f: &mut fmt::Formatter<'_>,
+    what: &str,
+    groups: [(char, Vec<&[u8]>); 3],
+) -> fmt::Result {
+    f.write_str(what)?;
+    let mut separator = ": ";
+    for (sign, names) in groups {
+        for name in names.iter().take(SHOWN_ENTRY_NAMES) {
+            write!(f, "{separator}{sign} `{}`", String::from_utf8_lossy(name))?;
+            separator = ", ";
+        }
+        let more = names.len().saturating_sub(SHOWN_ENTRY_NAMES);
+        if more > 0 {
+            write!(f, " and {more} more")?;
+        }
+    }
+    Ok(())
+}
+
+/// Write an entries change: `entries changed: ` and each entry that appeared
+/// (`+`), disappeared (`-`) or changed type (`~`), as [`write_names`] writes them.
 fn write_entries(
     f: &mut fmt::Formatter<'_>,
     appeared: &[DirEntry],
     disappeared: &[DirEntry],
     retyped: &[DirEntry],
 ) -> fmt::Result {
-    f.write_str("directory entries changed")?;
-    let mut separator = ": ";
-    for (entries, what) in [
-        (appeared, "appeared"),
-        (disappeared, "disappeared"),
-        (retyped, "changed type"),
-    ] {
-        if entries.is_empty() {
-            continue;
-        }
-        f.write_str(separator)?;
-        separator = "; ";
-        for (index, entry) in entries.iter().take(SHOWN_ENTRY_NAMES).enumerate() {
-            if index > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "`{}`", String::from_utf8_lossy(&entry.name))?;
-        }
-        let more = entries.len().saturating_sub(SHOWN_ENTRY_NAMES);
-        if more > 0 {
-            write!(f, " and {more} more")?;
-        }
-        write!(f, " {what}")?;
+    /// The names of `entries`.
+    fn names(entries: &[DirEntry]) -> Vec<&[u8]> {
+        entries.iter().map(|entry| entry.name.as_slice()).collect()
     }
-    Ok(())
+    write_names(f, "entries changed", [
+        ('+', names(appeared)),
+        ('-', names(disappeared)),
+        ('~', names(retyped)),
+    ])
 }
 
-/// Write an extended-attribute change: the attributes that appeared, disappeared,
-/// and changed value, each group when it is not empty, with at most
-/// [`SHOWN_ENTRY_NAMES`] names each.
+/// Write an extended-attribute change: `extended attributes changed: ` and each
+/// attribute that appeared (`+`), disappeared (`-`) or changed value (`~`), as
+/// [`write_names`] writes them.
 fn write_attributes(
     f: &mut fmt::Formatter<'_>,
     appeared: &[Attribute],
     disappeared: &[Attribute],
     changed: &[Attribute],
 ) -> fmt::Result {
-    f.write_str("extended attributes changed")?;
-    let mut separator = ": ";
-    for (attributes, what) in [
-        (appeared, "appeared"),
-        (disappeared, "disappeared"),
-        (changed, "changed"),
-    ] {
-        if attributes.is_empty() {
-            continue;
-        }
-        f.write_str(separator)?;
-        separator = "; ";
-        for (index, attribute) in attributes.iter().take(SHOWN_ENTRY_NAMES).enumerate() {
-            if index > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "`{}`", String::from_utf8_lossy(&attribute.name))?;
-        }
-        let more = attributes.len().saturating_sub(SHOWN_ENTRY_NAMES);
-        if more > 0 {
-            write!(f, " and {more} more")?;
-        }
-        write!(f, " {what}")?;
+    /// The names of `attributes`.
+    fn names(attributes: &[Attribute]) -> Vec<&[u8]> {
+        attributes
+            .iter()
+            .map(|attribute| attribute.name.as_slice())
+            .collect()
     }
-    Ok(())
+    write_names(f, "extended attributes changed", [
+        ('+', names(appeared)),
+        ('-', names(disappeared)),
+        ('~', names(changed)),
+    ])
 }
 
 /// Write a timestamp change: each time that differs, old and new, or both times
@@ -858,6 +1072,9 @@ pub struct Difference {
     /// What changed about it.
     #[n(1)]
     pub change: Change,
+    /// The combined kinds of access of the observation that the check compared.
+    #[n(2)]
+    pub access: AccessBits,
 }
 
 impl fmt::Display for Difference {
@@ -875,10 +1092,18 @@ pub struct ChangedRead {
     /// The absolute path that the command read or ran.
     #[cbor(n(0), with = "path_bytes")]
     pub path: PathBuf,
-    /// Whether the command wrote the path, as its access kinds show; when it did
-    /// not, something else changed the file while the command ran.
+    /// Whether the change is the command's own rewrite: the command wrote the
+    /// path, as its access kinds show, and nothing else changed the file between
+    /// the command's read and its first write. When not, something else changed
+    /// the file while the command ran.
     #[n(1)]
     pub written: bool,
+    /// For a file the command rewrote itself, whether its content changed:
+    /// `Some(true)` for changed content, `Some(false)` for the same content, and
+    /// `None` where it was not compared, as for a file that something else
+    /// changed.
+    #[n(2)]
+    pub content: Option<bool>,
 }
 
 impl ChangedRead {
@@ -1176,6 +1401,10 @@ pub enum RunReason {
     /// Tracing is disabled, so this command runs once per build and is never reused.
     #[n(6)]
     Untraced,
+    /// The command belongs to an interactive task: it is untraced, so it runs every
+    /// time it is reached and is never reused.
+    #[n(7)]
+    Interactive,
 }
 
 /// What is recorded about one run of a step, by step key, and the tasks that own
@@ -1259,6 +1488,10 @@ pub struct StepRecord {
     /// not the step names any part of it.
     #[n(15)]
     pub machine: MachineStateRecord,
+    /// The files that the command read or ran and then wrote itself in the run,
+    /// sorted by path, each with whether its content changed.
+    #[n(16)]
+    pub rewritten: Vec<ChangedRead>,
 }
 
 impl Record for StepRecord {
@@ -1408,6 +1641,7 @@ mod tests {
                 stream: true,
                 always: false,
                 untraced: false,
+                interactive: false,
                 ignore: vec!["re:x".to_owned()],
                 track: vec!["/proc/cpuinfo".to_owned()],
                 timestamps: true,
@@ -1461,6 +1695,45 @@ mod tests {
             unknown_system_calls: vec![400, 1_000_000],
             connections: connections(),
             machine: machine_state(),
+            rewritten: rewritten(),
+        }
+    }
+
+    /// The files a run rewrote: one whose content changed, one with the same
+    /// content, and one that was not compared.
+    fn rewritten() -> Vec<ChangedRead> {
+        vec![
+            ChangedRead {
+                path: PathBuf::from("/p/a\u{e9}"),
+                written: true,
+                content: Some(true),
+            },
+            ChangedRead {
+                path: PathBuf::from("/p/b"),
+                written: true,
+                content: Some(false),
+            },
+            ChangedRead {
+                path: PathBuf::from("/p/c"),
+                written: true,
+                content: None,
+            },
+        ]
+    }
+
+    /// The metadata of a regular file that was not read.
+    fn file_meta() -> FileMeta {
+        FileMeta {
+            size: 14,
+            mtime_nanos: 1_764_756_131_000_000_000,
+            ctime_nanos: 1_764_756_131_000_000_000,
+            inode: 1_234,
+            device: 64_769,
+            mode: 0o100_644,
+            owner: Owner {
+                uid: 1_000,
+                gid: 1_000,
+            },
         }
     }
 
@@ -1501,12 +1774,20 @@ mod tests {
         }
     }
 
-    /// One run reason of each kind, with one difference of each kind.
-    fn reasons() -> Vec<RunReason> {
-        let differences: Vec<Difference> = [
+    /// One difference of each kind of change, with access kinds that vary: read,
+    /// probe, several kinds, and none.
+    fn differences() -> Vec<Difference> {
+        [
             Change::Appeared,
             Change::Disappeared,
-            Change::Type,
+            Change::Type {
+                old: None,
+                new: None,
+            },
+            Change::Type {
+                old: Some(PathType::File),
+                new: Some(PathType::Unreadable),
+            },
             Change::Permissions {
                 old: 0o4755,
                 new: 0o644,
@@ -1530,7 +1811,14 @@ mod tests {
             },
             Change::Size { old: 1, new: 2 },
             Change::Content,
-            Change::Metadata,
+            Change::Metadata {
+                old: file_meta(),
+                new: FileMeta {
+                    inode: 5_678,
+                    mtime_nanos: -1,
+                    ..file_meta()
+                },
+            },
             Change::Entries {
                 appeared: Vec::new(),
                 disappeared: Vec::new(),
@@ -1563,13 +1851,29 @@ mod tests {
             },
         ]
         .into_iter()
-        .map(|change| {
+        .zip(
+            [
+                AccessBits(AccessBits::READ),
+                AccessBits(AccessBits::PROBE),
+                AccessBits(AccessBits::READ | AccessBits::PROBE | AccessBits::WRITE),
+                AccessBits(0),
+            ]
+            .into_iter()
+            .cycle(),
+        )
+        .map(|(change, access)| {
             Difference {
                 path: PathBuf::from("/in"),
                 change,
+                access,
             }
         })
-        .collect();
+        .collect()
+    }
+
+    /// One run reason of each kind, with one difference of each kind.
+    fn reasons() -> Vec<RunReason> {
+        let differences = differences();
         let whys = [
             NotCachedReason::Signaled { signal: 9 },
             NotCachedReason::Interrupted { signal: 2 },
@@ -1661,6 +1965,39 @@ mod tests {
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
     }
 
+    /// The interactive flag is the last field of the specification encoding, and
+    /// the reason of an interactive step encodes differently from every other run
+    /// reason; a record with both round-trips.
+    #[test]
+    fn the_interactive_flag_and_reason_encode_and_round_trip() {
+        let mut spec = record().spec;
+        let plain = minicbor::to_vec(&spec).unwrap();
+        spec.interactive = true;
+        let interactive = minicbor::to_vec(&spec).unwrap();
+        assert!(plain.ends_with(b"\xF4\xF4"), "{plain:x?}");
+        assert!(interactive.ends_with(b"\xF4\xF5"), "{interactive:x?}");
+        assert_eq!(
+            minicbor::decode::<StepSpecRecord>(&interactive).unwrap(),
+            spec
+        );
+        let reason = minicbor::to_vec(&RunReason::Interactive).unwrap();
+        assert_eq!(
+            minicbor::decode::<RunReason>(&reason).unwrap(),
+            RunReason::Interactive
+        );
+        for other in reasons()
+            .into_iter()
+            .chain([RunReason::RunNoCache, RunReason::Untraced])
+        {
+            assert_ne!(minicbor::to_vec(&other).unwrap(), reason, "{other:?}");
+        }
+        let mut record = record();
+        record.spec = spec;
+        record.reason = RunReason::Interactive;
+        let bytes = minicbor::to_vec(&record).unwrap();
+        assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+    }
+
     #[test]
     fn exits_and_not_cached_markers_round_trip() {
         let exits = [
@@ -1724,12 +2061,83 @@ mod tests {
         ]);
     }
 
+    /// A type change names both types when both are known, and a metadata change
+    /// names every field that differs, old and new, in a fixed order, and no field
+    /// that is equal.
+    #[test]
+    fn type_and_metadata_changes_display() {
+        let shown: Vec<String> = [
+            Change::Type {
+                old: None,
+                new: None,
+            },
+            Change::Type {
+                old: Some(PathType::File),
+                new: Some(PathType::Directory),
+            },
+            Change::Type {
+                old: Some(PathType::CharDevice),
+                new: None,
+            },
+            Change::Metadata {
+                old: file_meta(),
+                new: file_meta(),
+            },
+            Change::Metadata {
+                old: file_meta(),
+                new: FileMeta {
+                    size: 19,
+                    inode: 5_678,
+                    mtime_nanos: 1_764_756_463_000_000_000,
+                    ..file_meta()
+                },
+            },
+            Change::Metadata {
+                old: file_meta(),
+                new: FileMeta {
+                    size: 15,
+                    mtime_nanos: 1_764_756_131_500_000_000,
+                    ctime_nanos: 7,
+                    inode: 1,
+                    device: 2,
+                    mode: 0o104_755,
+                    owner: Owner { uid: 0, gid: 0 },
+                },
+            },
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(shown, [
+            "type changed",
+            "type file → directory",
+            "type changed",
+            "metadata changed",
+            "metadata changed: size 14 → 19, modified 1764756131.000000000 → \
+             1764756463.000000000, inode 1234 → 5678",
+            "metadata changed: size 14 → 15, modified 1764756131.000000000 → \
+             1764756131.500000000, changed 1764756131.000000000 → 0.000000007, inode 1234 \
+             → 1, device 64769 → 2, mode 0644 → 4755, owner 1000:1000 → 0:0",
+        ]);
+        let names: Vec<&str> = PathType::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(names, [
+            "file",
+            "directory",
+            "symlink",
+            "block device",
+            "character device",
+            "fifo",
+            "socket",
+            "other",
+            "unreadable",
+        ]);
+    }
+
     #[test]
     fn changes_and_reasons_display() {
         let shown: Vec<String> = [
             Change::Appeared,
             Change::Disappeared,
-            Change::Type,
             Change::Permissions {
                 old: 0o755,
                 new: 0o644,
@@ -1747,7 +2155,6 @@ mod tests {
             },
             Change::Size { old: 1, new: 2 },
             Change::Content,
-            Change::Metadata,
             Change::Entries {
                 appeared: Vec::new(),
                 disappeared: Vec::new(),
@@ -1765,22 +2172,24 @@ mod tests {
         assert_eq!(shown, [
             "appeared",
             "disappeared",
-            "type changed",
             "permissions changed from 0755 to 0644",
             "permissions changed from 7777 to 0000",
             "owner changed from 1000:1000 to 0:0",
             "size changed from 1 to 2 bytes",
-            "content changed",
-            "metadata changed",
-            "directory entries changed",
-            "the order of its entries changed",
+            "content changed (hash differs)",
+            "entries changed",
+            "order of entries changed",
             "link target changed from a to b",
         ]);
         let difference = Difference {
             path: PathBuf::from("/in"),
             change: Change::Content,
+            access: AccessBits(AccessBits::READ),
         };
-        assert_eq!(difference.to_string(), "/in: content changed");
+        assert_eq!(
+            difference.to_string(),
+            "/in: content changed (hash differs)"
+        );
         let whys: Vec<String> = [
             NotCachedReason::Signaled { signal: 9 },
             NotCachedReason::Interrupted { signal: 2 },
@@ -1796,6 +2205,7 @@ mod tests {
                 files: vec![ChangedRead {
                     path: PathBuf::from("/p/in"),
                     written: false,
+                    content: None,
                 }],
             },
             unknown_system_calls(),
@@ -1839,9 +2249,9 @@ mod tests {
     #[test]
     fn records_use_definite_lengths() {
         let bytes = minicbor::to_vec(record()).unwrap();
-        // A definite-length array of sixteen fields, then the specification as a
-        // definite-length array of fifteen.
-        assert_eq!(bytes.get(..2), Some(&[0x90, 0x8F][..]));
+        // A definite-length array of seventeen fields, then the specification as a
+        // definite-length array of sixteen.
+        assert_eq!(bytes.get(..2), Some(&[0x91, 0x90][..]));
         // The environment is a definite-length map of two entries, sorted by name
         // whatever the insertion order.
         let encoded_env = minicbor::to_vec(&record().spec.env).unwrap();
@@ -1871,13 +2281,15 @@ mod tests {
         let numbers = minicbor::to_vec(&record.unknown_system_calls).unwrap();
         let connections = minicbor::to_vec(&record.connections).unwrap();
         let machine = minicbor::to_vec(&record.machine).unwrap();
+        let rewritten = minicbor::to_vec(&record.rewritten).unwrap();
         assert!(
             bytes.ends_with(
                 &[
                     owners.as_slice(),
                     numbers.as_slice(),
                     connections.as_slice(),
-                    machine.as_slice()
+                    machine.as_slice(),
+                    rewritten.as_slice()
                 ]
                 .concat()
             )
@@ -1893,7 +2305,8 @@ mod tests {
                     &[0x80_u8][..],
                     numbers.as_slice(),
                     connections.as_slice(),
-                    machine.as_slice()
+                    machine.as_slice(),
+                    rewritten.as_slice()
                 ]
                 .concat()
             )
@@ -2009,8 +2422,8 @@ mod tests {
         assert_eq!(PERMISSION_BITS, 0o7777);
     }
 
-    /// The `timestamps` option precedes the `machine` names and untraced flag;
-    /// both timestamp option values round-trip.
+    /// The `timestamps` option precedes the `machine` names, the untraced flag and
+    /// the interactive flag; both timestamp option values round-trip.
     #[test]
     fn the_timestamps_option_encodes_deterministically_and_round_trips() {
         for timestamps in [false, true] {
@@ -2019,37 +2432,38 @@ mod tests {
             spec.machine = Vec::new();
             let first = minicbor::to_vec(&spec).unwrap();
             assert_eq!(first, minicbor::to_vec(&spec).unwrap());
-            let expected = [if timestamps { 0xF5 } else { 0xF4 }, 0x80, 0xF4];
+            let expected = [if timestamps { 0xF5 } else { 0xF4 }, 0x80, 0xF4, 0xF4];
             assert_eq!(
-                first.get(first.len().saturating_sub(3)..),
+                first.get(first.len().saturating_sub(4)..),
                 Some(&expected[..])
             );
             assert_eq!(minicbor::decode::<StepSpecRecord>(&first).unwrap(), spec);
         }
     }
 
-    /// The `machine` names precede the untraced flag in the specification encoding,
-    /// as an array of text strings; and the machine state is the last field of the
-    /// record. Both encode deterministically and round-trip, a state whose parts
-    /// could not be read included.
+    /// The `machine` names precede the untraced and interactive flags in the
+    /// specification encoding, as an array of text strings; and the machine state is
+    /// the last field of the record. Both encode deterministically and round-trip, a
+    /// state whose parts could not be read included.
     #[test]
     fn machine_names_and_state_encode_deterministically_and_round_trip() {
         let mut spec = record().spec;
         let first = minicbor::to_vec(&spec).unwrap();
         assert_eq!(first, minicbor::to_vec(&spec).unwrap());
         assert!(
-            first.ends_with(b"\x82\x66kernel\x66memory\xF4"),
+            first.ends_with(b"\x82\x66kernel\x66memory\xF4\xF4"),
             "{first:x?}"
         );
         assert_eq!(minicbor::decode::<StepSpecRecord>(&first).unwrap(), spec);
         spec.machine = vec!["disk".to_owned()];
         let other = minicbor::to_vec(&spec).unwrap();
-        assert!(other.ends_with(b"\x81\x64disk\xF4"), "{other:x?}");
+        assert!(other.ends_with(b"\x81\x64disk\xF4\xF4"), "{other:x?}");
 
         let state = minicbor::to_vec(machine_state()).unwrap();
+        let rewritten = minicbor::to_vec(rewritten()).unwrap();
         let mut record = record();
         let bytes = minicbor::to_vec(&record).unwrap();
-        assert!(bytes.ends_with(&state));
+        assert!(bytes.ends_with(&[state, rewritten].concat()));
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
         record.machine = MachineStateRecord::default();
         let unknown = minicbor::to_vec(&record).unwrap();
@@ -2096,16 +2510,15 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         let many_and_invalid = format!(
-            "directory entries changed: `f00`, `f01`, `f02`, `f03`, `f04`, `f05`, `f06`, `f07`, \
-             `f08`, `f09` and 2 more appeared; `x{}` changed type",
+            "entries changed: + `f00`, + `f01`, + `f02`, + `f03`, + `f04`, + `f05`, + `f06`, + \
+             `f07`, + `f08`, + `f09` and 2 more, ~ `x{}`",
             char::REPLACEMENT_CHARACTER
         );
         assert_eq!(shown, [
-            "directory entries changed: `b.txt` appeared; `a.txt`, `c.txt` disappeared; `d` \
-             changed type",
-            "directory entries changed: `gone` disappeared",
+            "entries changed: + `b.txt`, - `a.txt`, - `c.txt`, ~ `d`",
+            "entries changed: - `gone`",
             many_and_invalid.as_str(),
-            "the order of its entries changed",
+            "order of entries changed",
         ]);
     }
 
@@ -2162,10 +2575,12 @@ mod tests {
                 ChangedRead {
                     path: PathBuf::from("/p/a\u{e9}"),
                     written: true,
+                    content: None,
                 },
                 ChangedRead {
                     path: PathBuf::from("/p/b"),
                     written: false,
+                    content: None,
                 },
             ],
         }
@@ -2196,6 +2611,7 @@ mod tests {
         let numbers = minicbor::to_vec(vec![400_u32, 1_000_000]).unwrap();
         let connections = minicbor::to_vec(connections()).unwrap();
         let machine = minicbor::to_vec(machine_state()).unwrap();
+        let rewritten = minicbor::to_vec(rewritten()).unwrap();
         for not_cached in [Some(why), None] {
             let mut record = record();
             record.not_cached = not_cached;
@@ -2206,7 +2622,8 @@ mod tests {
                     &[
                         numbers.as_slice(),
                         connections.as_slice(),
-                        machine.as_slice()
+                        machine.as_slice(),
+                        rewritten.as_slice()
                     ]
                     .concat()
                 )
@@ -2277,12 +2694,15 @@ mod tests {
         let listed = minicbor::to_vec(connections()).unwrap();
         assert_eq!(listed.first(), Some(&0x84));
         let machine = minicbor::to_vec(machine_state()).unwrap();
+        let rewritten = minicbor::to_vec(rewritten()).unwrap();
         for not_cached in [Some(NotCachedReason::Signaled { signal: 9 }), None] {
             let mut record = record();
             record.not_cached = not_cached;
             let bytes = minicbor::to_vec(&record).unwrap();
             assert_eq!(bytes, minicbor::to_vec(&record).unwrap());
-            assert!(bytes.ends_with(&[listed.as_slice(), machine.as_slice()].concat()));
+            assert!(bytes.ends_with(
+                &[listed.as_slice(), machine.as_slice(), rewritten.as_slice()].concat()
+            ));
             let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
             assert_eq!(decoded, record);
             assert_eq!(decoded.connections, connections());
@@ -2290,7 +2710,7 @@ mod tests {
         let mut none = record();
         none.connections = Vec::new();
         let bytes = minicbor::to_vec(&none).unwrap();
-        assert!(bytes.ends_with(&[&[0x80][..], machine.as_slice()].concat()));
+        assert!(bytes.ends_with(&[&[0x80][..], machine.as_slice(), rewritten.as_slice()].concat()));
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), none);
     }
 
@@ -2338,8 +2758,10 @@ mod tests {
         let file = minicbor::to_vec(ChangedRead {
             path: PathBuf::from("/p/b"),
             written: false,
+            content: None,
         })
         .unwrap();
+        // A `None` content at the end is not written.
         assert_eq!(file, b"\x82\x44/p/b\xf4");
         // The variant index, then its one field: an array of two files.
         assert_eq!(first.get(..3), Some(&[0x82, 0x05, 0x81][..]));
@@ -2351,6 +2773,58 @@ mod tests {
         let bytes = minicbor::to_vec(&record).unwrap();
         assert_eq!(bytes, minicbor::to_vec(&record).unwrap());
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+    }
+
+    /// Whether the content of a file the command wrote changed encodes as the
+    /// third field of a changed read, and every value round-trips, alone and in a
+    /// record's rewritten files, an empty list included.
+    #[test]
+    fn rewritten_files_and_their_content_round_trip() {
+        for (content, expected) in [
+            (None, &b"\x82\x44/p/b\xf5"[..]),
+            (Some(true), &b"\x83\x44/p/b\xf5\xf5"[..]),
+            (Some(false), &b"\x83\x44/p/b\xf5\xf4"[..]),
+        ] {
+            let file = ChangedRead {
+                path: PathBuf::from("/p/b"),
+                written: true,
+                content,
+            };
+            let bytes = minicbor::to_vec(&file).unwrap();
+            assert_eq!(bytes, expected, "{content:?}");
+            assert_eq!(minicbor::decode::<ChangedRead>(&bytes).unwrap(), file);
+        }
+        for files in [Vec::new(), rewritten()] {
+            let mut record = record();
+            record.rewritten = files.clone();
+            let bytes = minicbor::to_vec(&record).unwrap();
+            assert!(bytes.ends_with(&minicbor::to_vec(&files).unwrap()));
+            let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
+            assert_eq!(decoded.rewritten, files);
+            assert_eq!(decoded, record);
+        }
+    }
+
+    /// A difference keeps the access kinds of its observation: of a path that was
+    /// read, one that was only checked, and one used several ways, and they
+    /// round-trip as its third field.
+    #[test]
+    fn differences_keep_their_access_kinds() {
+        for access in [
+            AccessBits(AccessBits::READ),
+            AccessBits(AccessBits::PROBE),
+            AccessBits(AccessBits::READ | AccessBits::LIST | AccessBits::XATTR),
+        ] {
+            let difference = Difference {
+                path: PathBuf::from("/in"),
+                change: Change::Content,
+                access,
+            };
+            let bytes = minicbor::to_vec(&difference).unwrap();
+            assert_eq!(bytes.first(), Some(&0x83));
+            assert!(bytes.ends_with(&minicbor::to_vec(access).unwrap()));
+            assert_eq!(minicbor::decode::<Difference>(&bytes).unwrap(), difference);
+        }
     }
 
     /// An attribute named `name` whose value hashes to `byte` repeated.
@@ -2445,16 +2919,15 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         let not_utf8 = format!(
-            "extended attributes changed: `user.new` appeared; `user.old` disappeared; `user.{}` \
-             changed",
+            "extended attributes changed: + `user.new`, - `user.old`, ~ `user.{}`",
             char::REPLACEMENT_CHARACTER
         );
         assert_eq!(shown, [
             not_utf8.as_str(),
             "extended attributes changed",
-            "extended attributes changed: `user.00`, `user.01`, `user.02`, `user.03`, `user.04`, \
-             `user.05`, `user.06`, `user.07`, `user.08`, `user.09` and 2 more disappeared; \
-             `user.x` changed",
+            "extended attributes changed: - `user.00`, - `user.01`, - `user.02`, - `user.03`, - \
+             `user.04`, - `user.05`, - `user.06`, - `user.07`, - `user.08`, - `user.09` and 2 \
+             more, ~ `user.x`",
         ]);
         assert_eq!(AccessBits::XATTR, 0b0010_0000);
     }

@@ -44,7 +44,7 @@ use kizz_core::{
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, Connection as StoredConnection, ContentHash,
     Difference, DirEntry, EntryKind, FileMeta, Listing, NotCachedReason, Observation, Owner,
-    PathState, RunReason, StepExit, StepKey, StepRecord, Store, Times,
+    PathState, PathType, RunReason, StepExit, StepKey, StepRecord, Store, Times,
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Connection,
@@ -401,6 +401,7 @@ impl Fixture {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: Vec::new(),
             track: Vec::new(),
@@ -530,9 +531,12 @@ impl Built {
 /// The program hash every step of these tests uses.
 const PROGRAM: ProgramHash = ProgramHash::from_bytes([7; 32]);
 
-/// The why of a record's reason, with its differences.
+/// The why of a record's reason, with its differences. Each difference must hold
+/// some access kind; the kinds are then cleared, so that a test compares the
+/// differences with [`difference`]. The tests of the cache check and of the
+/// explanations show which kinds a difference holds.
 fn differences(record: &StepRecord) -> Vec<Difference> {
-    match &record.reason {
+    let differences = match &record.reason {
         RunReason::InputsChanged { differences, .. } | RunReason::NotCached { differences, .. } => {
             differences.clone()
         },
@@ -540,16 +544,32 @@ fn differences(record: &StepRecord) -> Vec<Difference> {
         | RunReason::Always
         | RunReason::TaskCacheNever
         | RunReason::Untraced
-        | RunReason::RunNoCache => Vec::new(),
-    }
+        | RunReason::RunNoCache
+        | RunReason::Interactive => Vec::new(),
+    };
+    differences
+        .into_iter()
+        .map(|difference| {
+            assert_ne!(difference.access, AccessBits(0), "{difference}");
+            Difference {
+                access: AccessBits(0),
+                ..difference
+            }
+        })
+        .collect()
 }
 
-/// The difference of `path` with `change`.
+/// The difference of `path` with `change`, with its access kinds cleared as
+/// [`differences`] clears them.
 fn difference(
     path: PathBuf,
     change: Change,
 ) -> Difference {
-    Difference { path, change }
+    Difference {
+        path,
+        change,
+        access: AccessBits(0),
+    }
 }
 
 /// The observation of `path` in `record`.
@@ -933,8 +953,20 @@ fn always_steps_with_identical_output_leave_dependents_cached() -> TestResult {
     Ok(())
 }
 
+/// The recorded metadata of `path`, a regular file, in `record`.
+fn file_meta_of(
+    record: &StepRecord,
+    path: &Path,
+) -> TestResult<FileMeta> {
+    match &observation(record, path)?.state {
+        PathState::File { meta, .. } => Ok(*meta),
+        other => Err(format!("{} is not recorded as a file: {other:?}", path.display()).into()),
+    }
+}
+
 /// A file that was only checked is never hashed, and a change to its metadata
-/// re-runs the step; a change of its permission bits is named as such.
+/// re-runs the step; a change of its permission bits is part of the one metadata
+/// change, which keeps the recorded and the current metadata.
 #[test]
 fn a_checked_file_is_never_hashed_and_its_metadata_change_reruns() -> TestResult {
     let fixture = Fixture::new()?;
@@ -954,15 +986,20 @@ fn a_checked_file_is_never_hashed_and_its_metadata_change_reruns() -> TestResult
     let unchanged = fixture.build(&tracer, &[&step])?;
     assert!(unchanged.cached(0)?);
     assert_eq!(unchanged.hashed, 0);
+    let before = file_meta_of(&fixture.record(&step)?.ok_or("no record")?, &config)?;
 
     age(&config, 7_200)?;
     let changed = fixture.build(&tracer, &[&step])?;
     assert!(!changed.cached(0)?);
     assert_eq!(changed.hashed, 1);
     let record = fixture.record(&step)?.ok_or("no record")?;
+    let after = file_meta_of(&record, &config)?;
     assert_eq!(differences(&record), [difference(
         config.clone(),
-        Change::Metadata
+        Change::Metadata {
+            old: before,
+            new: after,
+        }
     )]);
     let PathState::File { hash, .. } = &observation(&record, &config)?.state else {
         return Err("the checked file is not recorded as a file".into());
@@ -973,13 +1010,20 @@ fn a_checked_file_is_never_hashed_and_its_metadata_change_reruns() -> TestResult
     let changed = fixture.build(&tracer, &[&step])?;
     assert!(!changed.cached(0)?);
     let record = fixture.record(&step)?.ok_or("no record")?;
+    let current = file_meta_of(&record, &config)?;
     assert_eq!(differences(&record), [difference(
         config.clone(),
-        Change::Permissions {
-            old: 0o644,
-            new: 0o600,
+        Change::Metadata {
+            old: after,
+            new: current,
         }
     )]);
+    let fields: Vec<&str> = after
+        .changed_fields(&current)
+        .iter()
+        .map(|field| field.name)
+        .collect();
+    assert!(fields.contains(&"mode"), "{fields:?}");
     Ok(())
 }
 
@@ -1163,7 +1207,10 @@ fn a_final_link_into_proc_stays_a_dependency() -> TestResult {
     let replacement = file_link.with_extension("new");
     fs::write(&replacement, "replaced")?;
     fs::rename(replacement, file_link)?;
-    links.reruns_then_hits(Some(&[difference(file_link.clone(), Change::Type)]))?;
+    links.reruns_then_hits(Some(&[difference(file_link.clone(), Change::Type {
+        old: Some(PathType::Symlink),
+        new: Some(PathType::File),
+    })]))?;
     Ok(())
 }
 
@@ -1188,7 +1235,10 @@ fn a_directory_link_into_proc_stays_a_dependency() -> TestResult {
     remove(dir_link)?;
     fs::create_dir(dir_link)?;
     fs::write(&links.through_dir, "regular version")?;
-    links.reruns_then_hits(Some(&[difference(dir_link.clone(), Change::Type)]))?;
+    links.reruns_then_hits(Some(&[difference(dir_link.clone(), Change::Type {
+        old: Some(PathType::Symlink),
+        new: Some(PathType::Directory),
+    })]))?;
     Ok(())
 }
 
@@ -1450,10 +1500,13 @@ fn results_that_are_not_cached_leave_only_a_marker() -> TestResult {
         assert_eq!(record.not_cached, rerun_why, "{kind}");
         assert_eq!(record.reason, RunReason::NotCached {
             why: why.clone(),
-            differences: vec![difference(outcome.clone(), Change::Size {
-                old: u64::try_from(kind.len())?,
-                new: 2,
-            })],
+            differences: vec![Difference {
+                access: AccessBits(AccessBits::READ),
+                ..difference(outcome.clone(), Change::Size {
+                    old: u64::try_from(kind.len())?,
+                    new: 2,
+                })
+            }],
         });
 
         // In each new build, the step runs again, and its result, which is not
@@ -1529,10 +1582,13 @@ fn an_older_record_is_never_replayed_after_a_result_that_is_not_cached() -> Test
         assert_eq!(record.not_cached, None, "{kind}");
         assert_eq!(record.reason, RunReason::NotCached {
             why,
-            differences: vec![difference(outcome.clone(), Change::Size {
-                old: u64::try_from(kind.len())?,
-                new: 2,
-            })],
+            differences: vec![Difference {
+                access: AccessBits(AccessBits::READ),
+                ..difference(outcome.clone(), Change::Size {
+                    old: u64::try_from(kind.len())?,
+                    new: 2,
+                })
+            }],
         });
 
         let hit = fixture.build(&tracer, &[&step])?;

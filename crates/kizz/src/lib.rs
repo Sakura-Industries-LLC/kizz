@@ -18,5 +18,6 @@ mod execute;
 mod fetchers;
 mod list;
 mod run;
+mod signals;
 mod ui;
 mod why;

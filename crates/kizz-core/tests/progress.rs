@@ -22,7 +22,7 @@ use std::path::PathBuf;
 
 use kizz_core::{
     BuildOutcome, BuildReport, Pass, Render, StepDecision, TaskFailure, TaskInfo, TaskResult,
-    UncheckedExit, UnexpectedExit, progress, task_id,
+    UncheckedExit, UnexpectedExit, Unsettled, progress, task_id,
 };
 use kizz_store::{
     Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision, FetchExplanation,
@@ -64,6 +64,7 @@ fn info(
         selected: vec!["ci".to_owned()],
         args: Vec::new(),
         cache_never: false,
+        interactive: false,
         source: String::new(),
     }
 }
@@ -91,6 +92,8 @@ fn step(
         verdict,
         duration_nanos: nanos,
         previous_duration_nanos: last,
+        rewritten: Vec::new(),
+        interactive: false,
     }
 }
 
@@ -147,6 +150,7 @@ fn input(path: &str) -> ChangedInput {
         change: Change::Content,
         writer: Writer::Outside,
         self_inflicted: None,
+        access: Some(kizz_store::AccessBits(kizz_store::AccessBits::READ)),
     }
 }
 
@@ -294,7 +298,7 @@ fn changed_inputs_show_the_kind_and_how_many_and_never_a_path() {
         status(vec![Reason::InputsChanged {
             inputs: vec![input("/w/src/a.rs")],
         }]),
-        "changed (1 file)"
+        "changed (1 read)"
     );
     let shown = status(vec![Reason::InputsChanged {
         inputs: vec![
@@ -304,7 +308,7 @@ fn changed_inputs_show_the_kind_and_how_many_and_never_a_path() {
             input("/w/d"),
         ],
     }]);
-    assert_eq!(shown, "changed (4 files)");
+    assert_eq!(shown, "changed (4 read)");
     assert_names_none(&shown, &["ui.rs", "crates"]);
     assert_eq!(
         status(vec![Reason::InputsChanged { inputs: Vec::new() }]),
@@ -407,6 +411,33 @@ fn an_untraced_step_is_untraced() {
     assert_eq!(status(vec![Reason::Untraced]), "untraced");
 }
 
+/// Every command of an interactive task runs every time, so its status is
+/// `always`, and its reason renders as one line that says that the task is
+/// interactive, so the command is untraced and runs every time, also where `kizz
+/// why` lists reasons.
+#[test]
+fn an_interactive_step_is_always_and_says_that_it_is_untraced_and_runs_every_time() {
+    assert_eq!(status(vec![Reason::Interactive]), "always");
+    let render = Render {
+        base: PathBuf::from("/w"),
+        home: None,
+        verbose: false,
+    };
+    let line = "the task is interactive, so the command is untraced and runs every time";
+    let verdict = Verdict::Ran(Explanation {
+        reasons: vec![Reason::Interactive],
+        repeated: Vec::new(),
+    });
+    assert_eq!(render.one_line(&verdict), line);
+    assert_eq!(render.reason_line(&Reason::Interactive), line);
+    let details = render.reason_details(&Reason::Interactive);
+    assert_eq!(details.len(), 1);
+    assert_eq!(
+        details.first().map(|detail| detail.reason.as_str()),
+        Some(line)
+    );
+}
+
 #[test]
 fn a_previous_run_that_was_not_cached_is_uncacheable_with_at_most_a_count() {
     let not_cached = |why: NotCachedReason| {
@@ -436,6 +467,7 @@ fn a_previous_run_that_was_not_cached_is_uncacheable_with_at_most_a_count() {
                     kizz_store::ChangedRead {
                         path: PathBuf::from(path),
                         written: true,
+                        content: None,
                     }
                 })
                 .collect(),
@@ -483,7 +515,7 @@ fn a_step_with_several_reasons_shows_the_first_in_the_order_of_the_table() {
                 inputs: vec![input("/w/a"), input("/w/b")],
             },
         ]),
-        "changed (2 files)"
+        "changed (2 read)"
     );
     assert_eq!(
         status(vec![
@@ -944,7 +976,7 @@ fn the_example_of_the_spec_reads_whole() {
     assert_eq!(
         lines.join("\n"),
         [
-            "test  kizz.md:258  changed (4 files)  OK  41.2s / 1m12s",
+            "test  kizz.md:258  changed (4 read)  OK  41.2s / 1m12s",
             "  step 1  cargo test --workspace --all-features  OK  41.2s / 1m12s",
             "lint  kizz.md:180  pass 2  new  FAIL  3.4s",
             "  step 1  cargo clippy --workspace  new  OK  3.3s",
@@ -1122,7 +1154,19 @@ fn the_final_line_of_every_outcome_reads_whole() {
         ),
         (
             BuildOutcome::NotSettled {
-                limit: 17,
+                stop: Unsettled::Limit { limit: 17 },
+                changing: Vec::new(),
+                written: Vec::new(),
+                worked: Vec::new(),
+            },
+            "build did not settle",
+        ),
+        (
+            BuildOutcome::NotSettled {
+                stop: Unsettled::Same {
+                    pass: 3,
+                    previous: 2,
+                },
                 changing: Vec::new(),
                 written: Vec::new(),
                 worked: Vec::new(),
@@ -1490,6 +1534,7 @@ fn changed_reads(count: usize) -> NotCachedReason {
                         PathBuf::from(format!("/w/target/release/deps/f{index:02}.rlib"))
                     },
                     written: true,
+                    content: None,
                 }
             })
             .collect(),
@@ -1643,19 +1688,20 @@ fn a_task_with_two_step_lines_keeps_every_status_and_details_each_under_its_step
         ms(2100),
     );
     assert_eq!(progress::task_lines(&render(), 1, &result, false), [
-        "build  kizz.md:3  changed (2 files)  OK  2.0s",
-        "  step 1  cc a.c  changed (2 files)  OK  1.0s",
+        "build  kizz.md:3  changed (2 read)  OK  2.0s",
+        "  step 1  cc a.c  changed (2 read)  OK  1.0s",
         "  step 2  cc b.c  new  OK  1.0s",
     ]);
     assert_eq!(progress::bare_step(&render(), &result, false), None);
     assert_eq!(progress::task_lines(&render(), 1, &result, true), [
-        "build  kizz.md:3  changed (2 files)  OK  2.0s",
-        "  step 1  cc a.c  changed (2 files)  OK  1.0s",
+        "build  kizz.md:3  changed (2 read)  OK  2.0s",
+        "  step 1  cc a.c  changed (2 read)  OK  1.0s",
         "    ran because:",
         "      2 inputs changed:",
-        "        `target/release/libkizz_core.rlib`: content changed; last written by something \
+        "        read  `target/release/libkizz_core.rlib`: content changed (hash differs); last \
+         written by something outside kizz",
+        "        read  `src/file1.rs`: content changed (hash differs); last written by something \
          outside kizz",
-        "        `src/file1.rs`: content changed; last written by something outside kizz",
         "  step 2  cc b.c  new  OK  1.0s",
         "    ran because:",
         "      never run: there is no record for this step",
@@ -1756,10 +1802,12 @@ fn changed_inputs_are_detailed_one_to_a_line() {
     assert_eq!(lines, [
         "ran because:",
         "  3 inputs changed:",
-        "    `target/release/libkizz_core.rlib`: content changed; last written by something \
+        "    read  `target/release/libkizz_core.rlib`: content changed (hash differs); last \
+         written by something outside kizz",
+        "    read  `src/file1.rs`: content changed (hash differs); last written by something \
          outside kizz",
-        "    `src/file1.rs`: content changed; last written by something outside kizz",
-        "    `src/file2.rs`: content changed; last written by something outside kizz",
+        "    read  `src/file2.rs`: content changed (hash differs); last written by something \
+         outside kizz",
     ]);
     assert_no_joined_list(&lines);
 }
@@ -1888,10 +1936,12 @@ fn every_uncacheable_reason_with_a_list_is_detailed_one_to_a_line() {
             kizz_store::ChangedRead {
                 path: PathBuf::from("/w/a.txt"),
                 written: true,
+                content: None,
             },
             kizz_store::ChangedRead {
                 path: PathBuf::from("/w/c.txt"),
                 written: false,
+                content: None,
             },
         ],
     };
@@ -1908,7 +1958,8 @@ fn every_uncacheable_reason_with_a_list_is_detailed_one_to_a_line() {
         "    `a.txt`: written by this command",
         "    `c.txt`: changed by something else while the command ran",
         "  1 input changed since:",
-        "    `a.txt`: content changed; last written by something outside kizz",
+        "    read  `a.txt`: content changed (hash differs); last written by something outside \
+         kizz",
     ]);
     assert_no_joined_list(&lines);
     let calls = full(

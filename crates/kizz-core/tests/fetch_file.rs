@@ -352,6 +352,7 @@ impl Harness {
             selected: vec!["ci".to_owned()],
             args: Vec::new(),
             cache_never: false,
+            interactive: false,
             source: source.to_owned(),
         })
     }
@@ -408,8 +409,9 @@ fn load_in(
     task: TaskInfo,
     printed: &Printed,
     caller: &BTreeMap<String, String>,
+    owned: Option<AbsolutePath>,
 ) -> ProgramLoad {
-    TaskProgram::load_noting(
+    TaskProgram::load_owning(
         task,
         printed,
         false,
@@ -417,6 +419,7 @@ fn load_in(
             fetch: engine.fetch_cache(),
             caller,
         }),
+        owned,
     )
 }
 
@@ -426,9 +429,19 @@ fn run_in(
     engine: &Engine<'_>,
     task: TaskInfo,
 ) -> Result<Ran, String> {
+    run_owning(engine, task, None)
+}
+
+/// Run the program of `task` as [`run_in`] does, in a build whose run directory's
+/// preload file, which kizz owns, is `owned`.
+fn run_owning(
+    engine: &Engine<'_>,
+    task: TaskInfo,
+    owned: Option<AbsolutePath>,
+) -> Result<Ran, String> {
     let printed = Printed::default();
     let caller = BTreeMap::new();
-    let load = load_in(engine, task, &printed, &caller);
+    let load = load_in(engine, task, &printed, &caller, owned);
     let mut changes = load.changes;
     let mut accesses = load.accesses;
     let program = load.program.map_err(|failure| failure.to_string())?;
@@ -1195,6 +1208,8 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     let first = build(
         &harness.engine(),
         &tasks,
+        &[],
+        None,
         &path,
         &Printed::default(),
         &NoEvents,
@@ -1206,6 +1221,8 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     let second = build(
         &harness.engine(),
         &tasks,
+        &[],
+        None,
         &path,
         &Printed::default(),
         &NoEvents,
@@ -1218,6 +1235,8 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     let third = build(
         &harness.engine(),
         &tasks,
+        &[],
+        None,
         &path,
         &Printed::default(),
         &NoEvents,
@@ -1235,5 +1254,57 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
         "{:?}",
         verdicts(&third)
     );
+    Ok(())
+}
+
+/// The entries of `dir`, sorted.
+fn entries(dir: &Path) -> TestResult<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// A `fetch()` whose destination is the run directory's `.kizz.json`, which kizz
+/// owns, fails the task, online and offline, by every spelling of the path, and
+/// leaves the file as it was, absent or present, with no temporary file beside
+/// it; a `.kizz.json` in a subdirectory is fetched normally.
+#[test]
+fn fetch_never_writes_the_run_directory_file() -> TestResult {
+    let harness = Harness::new()?;
+    harness.fake.set_file("https://h/data.txt", "data\n")?;
+    let owned = AbsolutePath::new(harness.path(".kizz.json"))?;
+    let online = harness.engine();
+    let offline = harness.engine().with_offline(true);
+    let absolute = owned.to_string();
+    for present in [false, true] {
+        if present {
+            harness.write(".kizz.json", "{}\n")?;
+        }
+        let before = entries(harness.project.path())?;
+        for (engine, to) in [&online, &offline].into_iter().flat_map(|engine| {
+            [".kizz.json", "./.kizz.json", absolute.as_str()].map(|to| (engine, to))
+        }) {
+            let block = format!("fetch(\"https://h/data.txt\", \"{to}\")\nprint(\"after\")\n");
+            let Err(message) = run_owning(engine, harness.task(&block)?, Some(owned.clone()))
+            else {
+                return Err(format!("the fetch to {to} succeeded").into());
+            };
+            assert!(message.contains("kizz owns this file"), "{message}");
+            assert!(message.contains(&absolute), "{message}");
+            assert_eq!(entries(harness.project.path())?, before, "{to}");
+            if present {
+                assert_eq!(harness.read(".kizz.json")?, "{}\n");
+            }
+        }
+    }
+    run_owning(
+        &online,
+        harness.task("fetch(\"https://h/data.txt\", \"sub/.kizz.json\")\n")?,
+        Some(owned),
+    )?;
+    assert_eq!(harness.read("sub/.kizz.json")?, "data\n");
     Ok(())
 }

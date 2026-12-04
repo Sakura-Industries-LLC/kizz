@@ -93,7 +93,9 @@
 //! streams, and the result's output is empty, in the shape of the request's capture
 //! mode. In both ways the program starts with an empty signal mask and `SIGPIPE`
 //! at its default action, and inherits every other disposition, so a signal that
-//! the tracer's process ignores stays ignored in it.
+//! the tracer's process ignores stays ignored in it. The untraced runner
+//! ([`Tracer::run_untraced`]) keeps the terminal the same way for such a request,
+//! as `kizz run` sends for an interactive command.
 //!
 //! The caller forwards a signal with [`Cancellation::forward`]; until the request
 //! is cancelled, the watchdog delivers each one once, to the first process until

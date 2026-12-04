@@ -106,7 +106,11 @@ Each command block starts with `command`, the command's number from 1, and its a
 * `outcome:` and how it ended: `exited with` and the code, `signaled with` and the signal, or `not found:`, `not executable:`,
   `start failed:` or `failed:` and the error;
 * `trace:` and `complete`, `incomplete` or `cached, not traced`, with each reason on a line of its own below it: its kind,
-  in a hierarchical report its process, and its detail.
+  in a hierarchical report its process, and its detail;
+* under `kizz run`, for a command that ran because inputs changed, `1 input changed:` or `N inputs changed:`,
+  then each changed input on a line of its own, as an explanation shows it: its kinds,
+  joined with `+` and padded to the longest of the list, two spaces, the path in backticks, `:`,
+  the change and `; last written by` and the writer, and under a self-inflicted input the line that says why.
 
 Arguments are separated by spaces and quoted as a POSIX shell would read them: an argument that is empty,
 or holds a character other than a letter, a digit or one of `-_./=:,+@%^`, is put in single quotes,
@@ -858,6 +862,82 @@ A number, the number of the unknown system call for `unknown_system_call`, and `
 A number, the number of the process whose program caused the reason, as `commands[].processes[].id` gives it;
 hierarchical reports only.
 It is `null` when no process is known.
+
+### `commands[].changed_inputs`
+
+An array of the inputs whose change made the command run, under `kizz run`, in the order of the command's reasons; both modes.
+It is empty for a cached command, for a command that ran for a reason that names no changed input, such as a new command,
+and always under `kizz execute`, which has no cache.
+Each element describes one input as the entry of an explanation does, from the same model.
+
+### `commands[].changed_inputs[].path`
+
+A string: the absolute path of the input; both modes.
+
+### `commands[].changed_inputs[].kind`
+
+A string, the summary kind of the input, the first of `kinds`: `read`, `exec`, `list`, `xattr`, `probe`, `missing`,
+`write` or `unknown`; both modes.
+`missing` is a path that the command looked for and did not find, and that now exists;
+`unknown` is an input whose access kinds are not known.
+
+### `commands[].changed_inputs[].kinds`
+
+An array of strings: every kind of the input, in the order `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write`, `unknown`;
+both modes.
+`missing` and `unknown` are always alone, and `write` is listed only for a self-inflicted input or one that was only written.
+
+### `commands[].changed_inputs[].change`
+
+A string, the kind of change: `content`, `metadata`, `size`, `permissions`, `owner`, `timestamps`, `type`, `appeared`,
+`disappeared`, `entries`, `order`, `attributes` or `link_target`; both modes.
+
+### `commands[].changed_inputs[].detail`
+
+A string: the text of the change as an explanation prints it, without the writer,
+such as `metadata only, not read, so not hashed: inode 1234 → 5678`; both modes.
+
+### `commands[].changed_inputs[].fields`
+
+An array of the fields that differ, one object for each, with their old and new values; both modes.
+It is empty when the change has no such field, as for `content`, `appeared`, `entries` or `order`.
+
+### `commands[].changed_inputs[].fields[].name`
+
+A string, the name of the field: `size`, `modified`, `changed`, `inode`, `device`, `mode`, `owner`, `type` or `target`; both modes.
+
+### `commands[].changed_inputs[].fields[].old`
+
+A string, the recorded value, as the explanation writes it: times in seconds since the Unix epoch with nine decimals,
+`mode` as four octal digits, `owner` as `uid:gid`; both modes.
+
+### `commands[].changed_inputs[].fields[].new`
+
+A string, the current value, written as `old` is; both modes.
+
+### `commands[].changed_inputs[].added`
+
+An array of strings: the entries of a listed directory, or the extended attributes, that appeared, every one,
+in the order of their names; empty for any other change; both modes.
+
+### `commands[].changed_inputs[].removed`
+
+An array of strings: the entries or the extended attributes that disappeared, as `added` lists them; both modes.
+
+### `commands[].changed_inputs[].retyped`
+
+An array of strings: the entries whose type changed, or the extended attributes whose value changed, as `added` lists them;
+both modes.
+
+### `commands[].changed_inputs[].writer`
+
+A string: who last wrote the input, the text that follows `last written by` in the explanation, such as `something outside kizz`;
+both modes.
+
+### `commands[].changed_inputs[].self_inflicted`
+
+A boolean, `true` when the change is self-inflicted: the command writes the input and also reads it,
+or another step writes it on every build; both modes.
 
 ### `commands[].processes`
 

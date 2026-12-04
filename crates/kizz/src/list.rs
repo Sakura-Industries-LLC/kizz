@@ -7,7 +7,7 @@
 
 use std::{env, process::ExitCode};
 
-use kizz_core::{LoadError, TargetExpr, Warning, WorkerPool, load};
+use kizz_core::{LoadError, TargetExpr, Task, Warning, WorkerPool, load};
 
 use crate::{cli::USAGE_ERROR, ui};
 
@@ -51,11 +51,7 @@ pub(crate) fn run(targets: Option<&str>) -> ExitCode {
     if let Some(expression) = expression {
         let selected = expression.select(&project.tasks);
         for chosen in &selected {
-            ui::print_task(
-                &chosen.task.location(),
-                &chosen.task.targets,
-                &chosen.task.options.words(),
-            );
+            print_task(chosen.task);
         }
         ui::print_summary(&format!(
             "{} of {all} selected by `{expression}`.",
@@ -63,7 +59,7 @@ pub(crate) fn run(targets: Option<&str>) -> ExitCode {
         ));
     } else {
         for task in &project.tasks {
-            ui::print_task(&task.location(), &task.targets, &task.options.words());
+            print_task(task);
         }
         ui::print_summary(&format!(
             "{all} in {}.",
@@ -72,6 +68,22 @@ pub(crate) fn run(targets: Option<&str>) -> ExitCode {
     }
     ui::print_warning_summary(&warnings);
     ExitCode::SUCCESS
+}
+
+/// Print one task's line, with the mark of a task that `kizz run` can run: one
+/// with a name, interactive or not.
+fn print_task(task: &Task) {
+    let interactive = task
+        .options
+        .name
+        .is_some()
+        .then_some(task.options.interactive);
+    ui::print_task(
+        &task.location(),
+        &task.targets,
+        &task.options.words(),
+        interactive,
+    );
 }
 
 /// Print each warning loudly and return their messages for the final summary.

@@ -9,10 +9,13 @@
 //! `=` is a task option and every other word is a target. The options are
 //! `name=<name>`, which names the task with the characters of a target name, uniquely
 //! within its `kizz.md`, and `cache=never`, which makes every command of the task run
-//! as if it were marked `always`. The nearest heading above the block is the task's
-//! heading. A `starlark` block nested in another fenced block is that block's content,
-//! not a task, and a `starlark` block with neither targets nor a name is not a task
-//! either, but gets a warning; its options are still checked.
+//! as if it were marked `always`, and `interactive=true`, which marks a task whose
+//! commands may get the terminal under `kizz run`; that option requires `name=` and no
+//! targets. The nearest heading above the block is the task's heading. A `starlark` block
+//! nested in another fenced block is that block's content, not a task, and a `starlark`
+//! block with neither targets nor a name is not a task either, but gets a warning; its
+//! options are still checked, and `interactive=true` in it is a configuration error
+//! instead of the warning.
 
 use std::{
     fmt,
@@ -28,7 +31,7 @@ use crate::{project::ConfigError, targets::is_valid_target, warning::Warning};
 pub const TASK_LANGUAGE: &str = "starlark";
 
 /// The keys of the task options, in the order output shows them.
-pub const TASK_OPTION_KEYS: &[&str] = &[NAME_KEY, CACHE_KEY];
+pub const TASK_OPTION_KEYS: &[&str] = &[NAME_KEY, CACHE_KEY, INTERACTIVE_KEY];
 
 /// The key of the task option that names a task.
 const NAME_KEY: &str = "name";
@@ -38,6 +41,12 @@ const CACHE_KEY: &str = "cache";
 
 /// The one value that the `cache` option accepts.
 const CACHE_NEVER: &str = "never";
+
+/// The key of the task option that marks a task interactive.
+const INTERACTIVE_KEY: &str = "interactive";
+
+/// The one value that the `interactive` option accepts.
+const INTERACTIVE_TRUE: &str = "true";
 
 /// The rule every task name follows, as error messages state it.
 pub const TASK_NAME_RULE: &str = "task names use only letters, digits, `_`, `.` and `-`";
@@ -52,6 +61,9 @@ pub struct TaskOptions {
     /// Whether `cache=never` marks the task, so every command of the task runs as if
     /// it were marked `always`.
     pub cache_never: bool,
+    /// Whether `interactive=true` marks the task, so that its commands marked
+    /// `interactive=True` may get the terminal under `kizz run`.
+    pub interactive: bool,
 }
 
 impl TaskOptions {
@@ -65,6 +77,9 @@ impl TaskOptions {
         }
         if self.cache_never {
             words.push(format!("{CACHE_KEY}={CACHE_NEVER}"));
+        }
+        if self.interactive {
+            words.push(format!("{INTERACTIVE_KEY}={INTERACTIVE_TRUE}"));
         }
         words
     }
@@ -88,6 +103,13 @@ pub enum OptionProblem {
     InvalidName,
     /// The `cache` option's value is not `never`.
     InvalidCache,
+    /// The `interactive` option's value is not `true`.
+    InvalidInteractive,
+    /// The `interactive` option is on a block with targets, so the task would be part
+    /// of a build.
+    InteractiveWithTargets,
+    /// The `interactive` option is on a block without `name=`.
+    InteractiveWithoutName,
     /// An earlier task block of the same `kizz.md` already has this name.
     DuplicateName {
         /// The line of that block's opening fence, counting from 1.
@@ -108,8 +130,8 @@ impl OptionProblem {
             },
             Self::UnknownKey => {
                 format!(
-                    "unknown task option `{option}`: the task options are `name=<name>` and \
-                     `cache=never`"
+                    "unknown task option `{option}`: the task options are `name=<name>`, \
+                     `cache=never` and `interactive=true`"
                 )
             },
             Self::RepeatedKey { key } => {
@@ -121,6 +143,23 @@ impl OptionProblem {
             Self::InvalidName => format!("invalid task name in `{option}`: {TASK_NAME_RULE}"),
             Self::InvalidCache => {
                 format!("invalid value in task option `{option}`: `cache` accepts only `never`")
+            },
+            Self::InvalidInteractive => {
+                format!(
+                    "invalid value in task option `{option}`: `interactive` accepts only `true`"
+                )
+            },
+            Self::InteractiveWithTargets => {
+                format!(
+                    "task option `{option}` is on a block with targets, but an interactive task \
+                     has no targets, because it cannot run in a build"
+                )
+            },
+            Self::InteractiveWithoutName => {
+                format!(
+                    "task option `{option}` is on a block without a name, but it requires \
+                     `name=`, because only `kizz run <name>` runs an interactive task"
+                )
             },
             Self::DuplicateName { first_line } => {
                 format!(
@@ -307,10 +346,15 @@ fn read_option(
             return Err(OptionProblem::InvalidName);
         }
         options.name = Some(value.to_owned());
-    } else if value == CACHE_NEVER {
+    } else if key == CACHE_KEY {
+        if value != CACHE_NEVER {
+            return Err(OptionProblem::InvalidCache);
+        }
         options.cache_never = true;
+    } else if value == INTERACTIVE_TRUE {
+        options.interactive = true;
     } else {
-        return Err(OptionProblem::InvalidCache);
+        return Err(OptionProblem::InvalidInteractive);
     }
     Ok(())
 }
@@ -332,10 +376,12 @@ fn finish_block(
     let mut options = TaskOptions::default();
     let mut seen: Vec<String> = Vec::new();
     let mut name_word: Option<String> = None;
+    let mut interactive_word: Option<String> = None;
     for word in block.words {
         if let Some((key, value)) = word.split_once('=') {
             match read_option(key, value, &mut options, &mut seen) {
                 Ok(()) if key == NAME_KEY => name_word = Some(word.clone()),
+                Ok(()) if key == INTERACTIVE_KEY => interactive_word = Some(word.clone()),
                 Ok(()) => {},
                 Err(problem) => {
                     valid = false;
@@ -360,7 +406,22 @@ fn finish_block(
         }
     }
 
-    if target_words == 0 && !seen.iter().any(|key| key == NAME_KEY) {
+    if let Some(word) = &interactive_word {
+        if target_words > 0 {
+            valid = false;
+            parsed
+                .errors
+                .push(place.option_error(word, OptionProblem::InteractiveWithTargets));
+        }
+        if !seen.iter().any(|key| key == NAME_KEY) {
+            valid = false;
+            parsed
+                .errors
+                .push(place.option_error(word, OptionProblem::InteractiveWithoutName));
+        }
+    }
+
+    if target_words == 0 && !seen.iter().any(|key| key == NAME_KEY) && interactive_word.is_none() {
         parsed.warnings.push(Warning::UntaggedBlock {
             file: place.relative_file.to_path_buf(),
             line: place.line,
@@ -641,14 +702,17 @@ mod tests {
             &TaskOptions {
                 name: Some("lint".to_owned()),
                 cache_never: true,
+                interactive: false,
             },
             &TaskOptions {
                 name: Some("fmt".to_owned()),
                 cache_never: true,
+                interactive: false,
             },
             &TaskOptions {
                 name: Some("docs".to_owned()),
                 cache_never: false,
+                interactive: false,
             },
         ]);
         let words: Vec<String> = parsed
@@ -701,7 +765,7 @@ mod tests {
         );
         assert_eq!(messages(&parsed), [
             "sub/kizz.md:3 (Opts): unknown task option `color=red`: the task options are \
-             `name=<name>` and `cache=never`",
+             `name=<name>`, `cache=never` and `interactive=true`",
             "sub/kizz.md:6 (Opts): task option `name=b` gives the key `name` again, which a \
              block gives once",
             "sub/kizz.md:9 (Opts): task option `cache=never` gives the key `cache` again, which \
@@ -790,5 +854,74 @@ mod tests {
             "sub/kizz.md:6 (Odd): invalid value in task option `cache=sometimes`: `cache` \
              accepts only `never`",
         ]);
+    }
+
+    /// `interactive=true` with a name and no targets marks a task interactive, and its
+    /// option words show it after the name.
+    #[test]
+    fn interactive_with_a_name_and_no_targets_is_an_interactive_task() {
+        let parsed = parse("# Greet\n\n```starlark interactive=true name=x\nrun(\"sh\")\n```\n");
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(summary(&parsed), [(3, Some("Greet"), Vec::new())]);
+        assert_eq!(parsed.tasks[0].options, TaskOptions {
+            name: Some("x".to_owned()),
+            cache_never: false,
+            interactive: true,
+        });
+        assert_eq!(
+            parsed.tasks[0].options.to_string(),
+            "name=x interactive=true"
+        );
+    }
+
+    /// `interactive=true` on a block with targets, named or not, or without a name is a
+    /// configuration error, and a block with neither a name nor a target gets that
+    /// error and no warning.
+    #[test]
+    fn interactive_needs_a_name_and_no_targets() {
+        let parsed = parse(
+            "# I\n\n```starlark ci name=a interactive=true\n```\n\n\
+             ```starlark ci interactive=true\n```\n\n```starlark interactive=true\n```\n\n\
+             ```starlark name=ok interactive=true\n```\n",
+        );
+        let targets = "is on a block with targets, but an interactive task has no targets, \
+                       because it cannot run in a build";
+        let unnamed = "is on a block without a name, but it requires `name=`, because only \
+                       `kizz run <name>` runs an interactive task";
+        assert_eq!(messages(&parsed), [
+            format!("sub/kizz.md:3 (I): task option `interactive=true` {targets}"),
+            format!("sub/kizz.md:6 (I): task option `interactive=true` {targets}"),
+            format!("sub/kizz.md:6 (I): task option `interactive=true` {unnamed}"),
+            format!("sub/kizz.md:9 (I): task option `interactive=true` {unnamed}"),
+        ]);
+        assert!(matches!(&parsed.errors[3], ConfigError::TaskOption {
+            line: 9,
+            problem: OptionProblem::InteractiveWithoutName,
+            ..
+        }));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(summary(&parsed), [(12, Some("I"), Vec::new())]);
+        assert_eq!(parsed.tasks[0].id.index, 0);
+    }
+
+    /// `interactive` accepts only `true`, once, as `cache` accepts only `never`.
+    #[test]
+    fn interactive_accepts_only_true_once() {
+        let parsed = parse(
+            "# V\n\n```starlark name=a interactive=false\n```\n\n\
+             ```starlark name=b interactive=yes\n```\n\n```starlark name=c interactive=\n```\n\n\
+             ```starlark name=d interactive=true interactive=true\n```\n",
+        );
+        assert_eq!(messages(&parsed), [
+            "sub/kizz.md:3 (V): invalid value in task option `interactive=false`: \
+             `interactive` accepts only `true`",
+            "sub/kizz.md:6 (V): invalid value in task option `interactive=yes`: `interactive` \
+             accepts only `true`",
+            "sub/kizz.md:9 (V): task option `interactive=` has an empty value",
+            "sub/kizz.md:12 (V): task option `interactive=true` gives the key `interactive` \
+             again, which a block gives once",
+        ]);
+        assert!(parsed.tasks.is_empty(), "{:?}", parsed.tasks);
     }
 }

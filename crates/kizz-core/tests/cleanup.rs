@@ -86,6 +86,7 @@ fn step(
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -111,6 +112,7 @@ fn step(
         unknown_system_calls: Vec::new(),
         connections: Vec::new(),
         machine: kizz_store::MachineStateRecord::default(),
+        rewritten: Vec::new(),
     }
 }
 

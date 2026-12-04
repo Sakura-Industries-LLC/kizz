@@ -523,8 +523,8 @@ fn lists_task_options_and_named_tasks_without_targets() {
     assert_eq!(
         all.stdout,
         "\
-kizz.md:5 (Lint) [ci, check] name=lint cache=never
-kizz.md:11 (Deploy) [] name=deploy
+kizz.md:5 (Lint) [ci, check] name=lint cache=never; runnable, not interactive
+kizz.md:11 (Deploy) [] name=deploy; runnable, not interactive
 kizz.md:17 (Fresh) [ci] cache=never
 3 tasks in 1 kizz.md file.
 ",
@@ -537,7 +537,7 @@ kizz.md:17 (Fresh) [ci] cache=never
     assert_eq!(
         ci.stdout,
         "\
-kizz.md:5 (Lint) [ci, check] name=lint cache=never
+kizz.md:5 (Lint) [ci, check] name=lint cache=never; runnable, not interactive
 kizz.md:17 (Fresh) [ci] cache=never
 2 of 3 tasks selected by `ci`.
 ",
@@ -550,6 +550,96 @@ kizz.md:17 (Fresh) [ci] cache=never
     assert_eq!(
         named.stdout, "0 of 3 tasks selected by `deploy`.\n",
         "{named:?}"
+    );
+}
+
+/// A `kizz.md` with a named task with a target, an interactive task, and a task
+/// without a name: the example of `architecture.md`.
+const RUNNABLE: &str = "# Project
+
+## Count the words
+
+```starlark ci name=count
+run(\"wc\", \"-w\", \"README.md\")
+```
+
+## Greet
+
+```starlark name=greet interactive=true
+run(\"sh\", interactive=True)
+```
+
+## Check
+
+```starlark ci
+run(\"true\")
+```
+";
+
+/// `kizz list` marks every task with a name as runnable, interactive or not, and
+/// leaves the line of a task without a name as it is; a target expression marks the
+/// tasks it selects by the same rule and never selects an interactive task, which
+/// has no targets. With `--color always`, the mark is green.
+#[test]
+fn marks_runnable_tasks_as_interactive_or_not() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "kizz.md", RUNNABLE).unwrap();
+
+    let all = list(dir.path(), &[]).unwrap();
+    assert_eq!(all.status, Some(0), "{all:?}");
+    assert_eq!(
+        all.stdout,
+        "\
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:11 (Greet) [] name=greet interactive=true; runnable, interactive
+kizz.md:17 (Check) [ci]
+3 tasks in 1 kizz.md file.
+",
+        "{all:?}"
+    );
+    assert_eq!(all.stderr, "", "{all:?}");
+
+    let ci = list(dir.path(), &["ci"]).unwrap();
+    assert_eq!(ci.status, Some(0), "{ci:?}");
+    assert_eq!(
+        ci.stdout,
+        "\
+kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:17 (Check) [ci]
+2 of 3 tasks selected by `ci`.
+",
+        "{ci:?}"
+    );
+    assert_eq!(ci.stderr, "", "{ci:?}");
+
+    let by_name = list(dir.path(), &["greet"]).unwrap();
+    assert_eq!(by_name.status, Some(0), "{by_name:?}");
+    assert_eq!(
+        by_name.stdout, "0 of 3 tasks selected by `greet`.\n",
+        "{by_name:?}"
+    );
+
+    let styled = kizz(dir.path(), &["--color", "always", "--no-banner", "list"]).unwrap();
+    assert_eq!(styled.status, Some(0), "{styled:?}");
+    let (bold, dim, green, magenta, cyan, reset) = (
+        "\u{1b}[1m",
+        "\u{1b}[2m",
+        "\u{1b}[32m",
+        "\u{1b}[35m",
+        "\u{1b}[36m",
+        "\u{1b}[0m",
+    );
+    assert_eq!(
+        styled.stdout,
+        format!(
+            "{bold}kizz.md:5 (Count the words){reset} {cyan}[ci]{reset} \
+             {magenta}name=count{reset}; {green}runnable, not interactive{reset}\n\
+             {bold}kizz.md:11 (Greet){reset} {cyan}[]{reset} \
+             {magenta}name=greet interactive=true{reset}; {green}runnable, interactive{reset}\n\
+             {bold}kizz.md:17 (Check){reset} {cyan}[ci]{reset}\n\
+             {dim}3 tasks in 1 kizz.md file.{reset}\n"
+        ),
+        "{styled:?}"
     );
 }
 
@@ -571,11 +661,53 @@ fn task_option_mistakes_are_configuration_errors() {
     assert_eq!(
         run.stderr,
         "\
-error: kizz.md:3 (Opts): unknown task option `color=red`: the task options are `name=<name>` \
-and `cache=never`
+error: kizz.md:3 (Opts): unknown task option `color=red`: the task options are `name=<name>`, \
+`cache=never` and `interactive=true`
 error: kizz.md:9 (Opts): task option `name=x` gives a name that the task at line 6 of this \
 file already has, and a name is unique within its kizz.md
 ",
         "{run:?}"
     );
+}
+
+/// `interactive=true` on a block with targets, or on a block without a name, is a
+/// configuration error that names the file, the line of the fence and the option,
+/// and `kizz list`, `kizz build` and `kizz run` exit with 2 on it.
+#[test]
+fn interactive_with_targets_or_without_a_name_is_a_configuration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "kizz.md",
+        "# Shell\n\n```starlark ci name=shell interactive=true\n```\n\n\
+         ```starlark interactive=true\n```\n\n```starlark name=ok\n```\n",
+    )
+    .unwrap();
+    let expected = "\
+error: kizz.md:3 (Shell): task option `interactive=true` is on a block with targets, but an \
+interactive task has no targets, because it cannot run in a build
+error: kizz.md:6 (Shell): task option `interactive=true` is on a block without a name, but it \
+requires `name=`, because only `kizz run <name>` runs an interactive task
+";
+    let listed = list(dir.path(), &[]).unwrap();
+    assert_eq!(listed.status, Some(2), "{listed:?}");
+    assert_eq!(listed.stdout, "", "{listed:?}");
+    assert_eq!(listed.stderr, expected, "{listed:?}");
+    for args in [["build", "ci"], ["run", "ok"]] {
+        let cache = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+            .args(PLAIN)
+            .args(args)
+            .env_clear()
+            .env("KIZZ_CACHE_DIR", cache.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            expected.lines().all(|line| stderr.contains(line)),
+            "{args:?}: {stderr}"
+        );
+    }
 }

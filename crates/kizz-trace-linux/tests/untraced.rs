@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Regression tests for explicit untraced execution, stream deadlines and cleanup.
+//! Regression tests for explicit untraced execution, stream deadlines and cleanup,
+//! and for an untraced command that keeps the terminal, on a pseudo-terminal that
+//! the test opens with `posix_openpt`.
 
 #![allow(
     clippy::disallowed_macros,
@@ -13,11 +15,16 @@
 use std::{
     collections::BTreeMap,
     error::Error,
-    ffi::OsString,
-    fs, io,
+    ffi::{CStr, OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Read as _, Write as _},
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-        unix::{fs::PermissionsExt as _, process::CommandExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{OpenOptionsExt as _, PermissionsExt as _},
+            process::CommandExt as _,
+        },
     },
     path::{Path, PathBuf},
     process::Command,
@@ -27,8 +34,8 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Cancellation, CaptureMode, EchoSink, OutputStream, RunRequest, Signal,
-    Termination, TraceError, Tracer,
+    AbsolutePath, Cancellation, CaptureMode, CapturedOutput, EchoSink, OutputStream, RunRequest,
+    Signal, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -236,6 +243,7 @@ fn helper_process() -> Outcome {
             fs::write(ready, format!("{}\n", std::process::id()))?;
             thread::sleep(Duration::from_secs(30));
         },
+        "keep-terminal" => keep_terminal(&ready)?,
         _ => return Err("unknown helper mode".into()),
     }
     Ok(())
@@ -390,4 +398,138 @@ fn a_normal_exit_cleans_up_processes_left_in_the_group() -> Outcome {
     let result = LinuxTracer::new().run_untraced(&request, &NoEcho, &Cancellation::new())?;
     assert_eq!(result.termination, Termination::Exited(0));
     wait_exited(read_pid(&ready)?)
+}
+
+/// The script of the command that keeps the terminal: it says whether its three
+/// standard streams are terminals, writes its process group to the file `$1`, reads
+/// one line that the test types, and writes it back on standard output and on
+/// standard error.
+const TERMINAL_SCRIPT: &str = r#"if [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then echo "streams:terminal"; else echo "streams:other"; fi; read -r stat < /proc/self/stat; echo "$stat" > "$1"; echo "ready"; read -r line; echo "out:$line"; echo "err:$line" >&2"#;
+
+/// The helper mode `keep-terminal`: run [`TERMINAL_SCRIPT`] untraced with a request
+/// that keeps the terminal, with `stdin` content and echo that the terminal makes
+/// meaningless, then write this process's group, how the run ended and whether its
+/// output is empty to `<ready>.result`.
+fn keep_terminal(ready: &Path) -> Outcome {
+    let stat = ready.with_extension("stat");
+    let mut request = shell(TERMINAL_SCRIPT, &[stat
+        .to_str()
+        .ok_or("invalid stat path")?])?;
+    request.terminal = true;
+    request.echo = true;
+    request.stdin = Some(b"never read\n".to_vec());
+    request.tree = false;
+    let result = LinuxTracer::new().run_untraced(&request, &NoEcho, &Cancellation::new())?;
+    let empty = result.output == CapturedOutput::empty(CaptureMode::Split);
+    // SAFETY: getpgrp has no requirements.
+    let group = unsafe { libc::getpgrp() };
+    fs::write(
+        ready.with_extension("result"),
+        format!("{group} {} {empty}\n", result.termination),
+    )?;
+    Ok(())
+}
+
+/// Open a pseudo-terminal and return its controlling side and its terminal side.
+fn open_pty() -> Outcome<(File, File)> {
+    // SAFETY: `posix_openpt` takes only flags, and returns a new descriptor or -1.
+    let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new open descriptor that nothing else owns.
+    let controller = unsafe { File::from_raw_fd(fd) };
+    // SAFETY: both calls take an open pseudo-terminal descriptor and nothing else.
+    if unsafe { libc::grantpt(controller.as_raw_fd()) } != 0
+        || unsafe { libc::unlockpt(controller.as_raw_fd()) } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut name: [libc::c_char; 256] = [0; 256];
+    // SAFETY: the buffer is writable for the length passed.
+    let error = unsafe { libc::ptsname_r(controller.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error).into());
+    }
+    // SAFETY: on success `ptsname_r` wrote a string ended by a zero byte into the
+    // buffer, which outlives the borrow.
+    let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+    let terminal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(OsStr::from_bytes(name.to_bytes()))?;
+    Ok((controller, terminal))
+}
+
+/// An untraced command that keeps the terminal has the pseudo-terminal of the
+/// process that runs it as its standard input, output and error, stays in that
+/// process's group, reads what the test types and writes it there live, and its
+/// result captures nothing, while the `stdin` content of the request is never sent.
+#[test]
+fn an_untraced_command_that_keeps_the_terminal_uses_the_pseudo_terminal() -> Outcome {
+    let directory = tempfile::tempdir()?;
+    let ready = directory.path().join("ready");
+    let (mut controller, terminal) = open_pty()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", "helper_process", "--test-threads=1"])
+        .env_clear()
+        .env(MODE, "keep-terminal")
+        .env(READY, &ready)
+        .stdin(terminal.try_clone()?)
+        .stdout(terminal.try_clone()?)
+        .stderr(terminal);
+    let mut child = command.spawn()?;
+    // Close this process's copies of the terminal side, so reading ends with `EIO`
+    // once the helper and its command have exited.
+    drop(command);
+    let mut reader = controller.try_clone()?;
+    let (send, receive) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(read @ 1..) = reader.read(&mut buffer) {
+            if send
+                .send(buffer.get(..read).unwrap_or_default().to_vec())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let wait_for = |text: &str, seen: &mut Vec<u8>| -> Outcome {
+        let started = Instant::now();
+        while !String::from_utf8_lossy(seen).contains(text) {
+            let left = TIMEOUT
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| format!("{text:?} never appeared in {seen:?}"))?;
+            seen.extend(receive.recv_timeout(left)?);
+        }
+        Ok(())
+    };
+    let typed = wait_for("ready", &mut seen).and_then(|()| {
+        controller.write_all(b"typed by the test\n")?;
+        wait_for("err:typed by the test", &mut seen)
+    });
+    if typed.is_err() {
+        drop(child.kill());
+    }
+    let status = child.wait()?;
+    drop(controller);
+    worker.join().map_err(|_| "reader panicked")?;
+    typed?;
+    assert!(status.success(), "the helper failed: {status}");
+    let seen = String::from_utf8_lossy(&seen);
+    assert!(seen.contains("streams:terminal"), "{seen}");
+    assert!(seen.contains("out:typed by the test"), "{seen}");
+    assert!(!seen.contains("never read"), "{seen}");
+    let result = fs::read_to_string(ready.with_extension("result"))?;
+    let (group, rest) = result.trim().split_once(' ').ok_or("no group")?;
+    assert_eq!(rest, format!("{} true", Termination::Exited(0)));
+    let stat = fs::read_to_string(ready.with_extension("stat"))?;
+    let (_, after) = stat.rsplit_once(')').ok_or("no command name")?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    assert_eq!(fields.get(2).copied(), Some(group), "{stat}");
+    Ok(())
 }

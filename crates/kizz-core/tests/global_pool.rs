@@ -175,7 +175,7 @@ fn build_once(
         None,
         pool,
     );
-    let report = build(&engine, &tasks, &caller, &NoPrint, &NoEvents)?;
+    let report = build(&engine, &tasks, &[], None, &caller, &NoPrint, &NoEvents)?;
     assert_eq!(report.outcome, BuildOutcome::Succeeded);
     drop(engine);
     store.close()?;

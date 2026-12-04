@@ -104,6 +104,28 @@
 //! output. `kizz run` without `--quiet` prints its warnings as they come, on
 //! standard error, and repeats them in a summary.
 //!
+//! Preload file ([`kizz_core::preload`]): after the project is loaded, under the cache
+//! lock, the build reads `.kizz.json` of the current directory, never of
+//! another. An absent file is nothing. A file that cannot be read, or whose content
+//! or `order` section is ignored, gives one held loose warning that names the file,
+//! the reason and "ignored". The usable edges order the selected tasks that the cache
+//! does not know, which have no task record; a task the cache knows keeps the order
+//! it learned, and an edge that would close a cycle is left out
+//! ([`kizz_core::build`]). The file never changes the exit status, a step key, a
+//! program hash or a record; only the order in a pass, and so the number of passes.
+//! After a build that succeeded, still under the cache lock and before the held
+//! warnings are printed, the build writes the file ([`kizz_core::preload::rewrite`])
+//! when its edges differ from the file's, through a new file renamed over it: the
+//! cache's learned order of each task it knows, and the file's usable edges of each
+//! task it does not know. A failed, unsettled or interrupted build, a build that
+//! ends with a cache error, and `kizz run` never write it. A write that fails holds
+//! the loose warning "`.kizz.json` was not saved: `<system error>`" and leaves
+//! the exit status as it was. With `--no-preload` the build does not read the file
+//! for the order and reports nothing about it; a build that succeeds still saves it,
+//! reading it then only to compare and to preserve, with each order from the cache
+//! alone. With `--no-save-preload` the file is never written; with both it is never
+//! opened.
+//!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
 //! cannot be used, and [`INTERRUPTED`] when interrupted. On Ctrl-C (`SIGINT`) the
@@ -136,6 +158,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::c_int,
+    fs, io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
@@ -144,12 +168,13 @@ use std::{
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
-    LoadError, LoadNotice, Pass, PrintSink, ProgramWrite, Project, Render, RunReport,
-    StepConnections, StepDecision, StepError, StepOutcome, TargetExpr, TaskFailure, TaskInfo,
-    TaskResult, UncheckedStep, UnknownCalls, Warning, WorkerPool, build, detail_lines, load,
+    FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
+    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
+    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning, WorkerPool,
+    build, build_edges, cache_knowledge, detail_lines, edges_to_write, identities, load, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
-    task_id, task_label,
+    task_id, task_label, usable_edges,
 };
 use kizz_store::{
     CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
@@ -166,7 +191,9 @@ use signal_hook::{
 use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    fetchers, ui,
+    fetchers,
+    signals::InteractiveSignals,
+    ui,
 };
 
 /// What `kizz build` prints beyond the lines of the tasks that ran.
@@ -207,6 +234,19 @@ pub(crate) struct Records {
     pub output: Option<PathBuf>,
 }
 
+/// What `kizz build` does with `.kizz.json`, and how many passes it may
+/// take: none of it is in a step key, a program hash or a record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Preload {
+    /// Read the file for the build order and report its warnings; off with
+    /// `--no-preload`.
+    pub read: bool,
+    /// Save the file after a build that succeeded; off with `--no-save-preload`.
+    pub save: bool,
+    /// The pass limit, `--max-passes`, in place of the default one.
+    pub max_passes: Option<NonZeroUsize>,
+}
+
 /// Where the records of a build go once its options are checked: standard
 /// output, a file whose path is absolute, or both, with the target expression
 /// that the `build` record names.
@@ -226,6 +266,7 @@ pub(crate) fn run(
     targets: Option<&str>,
     options: Options,
     records: &Records,
+    preload: Preload,
 ) -> ExitCode {
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
@@ -285,7 +326,15 @@ pub(crate) fn run(
     // releases the lock and deletes its file, and kizz exits with
     // [`USAGE_ERROR`], its status for its own errors.
     let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(&cache, &cwd, &expression, options, sink.as_ref(), &cancel);
+        let mut status = with_store(
+            &cache,
+            &cwd,
+            &expression,
+            options,
+            preload,
+            sink.as_ref(),
+            &cancel,
+        );
         if let Err(error) = lock.release() {
             ui::print_error(&error.to_string());
             status = worse(status);
@@ -329,8 +378,25 @@ pub(crate) fn interrupt_signals(signal: c_int) -> Result<Signals, String> {
     Signals::new([signal]).map_err(|error| error.to_string())
 }
 
+/// [`with_interrupts_unless`] with no command marked interactive, as in every
+/// build: each signal that `signals` delivers cancels `cancel`.
+///
+/// # Errors
+///
+/// The error of a signal thread that cannot start, as
+/// [`with_interrupts_unless`] says.
+pub(crate) fn with_interrupts<T>(
+    signals: Signals,
+    cancel: &Cancellation,
+    work: impl FnOnce() -> T,
+) -> Result<T, StartError> {
+    with_interrupts_unless(signals, cancel, &InteractiveSignals::new(), work)
+}
+
 /// Run `work` while a thread cancels `cancel` at each signal that `signals`
-/// delivers, and return what `work` returns.
+/// delivers, unless `interactive` says that it belongs to a command marked
+/// interactive of `kizz run` ([`InteractiveSignals::takes_interrupt`]), and return
+/// what `work` returns.
 ///
 /// The thread starts through `kizz_threads`, which waits and retries while the
 /// system cannot start a thread for the moment. When it still cannot start, `work`
@@ -342,9 +408,10 @@ pub(crate) fn interrupt_signals(signal: c_int) -> Result<Signals, String> {
 /// error" when reading the delivery fails. The scope that runs it waits for it
 /// before it returns, also when `work` panics. A [`CloseOnDrop`] therefore closes
 /// the delivery whichever way `work` ends, and the thread ends at its next look.
-pub(crate) fn with_interrupts<T>(
+pub(crate) fn with_interrupts_unless<T>(
     signals: Signals,
     cancel: &Cancellation,
+    interactive: &InteractiveSignals,
     work: impl FnOnce() -> T,
 ) -> Result<T, StartError> {
     let handle = signals.handle();
@@ -359,7 +426,9 @@ pub(crate) fn with_interrupts<T>(
                 let mut signals = signals;
                 while !signals.is_closed() {
                     for _signal in signals.pending() {
-                        watcher.cancel();
+                        if interactive.takes_interrupt() {
+                            watcher.cancel();
+                        }
                     }
                     thread::sleep(SIGNAL_POLL);
                 }
@@ -395,6 +464,7 @@ fn with_store(
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    preload: Preload,
     sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
@@ -405,7 +475,7 @@ fn with_store(
             return USAGE_ERROR;
         },
     };
-    let mut status = build_selected(&store, cwd, expression, options, sink, cancel);
+    let mut status = build_selected(&store, cwd, expression, options, preload, sink, cancel);
     if let Err(error) = store.close() {
         ui::print_error(&error.to_string());
         status = worse(status);
@@ -420,6 +490,7 @@ fn build_selected(
     cwd: &Path,
     expression: &TargetExpr,
     options: Options,
+    preload: Preload,
     sink: Option<&RecordSink>,
     cancel: &Cancellation,
 ) -> u8 {
@@ -432,6 +503,14 @@ fn build_selected(
     // Warnings that belong to no task are held, and printed whole when the build
     // ends, before the line of each kind.
     let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
+    // The usable edges of the preload order the tasks that the cache does not know;
+    // with `--no-preload` the file is not read, and so orders nothing.
+    let (mut found, usable) = if preload.read {
+        read_preload(cwd, &project, &mut loose)
+    } else {
+        (Found::Absent, BTreeSet::new())
+    };
+    let preload_edges = build_edges(&usable, &project.tasks);
     let selected = expression.select(&project.tasks);
     if selected.is_empty() {
         loose.push(format!(
@@ -468,6 +547,7 @@ fn build_selected(
             .and_then(|home| AbsolutePath::new(home).ok()),
         &pool,
     )
+    .with_run_directory(cwd)
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
@@ -486,8 +566,26 @@ fn build_selected(
     )
     .holding_warnings(loose)
     .with_records(sink.map(|sink| sink.targets.clone()));
-    match build(&engine, &tasks, &caller, &output, &output) {
+    match build(
+        &engine,
+        &tasks,
+        &preload_edges,
+        preload.max_passes,
+        &caller,
+        &output,
+        &output,
+    ) {
         Ok(report) => {
+            if report.outcome == BuildOutcome::Succeeded && preload.save {
+                // With `--no-preload`, the file is read now only to compare and to
+                // preserve, and nothing about it is reported.
+                if !preload.read {
+                    found = read_preload(cwd, &project, &mut Vec::new()).0;
+                }
+                if let Some(warning) = save_preload(store, cwd, &project, &found, &usable) {
+                    output.hold_loose(warning);
+                }
+            }
             let status = output.finish(&report);
             match sink {
                 Some(sink) => write_records(sink, &output.take_records(), status),
@@ -499,6 +597,69 @@ fn build_selected(
             output.print_held_warnings();
             USAGE_ERROR
         },
+    }
+}
+
+/// Read the `.kizz.json` of `cwd`, the directory where kizz runs, and of no
+/// other directory: return what it held and its usable edges as positions in
+/// `project.tasks`. An absent file is nothing. The warning of each reason the file or
+/// its `order` section is ignored is pushed to `loose`; a file that exists and
+/// cannot be read is ignored with the system's error.
+fn read_preload(
+    cwd: &Path,
+    project: &Project,
+    loose: &mut Vec<String>,
+) -> (Found, BTreeSet<(usize, usize)>) {
+    let parsed = match fs::read(cwd.join(PRELOAD_FILE_NAME)) {
+        Ok(bytes) => preload::parse(&bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (Found::Absent, BTreeSet::new());
+        },
+        Err(error) => Err(FileReason::Unreadable(error.to_string())),
+    };
+    match parsed {
+        Ok(content) => {
+            loose.extend(content.warnings());
+            let usable = usable_edges(content.edges(), &identities(&project.tasks));
+            (Found::Usable(content), usable)
+        },
+        Err(reason) => {
+            loose.push(reason.warning());
+            (Found::Ignored(reason), BTreeSet::new())
+        },
+    }
+}
+
+/// After a build that succeeded, under the cache lock, write the `.kizz.json`
+/// of `cwd` when [`preload::rewrite`] says so: the edges of [`edges_to_write`] for
+/// the tasks of `project`, from what `store` knows now and the usable edges `usable`
+/// read before the build, over the file that held `found`. The text goes to a new
+/// file in `cwd` that is renamed over it ([`replace`]), which removes the new file
+/// when a step fails. Return the warning of a write that failed, which kizz holds;
+/// it never changes the exit status. Kizz writes the file itself, untraced, so the
+/// write makes no step observation, no last-writer entry and no learned order.
+fn save_preload(
+    store: &Store,
+    cwd: &Path,
+    project: &Project,
+    found: &Found,
+    usable: &BTreeSet<(usize, usize)>,
+) -> Option<String> {
+    let failed =
+        |error: &dyn std::fmt::Display| format!("`{PRELOAD_FILE_NAME}` was not saved: {error}");
+    let known = match cache_knowledge(store, &project.tasks) {
+        Ok(known) => known,
+        Err(error) => return Some(failed(&error)),
+    };
+    let edges = edges_to_write(&project.tasks, &known, usable);
+    match preload::rewrite(found, &edges) {
+        Ok(Some(text)) => {
+            replace(&cwd.join(PRELOAD_FILE_NAME), text.as_bytes())
+                .err()
+                .map(|error| failed(&error))
+        },
+        Ok(None) => None,
+        Err(error) => Some(failed(&error)),
     }
 }
 
@@ -1056,6 +1217,17 @@ impl<'a> Output<'a> {
         self
     }
 
+    /// Hold the warning `message`, which belongs to no task, with the others, to be
+    /// printed when the build ends.
+    pub(crate) fn hold_loose(
+        &self,
+        message: String,
+    ) {
+        let mut loose = self.loose.take();
+        loose.push(message);
+        self.loose.set(loose);
+    }
+
     /// This output, writing the records of the build when `targets`, the target
     /// expression of `--json` or `--output`, is given: [`Output::finish`] builds
     /// them, and [`Output::take_records`] takes them.
@@ -1340,7 +1512,7 @@ impl Output<'_> {
                 &progress::step_line_with(&self.render, decision, result.failed_step, carries),
                 self.screen,
             );
-            for line in self.render.full(&decision.verdict) {
+            for line in self.render.decision_full(decision) {
                 ui::print_detail(&format!("  {line}"));
             }
         }
@@ -1735,13 +1907,13 @@ impl Output<'_> {
         let prints = self.prints.take();
         self.print_failures(report, &prints);
         if let BuildOutcome::NotSettled {
-            limit,
+            stop,
             changing,
             written,
             worked,
         } = &report.outcome
         {
-            self.not_settled(*limit, changing, written, worked);
+            self.not_settled(*stop, changing, written, worked);
         }
         for step in report.unchecked() {
             let location = format!(
@@ -1930,25 +2102,37 @@ impl Output<'_> {
         }
     }
 
-    /// Print, where failures are and on standard output, why a build that reached
-    /// its pass limit `limit` did not settle: the inputs `changing` that kept
+    /// Print, where failures are and on standard output, why a build that the rule
+    /// `stop` stopped did not settle: which rule, the inputs `changing` that kept
     /// changing and who writes them, the files `written` that task programs kept
     /// changing, or else the tasks `worked` that kept running commands.
     fn not_settled(
         &self,
-        limit: usize,
+        stop: Unsettled,
         changing: &[ChangingInput],
         written: &[ProgramWrite],
         worked: &[TaskInfo],
     ) {
-        let what = match (self.pass_ran.get(), self.pass_changed.get()) {
-            (true, true) => "still ran a command, and a task program still changed a file",
-            (false, true) => "a task program still changed a file",
-            (_, false) => "still ran a command",
-        };
-        ui::print_line(&format!(
-            "the build did not settle: its last allowed pass, pass {limit}, {what}"
-        ));
+        match stop {
+            Unsettled::Same { pass, previous } => {
+                ui::print_line(&format!(
+                    "the build did not settle: pass {pass} left the same tasks unsettled as \
+                     pass {previous}"
+                ));
+            },
+            Unsettled::Limit { limit } => {
+                let what = match (self.pass_ran.get(), self.pass_changed.get()) {
+                    (true, true) => "still ran a command, and a task program still changed a file",
+                    (false, true) => "a task program still changed a file",
+                    (_, false) => "still ran a command",
+                };
+                let passes = if limit == 1 { "pass" } else { "passes" };
+                ui::print_line(&format!(
+                    "the build did not settle: it reached the limit of {limit} {passes} \
+                     (--max-passes), and pass {limit} {what}"
+                ));
+            },
+        }
         if changing.is_empty() && written.is_empty() {
             for task in worked {
                 ui::print_detail(&format!(
@@ -2134,6 +2318,7 @@ mod tests {
                 selected: vec!["ci".to_owned()],
                 args: Vec::new(),
                 cache_never: false,
+                interactive: false,
                 source: String::new(),
             },
             decisions: verdicts
@@ -2153,6 +2338,8 @@ mod tests {
                         },
                         duration_nanos: None,
                         previous_duration_nanos: None,
+                        rewritten: Vec::new(),
+                        interactive: false,
                     }
                 })
                 .collect(),

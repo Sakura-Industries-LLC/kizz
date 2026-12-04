@@ -437,7 +437,7 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
             &bare_step(1, "cat out.txt", "OK"),
             &task("Make", "kizz.md:10", 1, NEW, "OK"),
             &bare_step(1, "sh -c echo made > out.txt", "OK"),
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "cat out.txt", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
@@ -495,12 +495,12 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
             "    ran because:",
             &format!("      {NEVER_RUN}"),
             &pass(2),
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "cat out.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
-            "        `out.txt`: appeared; last written by step 1 of kizz.md:10 (Make) in this \
-             build",
+            "        missing  `out.txt`: looked for and not found, now appeared; last written by \
+             step 1 of kizz.md:10 (Make) in this build",
             &pass(3),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
         ])
@@ -673,11 +673,11 @@ fn a_task_program_that_changes_an_input_runs_the_command_again() -> TestResult {
             &task("Update", "kizz.md:10", 1, "program changed", "OK"),
             "pass 2: a task program changed a file in pass 1, so every selected task is checked \
              again",
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 read)", "OK"),
             &bare_step(1, "cat in.txt", "OK"),
             "    ran because:",
             "      1 input changed:",
-            "        `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
+            "        read  `in.txt`: size changed from 4 to 11 bytes; last written by the program of \
              kizz.md:10 (Update) in this build",
             &pass(3),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
@@ -973,7 +973,7 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
             &bare_step(1, "cat gen.txt", "FAIL"),
             &task("Gen", "kizz.md:10", 1, NEW, "OK"),
             &bare_step(1, "sh -c echo gen > gen.txt", "OK"),
-            &task("Check", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Check", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "cat gen.txt", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
@@ -1011,7 +1011,7 @@ fn a_task_whose_program_a_later_task_builds_runs_again_once_it_exists() -> TestR
             &bare_step(1, "gen", "FAIL"),
             &task("Compile", "kizz.md:11", 1, NEW, "OK"),
             &bare_step(1, "cp gen.sh bin/gen", "OK"),
-            &task("Use", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Use", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, "gen", "OK"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1",
         ])
@@ -1115,7 +1115,7 @@ fn a_script_that_loses_its_execute_bits_runs_again_and_fails() -> TestResult {
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(1), "{third:?}");
     let mut expected = lines(&[
-        &task("Tool", "kizz.md:3", 1, "changed (1 file)", "FAIL"),
+        &task("Tool", "kizz.md:3", 1, "changed (1 read)", "FAIL"),
         &bare_step(1, "./tool.sh", "FAIL"),
         "━━ FAIL Tool  kizz.md:3  step 1 ━━",
         "command: ./tool.sh",
@@ -1318,7 +1318,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             assert_eq!(
                 untimed(&third),
                 text(&[
-                    &task("Copy", "kizz.md:3", 1, "changed (1 file)", "OK"),
+                    &task("Copy", "kizz.md:3", 1, "changed (1 read)", "OK"),
                     &bare_step(1, copy, "OK"),
                     "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
                 ])
@@ -1722,7 +1722,7 @@ fn a_command_that_read_an_extended_attribute_runs_again_when_it_changes() -> Tes
     set_attribute(&input, "user.kizz", b"two")?;
     let third = project.run("", &["build", "ci"])?;
     assert_eq!(third.status, Some(0), "{third:?}");
-    let changed = "changed (1 file)";
+    let changed = "changed (1 read)";
     assert!(
         untimed(&third).starts_with(&text(&[
             &task("Attr", "kizz.md:3", 1, changed, "OK"),
@@ -1815,10 +1815,11 @@ fn an_incompletely_traced_command_is_a_loud_warning() -> TestResult {
     Ok(())
 }
 
-/// Tasks that keep changing each other's inputs stop at the pass limit, one more
-/// than the number of tasks; the build names the inputs that kept changing and who
-/// writes them on standard output, where failures are, before the final line, and
-/// exits with status 1, with nothing on standard error.
+/// Tasks that keep changing each other's inputs work in every pass, so pass 3 leaves
+/// the same tasks unsettled as pass 2 and the build stops by the early stop, which
+/// it names and not the limit; the build names the inputs that kept changing and
+/// who writes them on standard output, where failures are, before the final line,
+/// and exits with status 1, with nothing on standard error.
 #[test]
 fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     let project = Project::new()?;
@@ -1843,15 +1844,15 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
             &bare_step(1, ping, "OK"),
             &task("Pong", "kizz.md:10", 1, NEW, "OK"),
             &bare_step(1, reply, "OK"),
-            &task("Ping", "kizz.md:3", 2, "changed (1 file)", "OK"),
+            &task("Ping", "kizz.md:3", 2, "changed (1 missing)", "OK"),
             &bare_step(1, ping, "OK"),
-            &task("Pong", "kizz.md:10", 2, "changed (1 file)", "OK"),
+            &task("Pong", "kizz.md:10", 2, "changed (1 read)", "OK"),
             &bare_step(1, reply, "OK"),
-            &task("Ping", "kizz.md:3", 3, "changed (1 file)", "OK"),
+            &task("Ping", "kizz.md:3", 3, "changed (1 read)", "OK"),
             &bare_step(1, ping, "OK"),
-            &task("Pong", "kizz.md:10", 3, "changed (1 file)", "OK"),
+            &task("Pong", "kizz.md:10", 3, "changed (1 read)", "OK"),
             &bare_step(1, reply, "OK"),
-            "the build did not settle: its last allowed pass, pass 3, still ran a command",
+            "the build did not settle: pass 3 left the same tasks unsettled as pass 2",
             "  these inputs kept changing:",
             "  `a.txt`, read by step 1 of kizz.md:10 (Pong), last written by step 1 of kizz.md:3 \
              (Ping) in this build",
@@ -1862,6 +1863,125 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     );
     assert_eq!(run.stderr, "", "{run:?}");
     assert!(!project.has_lock_file());
+    Ok(())
+}
+
+/// One task whose program changes its own input on every run works in every pass,
+/// so the build stops by the early stop at the end of pass 3, names the task and the
+/// path it keeps changing, and does not mention the limit.
+#[test]
+fn a_task_that_changes_its_own_input_stops_by_the_early_stop() -> TestResult {
+    let project = Project::new()?;
+    project.write("count.txt", "")?;
+    project.kizz_md("", &[(
+        "Count",
+        "fs.write(\"count.txt\", fs.read(\"count.txt\") + \"+\")",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let output = untimed(&run);
+    let tail: Vec<&str> = output.lines().rev().take(4).collect();
+    let [last, file, heading, first] = tail.as_slice() else {
+        return Err(format!("too few lines: {run:?}").into());
+    };
+    assert!(
+        last.starts_with("build did not settle: 1 task, "),
+        "{run:?}"
+    );
+    assert_eq!(
+        [*first, *heading, *file],
+        [
+            "the build did not settle: pass 3 left the same tasks unsettled as pass 2",
+            "  task programs kept changing these files:",
+            "  `count.txt`, written by the program of kizz.md:3 (Count)",
+        ],
+        "{run:?}"
+    );
+    assert!(!output.contains("limit"), "{run:?}");
+    assert!(!output.contains("pass 4"), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("count.txt"))?, "+++");
+    assert_eq!(run.stderr, "", "{run:?}");
+    Ok(())
+}
+
+/// Write the tasks `Reader`, which reads `m.txt` with a command, and `Osc`, whose
+/// program appends to `b.txt` on every run and changes `m.txt` on every second run,
+/// so `Reader` works in every second pass only and the early stop never applies.
+fn oscillation(project: &Project) -> TestResult {
+    project.write("b.txt", "")?;
+    project.kizz_md("", &[
+        (
+            "Reader",
+            "run(\"sh\", \"-c\", \"cat m.txt 2>/dev/null; true\")",
+        ),
+        (
+            "Osc",
+            "b = fs.read(\"b.txt\")\nfs.write(\"b.txt\", b + \"+\")\nfs.write(\"m.txt\", \
+             str(len(b) // 2))",
+        ),
+    ])
+}
+
+/// An oscillation whose working tasks differ from pass to pass stops at the limit
+/// that `--max-passes=4` sets, after pass 4, and names the rule, the tasks and the
+/// paths.
+#[test]
+fn an_oscillation_stops_at_the_limit_of_max_passes() -> TestResult {
+    let project = Project::new()?;
+    oscillation(&project)?;
+    let run = project.run("", &["build", "--max-passes=4", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let output = untimed(&run);
+    assert!(
+        output.lines().any(|line| {
+            line == "the build did not settle: it reached the limit of 4 passes \
+                     (--max-passes), and pass 4 still ran a command, and a task program \
+                     still changed a file"
+        }),
+        "{run:?}"
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("  `m.txt`, read by step 1 of kizz.md:3 (Reader)")),
+        "{run:?}"
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line == "  `b.txt`, written by the program of kizz.md:10 (Osc)"),
+        "{run:?}"
+    );
+    assert!(!output.contains("pass 5"), "{run:?}");
+    assert!(!output.contains("left the same tasks"), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("b.txt"))?, "++++");
+    Ok(())
+}
+
+/// `--max-passes=0`, `-1` and `x` are usage errors that run nothing; with
+/// `--max-passes=1`, a build that runs a command fails by the limit, and the next
+/// build, which runs nothing, succeeds.
+#[test]
+fn max_passes_is_checked_and_one_pass_allows_only_a_build_that_runs_nothing() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Touch", "run(\"touch\", \"ran.txt\")")])?;
+    for value in ["0", "-1", "x"] {
+        let option = format!("--max-passes={value}");
+        let run = project.run("", &["build", &option, "ci"])?;
+        assert_eq!(run.status, Some(2), "{option}: {run:?}");
+        assert!(!project.root.join("ran.txt").exists(), "{option}");
+    }
+    let first = project.run("", &["build", "--max-passes=1", "ci"])?;
+    assert_eq!(first.status, Some(1), "{first:?}");
+    assert!(
+        untimed(&first).lines().any(|line| {
+            line == "the build did not settle: it reached the limit of 1 pass (--max-passes), \
+                     and pass 1 still ran a command"
+        }),
+        "{first:?}"
+    );
+    let second = project.run("", &["build", "--max-passes=1", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
     Ok(())
 }
 
@@ -2010,7 +2130,7 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
         ])
     );
 
-    let file_changed = "changed (1 file)";
+    let file_changed = "changed (1 read)";
     relink("input.txt", &file_link)?;
     reruns_then_hits(&project, &command, file_changed)?;
     relink("/proc/version", &file_link)?;
@@ -2018,160 +2138,321 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
     fs::remove_file(&file_link)?;
     fs::write(file_link, "replaced\n")?;
     reruns_then_hits(&project, &command, file_changed)?;
+    // The directory link is only followed on the way to `version`, never read.
     relink("inputs", &dir_link)?;
-    reruns_then_hits(&project, &command, file_changed)?;
+    reruns_then_hits(&project, &command, "changed (1 probe)")?;
     assert!(!project.has_lock_file());
     Ok(())
 }
 
-/// The review's example: a command that reads `input` and then rewrites it. Its
-/// result is not cached, without a warning, because the command itself changed
-/// the file, and the next build runs it again with a reason that names `input` and
-/// says that the command wrote it.
+/// The `kizz.md` body of a task that reads `input` and rewrites it with `new`, a
+/// command that changes its input once and then leaves it as it is.
+const REWRITE_INPUT: &str = "run(\"sh\", \"-c\", \"cat input > output; printf 'new\\\\n' > \
+                             input\")";
+
+/// The command of [`REWRITE_INPUT`] as a step line shows it.
+const REWRITE_COMMAND: &str = "sh -c cat input > output; printf 'new\\n' > input";
+
+/// The review's example: a command that reads `input` and then rewrites it with
+/// other content. Its result is cached, without a warning and with no status
+/// `uncacheable`, and the build runs it again in pass 2, with a reason that names
+/// `input` as rewritten by this command; that run writes the same content, so the
+/// build settles in two passes and succeeds, and the next build is a cache hit
+/// that runs nothing. A second task, which runs once, keeps the build's pass limit
+/// above two.
 #[test]
-fn a_command_that_rewrites_a_file_it_read_runs_again_without_a_warning() -> TestResult {
+fn a_command_that_rewrites_a_file_it_read_settles_in_two_passes() -> TestResult {
     let project = Project::new()?;
     project.write("input", "the old input\n")?;
-    project.kizz_md("", &[(
-        "Rewrite",
-        "run(\"sh\", \"-c\", \"cat input > output; printf 'new\\\\n' > input\")",
-    )])?;
-    let command = "sh -c cat input > output; printf 'new\\n' > input";
+    project.kizz_md("", &[
+        ("Rewrite", REWRITE_INPUT),
+        ("Other", "run(\"true\")"),
+    ])?;
 
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
-    assert!(
-        untimed(&first).starts_with(&text(&[
+    assert_eq!(
+        untimed(&first),
+        text(&[
             &task("Rewrite", "kizz.md:3", 1, NEW, "OK"),
-            &bare_step(1, command, "OK"),
-        ])),
-        "{first:?}"
+            &bare_step(1, REWRITE_COMMAND, "OK"),
+            &task("Other", "kizz.md:10", 1, NEW, "OK"),
+            &bare_step(1, "true", "OK"),
+            &task("Rewrite", "kizz.md:3", 2, "changed (1 read)", "OK"),
+            &bare_step(1, REWRITE_COMMAND, "OK"),
+            "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
+        ])
     );
     assert_eq!(first.stderr, "", "{first:?}");
+    assert_eq!(fs::read_to_string(project.root.join("output"))?, "new\n");
+    assert_eq!(fs::read_to_string(project.root.join("input"))?, "new\n");
+    for record in project.step_records()? {
+        assert_eq!(record.not_cached, None, "{record:?}");
+        assert!(
+            record
+                .rewritten
+                .iter()
+                .all(|file| file.content == Some(false)),
+            "{record:?}"
+        );
+    }
+
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
     assert_eq!(
-        fs::read_to_string(project.root.join("output"))?,
-        "the old input\n"
+        untimed(&second),
+        text(&[
+            "ok: 2 tasks unchanged",
+            "build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached",
+        ])
     );
-    let records = project.step_records()?;
-    let record = records.first().ok_or("no record")?;
+    assert_eq!(second.stderr, "", "{second:?}");
+    assert!(!project.has_lock_file());
+    Ok(())
+}
+
+/// `--explain` lists what a step rewrote of its own inputs under the run that
+/// rewrote them, `rewrote N of its own inputs:`, each file saying that its content
+/// changed and that the step runs again next pass, and the run in pass 2 names each
+/// file as rewritten by this command, last written by this command, and its status
+/// counts them by kind; `--verbose` prints the same lists under the task lines,
+/// pass 2's run listing both files as rewritten with the same content, `kizz why`
+/// the reasons of the last run, and no status reads `uncacheable`.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one golden test of the three outputs that show the same lists"
+)]
+fn a_step_that_rewrites_files_it_read_lists_them_and_runs_again() -> TestResult {
+    let body = "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new > a.txt; echo new > \
+                b.txt\")";
+    let command = "sh -c cat a.txt b.txt > output; echo new > a.txt; echo new > b.txt";
+    let start = || -> TestResult<Project> {
+        let project = Project::new()?;
+        project.write("a.txt", "old a\n")?;
+        project.write("b.txt", "old b\n")?;
+        project.kizz_md("", &[("Rewrite", body), ("Other", "run(\"true\")")])?;
+        Ok(project)
+    };
+    let rewrote = |indent: &str| {
+        [
+            format!("{indent}rewrote 2 of its own inputs:"),
+            format!(
+                "{indent}  read+write  `a.txt`: rewritten by this command, content changed; runs \
+                 again next pass"
+            ),
+            format!(
+                "{indent}  read+write  `b.txt`: rewritten by this command, content changed; runs \
+                 again next pass"
+            ),
+        ]
+        .join("\n")
+    };
+    let rewrote_same = |indent: &str| {
+        [
+            format!("{indent}rewrote 2 of its own inputs:"),
+            format!(
+                "{indent}  read+write  `a.txt`: rewritten by this command with the same content"
+            ),
+            format!(
+                "{indent}  read+write  `b.txt`: rewritten by this command with the same content"
+            ),
+        ]
+        .join("\n")
+    };
+    let ran_again = |indent: &str| {
+        let reason = |file: &str| {
+            [
+                format!(
+                    "{indent}    read+write  `{file}`: rewritten by this command, content \
+                     changed; last written by this command on its previous run"
+                ),
+                format!(
+                    "{indent}      re-ran because `{file}` changed; this command writes that \
+                     file and also reads it"
+                ),
+            ]
+            .join("\n")
+        };
+        format!(
+            "{indent}ran because:\n{indent}  2 inputs changed:\n{}\n{}",
+            reason("a.txt"),
+            reason("b.txt")
+        )
+    };
+
+    let plain = start()?;
+    let built = plain.run("", &["build", "ci"])?;
+    assert_eq!(built.status, Some(0), "{built:?}");
+    let shown = untimed(&built);
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 2, "changed (2 read)", "OK"),
+            bare_step(1, command, "OK")
+        )),
+        "{built:?}"
+    );
+    for hidden in [
+        "`a.txt`",
+        "`b.txt`",
+        "rewrote",
+        "ran because",
+        "uncacheable",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden} in {built:?}");
+    }
+    let why = plain.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(why.stdout.contains(&ran_again("    ")), "{why:?}");
+    for line in why.stdout.lines() {
+        assert!(line.matches('`').count() <= 2, "two paths on {line:?}");
+    }
+
+    let explained = start()?.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(explained.status, Some(0), "{explained:?}");
+    let shown = untimed(&explained);
+    assert!(
+        shown.contains(&format!(
+            "{}\n    ran because:\n      {NEVER_RUN}\n{}\n",
+            bare_step(1, command, "OK"),
+            rewrote("    ")
+        )),
+        "{explained:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 2, "changed (2 read)", "OK"),
+            bare_step(1, command, "OK"),
+            ran_again("    ")
+        )),
+        "{explained:?}"
+    );
+    assert!(!shown.contains("uncacheable"), "{explained:?}");
+
+    let verbose = start()?.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    let shown = untimed(&verbose);
+    assert!(
+        shown.contains(&format!(
+            "{}\n  ran because:\n    {NEVER_RUN}\n{}\n",
+            task("Rewrite", "kizz.md:3", 1, NEW, "OK"),
+            rewrote("  ")
+        )),
+        "{verbose:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "{}\n{}\n{}\n",
+            task("Rewrite", "kizz.md:3", 2, "changed (2 read)", "OK"),
+            ran_again("  "),
+            rewrote_same("  ")
+        )),
+        "{verbose:?}"
+    );
+    assert!(!shown.contains("uncacheable"), "{verbose:?}");
+    Ok(())
+}
+
+/// A command that reads files and then rewrites one with the same bytes, opens
+/// another for writing without writing, and only sets the time of a third, takes
+/// one pass: its result is cached, its record lists the files with the same
+/// content, and the next build is a cache hit.
+#[test]
+fn a_rewrite_with_the_same_bytes_an_open_for_writing_or_a_new_time_takes_one_pass() -> TestResult {
+    let project = Project::new()?;
+    project.write("a", "same\n")?;
+    project.write("b", "kept\n")?;
+    project.write("c", "timed\n")?;
+    let script = "cat a b c > /dev/null; printf 'same\\\\n' > a; : >> b; touch -t 200001010000 c";
+    project.kizz_md("", &[(
+        "Same",
+        &format!("run(\"sh\", \"-c\", \"{script}\")"),
+    )])?;
+    let command = "sh -c cat a b c > /dev/null; printf 'same\\n' > a; : >> b; touch -t \
+                   200001010000 c";
+
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
-        record.not_cached,
-        Some(NotCachedReason::ChangedAfterRead {
-            files: vec![ChangedRead {
-                path: project.root.join("input"),
-                written: true,
-            }],
+        untimed(&first),
+        text(&[
+            &task("Same", "kizz.md:3", 1, NEW, "OK"),
+            &bare_step(1, &cut(command), "OK"),
+            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
+        ])
+    );
+    assert_eq!(first.stderr, "", "{first:?}");
+    let records = project.step_records()?;
+    let [record] = records.as_slice() else {
+        return Err(format!("expected one record, found {records:?}").into());
+    };
+    assert_eq!(record.not_cached, None, "{record:?}");
+    assert!(
+        record
+            .rewritten
+            .iter()
+            .all(|file| file.written && file.content == Some(false)),
+        "{record:?}"
+    );
+    assert!(
+        record.rewritten.contains(&ChangedRead {
+            path: project.root.join("c"),
+            written: true,
+            content: Some(false),
         }),
         "{record:?}"
     );
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    let status = "uncacheable (1 file)";
-    assert!(
-        untimed(&second).starts_with(&text(&[
-            &task("Rewrite", "kizz.md:3", 1, status, "OK"),
-            &bare_step(1, command, "OK"),
-        ])),
-        "{second:?}"
-    );
-    assert_eq!(second.stderr, "", "{second:?}");
-    // The progress lines name no file; `kizz why` names `input` and who changed it.
-    assert!(!untimed(&second).contains("`input`"), "{second:?}");
-    let why = project.run("", &["why"])?;
-    assert!(
-        why.stdout.contains(
-            "      the previous run could not be cached: a file changed after the command read \
-             it:\n        `input`: written by this command\n"
-        ),
-        "{why:?}"
+    assert_eq!(
+        untimed(&second),
+        text(&[
+            "ok: 1 task unchanged",
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        ])
     );
     Ok(())
 }
 
-/// The user's case of step 2a: a build whose step rewrites files that it read.
-/// By default its progress lines show the short status `uncacheable (2 files)`,
-/// once, on the task line, and no path; `--verbose` prints the detail under the
-/// task line, one file to a line with who changed it; and `--explain` and
-/// `kizz why` give every file with who changed it, one to a line.
+/// A step that changed its own input in a run that no pass of its build followed,
+/// here `kizz run`, runs again in the next build, for that input, rewritten by
+/// this command.
 #[test]
-fn a_step_that_rewrites_files_it_read_has_a_short_status_and_a_formatted_detail() -> TestResult {
+fn a_step_whose_rewrite_no_pass_followed_runs_again_in_the_next_build() -> TestResult {
     let project = Project::new()?;
-    project.write("a.txt", "old a\n")?;
-    project.write("b.txt", "old b\n")?;
-    project.kizz_md("", &[(
-        "Rewrite",
-        "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new >> a.txt; echo new >> \
-         b.txt\")",
-    )])?;
-    let command = "sh -c cat a.txt b.txt > output; echo new >> a.txt; echo new >> b.txt";
-    let first = project.run("", &["build", "ci"])?;
-    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("input", "the old input\n")?;
+    project.write(
+        "kizz.md",
+        &format!(
+            "# Rewrite\n\n```starlark ci name=rewrite\nenv.inherit(\"PATH\")\n{REWRITE_INPUT}\n\
+             ```\n"
+        ),
+    )?;
+    let ran = project.run("", &["run", "rewrite"])?;
+    assert_eq!(ran.status, Some(0), "{ran:?}");
+    assert_eq!(fs::read_to_string(project.root.join("input"))?, "new\n");
 
-    let detail = "the previous run could not be cached: 2 files changed after the command read \
-                  them:";
-    let files = [
-        "`a.txt`: written by this command",
-        "`b.txt`: written by this command",
-    ];
-    let block = |indent: &str| {
-        let mut lines = vec![
-            format!("{indent}ran because:"),
-            format!("{indent}  {detail}"),
-        ];
-        lines.extend(files.iter().map(|file| format!("{indent}    {file}")));
-        lines.join("\n")
-    };
-
-    let plain = project.run("", &["build", "ci"])?;
-    assert_eq!(plain.status, Some(0), "{plain:?}");
-    let shown = untimed(&plain);
+    let built = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(built.status, Some(0), "{built:?}");
+    let shown = untimed(&built);
     assert!(
         shown.starts_with(&text(&[
-            &task("Rewrite", "kizz.md:3", 1, "uncacheable (2 files)", "OK"),
-            &bare_step(1, command, "OK"),
+            &task("rewrite", "kizz.md:3", 1, "changed (1 read)", "OK"),
+            &bare_step(1, REWRITE_COMMAND, "OK"),
+            "    ran because:",
+            "      1 input changed:",
+            "        read+write  `input`: rewritten by this command, content changed; last \
+             written by this command on its previous run",
         ])),
-        "{plain:?}"
-    );
-    assert_eq!(shown.matches("uncacheable").count(), 1, "{plain:?}");
-    for hidden in ["`a.txt`", "`b.txt`", "written by", "ran because"] {
-        assert!(!shown.contains(hidden), "{hidden} in {plain:?}");
-    }
-
-    let verbose = project.run("", &["--verbose", "build", "ci"])?;
-    assert_eq!(verbose.status, Some(0), "{verbose:?}");
-    let shown = untimed(&verbose);
-    assert!(
-        shown.contains(&format!(
-            "{}\n{}\n",
-            task("Rewrite", "kizz.md:3", 1, "uncacheable (2 files)", "OK"),
-            block("  ")
-        )),
-        "{verbose:?}"
+        "{built:?}"
     );
     assert!(
-        shown.contains(&format!("\n{}\n", bare_step(1, command, "OK"))),
-        "{verbose:?}"
+        shown.ends_with("build succeeded: 1 task, 0 failed, 1 ran, 0 cached\n"),
+        "{built:?}"
     );
-    assert_eq!(shown.matches(detail).count(), 1, "{verbose:?}");
-
-    let explained = project.run("", &["build", "--explain", "ci"])?;
-    assert_eq!(explained.status, Some(0), "{explained:?}");
-    assert!(
-        untimed(&explained).contains(&format!(
-            "{}\n{}\n",
-            bare_step(1, command, "OK"),
-            block("    ")
-        )),
-        "{explained:?}"
-    );
-
-    let why = project.run("", &["why"])?;
-    assert_eq!(why.status, Some(0), "{why:?}");
-    assert!(why.stdout.contains(&block("    ")), "{why:?}");
-    for line in why.stdout.lines() {
-        assert!(line.matches('`').count() <= 2, "two paths on {line:?}");
-    }
     Ok(())
 }
 
@@ -2237,10 +2518,63 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
             files: vec![ChangedRead {
                 path: project.root.join("input"),
                 written: false,
+                content: None,
             }],
         }),
         "{record:?}"
     );
+    assert!(!project.has_lock_file());
+    Ok(())
+}
+
+/// A command that reads a file, waits on a FIFO, and then rewrites the file
+/// itself; the test edits the file while the command waits, between the command's
+/// read and its own write. That is a change by something else: the result is not
+/// cached, the build ends with the same warning line as for any such change, and
+/// the record names the file as changed by something else.
+#[test]
+fn a_file_changed_between_the_read_and_the_commands_own_write_is_a_loud_warning() -> TestResult {
+    let project = Project::new()?;
+    project.write("input", "the old input\n")?;
+    make_fifo(&project.root.join("fifo"))?;
+    let script = "cat input > copy; : > started; cat fifo; echo mine > input";
+    project.kizz_md("", &[(
+        "Wait",
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+    )])?;
+    let (child, lines) = project.start_build()?;
+    project.write("input", "edited while the command ran\n")?;
+    {
+        let mut fifo = fs::OpenOptions::new()
+            .write(true)
+            .open(project.root.join("fifo"))?;
+        io::Write::write_all(&mut fifo, b"done\n")?;
+    }
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{rest:?} {stderr}");
+    let shown: Vec<&str> = rest
+        .iter()
+        .map(|line| support::untimed_line(line))
+        .collect();
+    let kind = warning_kind("1 file changed by something else during a run", "kizz.md:3");
+    assert!(shown.contains(&kind.as_str()), "{rest:?}");
+    assert_eq!(fs::read_to_string(project.root.join("input"))?, "mine\n");
+    let records = project.step_records()?;
+    let record = records.first().ok_or("no record")?;
+    assert_eq!(
+        record.not_cached,
+        Some(NotCachedReason::ChangedAfterRead {
+            files: vec![ChangedRead {
+                path: project.root.join("input"),
+                written: false,
+                content: None,
+            }],
+        }),
+        "{record:?}"
+    );
+    assert_eq!(record.rewritten, Vec::new());
     assert!(!project.has_lock_file());
     Ok(())
 }
@@ -2758,7 +3092,7 @@ fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
         text(&[
             &task("Stamp", "kizz.md:3", 1, "always", "OK"),
             &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
-            &task("Check", "kizz.md:10", 1, "changed (1 file)", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed (1 read)", "OK"),
             &bare_step(1, "cat shared.txt", "OK"),
             &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
             "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
@@ -2802,7 +3136,7 @@ fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
         text(&[
             &task("Stamp", "kizz.md:3", 1, "always", "OK"),
             &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
-            &task("Check", "kizz.md:10", 1, "changed (1 file)", "OK"),
+            &task("Check", "kizz.md:10", 1, "changed (1 read)", "OK"),
             &bare_step(1, "cat shared.txt", "OK"),
             &task("Connect", "kizz.md:17", 1, "always", "OK"),
             &bare_step(1, &command, "OK"),
@@ -3801,8 +4135,15 @@ fn expected_records() -> Vec<Value> {
         step_record("Bad", 24, 1, bad, NEW, false),
         task_record("Ignore", 31, 1, NEW, true),
         step_record("Ignore", 31, 1, "false", NEW, true),
-        task_record("Use", 10, 2, "changed (1 file)", true),
-        step_record("Use", 10, 2, "cat out.txt", "changed (1 file)", true),
+        task_record("Use", 10, 2, "changed (1 missing)", true),
+        step_record("Use", 10, 2, "cat out.txt", "changed (1 missing)", true),
+        json!({
+            "type": "input", "task": "Use", "file": "kizz.md", "line": 10, "pass": 2,
+            "step": 1, "path": "out.txt", "kind": "missing", "kinds": ["missing"],
+            "change": "appeared", "detail": "looked for and not found, now appeared",
+            "fields": [], "added": [], "removed": [], "retyped": [],
+            "writer": "step 1 of kizz.md:17 (Make) in this build", "self_inflicted": false,
+        }),
         task_record("Stable", 3, 3, "unchanged", true),
         step_record("Stable", 3, 3, "true", "cached", true),
         json!({
@@ -3835,7 +4176,7 @@ fn expected_text() -> String {
         &bare_step(1, "sh -c echo bad; exit 3", "FAIL"),
         &task("Ignore", "kizz.md:31", 1, NEW, "OK"),
         &bare_step(1, "false", "OK"),
-        &task("Use", "kizz.md:10", 2, "changed (1 file)", "OK"),
+        &task("Use", "kizz.md:10", 2, "changed (1 missing)", "OK"),
         &bare_step(1, "cat out.txt", "OK"),
         "ok: 1 task unchanged",
         "━━ FAIL Bad  kizz.md:24  step 1 ━━",
@@ -4169,5 +4510,604 @@ fn json_keeps_debug_lines_on_standard_error() -> TestResult {
         records.push(records_of(&run.stdout)?);
     }
     assert_eq!(records.first(), records.last());
+    Ok(())
+}
+
+/// The writer of every changed input in the tests of access kinds.
+const OUTSIDE: &str = "last written by something outside kizz";
+
+/// The kinds labels of the entries of changed inputs in `output` whose path and
+/// note read `rest`: each line that, after its indentation, holds a kinds label,
+/// at least two spaces, and then exactly `rest`.
+fn labels_of(
+    output: &str,
+    rest: &str,
+) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (label, after) = line.trim_start().split_once("  ")?;
+            (after.trim_start() == rest && !label.contains(' ')).then(|| label.to_owned())
+        })
+        .collect()
+}
+
+/// The one kinds label of the entry `rest` in `run`'s standard output, or an error
+/// with the output when there is not exactly one.
+fn label_of(
+    run: &Run,
+    rest: &str,
+) -> TestResult<String> {
+    match labels_of(&run.stdout, rest).as_slice() {
+        [label] => Ok(label.clone()),
+        labels => Err(format!("{} entries `{rest}`: {labels:?} in {run:?}", labels.len()).into()),
+    }
+}
+
+/// A time as explanations show it: seconds since the Unix epoch, nine decimals.
+fn epoch_seconds(
+    seconds: i64,
+    nanos: i64,
+) -> String {
+    format!("{seconds}.{nanos:09}")
+}
+
+/// The fields of a file's metadata that differ from `old` to `new`, as an
+/// explanation names them: size, modified, changed and inode, `name old → new`.
+fn differing_fields(
+    old: &fs::Metadata,
+    new: &fs::Metadata,
+) -> Vec<String> {
+    let fields = [
+        ("size", old.size().to_string(), new.size().to_string()),
+        (
+            "modified",
+            epoch_seconds(old.mtime(), old.mtime_nsec()),
+            epoch_seconds(new.mtime(), new.mtime_nsec()),
+        ),
+        (
+            "changed",
+            epoch_seconds(old.ctime(), old.ctime_nsec()),
+            epoch_seconds(new.ctime(), new.ctime_nsec()),
+        ),
+        ("inode", old.ino().to_string(), new.ino().to_string()),
+    ];
+    fields
+        .into_iter()
+        .filter(|(_, old, new)| old != new)
+        .map(|(name, old, new)| format!("{name} {old} → {new}"))
+        .collect()
+}
+
+/// A file that was read and whose content changed, with the same size, is a
+/// `read` input whose content changed; `kizz build --verbose`, `kizz why` and
+/// `kizz build --explain` show the same entry, with the label padded to its list.
+#[test]
+fn a_read_input_names_its_kind_in_every_explanation() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "aaa")?;
+    project.kizz_md("", &[("Read", "run(\"cat\", \"in.txt\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    let entry = format!("      read  `in.txt`: content changed (hash differs); {OUTSIDE}");
+    project.write("in.txt", "bbb")?;
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert!(
+        untimed(&verbose).contains(&format!("    1 input changed:\n{entry}\n")),
+        "{verbose:?}"
+    );
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains(&format!("      1 input changed:\n  {entry}\n")),
+        "{why:?}"
+    );
+
+    project.write("in.txt", "ccc")?;
+    let explain = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(explain.status, Some(0), "{explain:?}");
+    assert!(
+        untimed(&explain).contains(&format!("      1 input changed:\n  {entry}\n")),
+        "{explain:?}"
+    );
+    Ok(())
+}
+
+/// A program whose content changed, with the same size, is an `exec` input: the
+/// program changed. The program is a copy of `/bin/sh` whose last byte, in its
+/// section headers, which running it never reads, is changed.
+#[test]
+fn a_changed_program_is_an_exec_input() -> TestResult {
+    let project = Project::new()?;
+    let status = Command::new("/bin/cp")
+        .env_clear()
+        .arg("/bin/sh")
+        .arg(project.root.join("prog"))
+        .status()?;
+    assert!(status.success());
+    project.kizz_md("", &[("Exec", "run(\"./prog\", \"-c\", \"exit 0\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    // The new program is written to another file, which nothing runs, and renamed
+    // over the old one, so no child can inherit a handle open for writing on the
+    // program it runs.
+    let program = fs::read(project.root.join("prog"))?;
+    let mut changed = program.clone();
+    let last = changed.last_mut().ok_or("empty program")?;
+    *last ^= 1;
+    let new = project.root.join("prog.new");
+    fs::write(&new, &changed)?;
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&new, project.root.join("prog"))?;
+    assert_eq!(fs::read(project.root.join("prog"))?.len(), program.len());
+
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`prog`: the program changed (hash differs); {OUTSIDE}"),
+    )?;
+    assert!(label.starts_with("exec"), "{label} in {run:?}");
+    Ok(())
+}
+
+/// A file that was only checked, and then replaced by another file, is a
+/// `probe` input: its metadata only, not read, so not hashed, with the inode and
+/// every other field that differs, old and new; `kizz run` names it the same way
+/// on one line.
+#[test]
+fn a_replaced_probed_file_names_every_field_that_differs() -> TestResult {
+    let project = Project::new()?;
+    project.write("probed.txt", "a")?;
+    project.kizz_md("", &[("Probe", "run(\"test\", \"-e\", \"probed.txt\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    let path = project.root.join("probed.txt");
+    let old = fs::metadata(&path)?;
+
+    project.write("probed.new", "longer")?;
+    fs::rename(project.root.join("probed.new"), &path)?;
+    let new = fs::metadata(&path)?;
+    let fields = differing_fields(&old, &new);
+    assert!(fields.iter().any(|field| field.starts_with("inode ")));
+    let change = format!(
+        "metadata only, not read, so not hashed: {}",
+        fields.join(", ")
+    );
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        label_of(&run, &format!("`probed.txt`: {change}; {OUTSIDE}"))?,
+        "probe",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// The status of a step that ran because inputs changed counts them by kind, on
+/// the task line and the step line, in the cyan of the other `… changed`
+/// statuses, and holds no path.
+#[test]
+fn the_status_counts_changed_inputs_by_kind() -> TestResult {
+    let project = Project::new()?;
+    project.write("a.txt", "aaa")?;
+    project.write("b.txt", "aaa")?;
+    project.write("c.txt", "c")?;
+    // A second step that also runs again, so that each step line carries its own
+    // status.
+    project.kizz_md("", &[(
+        "Mix",
+        "run(\"sh\", \"-c\", \"cat a.txt b.txt && test -e c.txt\")\nrun(\"cat\", \"a.txt\")",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    let change = |content: &str| -> TestResult {
+        project.write("a.txt", content)?;
+        project.write("b.txt", content)?;
+        project.write("c.new", content)?;
+        fs::rename(project.root.join("c.new"), project.root.join("c.txt"))?;
+        Ok(())
+    };
+    let status = "changed (2 read, 1 probe)";
+    change("bbb")?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        untimed(&run).starts_with(&text(&[
+            &task("Mix", "kizz.md:3", 1, status, "OK"),
+            &step(1, "sh -c cat a.txt b.txt && test -e c.txt", status, "OK"),
+            &step(2, "cat a.txt", "changed (1 read)", "OK"),
+        ])),
+        "{run:?}"
+    );
+
+    // The same build with `--color always`: the status is cyan, as `changed (N
+    // files)` was.
+    change("ccc")?;
+    let styled = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(["--color", "always", "--no-banner", "build", "ci"])
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", project.cache.path())
+        .env("PATH", PATH)
+        .current_dir(&project.root)
+        .stdin(Stdio::null())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&styled.stdout);
+    assert_eq!(styled.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains(&format!("\u{1b}[36m{status}\u{1b}[0m")),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+/// A path that was looked for and not found, and now exists, is a `missing`
+/// input.
+#[test]
+fn a_path_that_appeared_is_a_missing_input() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Look",
+        "run(\"sh\", \"-c\", \"test -e later.txt || true\")",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("later.txt", "here")?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        label_of(
+            &run,
+            &format!("`later.txt`: looked for and not found, now appeared; {OUTSIDE}")
+        )?,
+        "missing",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// A listed directory with an entry added and one removed is a `list` input that
+/// names both, and one whose entries are the same in another order is a `list`
+/// input whose order changed. The test writes the reversed listing into the
+/// stored record.
+#[test]
+fn a_listed_directory_names_its_entries_or_its_order() -> TestResult {
+    let project = Project::new()?;
+    for name in ["a", "b"] {
+        project.write(&format!("listed/{name}"), name)?;
+    }
+    project.kizz_md("", &[("List", "run(\"ls\", \"listed\")")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    fs::remove_file(project.root.join("listed/a"))?;
+    project.write("listed/c", "c")?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`listed`: entries changed: + `c`, - `a`; {OUTSIDE}"),
+    )?;
+    assert!(label.starts_with("list"), "{label} in {run:?}");
+
+    let listed = project.root.join("listed");
+    let store = Store::open(project.cache.path())?;
+    let mut txn = store.write()?;
+    for (key, mut record) in txn.scan::<StepRecord>(&[])? {
+        for observation in &mut record.observations {
+            if observation.path == listed
+                && let PathState::Directory {
+                    listing: Some(listing),
+                    ..
+                } = &mut observation.state
+            {
+                let entries = listing.entries.clone().ok_or("no entries")?;
+                *listing = kizz_core::observe::listing(entries.into_iter().rev().collect());
+            }
+        }
+        txn.put(&key, &record)?;
+    }
+    txn.commit()?;
+    store.close()?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`listed`: order of entries changed; {OUTSIDE}"),
+    )?;
+    assert!(label.starts_with("list"), "{label} in {run:?}");
+    Ok(())
+}
+
+/// The `input` records of the records `records` whose task is `name`.
+fn input_records<'r>(
+    records: &'r [Value],
+    name: &str,
+) -> Vec<&'r Value> {
+    records
+        .iter()
+        .filter(|record| record["type"] == "input" && record["task"] == name)
+        .collect()
+}
+
+/// `kizz build --json` follows the `step` record of each step that ran because
+/// inputs changed with an `input` record for each of them: a read file whose
+/// content changed, a probed file that was replaced, with an object for each
+/// differing field, and a listed directory with the names that appeared and
+/// disappeared. Each record's kinds and detail are those of the entry that
+/// `kizz why` prints for it. A cached step and a step that ran because it is
+/// marked `always` have none. `--output` writes the same records.
+#[test]
+fn json_input_records_name_the_kind_and_change_of_each_input() -> TestResult {
+    let project = Project::new()?;
+    project.write("a.txt", "aaa")?;
+    project.write("probed.txt", "p")?;
+    for name in ["a", "b"] {
+        project.write(&format!("listed/{name}"), name)?;
+    }
+    project.kizz_md("", &[
+        ("Read", "run(\"cat\", \"a.txt\")"),
+        ("Probe", "run(\"test\", \"-e\", \"probed.txt\")"),
+        ("List", "run(\"ls\", \"listed\")"),
+        ("Stable", "run(\"true\")"),
+        ("Again", "run(\"true\", always = True)"),
+    ])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    project.write("a.txt", "bbb")?;
+    let probed = project.root.join("probed.txt");
+    let old = fs::metadata(&probed)?;
+    project.write("probed.new", "longer")?;
+    fs::rename(project.root.join("probed.new"), &probed)?;
+    let new = fs::metadata(&probed)?;
+    fs::remove_file(project.root.join("listed/a"))?;
+    project.write("listed/c", "c")?;
+
+    let run = project.run("", &["build", "--json", "--output=records.jsonl", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_record_fields(&run.stdout)?;
+    let records = records_of(&run.stdout)?;
+    let written = fs::read_to_string(project.root.join("records.jsonl"))?;
+    assert_eq!(records_of(&written)?, records);
+
+    // Each input record follows the step record of its step.
+    for (index, record) in records.iter().enumerate() {
+        if record["type"] == "input" {
+            let before = index
+                .checked_sub(1)
+                .and_then(|before| records.get(before))
+                .ok_or("an input record comes first")?;
+            assert!(
+                ["step", "input"].contains(&before["type"].as_str().unwrap_or("")),
+                "{before}"
+            );
+            assert_eq!(before["task"], record["task"], "{before}");
+        }
+    }
+    assert_eq!(input_records(&records, "Stable"), Vec::<&Value>::new());
+    assert_eq!(input_records(&records, "Again"), Vec::<&Value>::new());
+
+    let [read] = input_records(&records, "Read")[..] else {
+        return Err(format!("not one input of Read: {records:?}").into());
+    };
+    assert_eq!(
+        read,
+        &json!({
+            "type": "input", "task": "Read", "file": "kizz.md", "line": 3, "pass": 1,
+            "step": 1, "path": "a.txt", "kind": "read", "kinds": ["read"],
+            "change": "content", "detail": "content changed (hash differs)",
+            "fields": [], "added": [], "removed": [], "retyped": [],
+            "writer": "something outside kizz", "self_inflicted": false,
+        })
+    );
+
+    let [probe] = input_records(&records, "Probe")[..] else {
+        return Err(format!("not one input of Probe: {records:?}").into());
+    };
+    let fields = record_fields(probe)?;
+    assert_eq!(fields, differing_fields(&old, &new), "{probe}");
+    assert!(fields.iter().any(|field| field.starts_with("inode ")));
+    assert_eq!(probe["path"], "probed.txt");
+    assert_eq!(probe["kind"], "probe");
+    assert_eq!(probe["kinds"], json!(["probe"]));
+    assert_eq!(probe["change"], "metadata");
+    assert_eq!(
+        probe["detail"],
+        format!(
+            "metadata only, not read, so not hashed: {}",
+            fields.join(", ")
+        )
+    );
+
+    let list = input_records(&records, "List")
+        .into_iter()
+        .find(|record| record["path"] == "listed")
+        .ok_or("no input record of `listed`")?;
+    assert_eq!(list["kind"], "list");
+    assert_eq!(list["change"], "entries");
+    assert_eq!(list["added"], json!(["c"]));
+    assert_eq!(list["removed"], json!(["a"]));
+    assert_eq!(list["retyped"], json!([]));
+    assert_eq!(list["detail"], "entries changed: + `c`, - `a`");
+
+    // `kizz why` prints the same kinds and the same change text for each.
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    for record in [read, probe, list] {
+        assert_why_entry(&why, record)?;
+    }
+    Ok(())
+}
+
+/// The `fields` of the `input` record `record`, each as an explanation writes a
+/// differing field: `name old → new`.
+fn record_fields(record: &Value) -> TestResult<Vec<String>> {
+    Ok(record["fields"]
+        .as_array()
+        .ok_or("no fields")?
+        .iter()
+        .map(|field| {
+            format!(
+                "{} {} → {}",
+                field["name"].as_str().unwrap_or(""),
+                field["old"].as_str().unwrap_or(""),
+                field["new"].as_str().unwrap_or("")
+            )
+        })
+        .collect())
+}
+
+/// `why`, the output of `kizz why`, has exactly one entry of the input of the
+/// `input` record `record`, with its path, its detail and its writer, whose kinds
+/// label is the record's `kinds` joined with `+`, and starts with its `kind`.
+fn assert_why_entry(
+    why: &Run,
+    record: &Value,
+) -> TestResult {
+    let rest = format!(
+        "`{}`: {}; last written by {}",
+        record["path"].as_str().unwrap_or(""),
+        record["detail"].as_str().unwrap_or(""),
+        record["writer"].as_str().unwrap_or("")
+    );
+    let kinds: Vec<&str> = record["kinds"]
+        .as_array()
+        .ok_or("no kinds")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let label = label_of(why, &rest)?;
+    assert_eq!(label, kinds.join("+"), "{why:?}");
+    assert_eq!(label.split('+').next(), record["kind"].as_str(), "{why:?}");
+    Ok(())
+}
+
+/// A path whose extended attribute changed, with the same content, is an input
+/// whose kinds include `xattr`, and its change names the attribute. The command
+/// reads the file too: an attribute change always changes the change time, and
+/// a file that was not read compares that metadata first.
+#[test]
+fn a_changed_extended_attribute_is_an_xattr_input() -> TestResult {
+    let project = Project::new()?;
+    project.write("input.txt", "input\n")?;
+    let input = project.root.join("input.txt");
+    set_attribute(&input, "user.kizz", b"one")?;
+    let helper = std::env::current_exe()?;
+    let helper = helper
+        .to_str()
+        .ok_or("the test executable's path is not UTF-8")?;
+    project.kizz_md("", &[(
+        "Attr",
+        &format!(
+            "run(\"{helper}\", \"helper_process\", \"--exact\", \"--test-threads=1\", env = \
+             {{\"{HELPER_VARIABLE}\": \"xattr\"}})"
+        ),
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    set_attribute(&input, "user.kizz", b"two")?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let label = label_of(
+        &run,
+        &format!("`input.txt`: extended attributes changed: ~ `user.kizz`; {OUTSIDE}"),
+    )?;
+    assert!(
+        label.split('+').any(|kind| kind == "xattr"),
+        "{label} in {run:?}"
+    );
+    Ok(())
+}
+
+/// A file that its own command writes and then reads, and that this command
+/// wrote with other arguments in the previous build, lists `write` in its label,
+/// with the line of a self-inflicted input under its entry.
+#[test]
+fn a_file_its_command_writes_and_reads_lists_write() -> TestResult {
+    let project = Project::new()?;
+    project.write("state.txt", "x")?;
+    let step =
+        |text: &str| format!("run(\"sh\", \"-c\", \"echo {text} >> state.txt; cat state.txt\")");
+    for text in ["a", "bb"] {
+        project.kizz_md("", &[("State", &step(text))])?;
+        let built = project.run("", &["build", "ci"])?;
+        assert_eq!(built.status, Some(0), "{built:?}");
+    }
+    project.kizz_md("", &[("State", &step("a"))])?;
+    let run = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| {
+            line.trim_start()
+                .split_once("  ")
+                .is_some_and(|(label, rest)| {
+                    label.ends_with("+write") && rest.trim_start().starts_with("`state.txt`: ")
+                })
+        })
+        .ok_or_else(|| format!("no entry of `state.txt` with write: {run:?}"))?;
+    let next = lines.get(at.saturating_add(1)).copied().unwrap_or_default();
+    assert_eq!(
+        next.trim_start(),
+        "re-ran because `state.txt` changed; this command writes that file and also reads it",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// Under `--verbose` a list of more than 20 changed inputs shows its first 20,
+/// each label padded to the longest label of the whole list, also of the inputs
+/// it leaves out, and then counts the rest.
+#[test]
+fn a_capped_list_of_inputs_keeps_its_labels_aligned() -> TestResult {
+    let project = Project::new()?;
+    let names: Vec<String> = (0..21).map(|index| format!("f{index:02}.txt")).collect();
+    for name in &names {
+        project.write(name, "a")?;
+    }
+    project.write("p.txt", "p")?;
+    project.kizz_md("", &[(
+        "Many",
+        &format!(
+            "run(\"sh\", \"-c\", \"cat {} >/dev/null; test -e p.txt\")",
+            names.join(" ")
+        ),
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+
+    for name in &names {
+        project.write(name, "b")?;
+    }
+    fs::set_permissions(
+        project.root.join("p.txt"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+    let run = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let shown = untimed(&run);
+    assert!(
+        shown.contains(&format!(
+            "    22 inputs changed:\n      read   `f00.txt`: content changed (hash differs); \
+             {OUTSIDE}\n"
+        )),
+        "{run:?}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "      read   `f19.txt`: content changed (hash differs); {OUTSIDE}\n      … and 2 \
+             more\n"
+        )),
+        "{run:?}"
+    );
+    assert!(!shown.contains("`p.txt`"), "{run:?}");
     Ok(())
 }

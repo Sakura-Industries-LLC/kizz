@@ -19,16 +19,19 @@
 //! 9. whether `timestamps` is set;
 //! 10. the `machine` names, sorted and without repeats;
 //! 11. whether `untraced` is set;
-//! 12. the occurrence number, which counts identical commands earlier in the same task
+//! 12. whether `interactive` is set;
+//! 13. the occurrence number, which counts identical commands earlier in the same task
 //!     run.
 //!
-//! The encoding is deterministic: one definite-length array of the twelve values,
+//! The encoding is deterministic: one definite-length array of the thirteen values,
 //! definite lengths throughout, and the environment as a map sorted by name. So the
 //! same step always produces the same key. `always`, `stream`, `expect`, and `network`
 //! are not in the key, because they change what kizz does with a step, not what the
 //! command does. `timestamps` is in the key, because a record made without it keeps the
 //! timestamps of its latest cache hit. The `machine` names are in the key, like the
-//! `track` patterns, because they decide what the cache check compares.
+//! `track` patterns, because they decide what the cache check compares. `interactive`
+//! is in the key, because a record of an interactive run stores empty output: without
+//! the flag, a command that loses `interactive = True` could replay that output.
 
 use std::{collections::HashMap, convert::Infallible, os::unix::ffi::OsStrExt as _};
 
@@ -40,10 +43,10 @@ use crate::{runtime::ProgramHash, step::StepSpec};
 
 /// The context string from which step keys are derived. A change to the values in
 /// the key or to their encoding changes the version at its end.
-pub const STEP_KEY_CONTEXT: &str = "kizz step key, version 4";
+pub const STEP_KEY_CONTEXT: &str = "kizz step key, version 5";
 
 /// The number of values in the key's encoding.
-const KEY_VALUES: u64 = 12;
+const KEY_VALUES: u64 = 13;
 
 /// A step whose key values could not be encoded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -108,6 +111,7 @@ fn encode_identity(
     e.bool(spec.timestamps)?;
     strings(&mut e, &spec.machine)?;
     e.bool(spec.untraced)?;
+    e.bool(spec.interactive)?;
     Ok(e.into_writer())
 }
 
@@ -208,6 +212,7 @@ mod tests {
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             network: false,
             ignore: Vec::new(),
             track: Vec::new(),
@@ -224,26 +229,59 @@ mod tests {
         step.env.insert("B".to_owned(), "2".to_owned());
         step.env.insert("A".to_owned(), "1".to_owned());
         let identity = encode_identity(program, &step).unwrap();
-        let mut expected = vec![0x8C, 0x58, 0x20];
+        let mut expected = vec![0x8D, 0x58, 0x20];
         expected.extend_from_slice(&[7; 32]);
         expected.extend_from_slice(b"\x45/work");
         expected.extend_from_slice(b"\x82\x64echo\x62hi");
         expected.extend_from_slice(b"\xa2\x61A\x611\x61B\x612");
         // No stdin, split capture, no ignore or track patterns, no `timestamps`, and
-        // no `machine` names, and tracing enabled.
-        expected.extend_from_slice(&[0xF6, 0x00, 0x80, 0x80, 0xF4, 0x80, 0xF4]);
+        // no `machine` names, tracing enabled, and not interactive.
+        expected.extend_from_slice(&[0xF6, 0x00, 0x80, 0x80, 0xF4, 0x80, 0xF4, 0xF4]);
         assert_eq!(identity, expected);
         step.timestamps = true;
         let with_timestamps = encode_identity(program, &step).unwrap();
-        assert_eq!(with_timestamps.iter().rev().nth(2), Some(&0xF5));
+        assert_eq!(with_timestamps.iter().rev().nth(3), Some(&0xF5));
         assert_eq!(with_timestamps.len(), identity.len());
         step.timestamps = false;
         step.machine = vec!["kernel".to_owned(), "memory".to_owned()];
         let with_machine = encode_identity(program, &step).unwrap();
-        assert!(with_machine.ends_with(b"\xF4\x82\x66kernel\x66memory\xF4"));
+        assert!(with_machine.ends_with(b"\xF4\x82\x66kernel\x66memory\xF4\xF4"));
         assert_ne!(
             step_key(program, &step, 0).unwrap(),
             step_key(program, &spec(), 0).unwrap()
+        );
+    }
+
+    /// The flag is the twelfth value, the last before the occurrence number, and two
+    /// steps that differ only in it have different keys.
+    #[test]
+    fn the_interactive_flag_is_the_last_identity_value_and_changes_the_key() {
+        let program = ProgramHash::from_bytes([3; 32]);
+        let plain = encode_identity(program, &spec()).unwrap();
+        let mut step = spec();
+        step.interactive = true;
+        let interactive = encode_identity(program, &step).unwrap();
+        assert_eq!(interactive.len(), plain.len());
+        let (last, before) = interactive.split_last().unwrap();
+        assert_eq!(*last, 0xF5);
+        assert_eq!(plain.split_last().unwrap(), (&0xF4, before));
+        assert_ne!(
+            step_key(program, &step, 0).unwrap(),
+            step_key(program, &spec(), 0).unwrap()
+        );
+    }
+
+    /// The context names version 5, and the key is the derivation of the identity
+    /// followed by the occurrence number.
+    #[test]
+    fn the_key_derives_from_the_identity_and_the_occurrence_with_version_5() {
+        assert_eq!(STEP_KEY_CONTEXT, "kizz step key, version 5");
+        let program = ProgramHash::from_bytes([4; 32]);
+        let mut bytes = encode_identity(program, &spec()).unwrap();
+        bytes.push(0x02);
+        assert_eq!(
+            step_key(program, &spec(), 2).unwrap(),
+            StepKey(blake3::derive_key(STEP_KEY_CONTEXT, &bytes))
         );
     }
 

@@ -14,13 +14,16 @@ or under `kizz run --no-cache`.
 And a command whose previous result could not be cached, such as one that a signal killed, runs again.
 An explicit [`untraced = True`](@/reference/starlark.md#untraced) command also runs once per build,
 but its dependencies are not observed and its result is never reused across builds.
+Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) is untraced and never cached:
+it runs every time `kizz run` reaches it.
 Every time a command runs, kizz says why.
 
 ## What kizz records
 
 A *step* is one command that a task runs with `run()`.
 For each step, kizz records every path that the command and its whole process tree touched,
-apart from those that the step's `ignore` patterns match, with how it touched it:
+apart from those that the step's `ignore` patterns match and the run directory's `.kizz.json`,
+which is [never a dependency](@/reference/kizz-json.md#never-a-dependency), with how it touched it:
 
 * read: content was read
 * probe: existence or metadata was checked, including lookups that found nothing
@@ -93,32 +96,73 @@ Each of these runs a command, and its explanation says which one did:
 * the arguments changed, word by word;
 * the environment changed: which variables were added, removed or changed, with their values only under `--verbose`;
 * the working directory, `stdin`, capture mode, ignore patterns, `track` patterns, `timestamps` or `machine` changed;
-* inputs changed: every changed path, what changed about it, and who last wrote it;
+* inputs changed: every changed path, first how the command used it, its [access kind](#access-kinds-of-a-changed-input),
+  then what changed about it, and who last wrote it;
 * the machine state that the step names changed, with each old and new value;
 * the command is marked `always`;
 * its task is marked `cache=never`;
+* its task is marked `interactive=true`, so it is untraced and runs every time;
 * `kizz run --no-cache` was given;
 * the previous run could not be cached, and why.
 
 `kizz build` shows the first of these on each line of a task or a step that ran, as one short status, such as `new`,
-`changed (1 file)` or `always`: the kind of reason and at most a count, never a path or a name;
+`changed (2 read, 1 probe)` or `always`: the kind of reason and at most counts, never a path or a name;
 [the command-line reference](@/reference/command-line.md#output-of-a-build) lists every status.
+The counts of `changed` are of the changed inputs by their summary access kind, described below.
 `kizz build --verbose` prints the detail of each status under its line, `kizz build --explain` and `kizz why` the full explanation,
 each path or name on its own line.
+
+## Access kinds of a changed input
+
+Every changed input of an explanation says first how the command used the path, and then what changed:
+
+```text
+ran because:
+  2 inputs changed:
+    read   `src/lib.rs`: content changed (hash differs); last written by something outside kizz
+    probe  `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678, modified 1764756131.000000000 → 1764756463.000000000; last written by something outside kizz
+```
+
+The kinds are those that kizz [recorded](#what-kizz-records) for the path, with two more:
+
+* `read` means the command read the content, and kizz compares it by a hash.
+  `exec` means it ran the path as a program.
+* `list` means it read a directory's entries, and the entry names which entries appeared, disappeared or changed type.
+* `xattr` means it read or listed the extended attributes, and the entry names the attributes that changed.
+* `probe` means it only checked that the path exists, or its metadata, and never read it.
+  Kizz never hashed it, so the entry lists each field that differs, old and new: `size`, `modified`, `changed`, `inode`, `device`,
+  `mode` and `owner`; times are seconds since the Unix epoch.
+* `missing` means the command looked for the path and did not find it, and now it appeared.
+* `write` is listed only for a path that the command also wrote, so that its change is the build's own doing,
+  or for one that it only wrote.
+* `unknown` means the record holds no kind for the path.
+
+A path used several ways lists every kind, strongest first, such as `read+probe` or `read+write`, and the first is its summary kind,
+which the status counts.
+The order is `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write`, `unknown`.
+
+A `probe` or a `missing` entry is not a `read`: the command never saw the content of that path.
+A changed inode or modification time of a probed path, such as a container marker that is recreated at every boot,
+makes the step run again even though the command only checked that the path exists.
+That is often the case for an [ignore pattern](#ignore),
+but only the user knows whether the command acts on that metadata or on the absence of a path.
+Kizz reports the kind and never decides whether excluding a path is safe;
+[the table of the access kinds](@/reference/command-line.md#access-kinds-and-excluding-a-path) says, for each kind,
+what a change can mean for the command's result and what an ignore pattern for it gives up.
 
 ## Results that are not cached
 
 Some results are never a cache hit in a later build: their commands run again in the next build that reaches them.
 The reason is that the previous run could not be cached, and why, except for a command marked `always`,
-a task marked `cache=never` and a step under `kizz run --no-cache`, whose reason is that marking or option,
+a task marked `cache=never` or `interactive=true` and a step under `kizz run --no-cache`, whose reason is that marking or option,
 because kizz checks it first.
 Within one build, a later pass runs such a command again only if a path that it touched changed:
 
 * a command that a signal killed, including an interrupted one;
 * a run that the tracer reports as incompletely traced, such as one that changed the root directory or mounted a file system;
 * a run that made a system call the tracer does not know, unless `kizz build --cache-unknown-syscalls` is given;
-* a run in which a file changed after the command first read it or ran it;
-  the explanation names each such file and says whether the command itself wrote it;
+* a run in which something other than the command changed a file after the command first read it or ran it, a race;
+  the explanation names each such file as `changed by something else while the command ran`;
 * a command that could not start for a reason other than a missing or non-executable program.
 
 Until such a path changes, a later pass of the build returns the same result, with `cached` set,
@@ -128,6 +172,40 @@ A command whose program is missing or not executable fails its task, and runs ag
 A tracer failure fails its task and leaves no record, and no later pass of the same build runs that command again.
 The next build that reaches it decides as if that run had not happened: an older record of the step stays,
 and is used again if its inputs match.
+
+### A command that rewrites its own input
+
+A command that reads or runs a file and then writes it in the same run, such as a tool that updates its own lock file, is cached:
+self-modification is not a race.
+Kizz decides whether such a file changed by its content alone,
+comparing the hash before the command's first write of it with the hash after the run,
+never by an open for writing or a touched timestamp.
+
+* When every such file has the same content, nothing changed: the result is cached, and no pass follows because of it.
+* When the content of one changed, the result is recorded with the new state,
+  and the step runs once more when a pass next reaches it, normally the next pass of the same build.
+  If the second run leaves the file alone, or rewrites it with the same content, the build settles.
+* If something else also changed the file between the command's read and its write, it is a race, and not cached.
+
+The step's explanation lists such files, with the kinds `read+write`, or `exec+write` for a program:
+
+```text
+rewrote 2 of its own inputs:
+  read+write  `mise.toml`: rewritten by this command, content changed; runs again next pass
+  read+write  `mise.lock`: rewritten by this command with the same content
+```
+
+The run that follows has the status `changed (1 read)`, and its explanation says why:
+
+```text
+ran because:
+  1 input changed:
+    read+write  `mise.toml`: rewritten by this command, content changed; last written by this command on its previous run
+      re-ran because `mise.toml` changed; this command writes that file and also reads it
+```
+
+A command that changes its own input on every run never settles:
+[the kizz.md page](@/guide/kizz-md.md#the-order-of-execution-and-passes) says how a build stops then.
 
 ## Specifying caching
 
@@ -180,7 +258,9 @@ The patterns take the same forms as `ignore`.
 A pattern is a path, a glob, or a regular expression after `re:`, matched against absolute paths.
 A relative glob is anchored at the task directory, and a leading `~/` means the caller's home directory.
 Starlark variables make reusable sets, such as `GO_CACHE = ["~/.cache/go-build/**"]`.
-`kizz why` reports how many accesses each step ignored, and kizz never adds an exception of its own.
+`kizz why` reports how many accesses each step ignored.
+Kizz adds exactly one exception of its own: the run directory's `.kizz.json`,
+which is [never a dependency](@/reference/kizz-json.md#never-a-dependency) and which no pattern changes.
 
 ### cache=never
 
@@ -222,6 +302,26 @@ Mark a command that breaks either assumption with `always = True`.
 * A system call that the tracer does not know may have a meaning it cannot judge.
   Kizz warns about it by number, and the result is not cached unless `--cache-unknown-syscalls` is given.
 * Devices, FIFOs and sockets are compared by type only, never by what they deliver.
+
+## The learned order and .kizz.json
+
+Besides the steps, the cache keeps the learned order of the tasks: which task consumed what another task wrote,
+so that the next build runs the producer first.
+The cache is not portable and is not committed, so a successful `kizz build` also saves that order in `.kizz.json`,
+in the directory where it runs.
+The file carries the order to a build without a cache, such as a fresh CI run, which then needs no extra passes to find it.
+Where the cache has learned the order of a task, the cache wins; the file is only a hint, and never fails a build.
+
+Kizz's own read and write of the file are not traced, so they are never a step's inputs.
+The `.kizz.json` of the directory where kizz runs is never a dependency of any step or task either, in every target:
+every access to it is left out of the step's record and counted with the step's ignored accesses,
+a command's write of it makes no last writer and no edge of the learned order, a task program's write of it fails the task,
+because kizz owns it, and the listing of that directory, recorded and compared, leaves out its entry.
+So its appearing, changing or disappearing never makes a task run again.
+The rule is not configurable: no option, no `kizz.md` setting and no [ignore pattern](#ignore) turns it on or off.
+A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file.
+[The .kizz.json file](@/reference/kizz-json.md) describes the file,
+and [recommended usage](@/guide/recommended-usage.md#commit-kizz-json) how to use it.
 
 ## The cache identity
 

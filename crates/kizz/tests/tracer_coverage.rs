@@ -1989,18 +1989,17 @@ fn change_problems(
             output_of(record)
         ));
     }
-    let expected = rewritten.map(|file| {
-        NotCachedReason::ChangedAfterRead {
-            files: vec![ChangedRead {
-                path: copy.join(file),
-                written: true,
-            }],
-        }
+    let expected = rewritten.map_or_else(Vec::new, |file| {
+        vec![ChangedRead {
+            path: copy.join(file),
+            written: true,
+            content: Some(true),
+        }]
     });
-    if record.not_cached != expected {
+    if record.not_cached.is_some() || record.rewritten != expected {
         problems.push(format!(
-            "the {mode} step is marked {:?}, not {expected:?}",
-            record.not_cached
+            "the {mode} step is marked {:?} with rewritten {:?}, not {expected:?}",
+            record.not_cached, record.rewritten
         ));
     }
     problems
@@ -2023,7 +2022,7 @@ fn each_way_of_first_reading_a_file_is_checked_for_a_rewrite() -> TestResult {
     for args in [
         &["build", "coverage-build"][..],
         &["cache", "reset", copy_text, "--yes"][..],
-        &["build", "coverage-changes"][..],
+        &["run", "changes"][..],
     ] {
         let run = run_kizz(&copy, cache.path(), args)?;
         if run.status != Some(0) {
@@ -4408,6 +4407,7 @@ fn incomplete_step(
             stream: false,
             always: false,
             untraced: false,
+            interactive: false,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -4432,6 +4432,7 @@ fn incomplete_step(
         unknown_system_calls: unknown.to_vec(),
         connections: Vec::new(),
         machine: MachineStateRecord::default(),
+        rewritten: Vec::new(),
     }
 }
 
@@ -4724,9 +4725,7 @@ fn the_comparison_reports_every_difference_together() {
 /// with their kinds and the types of their states.
 #[test]
 fn recorded_observations_are_taken_relative_to_the_task_directory() {
-    use kizz_store::{
-        Capture, ContentHash, FileMeta, Observation, Owner, RunReason, StepSpecRecord,
-    };
+    use kizz_store::{ContentHash, FileMeta, Observation, Owner};
 
     let meta = FileMeta {
         size: 1,
@@ -4760,24 +4759,6 @@ fn recorded_observations_are_taken_relative_to_the_task_directory() {
         }),
     };
     let record = StepRecord {
-        spec: StepSpecRecord {
-            program_hash: ContentHash([0; 32]),
-            cwd: PathBuf::from("/t"),
-            argv: Vec::new(),
-            env: BTreeMap::new(),
-            stdin: None,
-            capture: Capture::Merged,
-            stream: false,
-            always: false,
-            untraced: false,
-            ignore: Vec::new(),
-            track: Vec::new(),
-            timestamps: false,
-            expect: None,
-            occurrence: 0,
-            machine: Vec::new(),
-        },
-        program: None,
         observations: vec![
             observation("/lib/libc.so", AccessBits::READ, PathState::File {
                 meta,
@@ -4801,19 +4782,7 @@ fn recorded_observations_are_taken_relative_to_the_task_directory() {
             observation("/tt/c", AccessBits::LIST, PathState::Absent),
             read_attributes,
         ],
-        ignored: 0,
-        exit: StepExit::Exited { code: 0 },
-        output: RecordedOutput::Merged { output: Vec::new() },
-        duration_nanos: 0,
-        ran_at_nanos: 0,
-        reason: RunReason::NeverRun,
-        recorded_at_nanos: 0,
-        failure: None,
-        not_cached: None,
-        owners: BTreeSet::new(),
-        unknown_system_calls: Vec::new(),
-        connections: Vec::new(),
-        machine: MachineStateRecord::default(),
+        ..incomplete_step(None, &[], 0, "")
     };
     let recorded: Vec<String> = recorded_under(&record, Path::new("/t"))
         .into_iter()

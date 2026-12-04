@@ -14,7 +14,8 @@ A task program runs commands, inspects their results, reads and writes files, an
 
 When kizz runs a command for a task, it traces the command and its whole process tree.
 It records every path that the command read, checked, listed, wrote or ran, including lookups that found nothing,
-apart from the paths that the task leaves out with `ignore` patterns.
+apart from the paths that the task leaves out with `ignore` patterns and the run directory's `.kizz.json`,
+which is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 Those observations are the command's dependencies, and kizz stores them in a cache with the command's exit status and output.
 On the next build, kizz checks each recorded path against the file system.
 When nothing has changed, it normally skips the command and gives the task program the recorded result instead.
@@ -45,13 +46,17 @@ Kizz follows a few principles, which the [getting started](@/guide/getting-start
 
 * Builds should be fast, cacheable and reliable without hand-written dependency lists, which nobody can maintain accurately.
   Nobody declares dependencies; kizz observes them.
-* Anything read during the build is an input.
+* Anything read during the build is an input,
+  apart from the run directory's [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency).
   Kizz is oblivious to why something was read: a configuration file that a tool looks for and does not find is a dependency too.
 * Kizz has no knowledge of tools.
   A tool that makes itself uncacheable is reported, not special-cased.
 * The user drives exceptions, never dependencies.
-  Kizz never leaves a path out on its own; a task leaves out paths with `ignore` patterns.
-* Every decision is explainable: kizz says what changed and why it ran a command.
+  A task leaves out paths with `ignore` patterns.
+  Kizz adds exactly one exception of its own: the run directory's `.kizz.json`,
+  which is [never a dependency](@/reference/kizz-json.md#never-a-dependency) and which no pattern changes.
+* Every decision is explainable: kizz says what changed, how the command used it, and why it ran a command.
+  Whether a changed path is safe to leave out is the user's call, never kizz's.
 * Discovery and build identity never depend on Git or on a repository.
   A build starts in the current directory and uses every `kizz.md` below it.
   Git is needed only by a build that fetches from a `git+` URL.

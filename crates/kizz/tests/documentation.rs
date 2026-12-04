@@ -1443,6 +1443,47 @@ fn a_missing_build_record_field_entry_fails() -> io::Result<()> {
     Ok(())
 }
 
+/// A reference of the records without the entry of a field of the `input`
+/// record, or of a member of its objects, and a report reference without the
+/// entry of a member of `commands[].changed_inputs`, each fail with a message
+/// that names the field.
+#[test]
+fn a_missing_input_record_field_entry_fails() -> io::Result<()> {
+    let fields = field_paths();
+    for (heading, name) in [
+        ("### `input.kind`", "`input.kind`"),
+        ("### `input.fields[].old`", "`input.fields[].old`"),
+    ] {
+        let lacking = replace_line(&read_page(BUILD_REPORT)?, heading, "No heading.");
+        let problems = check_entries(
+            BUILD_REPORT,
+            &lacking,
+            "the record field",
+            3,
+            fields.iter().map(String::as_str),
+        );
+        assert_names(&problems, name, BUILD_REPORT);
+    }
+    let lacking = replace_line(
+        &read_page(EXECUTE_REPORT)?,
+        "### `commands[].changed_inputs[].kind`",
+        "No heading.",
+    );
+    let problems = check_entries(
+        EXECUTE_REPORT,
+        &lacking,
+        "the JSON field",
+        3,
+        JSON_FIELDS.iter().map(|field| field.path),
+    );
+    assert_names(
+        &problems,
+        "`commands[].changed_inputs[].kind`",
+        EXECUTE_REPORT,
+    );
+    Ok(())
+}
+
 /// Every environment variable that the `kizz` command reads has its entry in the
 /// reference of the environment; the developer variables, which the reference also
 /// documents, are not required.
@@ -2806,7 +2847,8 @@ fn check_every_sidebar(
 /// every section and page, with a visible link to every command, Starlark global
 /// and member, a link inside a closed group to every option, positional argument,
 /// `run()` parameter and result attribute, and a link to every level 2, 3 and 4
-/// heading of the two reference pages.
+/// heading of the two reference pages. It also publishes the committed JSON Schema
+/// of `.kizz.json` at `schemas/kizz.schema.json`, byte for byte.
 #[test]
 fn the_sidebar_links_every_command_global_and_member() -> io::Result<()> {
     let output = tempfile::tempdir()?;
@@ -2816,6 +2858,11 @@ fn the_sidebar_links_every_command_global_and_member() -> io::Result<()> {
         "the built site has too few pages: {pages:?}"
     );
     assert_none(&check_sidebars(&pages));
+    assert_eq!(
+        fs::read(output.path().join("public/schemas/kizz.schema.json"))?,
+        fs::read(site_dir().join("static/schemas/kizz.schema.json"))?,
+        "the built site does not publish the committed schema of .kizz.json"
+    );
     let helps = all_helps()?;
     let names = program_names();
     let command_line = built_page(&pages, COMMAND_LINE)?;

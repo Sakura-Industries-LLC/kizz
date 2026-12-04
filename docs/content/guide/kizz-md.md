@@ -70,14 +70,24 @@ After `starlark`, every word with `=` is a task option, in any order among the t
   as if each of its `run()` calls had `always = True`.
   `never` is the only value it accepts.
   [Caching](@/guide/caching.md) explains when to use it.
+* `interactive=true` marks the task interactive,
+  so that `kizz run <name>` can give its commands marked `run(..., interactive = True)` the terminal.
+  `true` is the only value it accepts.
+  It requires `name=` and no targets, so an interactive task never runs in a build; a block with targets, or without a name,
+  is a configuration error.
+  Every command of an interactive task is untraced and never cached.
+  [Interactive tasks](@/guide/run.md#interactive-tasks) explains them.
 
 An unknown option, an option given twice, an empty or invalid value, and a word that starts with `=` are configuration errors.
 Each names the file, the line, the heading and the option.
 A configuration error anywhere under the current directory stops `kizz build`, `kizz run` and `kizz list` with exit status 2.
 
-Task options are not part of the task program, so changing them changes no cache key.
+Task options are not part of the task program, so changing them changes no cache key, with one exception:
+`interactive=true` makes every command of the task untraced, and being untraced is part of a command's cache key,
+so adding or removing it changes the cache key of each command of the task that is not already untraced.
 A task with a name and no targets is selected only by `kizz run`, never by `kizz build`.
-`kizz list` shows each task's options after its targets, such as `[] name=deploy cache=never`.
+`kizz list` shows each task's options after its targets, such as `[] name=deploy cache=never`,
+and ends the line of each task with a name with `; runnable, interactive` or `; runnable, not interactive`.
 
 ## Headings
 
@@ -95,6 +105,8 @@ So a short, descriptive heading above each task makes kizz's output easy to read
 A task is identified by the absolute path of its `kizz.md` and its position among the task blocks of that file.
 The cache keeps each task's program hash, the commands it ran at each step and its learned order under that identity.
 Two tasks are never confused, even when they have the same heading or name in different files.
+`.kizz.json`, which is kept with the project, names a task by its file and its name or heading instead,
+as [its page](@/reference/kizz-json.md#task-identity) explains.
 
 ## Untagged blocks
 
@@ -158,8 +170,10 @@ These members of `task` describe the running task:
   Without `PATH` in the task environment, a bare program name is an error that says to set or inherit `PATH`.
 * Every location the lookup checks is a dependency of the command, so a program that appears earlier in `PATH` runs it again.
 * The command runs in the task directory, or in `cwd`, relative to it.
-* Its standard input is the `stdin` text, or `/dev/null`.
-* Its output is always captured: `capture = "split"` keeps standard output and standard error apart,
+* Its standard input is the `stdin` text, or `/dev/null`; only a command marked `interactive = True`,
+  in a task marked `interactive=true`, has the terminal under `kizz run`.
+* Its output is captured, except that of a command marked `interactive = True`:
+  `capture = "split"` keeps standard output and standard error apart,
   and `capture = "merged"` keeps them in one stream in their exact order.
   A build never shows a command's output live; `stream = True` shows it live under `kizz run`, which streams every command anyway.
 * The result has `rc`, the exit code or `None` when a signal killed the command, and `signal`.
@@ -217,6 +231,8 @@ Paths are relative to the task directory, and absolute paths and paths outside t
 A write happens only when the content differs, so an unchanged file keeps its timestamps.
 Kizz records every file access of the program, missing files and directory listings included,
 and uses those records for the order of tasks and for explanations.
+Accesses to the run directory's `.kizz.json` are left out,
+because it is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
 The program's own reads always see current data, because the program runs in every build.
 
 ## The order of execution and passes
@@ -230,13 +246,22 @@ Planned: `kizz build --parallel`, to run independent tasks at once; today it is 
 * After each build, kizz records which tasks consumed paths that another task wrote,
   through its commands or through `fs.write` and `fs.write_json`.
   The next build runs those producers before their consumers, and keeps the default order elsewhere.
+  A build that succeeds also saves that order in `.kizz.json`, which carries it to a build without a cache,
+  as [the .kizz.json file](@/reference/kizz-json.md) explains.
 * Every pass tries every selected task, and a failed task does not stop the pass.
 * When a command ran in a pass, or a task program changed a file, kizz checks every selected task again in another pass.
   A task whose recorded inputs changed runs again; one whose inputs did not change is a cache hit.
 * The build ends with a pass that runs nothing, and prints nothing for it.
   Without `--explain`, no line narrates the passes: a task that runs again in a later pass shows `pass N` on its line.
-* A build that has not settled after one more pass than it has tasks stops with an error that names the paths that keep changing
-  and who writes them.
+* A task is unsettled at the end of a pass when it does work in the next one, because of what that pass changed.
+  A build that does not settle stops with an error, by the first of two rules: the early stop, when two passes in a row,
+  from pass 3 on, did work in exactly the same tasks, so that a task that changes its own input on every run stops after pass 3;
+  or the limit of passes, 10 when the cache or `.kizz.json` knows every selected task,
+  and otherwise the larger of 10 and one more than the number of selected tasks,
+  which [`--max-passes`](@/reference/command-line.md#max-passes) replaces.
+  The error says which rule stopped the build, and names the tasks, the paths that keep changing and who writes them.
+* A command that rewrites a file that it read is cached, and runs again in the next pass only if the file's content changed,
+  as [Caching](@/guide/caching.md#a-command-that-rewrites-its-own-input) explains.
 
 So a first build may need extra passes when tasks are in the wrong order, and later builds usually settle in one.
 In this file, "Package" reads the file that "Generate" writes, but comes first:
@@ -267,7 +292,7 @@ Package  kizz.md:5  new  FAIL  0.0s
   step 1  cat gen/notes.txt  FAIL
 Generate  kizz.md:13  new  OK  0.0s
   step 1  sh -c mkdir -p gen; echo hi > gen/notes.txt  OK
-Package  kizz.md:5  pass 2  changed (1 file)  OK  0.0s
+Package  kizz.md:5  pass 2  changed (1 missing)  OK  0.0s
   step 1  cat gen/notes.txt  OK
 build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached; intermediate failures: 1  0.1s
 ```
