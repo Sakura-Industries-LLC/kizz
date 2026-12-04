@@ -5,9 +5,10 @@
 //! End-to-end tests of the rule that the `.kizz.json` of the directory where kizz
 //! runs is never a dependency ("Never a dependency" in the architecture): a step
 //! that lists that directory, probes the file, or reads it stays cached when the
-//! file appears, changes, or disappears; a write of it makes no last writer and no
-//! learned-order edge; and its accesses are counted as ignored. A `.kizz.json` in
-//! any other directory is an ordinary file.
+//! file appears, changes, or disappears; a command's write of it makes no last
+//! writer and no learned-order edge; a task program's write of it fails the task
+//! at once and writes nothing; and its accesses are counted as ignored. A
+//! `.kizz.json` in any other directory is an ordinary file.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
 //! `kizz` a cache in another, with an explicit environment that holds only
@@ -46,6 +47,8 @@ struct Run {
     status: Option<i32>,
     /// Standard output, with invalid UTF-8 replaced.
     stdout: String,
+    /// Standard error, with invalid UTF-8 replaced.
+    stderr: String,
 }
 
 /// A project and a cache, each in a temporary directory.
@@ -86,6 +89,18 @@ impl Project {
             )?;
         }
         self.write(&format!("{dir}/kizz.md"), &content)
+    }
+
+    /// Write the `kizz.md` of the project's top directory with one task of target
+    /// `ci` whose program is `source`.
+    fn program(
+        &self,
+        source: &str,
+    ) -> TestResult {
+        self.write(
+            "kizz.md",
+            &format!("# Program\n\n```starlark ci\n{source}```\n"),
+        )
     }
 
     /// Write `content` to `relative` in the project, creating parent directories.
@@ -130,6 +145,7 @@ impl Project {
         Ok(Run {
             status: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
 
@@ -297,5 +313,94 @@ fn the_run_directory_decides_which_file_is_ignored() -> TestResult {
     project.write(".kizz.json", "{\"$format\": 1}")?;
     assert_eq!(project.build("sub")?, succeeded(2, 1));
     assert_eq!(project.build("sub")?, succeeded(2, 0));
+    Ok(())
+}
+
+/// The sorted entries of the project's top directory.
+fn entries(project: &Project) -> TestResult<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&project.root)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Run `args` in the project's top directory, assert that the task failed with
+/// the error of a write of `path`, which kizz owns, and that the top directory
+/// holds what it held before.
+fn fails_owned(
+    project: &Project,
+    args: &[&str],
+    path: &str,
+) -> TestResult {
+    let before = entries(project)?;
+    let run = project.run("", args)?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let output = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        output.contains(&format!("cannot write {path}: kizz owns this file")),
+        "{output}"
+    );
+    assert_eq!(entries(project)?, before, "{output}");
+    Ok(())
+}
+
+/// `fs.write()` and `fs.write_json()` of the run directory's `.kizz.json`, by its
+/// name, with `./` and by its absolute path, fail the task at the call, with an
+/// error that names the file and says that kizz owns it, and write nothing: an
+/// absent file stays absent, and a present one, which already holds exactly the
+/// text, stays byte for byte. No temporary file is left, and the statement after
+/// the write never runs.
+#[test]
+fn a_task_program_write_of_the_file_fails_the_task() -> TestResult {
+    let project = Project::new()?;
+    let owned = project.root.join(".kizz.json");
+    let absolute = owned.display().to_string();
+    for present in [false, true] {
+        if present {
+            project.write(".kizz.json", "{}\n")?;
+        }
+        for spelling in [".kizz.json", "./.kizz.json", absolute.as_str()] {
+            for call in [
+                format!("fs.write({spelling:?}, \"{{}}\\n\")"),
+                format!("fs.write_json({spelling:?}, {{}})"),
+            ] {
+                project.program(&format!("{call}\nfs.write(\"after.txt\", \"y\")\n"))?;
+                fails_owned(&project, &["build", "--no-save-preload", "ci"], &absolute)?;
+                if present {
+                    assert_eq!(fs::read_to_string(&owned)?, "{}\n", "{call}");
+                } else {
+                    assert!(!owned.exists(), "{call}");
+                }
+            }
+        }
+    }
+
+    project.write(
+        "kizz.md",
+        "# Write\n\n```starlark name=write\nfs.write(\".kizz.json\", \"x\")\n```\n",
+    )?;
+    fails_owned(&project, &["run", "write"], &absolute)?;
+    assert_eq!(fs::read_to_string(&owned)?, "{}\n");
+    Ok(())
+}
+
+/// `fs.write()` and `fs.write_json()` of `sub/.kizz.json` write it, as any file.
+#[test]
+fn a_task_program_writes_a_subdirectory_file() -> TestResult {
+    let project = Project::new()?;
+    project.program("fs.write(\"sub/.kizz.json\", \"x\")\n")?;
+    assert_eq!(project.build("")?, succeeded(1, 1));
+    assert_eq!(
+        fs::read_to_string(project.root.join("sub/.kizz.json"))?,
+        "x"
+    );
+    project.program("fs.write_json(\"sub/.kizz.json\", {\"a\": 1})\n")?;
+    assert_eq!(project.build("")?, succeeded(1, 1));
+    assert_eq!(
+        fs::read_to_string(project.root.join("sub/.kizz.json"))?,
+        "{\n  \"a\": 1\n}\n"
+    );
     Ok(())
 }

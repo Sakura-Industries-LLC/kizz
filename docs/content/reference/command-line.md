@@ -186,8 +186,8 @@ and the build succeeds with no task.
 
 The [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current directory is never a dependency of any step or task:
 every access to it is left out of the step's record and counted with the step's ignored accesses,
-a write of it makes no last writer and no edge of the learned order, and the listing of the current directory,
-recorded and compared, leaves out its entry.
+a command's write of it makes no last writer and no edge of the learned order, a task program's write of it fails the task,
+because kizz owns it, and the listing of the current directory, recorded and compared, leaves out its entry.
 So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the current directory included, is an ordinary file.

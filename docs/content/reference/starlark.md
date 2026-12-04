@@ -805,7 +805,9 @@ Reads and writes files, and inspects the file system.
   A write that changes a file is a *change*: the task becomes the file's last writer, which orders the tasks of later builds,
   and the pass did work, so the build checks every selected task in another pass.
   `kizz run` runs no further pass.
-  A write of the run directory's `.kizz.json` makes no last writer and no edge of the learned order.
+  A task program may not write the run directory's `.kizz.json`, which kizz owns: a write,
+  creation or removal of it by any `fs` function or by `fetch()` fails the task at that call, and nothing is written
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   A write to a device, a character or block device such as `/dev/null` or `/dev/tty` by the file type the system reports,
   is no change: it is still tracked as a `write`, but it makes no last writer and no further pass.
 * Text is UTF-8: bytes that are not valid UTF-8 are replaced with U+FFFD.
@@ -831,9 +833,10 @@ Reads and writes files, and inspects the file system.
 * Side effects: creates the missing parent directories, and replaces the file's content when it differs.
   Such a write is a change, which makes the task the file's last writer and gives the build another pass,
   unless the file is a device ([`fs`](@/reference/starlark.md#fs)).
-  A write of the run directory's `.kizz.json` makes no last writer and no edge of the learned order
-  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
 * Errors: a directory or file that cannot be created or written.
+  A write of the run directory's `.kizz.json` fails the task at once,
+  by any spelling of its path and even when the file already holds exactly `text`, because kizz owns that file; nothing is written
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
 
 ### `fs.read_json()`
 
@@ -860,6 +863,9 @@ Reads and writes files, and inspects the file system.
 * Side effects: as for `fs.write()`.
 * Errors: a value that has no JSON form, such as a function, a negative `indent`,
   and a directory or file that cannot be created or written.
+  A write of the run directory's `.kizz.json` fails the task at once, as for `fs.write()`,
+  also when the file already holds exactly that text, because kizz owns that file
+  ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
 
 ```starlark
 fs.write_json("out/data.json", {"b": [1, 2], "a": True})
@@ -1370,7 +1376,7 @@ Kizz fetches the content itself, keeps it in the fetch store of the cache, and w
   so the command runs again when the file changes and stays cached when it does not.
 * Side effects: creates the missing parent directories, and replaces the destination when its content differs.
   Such a write is a change, which makes the task the file's last writer and gives the build another pass.
-  A write of the run directory's `.kizz.json` makes no last writer and no edge of the learned order
+  A destination that is the run directory's `.kizz.json` fails the task at once, and nothing is written, because kizz owns that file
   ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   A destination that already holds the content is not written, so it keeps its timestamps.
   A destination that is a symbolic link is written through the link to its target, as `fs.write()` writes,
@@ -1530,7 +1536,7 @@ A tree's files are mirrored into the directory `to`: the directory holds exactly
   Move or remove the files, and the next build mirrors the tree.
 * Deletions are recorded as writes and are changes, as written files are,
   so the task is the last writer of what it wrote and removed, and a pass that changed the mirror does work.
-  A write or removal of the run directory's `.kizz.json` makes no last writer and no edge of the learned order
+  A mirror that would write or remove the run directory's `.kizz.json` fails the task at that file, because kizz owns it
   ([never a dependency](@/reference/kizz-json.md#never-a-dependency)).
   The record of the mirror is written before the first change and again after the files,
   and a call that fails part way stores what it did, so the record names every file and directory that kizz wrote;

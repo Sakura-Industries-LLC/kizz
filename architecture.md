@@ -880,6 +880,10 @@ Paths are relative to the task directory; absolute paths and paths outside the t
   A write that changes a file counts as work in its pass, as a command that runs does, so another pass follows.
   Kizz records the task as the file's last writer, for the learned order and for explanations; a write to a device is no output,
   changes no file and makes no last writer ([Database](#database)).
+* A task program may not write the preload file of the directory where kizz runs, `.kizz.json`: kizz owns it.
+  `fs.write()`, `fs.write_json()` and every other task-program write, creation or removal of it, `fetch()` and its mirrors included,
+  fail the task at that call, before anything is written, even when the file already holds exactly the text;
+  see [Never a dependency](#never-a-dependency).
 
 The task program runs on every build, so its own reads always see current data.
 Kizz still records every file access the program makes, including missing files and directory listings,
@@ -907,6 +911,7 @@ got = fetch(
   through the [fetch store](#the-fetch-store).
 * It works in a task and while a module loads, as `fs` does.
 * It writes as `fs.write` does: only when the content differs, and the task becomes the last writer of what it writes.
+  Like `fs.write`, it may not write or remove the run directory's `.kizz.json` ([Never a dependency](#never-a-dependency)).
 * It is not a step: it has no step key and is not traced.
   Commands see its results through the files that it writes.
 * Its options are Starlark values, such as `env.caller()` gives; `${VAR}` in its URL is not expanded.
@@ -1835,6 +1840,8 @@ fetch(
   The task fails at that call, nothing is written or deleted, and every offending path is named.
   Other tasks still run.
 * Deletions are recorded as write accesses and count as work in the pass.
+  A mirror that would write or delete the `.kizz.json` of the directory where kizz runs fails the task at that file,
+  as [Never a dependency](#never-a-dependency) says.
   The destination record is written before the first change and again after the files,
   so a call that fails part way still records every file and directory that it wrote.
 * The record survives kizz being interrupted or killed.
@@ -2281,7 +2288,16 @@ The rule holds in every command that records accesses: `kizz build` and `kizz ru
 
 * Step records: every access to the file, whether a read, a probe, a write or an access to its extended attributes,
   is dropped from the step record and counted with the step's other [ignored accesses](#user-exceptions).
-* Last writers: a write of the file by a step or a task program makes no last-writer entry.
+* Writes: the two writers of the file are handled differently.
+    * A task program's write of the file, whether by `fs.write()`, `fs.write_json()`, `fetch()` or a mirror,
+      and whether it would create, change or remove it,
+      fails the task at once with an error that names the file and says that kizz owns it, and nothing is written.
+      It fails by every spelling of the path that resolves to the file: relative, with `./` or `..` parts, absolute,
+      or through a symbolic link to it, and also when the file already holds exactly the text.
+    * A command's write of the file is not blocked and not reported,
+      because kizz cannot stop a command from opening a file for writing; a build whose command does that is a pathological build,
+      not a kizz bug.
+      The write stays ignored: it makes no last-writer entry and no learned-order edge.
 * Learned order: the file makes no learned-order edge, so it neither orders tasks nor gives a build another pass.
 * Listings: the recorded listing of the directory where kizz runs leaves out the file's entry,
   and so does the listing that a later cache check compares with it.

@@ -315,8 +315,8 @@ Where the cache has learned the order of a task, the cache wins; the file is onl
 Kizz's own read and write of the file are not traced, so they are never a step's inputs.
 The `.kizz.json` of the directory where kizz runs is never a dependency of any step or task either, in every target:
 every access to it is left out of the step's record and counted with the step's ignored accesses,
-a write of it makes no last writer and no edge of the learned order, and the listing of that directory, recorded and compared,
-leaves out its entry.
+a command's write of it makes no last writer and no edge of the learned order, a task program's write of it fails the task,
+because kizz owns it, and the listing of that directory, recorded and compared, leaves out its entry.
 So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no [ignore pattern](#ignore) turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file.

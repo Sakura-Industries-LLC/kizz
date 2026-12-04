@@ -578,11 +578,15 @@ impl Builder<'_> {
             fetch: self.engine.fetch_cache(),
             caller: self.caller,
         };
-        TaskProgram::load_noting(
+        TaskProgram::load_owning(
             task.clone(),
             self.print,
             self.engine.reports(),
             Some(remote),
+            self.engine
+                .file_states()
+                .run_file()
+                .and_then(|file| AbsolutePath::new(file).ok()),
         )
     }
 
@@ -1058,8 +1062,9 @@ fn missing_paths(
 }
 
 /// `accesses` without the preload file of the directory where kizz runs, as
-/// `states` knows it: that file is never a dependency, so a task program's access
-/// to it neither consumes a last writer's output nor makes a learned-order edge.
+/// `states` knows it: that file is never a dependency, so a task program's read,
+/// probe or listing of it neither consumes a last writer's output nor makes a
+/// learned-order edge; a task program cannot write it.
 fn without_run_file(
     accesses: Accesses,
     states: &FileStates,

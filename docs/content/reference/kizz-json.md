@@ -35,7 +35,15 @@ A build writes it, so a task that lists that directory or probes for files in it
 
 * Every access to it, whether a read, a probe, a write or an access to its extended attributes,
   is left out of the step's record and counted with the step's ignored accesses, which `kizz why` reports.
-* A write of it, by a command or a task program, makes no last writer and no edge of the learned order.
+* A task program may not write it: kizz owns it.
+  A write, creation or removal of it by `fs.write()`, `fs.write_json()`,
+  `fetch()` or a mirror fails the task at that call with an error that names the file and says that kizz owns it,
+  and nothing is written.
+  That holds by every spelling of the path, `./` and `..` parts, the absolute path and a symbolic link to it included,
+  and also when the file already holds exactly the text.
+* A command's write of it is not blocked and not reported, because kizz cannot stop a command from opening a file for writing.
+  A build whose command writes it is a pathological build, not a kizz bug.
+  The write stays ignored: it makes no last writer and no edge of the learned order.
 * The listing of the directory where kizz runs leaves out its entry,
   both the listing that a step records and the one that a later cache check compares with it.
 

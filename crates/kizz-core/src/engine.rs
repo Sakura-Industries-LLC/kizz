@@ -595,9 +595,11 @@ impl<'a> Engine<'a> {
     /// file `dir/.kizz.json` is never a dependency of any step or task ("Never a
     /// dependency" in the architecture). Every access to it is left out of step
     /// records and counted with the ignored ones, its entry is left out of the
-    /// listings of `dir` that are recorded and compared, and no write of it makes a
-    /// last writer or a learned-order edge. A `.kizz.json` anywhere else is an
-    /// ordinary file. No option, setting, or pattern changes this.
+    /// listings of `dir` that are recorded and compared, and a task program may not
+    /// write it: a build's task programs fail at such a write ([`FileStates::run_file`]).
+    /// A command's write of it makes no last writer and no learned-order edge. A
+    /// `.kizz.json` anywhere else is an ordinary file. No option, setting, or
+    /// pattern changes this.
     #[must_use]
     pub fn with_run_directory(
         mut self,
@@ -908,8 +910,8 @@ impl<'a> Engine<'a> {
     /// build, with the time of each change, and drop their cached hashes. A file
     /// whose last writer wrote it later, such as a step that the program ran after
     /// its write, keeps that writer, and a device gets no last writer (see
-    /// [`is_device_state`]), and neither does the preload file of the directory where
-    /// kizz runs ([`Engine::with_run_directory`]).
+    /// [`is_device_state`]). The preload file of the directory where kizz runs is
+    /// never among `changes`, because a task program may not write it.
     ///
     /// # Errors
     ///
@@ -929,7 +931,7 @@ impl<'a> Engine<'a> {
         self.states.forget_written(&written);
         let mut txn = self.store.write()?;
         for file in changes.files() {
-            if is_device(file.path.as_path()) || self.states.is_run_file(file.path.as_path()) {
+            if is_device(file.path.as_path()) {
                 continue;
             }
             let key = PathKey(file.path.as_path().to_path_buf());

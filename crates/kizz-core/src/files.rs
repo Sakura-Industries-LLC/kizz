@@ -38,6 +38,13 @@
 //! error-name query, such as `ENOENT` for a missing file's probe. Without it, as in
 //! every build, nothing more than the accesses is kept.
 //!
+//! Kizz owns the preload file of the directory where kizz runs, `.kizz.json`, when
+//! the caller names it ([`Files::owning`]): every operation that would write,
+//! create or remove it fails with [`FileError::KizzOwned`] before it touches
+//! anything, whatever spelling of the path reaches it, `..` parts, the absolute
+//! path or a symbolic link to it included, and even when a write would leave the
+//! file as it is. A `.kizz.json` anywhere else is an ordinary file.
+//!
 //! No operation can panic ("Kizz never panics"): a glob pattern is split at its
 //! first glob component with `slice::get`, never `split_at`, and the indentation of
 //! JSON is built in space reserved with `String::try_reserve_exact`, never with
@@ -221,6 +228,39 @@ fn write_target(path: &Path) -> io::Result<PathBuf> {
     )))
 }
 
+/// Whether writing `path` would write the file `owned`: `path` names it, after the
+/// symbolic links that a write follows when `follow` is set, either exactly or
+/// through a parent directory that resolves to the directory of `owned`, by any
+/// spelling, `..` parts and symbolic links included. A removal or a directory
+/// creation follows no final link, so it passes `follow` unset.
+fn writes_owned(
+    path: &Path,
+    owned: &AbsolutePath,
+    follow: bool,
+) -> bool {
+    let target = if follow {
+        write_target(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if target == owned.as_path() {
+        return true;
+    }
+    let owned = owned.as_path();
+    let (Some(name), Some(parent), Some(owned_name), Some(owned_parent)) = (
+        target.file_name(),
+        target.parent(),
+        owned.file_name(),
+        owned.parent(),
+    ) else {
+        return false;
+    };
+    name == owned_name
+        && fs::canonicalize(parent).is_ok_and(|parent| {
+            fs::canonicalize(owned_parent).is_ok_and(|owned_parent| parent == owned_parent)
+        })
+}
+
 /// Copy the content that `open` gives, which must be `stored`, into a new file
 /// beside the file that `path` names, with the executable bit of `stored`, and
 /// rename it over that file; when `path` is a symbolic link, the file is the link's
@@ -316,6 +356,16 @@ pub enum FileError {
         pattern: String,
         /// What is wrong with it.
         message: String,
+    },
+    /// A task program tried to write, create or remove the preload file of the
+    /// directory where kizz runs, which kizz owns ([`Files::owning`]).
+    #[error(
+        "cannot write {path}: kizz owns this file, the `.kizz.json` of the directory where kizz \
+         runs, so a task program may not write, create or remove it"
+    )]
+    KizzOwned {
+        /// The path that the program named, resolved against the task directory.
+        path: AbsolutePath,
     },
 }
 
@@ -571,6 +621,9 @@ pub struct Files<'a> {
     changes: &'a mut FileChanges,
     /// How each access ended, when the run notes it for a report.
     outcomes: Option<&'a mut AccessOutcomes>,
+    /// The preload file of the directory where kizz runs, which kizz owns and no
+    /// operation writes, when the caller named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 impl<'a> Files<'a> {
@@ -586,6 +639,7 @@ impl<'a> Files<'a> {
             accesses,
             changes,
             outcomes: None,
+            owned: None,
         }
     }
 
@@ -598,6 +652,34 @@ impl<'a> Files<'a> {
     ) -> Self {
         self.outcomes = outcomes;
         self
+    }
+
+    /// The file operations, which refuse to write, create or remove `owned`, the
+    /// preload file of the directory where kizz runs, when it is `Some`: kizz owns
+    /// that file ("Never a dependency" in the architecture). Each such operation
+    /// fails with [`FileError::KizzOwned`] before it touches anything.
+    #[must_use]
+    pub const fn owning(
+        mut self,
+        owned: Option<&'a AbsolutePath>,
+    ) -> Self {
+        self.owned = owned;
+        self
+    }
+
+    /// Fail with [`FileError::KizzOwned`] when writing `path` would write the file
+    /// that kizz owns, following a final symbolic link when `follow` is set.
+    fn refuse_owned(
+        &self,
+        path: &AbsolutePath,
+        follow: bool,
+    ) -> Result<(), FileError> {
+        match self.owned {
+            Some(owned) if writes_owned(path.as_path(), owned, follow) => {
+                Err(FileError::KizzOwned { path: path.clone() })
+            },
+            _ => Ok(()),
+        }
     }
 
     /// Record that an operation touched `path` in the way `kind` names, and note
@@ -728,13 +810,15 @@ impl<'a> Files<'a> {
     /// # Errors
     ///
     /// Returns [`FileError`] when a directory cannot be created or the file cannot
-    /// be written.
+    /// be written, and [`FileError::KizzOwned`], before anything is written, when
+    /// the file is the one that kizz owns ([`Files::owning`]).
     pub fn write_bytes(
         &mut self,
         path: &str,
         content: &[u8],
     ) -> Result<bool, FileError> {
         let path = self.resolve(path);
+        self.refuse_owned(&path, true)?;
         if fs::read(&path).is_ok_and(|existing| existing == content) {
             self.record(path, AccessKind::Write, None);
             return Ok(false);
@@ -767,6 +851,9 @@ impl<'a> Files<'a> {
             .collect();
         if missing.is_empty() {
             return Ok(());
+        }
+        for dir in &missing {
+            self.refuse_owned(dir, false)?;
         }
         let created = fs::create_dir_all(parent);
         for dir in missing {
@@ -802,6 +889,9 @@ impl<'a> Files<'a> {
         if missing.is_empty() {
             return Ok(missing);
         }
+        for created_dir in &missing {
+            self.refuse_owned(created_dir, false)?;
+        }
         let created = fs::create_dir_all(dir);
         for created_dir in &missing {
             self.record(
@@ -827,6 +917,7 @@ impl<'a> Files<'a> {
         &mut self,
         path: &AbsolutePath,
     ) -> Result<bool, FileError> {
+        self.refuse_owned(path, false)?;
         match fs::remove_file(path) {
             Ok(()) => {
                 self.record(path.clone(), AccessKind::Write, None);
@@ -853,6 +944,7 @@ impl<'a> Files<'a> {
         &mut self,
         dir: &AbsolutePath,
     ) -> Result<bool, FileError> {
+        self.refuse_owned(dir, false)?;
         match fs::remove_dir(dir) {
             Ok(()) => {
                 self.record(dir.clone(), AccessKind::Write, None);
@@ -897,6 +989,7 @@ impl<'a> Files<'a> {
         stored: &StoredFile,
         open: impl FnOnce() -> io::Result<R>,
     ) -> Result<bool, FileError> {
+        self.refuse_owned(path, true)?;
         match holds(path.as_path(), stored) {
             Holds::Same => {
                 self.record(path.clone(), AccessKind::Write, None);
@@ -1246,7 +1339,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AccessOutcomes, COPY_BUFFER, FileChanges, Files, StoredFile, repeated, stable_json,
+        AccessOutcomes, COPY_BUFFER, FileChanges, FileError, Files, StoredFile, repeated,
+        stable_json,
     };
 
     /// The stored form of `content`, executable or not.
@@ -1731,5 +1825,96 @@ mod tests {
         )]);
         assert!(files.glob("[").is_err());
         assert!(files.glob("").is_err());
+    }
+
+    /// The entries of `dir`, sorted.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every operation that would write, create or remove the file that kizz owns
+    /// fails with `KizzOwned` before it touches anything, by every spelling of the
+    /// path and through a symbolic link, also when the file already holds the
+    /// content; nothing is recorded or changed, and a `.kizz.json` elsewhere is
+    /// written normally.
+    #[test]
+    fn the_owned_file_is_never_written() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = AbsolutePath::new(root.path()).unwrap();
+        let owned = dir.join(".kizz.json");
+        fs::create_dir(root.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(".kizz.json", root.path().join("link")).unwrap();
+        let absolute = owned.to_string();
+        let spellings = [
+            ".kizz.json",
+            "./.kizz.json",
+            "sub/../.kizz.json",
+            absolute.as_str(),
+            "link",
+        ];
+        let is_owned = |error: &FileError| matches!(error, FileError::KizzOwned { .. });
+        let mut accesses = Accesses::new();
+        let mut changes = FileChanges::new();
+        let mut files = Files::new(&dir, &mut accesses, &mut changes).owning(Some(&owned));
+
+        for present in [false, true] {
+            if present {
+                fs::write(owned.as_path(), "{}\n").unwrap();
+            }
+            let before = entries(root.path());
+            for spelling in spellings {
+                assert!(is_owned(&files.write_bytes(spelling, b"x").unwrap_err()));
+                assert!(is_owned(&files.write_bytes(spelling, b"{}\n").unwrap_err()));
+                assert!(is_owned(
+                    &files.write_json(spelling, &json!({}), 2).unwrap_err()
+                ));
+                assert!(is_owned(
+                    &files
+                        .write_stored(&dir.join(spelling), &stored(b"x", false), || {
+                            io::Result::Ok(io::Cursor::new(b"x".to_vec()))
+                        })
+                        .unwrap_err()
+                ));
+            }
+            assert!(is_owned(&files.remove_file(&owned).unwrap_err()));
+            assert!(is_owned(
+                &files
+                    .remove_file(&dir.join("sub/../.kizz.json"))
+                    .unwrap_err()
+            ));
+            assert_eq!(entries(root.path()), before);
+            if present {
+                assert_eq!(fs::read(owned.as_path()).unwrap(), b"{}\n");
+            }
+        }
+        fs::remove_file(owned.as_path()).unwrap();
+        assert!(is_owned(
+            &files.write_bytes(".kizz.json/inner", b"x").unwrap_err()
+        ));
+        assert!(is_owned(
+            &files
+                .create_dir_all(&dir.join(".kizz.json/inner"))
+                .unwrap_err()
+        ));
+        fs::create_dir(owned.as_path()).unwrap();
+        assert!(is_owned(&files.remove_empty_dir(&owned).unwrap_err()));
+        fs::remove_dir(owned.as_path()).unwrap();
+        assert_eq!(entries(root.path()), ["link", "sub"]);
+
+        assert!(files.write_bytes("sub/.kizz.json", b"x").unwrap());
+        assert!(files.write_json("sub/.kizz.json", &json!({}), 2).unwrap());
+        assert!(files.remove_file(&dir.join("sub/.kizz.json")).unwrap());
+        assert!(!accesses.iter().any(|(path, _)| path == &owned));
+        assert_eq!(changes.paths(), [dir.join("sub/.kizz.json")]);
+        let message = FileError::KizzOwned {
+            path: owned.clone(),
+        }
+        .to_string();
+        assert!(message.contains(&absolute) && message.contains("kizz owns this file"));
     }
 }

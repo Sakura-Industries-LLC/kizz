@@ -90,6 +90,13 @@ impl FileStates {
         self.run_file.as_deref() == Some(path)
     }
 
+    /// The preload file of the directory where kizz runs, when the caller named
+    /// that directory ([`FileStates::with_run_directory`]).
+    #[must_use]
+    pub fn run_file(&self) -> Option<&Path> {
+        self.run_file.as_deref()
+    }
+
     /// Whether the listing of the directory at `dir` leaves out the entry named
     /// `.kizz.json`: whether `dir` is the directory where kizz runs, itself or
     /// through symbolic links.

@@ -375,9 +375,19 @@ fn run_in(
     engine: &Engine<'_>,
     task: TaskInfo,
 ) -> Result<Ran, String> {
+    run_owning(engine, task, None)
+}
+
+/// Run the program of `task` as [`run_in`] does, in a build whose run directory's
+/// preload file, which kizz owns, is `owned`.
+fn run_owning(
+    engine: &Engine<'_>,
+    task: TaskInfo,
+    owned: Option<AbsolutePath>,
+) -> Result<Ran, String> {
     let printed = Printed::default();
     let caller = BTreeMap::new();
-    let load = TaskProgram::load_noting(
+    let load = TaskProgram::load_owning(
         task,
         &printed,
         false,
@@ -385,6 +395,7 @@ fn run_in(
             fetch: engine.fetch_cache(),
             caller: &caller,
         }),
+        owned,
     );
     let mut changes = load.changes;
     let mut accesses = load.accesses;
@@ -1551,5 +1562,46 @@ fn a_single_file_inside_a_mirror_of_the_build_fails() -> TestResult {
     }
     assert!(!harness.path("m/sub/f.txt").exists());
     assert!(!harness.path("n/a.md").exists());
+    Ok(())
+}
+
+/// A mirror never writes or removes the run directory's `.kizz.json`, which kizz
+/// owns: a tree that holds the file fails the task and leaves it absent, and a
+/// mirror that would delete it, because upstream no longer holds it, fails and
+/// leaves it byte for byte.
+#[test]
+fn a_mirror_never_writes_or_removes_the_run_directory_file() -> TestResult {
+    let harness = Harness::new()?;
+    let owned = AbsolutePath::new(harness.path("out/.kizz.json"))?;
+    harness.fake.set_tree(TREE, [
+        FakeEntry::file(".kizz.json", "K"),
+        FakeEntry::file("a.md", "A"),
+    ])?;
+    let Err(message) = run_owning(
+        &harness.engine(),
+        harness.task(&mirror(TREE, "out/", ""))?,
+        Some(owned.clone()),
+    ) else {
+        return Err("the mirror wrote the file that kizz owns".into());
+    };
+    assert!(message.contains("kizz owns this file"), "{message}");
+    assert!(!harness.path("out/.kizz.json").exists());
+
+    harness.at(10);
+    ran(&harness.engine(), &harness, &mirror(TREE, "out/", ""))?;
+    assert_eq!(harness.read("out/.kizz.json")?, "K");
+    harness
+        .fake
+        .set_tree(TREE, [FakeEntry::file("a.md", "A")])?;
+    harness.at(20);
+    let Err(message) = run_owning(
+        &harness.engine(),
+        harness.task(&mirror(TREE, "out/", ""))?,
+        Some(owned),
+    ) else {
+        return Err("the mirror removed the file that kizz owns".into());
+    };
+    assert!(message.contains("kizz owns this file"), "{message}");
+    assert_eq!(harness.read("out/.kizz.json")?, "K");
     Ok(())
 }

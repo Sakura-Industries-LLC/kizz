@@ -766,6 +766,9 @@ struct TaskState<'a> {
     fetches: Cell<Vec<FetchExplanation>>,
     /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
     fetch_nanos: Cell<Vec<u64>>,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// program may not write, when the build named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 /// A step that is unchecked unless the program checks its result before it ends:
@@ -802,6 +805,9 @@ struct LoadingModule<'a> {
     fetches: Cell<Vec<FetchExplanation>>,
     /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
     fetch_nanos: Cell<Vec<u64>>,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// module's top-level code may not write, when the build named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 /// The error for `call`, a function that needs the running task, when `eval`
@@ -854,7 +860,7 @@ fn with_files<R>(
     f: impl FnOnce(&mut Files<'_>) -> Result<R, RunError>,
 ) -> starlark::Result<R> {
     let extra = eval.extra;
-    let (dir, accesses, changes, outcomes) = if let Some(state) =
+    let (dir, accesses, changes, outcomes, owned) = if let Some(state) =
         extra.and_then(|extra| extra.downcast_ref::<TaskState>())
     {
         (
@@ -862,6 +868,7 @@ fn with_files<R>(
             &state.accesses,
             &state.changes,
             &state.outcomes,
+            state.owned,
         )
     } else if let Some(loading) = extra.and_then(|extra| extra.downcast_ref::<LoadingModule>()) {
         (
@@ -869,6 +876,7 @@ fn with_files<R>(
             &loading.accesses,
             &loading.changes,
             &loading.outcomes,
+            loading.owned,
         )
     } else {
         return Err(outside_task(eval, call));
@@ -877,7 +885,9 @@ fn with_files<R>(
         cells::update(changes, |changes| {
             let start = changes.len();
             let result = cells::update(outcomes, |outcomes| {
-                f(&mut Files::new(dir, accesses, changes).noting(outcomes.as_mut()))
+                f(&mut Files::new(dir, accesses, changes)
+                    .noting(outcomes.as_mut())
+                    .owning(owned))
             });
             if call == "fetch()" {
                 changes.fetched_after(start);
@@ -2379,7 +2389,8 @@ fn env_functions(builder: &mut GlobalsBuilder) {
                 cells::update(&state.changes, |changes| {
                     cells::update(&state.outcomes, |outcomes| {
                         let mut files = Files::new(&state.task.dir, accesses, changes)
-                            .noting(outcomes.as_mut());
+                            .noting(outcomes.as_mut())
+                            .owning(state.owned);
                         if required {
                             require_dotenv(&mut files, call, path).map(Some)
                         } else {
@@ -3104,6 +3115,9 @@ struct ModuleLoader<'a> {
     fetches: Vec<FetchExplanation>,
     /// How long each fetch of `fetches` took, in nanoseconds, in the same order.
     fetch_nanos: Vec<u64>,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// modules' top-level code may not write, when the build named it.
+    owned: Option<&'a AbsolutePath>,
 }
 
 impl ModuleLoader<'_> {
@@ -3300,6 +3314,7 @@ impl ModuleLoader<'_> {
             self.remote.map(|remote| remote.fetch),
             &mut self.fetches,
             &mut self.fetch_nanos,
+            self.owned,
         )
     }
 
@@ -3322,7 +3337,8 @@ impl ModuleLoader<'_> {
 /// Evaluate and freeze one module, named `name` in messages, outside any task,
 /// recording the file accesses of its top-level code in `accesses`, the files it
 /// changed in `changes`, and, when `outcomes` is `Some`, how each access ended in
-/// it; its `fetch()` calls reach upstream through `fetch`, the build's fetch cache.
+/// it; its `fetch()` calls reach upstream through `fetch`, the build's fetch cache,
+/// and it may not write `owned`, the file that kizz owns, when it is `Some`.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a separate part of the loading context"
@@ -3340,6 +3356,7 @@ fn evaluate_module(
     fetch: Option<&FetchCache<'_>>,
     fetches: &mut Vec<FetchExplanation>,
     fetch_nanos: &mut Vec<u64>,
+    owned: Option<&AbsolutePath>,
 ) -> Result<FrozenModule, TaskFailure> {
     let marker = LoadingModule {
         module: name.to_owned(),
@@ -3351,6 +3368,7 @@ fn evaluate_module(
         fetch,
         fetches: Cell::new(Vec::new()),
         fetch_nanos: Cell::new(Vec::new()),
+        owned,
     };
     let result = Module::with_temp_heap(|module| {
         set_task_value(&module, task);
@@ -3476,6 +3494,9 @@ pub struct TaskProgram {
     parts: ProgramParts,
     /// Whether its run notes how each file access ended, as the load did.
     noting: bool,
+    /// The preload file of the directory where kizz runs, which kizz owns and the
+    /// program may not write, when the build named it.
+    owned: Option<AbsolutePath>,
 }
 
 impl fmt::Debug for TaskProgram {
@@ -3556,6 +3577,23 @@ impl TaskProgram {
         noting: bool,
         remote: Option<RemoteLoads<'_>>,
     ) -> ProgramLoad {
+        Self::load_owning(task, print, noting, remote, None)
+    }
+
+    /// Load the task program as [`TaskProgram::load_noting`] does, in a build that
+    /// kizz runs in the directory whose preload file is `owned`, when it is given:
+    /// kizz owns that file, so the program, the top-level code of its modules
+    /// included, may not write, create or remove it. Every `fs` function or
+    /// `fetch()` that would fails the task at once with [`FileError::KizzOwned`],
+    /// before anything is written ("Never a dependency" in the architecture).
+    #[must_use]
+    pub fn load_owning(
+        task: TaskInfo,
+        print: &dyn PrintSink,
+        noting: bool,
+        remote: Option<RemoteLoads<'_>>,
+        owned: Option<AbsolutePath>,
+    ) -> ProgramLoad {
         let globals = globals();
         let printer = TaskPrinter::new(&task, print);
         let mut loader = ModuleLoader {
@@ -3571,6 +3609,7 @@ impl TaskProgram {
             sources: Vec::new(),
             fetches: Vec::new(),
             fetch_nanos: Vec::new(),
+            owned: owned.as_ref(),
         };
         let file_name = task.relative_file.display().to_string();
         // Blank lines before the source make Starlark's line numbers those of the
@@ -3603,6 +3642,7 @@ impl TaskProgram {
                 hash,
                 parts,
                 noting,
+                owned,
             }
         });
         ProgramLoad {
@@ -3673,6 +3713,7 @@ impl TaskProgram {
             ast,
             imports,
             noting,
+            owned,
             ..
         } = self;
         let globals = globals();
@@ -3693,6 +3734,7 @@ impl TaskProgram {
             fetch,
             fetches: Cell::new(Vec::new()),
             fetch_nanos: Cell::new(Vec::new()),
+            owned: owned.as_ref(),
         };
         let result = Module::with_temp_heap(|module| {
             set_task_value(&module, &task);
