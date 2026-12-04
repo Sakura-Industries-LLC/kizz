@@ -66,7 +66,7 @@ These decisions came out of the review of the original outline.
 | Explanations | Kizz says exactly why it ran each command and which things changed. |
 | Hermeticity | Not a goal. The goal is fast, cacheable, reliable builds without hand-written dependency lists, which nobody can maintain accurately. |
 | Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Kizz warns unless the step sets `network = True`, and the result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
-| Tool awareness | None. Tool caches are tracked at file level like any other files. A tool that makes itself uncacheable is uncacheable, and kizz reports exactly why, for example that something else changed a file while the command ran, or that the build changes a command's input on every build. Users may ignore a file, glob, or regular expression, or a set of them; kizz never adds such exceptions itself. Users drive exceptions, not dependencies. |
+| Tool awareness | None. Tool caches are tracked at file level like any other files. A tool that makes itself uncacheable is uncacheable, and kizz reports exactly why, for example that something else changed a file while the command ran, or that the build changes a command's input on every build. Users may ignore a file, glob, or regular expression, or a set of them. Users drive exceptions, not dependencies. Kizz adds exactly one exception of its own: the run directory's `.kizz.json`, which is [never a dependency](#never-a-dependency) and is not configurable. |
 | Inputs | Anything read during the build is an input. To exclude a file, stop the tool from reading it, or add an exception. Kizz itself stays oblivious. |
 | Change detection | Different size: changed. Same size and same metadata: unchanged. Same size but different metadata: maybe changed, so compare hashes. A different type, permission bits or owner is always a change, whatever the content. A command run with `timestamps = True` also counts a different timestamp as a change. |
 | Hashing | Only files that are read are hashed. For any other file, such as one that was only checked, kizz records that it was touched and its metadata only. |
@@ -104,7 +104,7 @@ The open questions of earlier drafts were answered as follows:
 | Failures | No fail-fast, and no `--keep-going`: a build tries every task. Kizz cannot tell whether a failed task failed because something it looked for was missing (`ENOENT`) or for another reason, so when a path a failed task looked for appears, the task runs again, because that path is no longer missing. When a pass runs nothing and failures remain, the build stops and fails. This first version of the rule will be refined later. |
 | Cached commands in output | Counted in the summary, and listed only with `--verbose`. |
 | Remote cache | Not wanted: a shared remote cache is more trouble than it is worth. |
-| `kizz.preload.json` | A project file that preloads kizz with what it would otherwise discover or infer, starting with the learned build order. The cache cannot be committed, so a CI run without one would lose the learned order and rediscover it over extra passes. The file is a hint and not configuration: an invalid file is ignored with a warning, and nothing in it can break or bound a build. Kizz reads and writes it only in the directory where kizz runs, because the directory a build starts in changes the discovered order. See [Preload file](#preload-file). |
+| `.kizz.json` | A project file that preloads kizz with what it would otherwise discover or infer, starting with the learned build order. The cache cannot be committed, so a CI run without one would lose the learned order and rediscover it over extra passes. The file is a hint and not configuration: an invalid file is ignored with a warning, and nothing in it can break or bound a build. Kizz reads and writes it only in the directory where kizz runs, because the directory a build starts in changes the discovered order, and that file is never a dependency of any step or task. See [Preload file](#preload-file). |
 | Moving a project | Rebuilds it until output restoration exists. |
 | Container layers | Layer reuse is keyed on what each layer step read. |
 | Cache cleanup | `kizz cache clean` removes entries for files and dependencies that existed but no longer exist, without asking, because the worst case is a rebuild. `kizz cache reset --all` wipes the whole cache, and `kizz cache reset [path]` wipes everything recorded under a path or the current directory. Both resets ask for confirmation, which `--yes` skips, and refuse to run without a terminal unless `--yes` is given. There is no separate `kizz clean`. |
@@ -219,7 +219,7 @@ It ships as one command, `kizz`, with subcommands; commands planned for later ar
 It can give the commands of an [interactive task](#interactive-tasks) that are marked `interactive=True` the terminal.
 [Network assets](#network-assets) extend it: remote Starlark modules, `fetch()` of files and mirrored trees, vendoring, `--offline`,
 and the cache options that go with them, built in phases 11 through 21.
-`kizz build` also keeps the learned task order with the project, in the [preload file](#preload-file) `kizz.preload.json`.
+`kizz build` also keeps the learned task order with the project, in the [preload file](#preload-file) `.kizz.json`.
 
 ### Later extensions
 
@@ -231,7 +231,7 @@ These build on the core and come after it:
 * An aarch64 tracer.
 * A working `kizz graph`, which is a stub in version 1.
 * A loud helper warning for `kizz.md` files that git might ignore.
-* More sections of `kizz.preload.json`, preloading other things that kizz would otherwise discover or infer.
+* More sections of `.kizz.json`, preloading other things that kizz would otherwise discover or infer.
 * A local override for remote URLs, which would let a build use a local copy in place of a source.
 * AWS credentials beyond static keys: profiles, SSO, instance roles and assumed roles.
 
@@ -271,7 +271,7 @@ Version 1 implements these commands:
   It never blocks the network access of commands (see [Working offline](#working-offline)).
   `--json` writes the [machine format](#machine-format) to standard output in place of the text.
   `--output=<file>` writes the same records to `<file>`, while standard output keeps the text.
-  `--no-preload` does not read the [preload file](#preload-file) `kizz.preload.json`, and `--no-save-preload` does not write it.
+  `--no-preload` does not read the [preload file](#preload-file) `.kizz.json`, and `--no-save-preload` does not write it.
   `--max-passes=N` bounds the number of passes, as [Order of execution](#order-of-execution) says.
   N is a whole number of at least 1; `0`, a negative number or anything else is a usage error, with exit status 2,
   before anything runs.
@@ -298,7 +298,7 @@ Version 1 implements these commands:
   `--quiet` prints in the format of a build instead, with no live output.
   `--no-cache` runs every command, and `--explain`, `--fail-unchecked`,
   `--cache-unknown-syscalls` and `--offline` work as for `kizz build`.
-  It has neither `--no-preload` nor `--no-save-preload`: it neither reads nor writes `kizz.preload.json`.
+  It has neither `--no-preload` nor `--no-save-preload`: it neither reads nor writes `.kizz.json`.
   It has no `--max-passes`, because it runs its task once.
   See [Running one task with kizz run](#running-one-task-with-kizz-run).
 
@@ -883,7 +883,8 @@ Paths are relative to the task directory; absolute paths and paths outside the t
 
 The task program runs on every build, so its own reads always see current data.
 Kizz still records every file access the program makes, including missing files and directory listings,
-and uses those records for task ordering, the dependency graph and explanations.
+and uses those records for task ordering, the dependency graph and explanations,
+except the accesses to the preload file of the directory where kizz runs, which is [never a dependency](#never-a-dependency).
 Whatever the program derives from its reads reaches commands through arguments, `stdin`, the environment or files,
 and is tracked there.
 
@@ -1164,6 +1165,8 @@ the file's metadata and content hash at that moment: its content before the writ
 When the command finishes, a file whose state then differs from its first-read metadata is either a race or a self-written input,
 as [Results that are not cached](#results-that-are-not-cached) says.
 Directory listings are compared by their final state only.
+The listing of the directory where kizz runs, both the recorded one and the one a check compares with it,
+leaves out the entry of the preload file `.kizz.json`, which is [never a dependency](#never-a-dependency).
 
 ### Path states
 
@@ -1248,13 +1251,16 @@ Devices, FIFOs and sockets are compared by type only, never by what they deliver
 
 ### User exceptions
 
-The user, never kizz, decides what to leave out.
+The user, never kizz, decides what to leave out, except for the one exception below that kizz always makes.
 `run(..., ignore = [...])` takes a list of patterns, and matching paths are not recorded for that step.
 A pattern is a path, a glob, or a regular expression prefixed with `re:`, matched against absolute paths.
 Relative globs are anchored at the task directory, and a leading `~/` means the caller's home directory.
 Starlark variables make reusable sets, such as `GO_CACHE = ["~/.cache/go-build/**"]`.
 Ignore patterns are part of the step's cache key, and `kizz why` reports how many accesses each step ignored.
-Kizz never adds exceptions of its own.
+Kizz adds one exception of its own, which no pattern and no option turns on or off:
+the preload file of the directory where kizz runs is [never a dependency](#never-a-dependency),
+and its dropped accesses count with the ignored ones.
+Kizz adds no other exception.
 
 ## Cache
 
@@ -1293,13 +1299,15 @@ The store holds these records:
   so kizz can explain what changed when the key itself changed
 * task records: the task program hash, a summary of the task's last run, and the fetches of that run, for explanations
 * last writers: for each path, the step or the task program that wrote it most recently.
+  The preload file of the directory where kizz runs has no entry, because it is [never a dependency](#never-a-dependency).
   A write to a device, a character or block device such as `/dev/tty`, `/dev/null` or `/dev/pts/0`, is no output.
   Kizz judges that by the file type the system reports for the path when it records the write, not by the path's name;
   a path that is gone by then is no device.
   The write stays an access in the step record, so the observation report and `kizz why` show it,
   but it never makes a last-writer entry, a learned-order edge, or a file change that gives the build another pass,
   and so `kizz cache reset` has nothing of it to count or remove.
-* learned order: for each task, the tasks whose outputs it consumed
+* learned order: for each task, the tasks whose outputs it consumed.
+  No edge comes from the preload file of the directory where kizz runs, because it is [never a dependency](#never-a-dependency).
 * source records, by canonical URL: what the fetch store holds for each source, as [The fetch store](#the-fetch-store) says
 * destination records, by the absolute directory of a mirror that is not vendored: its source, the files it wrote with their hashes,
   and the directories it created
@@ -2235,7 +2243,7 @@ what a change of it can mean for the command's result, and what an ignore patter
   When both rules apply at the same pass, the early stop is the one reported.
   `kizz build --max-passes=N` sets N, smaller or larger than the default.
   The default is 10 when the order of the selected tasks is learned: when every selected task is known,
-  because the cache holds a task record for it or the `kizz.preload.json` that this build read names it in an edge.
+  because the cache holds a task record for it or the `.kizz.json` that this build read names it in an edge.
   Otherwise the build is a learning run, also when one selected task is new and under `--no-preload` with a cold cache,
   and the default is the larger of 10 and one more than the number of selected tasks.
   So with a learned order, a build whose order is stale across a chain of more than nine tasks stops at 10 passes,
@@ -2247,20 +2255,40 @@ what a change of it can mean for the command's result, and what an ignore patter
 ## Preload file
 
 The cache cannot be committed, so a CI run without one would lose the learned task order and rediscover it over extra passes.
-`kizz.preload.json` preloads kizz with what it would otherwise discover or infer, starting with the learned build order.
+`.kizz.json` preloads kizz with what it would otherwise discover or infer, starting with the learned build order.
 It is not configuration: the user does not configure kizz through it, and it is only a hint.
 
 ### The one directory
 
-Kizz reads and writes `kizz.preload.json` only in the directory where kizz runs: the current directory of `kizz build`,
+Kizz reads and writes `.kizz.json` only in the directory where kizz runs: the current directory of `kizz build`,
 where discovery starts.
 A file of that name in a subdirectory is never read, because the directory a build starts in changes the discovered order.
-A build in `crates/` uses `crates/kizz.preload.json`.
+A build in `crates/` uses `crates/.kizz.json`.
 A project commits the file of the directory where its CI runs.
+There is no migration from an earlier name: a file named `kizz.preload.json` is neither read nor removed, and is an ordinary file.
 
 `kizz build` writes this one project file by default, and `--no-save-preload` stops it.
 It is the only file of a project that kizz itself writes outside a task program, its fetches and its mirrors.
+Kizz's own writes of it are no task output.
 The sentences of [Cleaning up the cache](#cleaning-up-the-cache) about cache commands stay true: no cache command touches it.
+
+### Never a dependency
+
+The `.kizz.json` of the directory where kizz runs is never a dependency of any step or task, in every target.
+A build writes it, so a step that lists that directory or probes for files in it would otherwise run again on every build.
+The rule holds in every command that records accesses: `kizz build` and `kizz run`, for their commands and their task programs.
+`kizz execute` records no dependencies: its report shows what its program touched, that file included.
+
+* Step records: every access to the file, whether a read, a probe, a write or an access to its extended attributes,
+  is dropped from the step record and counted with the step's other [ignored accesses](#user-exceptions).
+* Last writers: a write of the file by a step or a task program makes no last-writer entry.
+* Learned order: the file makes no learned-order edge, so it neither orders tasks nor gives a build another pass.
+* Listings: the recorded listing of the directory where kizz runs leaves out the file's entry,
+  and so does the listing that a later cache check compares with it.
+  Its appearing, changing or disappearing therefore never makes a step run again and never changes a listing comparison.
+
+It is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
+A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file.
 
 ### Format
 
@@ -2273,7 +2301,7 @@ Metadata keys start with `$`, as in JSON Schema, so they sort first:
   It is only a hint; delete it, or pass --no-preload, to start without it."
   It is one string, with one space where this line wraps.
 * `"$format"`: the file format version, the integer 1.
-* `"$schema"`: `https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json`.
+* `"$schema"`: `https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json`.
 
 Sections are plain keys, and each has its own `"$format"`.
 The first section is `"order"`: `{ "$format": 1, "edges": [ { "after": "<task>", "before": "<task>" }, ... ] }`.
@@ -2289,7 +2317,7 @@ and a task `site` in `docs/kizz.md` that consumes it too:
 {
   "$comment": "Generated by kizz to preload what it learns about this project, such as the build order. Do not edit: kizz rewrites this file. It is only a hint; delete it, or pass --no-preload, to start without it.",
   "$format": 1,
-  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json",
+  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
     "$format": 1,
     "edges": [
@@ -2350,15 +2378,15 @@ It is held with the discovery warnings, printed whole when the build ends,
 and recorded by `--json` and `--output` like the other loose warnings.
 The texts are:
 
-* `` `kizz.preload.json` is ignored: <reason> `` for the whole file, where the reason is one of `it cannot be read: <system error>`,
+* `` `.kizz.json` is ignored: <reason> `` for the whole file, where the reason is one of `it cannot be read: <system error>`,
   `it is not valid JSON: <parser message>`, `its top level is not a JSON object`, `` it has no `$format` ``,
   `` its `$format` is not an integer `` and `` its `$format` is <n>, and this kizz reads format 1 ``.
-* `` the `order` section of `kizz.preload.json` is ignored: <reason> `` for the section,
+* `` the `order` section of `.kizz.json` is ignored: <reason> `` for the section,
   where the reason is one of `it is not a JSON object`, `` it has no `$format` ``, `` its `$format` is not an integer ``,
   `` its `$format` is <n>, and this kizz reads format 1 ``,
   `` its `edges` is not an array `` and `` edge <i> is not an object with the strings `after` and `before` ``,
   where `<i>` counts from 1.
-* `` `kizz.preload.json` was not saved: <system error> `` when the write fails.
+* `` `.kizz.json` was not saved: <system error> `` when the write fails.
 
 The file never changes an exit status, a step key or a task program hash.
 
@@ -2412,7 +2440,7 @@ When no file exists and there is no edge to write, kizz creates no file.
 When a write is due and there is no edge, kizz writes the section with `"edges": []`.
 
 The write happens under the cache lock, through a temporary file and a rename.
-When it fails, kizz holds the warning `` `kizz.preload.json` was not saved: <system error> ``, removes the temporary file,
+When it fails, kizz holds the warning `` `.kizz.json` was not saved: <system error> ``, removes the temporary file,
 and the exit status stays as it was.
 
 When the whole file was usable, an object with `$format` 1,
@@ -2447,8 +2475,8 @@ Only `kizz build` reads or writes the file and has these options.
 
 ### Schema
 
-The file's JSON Schema is published at `https://sakura-industries-llc.github.io/kizz/schemas/kizz-preload.schema.json`,
-from `docs/static/schemas/kizz-preload.schema.json` in the repository `https://github.com/Sakura-Industries-LLC/kizz`.
+The file's JSON Schema is published at `https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json`,
+from `docs/static/schemas/kizz.schema.json` in the repository `https://github.com/Sakura-Industries-LLC/kizz`.
 That address is the schema's `$id` and the `$schema` of the file kizz writes.
 The schema uses the dialect JSON Schema 2020-12, whose metaschema is `https://json-schema.org/draft/2020-12/schema`.
 
@@ -3454,7 +3482,7 @@ Depends on phase 22.
 
 In this order:
 
-1. Reading `kizz.preload.json`, with the warnings of [Reading](#reading-a-hint-never-a-failure).
+1. Reading `.kizz.json`, with the warnings of [Reading](#reading-a-hint-never-a-failure).
 2. The merge of the file's edges with the cache's learned order.
 3. Writing the file, with preservation and newer formats.
 4. The options `--no-preload` and `--no-save-preload` of `kizz build`.
