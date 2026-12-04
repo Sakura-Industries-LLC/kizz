@@ -6,7 +6,9 @@
 //!
 //! [`observe`] turns the accesses a tracer reported into observations, recording
 //! the paths concurrently. Paths that an ignore pattern matches are left out and
-//! counted. Each other path gets the [`PathState`] that "Path states" specifies:
+//! counted, and so is the preload file of the directory where kizz runs, which is
+//! never a dependency. Each other path gets the [`PathState`] that "Path states"
+//! specifies:
 //!
 //! * absent paths: [`PathState::Absent`];
 //! * regular files: size, modification and change times in nanoseconds, inode, device,
@@ -64,7 +66,7 @@ use kizz_trace::{
 };
 use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 
-use crate::{patterns::PathPatterns, states::FileStates};
+use crate::{patterns::PathPatterns, preload::PRELOAD_FILE_NAME, states::FileStates};
 
 /// The context string from which directory listing hashes are derived, both the
 /// hash of the entries in the order the file system returned them and the hash of
@@ -278,6 +280,11 @@ pub fn access_bits(kinds: AccessKinds) -> AccessBits {
 /// the `/proc` and `/sys` paths that `track` matches. Hashes go through `states`, and
 /// the extended attributes of the paths whose attributes were read or listed come
 /// from the attribute query of `tracer`.
+///
+/// The preload file of the directory where kizz runs, as `states` knows it, is
+/// never a dependency: every access to it is left out and counted with the ignored
+/// ones, whatever pattern matches or does not, and a symbolic link on the way to
+/// `/proc` or `/sys` at that path is left out too.
 #[must_use]
 pub fn observe(
     accesses: &Accesses,
@@ -289,7 +296,7 @@ pub fn observe(
     let (kept, ignored): (Vec<_>, Vec<_>) = accesses
         .iter()
         .map(|(path, kinds)| (path, *kinds))
-        .partition(|(path, _)| !ignore.matches(path));
+        .partition(|(path, _)| !ignore.matches(path) && !states.is_run_file(path.as_path()));
     let recorded: Vec<(Observation, Vec<Observation>)> = states.pool().install(|| {
         kept.par_iter()
             .map(|&(path, kinds)| observation(path, kinds, track, states, tracer))
@@ -302,7 +309,8 @@ pub fn observe(
         observations.insert(observation.path.clone(), observation);
     }
     for link in links {
-        let ignored_link = AbsolutePath::new(&link.path).is_ok_and(|path| ignore.matches(&path));
+        let ignored_link = states.is_run_file(&link.path)
+            || AbsolutePath::new(&link.path).is_ok_and(|path| ignore.matches(&path));
         if !ignored_link {
             observations.entry(link.path.clone()).or_insert(link);
         }
@@ -485,7 +493,7 @@ fn state_of(
         PathState::File { meta, hash }
     } else if file_type.is_dir() {
         let listing = if kinds.contains(AccessKind::List) {
-            match list(path) {
+            match list(path, states) {
                 Ok(listing) => Some(listing),
                 Err(error) => return failed(&error),
             }
@@ -586,8 +594,13 @@ fn entry_kind(file_type: FileType) -> EntryKind {
 }
 
 /// The listing of the directory at `path`, with its entries in the order the file
-/// system returns them (see [`listing`]).
-pub(crate) fn list(path: &Path) -> io::Result<Listing> {
+/// system returns them (see [`listing`]). The listing of the directory where kizz
+/// runs, as `states` knows it, leaves out the entry of its preload file
+/// `.kizz.json`, which is never a dependency; every other listing keeps every entry.
+pub(crate) fn list(
+    path: &Path,
+    states: &FileStates,
+) -> io::Result<Listing> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -596,6 +609,10 @@ pub(crate) fn list(path: &Path) -> io::Result<Listing> {
             name: entry.file_name().into_vec(),
             kind,
         });
+    }
+    let is_preload = |entry: &DirEntry| entry.name == PRELOAD_FILE_NAME.as_bytes();
+    if entries.iter().any(is_preload) && states.lists_run_file(path) {
+        entries.retain(|entry| !is_preload(entry));
     }
     Ok(listing(entries))
 }
@@ -973,7 +990,11 @@ mod tests {
                 }
             })
             .collect();
-        let listed = list(dir.path()).unwrap();
+        let listed = list(
+            dir.path(),
+            &FileStates::new(crate::pool::WorkerPool::new().unwrap()),
+        )
+        .unwrap();
         assert_eq!(listed, listing(returned.clone()));
         assert_eq!(listed.entries, Some(returned));
 

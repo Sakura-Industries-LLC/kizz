@@ -330,6 +330,7 @@ fn run_named(
             .and_then(|home| AbsolutePath::new(home).ok()),
         &pool,
     )
+    .with_run_directory(cwd)
     .with_cache_unknown_system_calls(options.build.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.build.engine.fail_unchecked)
     .with_offline(options.build.engine.offline)

@@ -22,9 +22,15 @@
 //! [`FileStates`] holds the build's [`WorkerPool`]: every hash runs inside it, so
 //! BLAKE3's parallel hashing of a large file splits its work on the pool, and the
 //! cache check and the recording of observations run their parallel work there too.
+//!
+//! [`FileStates`] also knows the directory where kizz runs, when the caller names it
+//! ([`FileStates::with_run_directory`]): the preload file there, `.kizz.json`, is
+//! never a dependency ("Never a dependency" in the architecture), so recording a
+//! step and checking the cache both leave it out ([`FileStates::is_run_file`] and
+//! [`FileStates::lists_run_file`]).
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -32,7 +38,7 @@ use dashmap::DashMap;
 use kizz_store::{ContentHash, FileMeta};
 use kizz_trace::{AccessKind, Accesses};
 
-use crate::{observe::HashCounter, pool::WorkerPool};
+use crate::{observe::HashCounter, pool::WorkerPool, preload::PRELOAD_FILE_NAME};
 
 /// The file states and hashes of one build, shared by every thread.
 #[derive(Debug)]
@@ -44,6 +50,9 @@ pub struct FileStates {
     hashed: HashCounter,
     /// The pool that runs the build's parallel work, hashing included.
     pool: WorkerPool,
+    /// The preload file of the directory where kizz runs, which is never a
+    /// dependency, when the caller named that directory.
+    run_file: Option<PathBuf>,
 }
 
 impl FileStates {
@@ -54,7 +63,47 @@ impl FileStates {
             entries: DashMap::new(),
             hashed: HashCounter::default(),
             pool,
+            run_file: None,
         }
+    }
+
+    /// The cache, for a build that kizz runs in the directory `dir`: the preload
+    /// file `dir/.kizz.json` is never a dependency. Every access to that one path is
+    /// left out of step records, and its entry out of the listings of `dir`; a
+    /// `.kizz.json` anywhere else is an ordinary file. Nothing configures this.
+    #[must_use]
+    pub fn with_run_directory(
+        mut self,
+        dir: &Path,
+    ) -> Self {
+        self.run_file = Some(dir.join(PRELOAD_FILE_NAME));
+        self
+    }
+
+    /// Whether `path` is the preload file of the directory where kizz runs, which
+    /// is never a dependency. It is one exact path, not a pattern.
+    #[must_use]
+    pub fn is_run_file(
+        &self,
+        path: &Path,
+    ) -> bool {
+        self.run_file.as_deref() == Some(path)
+    }
+
+    /// Whether the listing of the directory at `dir` leaves out the entry named
+    /// `.kizz.json`: whether `dir` is the directory where kizz runs, itself or
+    /// through symbolic links.
+    #[must_use]
+    pub fn lists_run_file(
+        &self,
+        dir: &Path,
+    ) -> bool {
+        let Some(run_dir) = self.run_file.as_deref().and_then(Path::parent) else {
+            return false;
+        };
+        dir == run_dir
+            || fs::canonicalize(dir)
+                .is_ok_and(|dir| fs::canonicalize(run_dir).is_ok_and(|run_dir| dir == run_dir))
     }
 
     /// The pool that runs the build's parallel work.
@@ -213,5 +262,27 @@ mod tests {
         assert_eq!(states.hash_uncached(&path).unwrap(), second);
         assert_eq!(states.files_hashed(), 3);
         assert!(states.hash(&dir.path().join("missing"), &changed).is_err());
+    }
+
+    /// Only the exact preload file of the directory where kizz runs is the run
+    /// file; one in a subdirectory, and the directory's other files, are not, and
+    /// without a run directory nothing is.
+    #[test]
+    fn only_the_run_directory_preload_file_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let unnamed = FileStates::new(WorkerPool::new().unwrap());
+        assert!(!unnamed.is_run_file(&root.join(".kizz.json")));
+        assert!(!unnamed.lists_run_file(&root));
+
+        let states = FileStates::new(WorkerPool::new().unwrap()).with_run_directory(&root);
+        assert!(states.is_run_file(&root.join(".kizz.json")));
+        assert!(!states.is_run_file(&root.join("sub/.kizz.json")));
+        assert!(!states.is_run_file(&root.join("kizz.json")));
+        assert!(states.lists_run_file(&root));
+        assert!(!states.lists_run_file(&root.join("sub")));
+        std::os::unix::fs::symlink(&root, root.join("sub/link")).unwrap();
+        assert!(states.lists_run_file(&root.join("sub/link")));
     }
 }

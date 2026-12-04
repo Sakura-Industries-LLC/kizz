@@ -125,6 +125,7 @@ use crate::{
         PrintSink, ProgramLoad, RemoteLoads, TaskFailure, TaskInfo, TaskProgram, TaskRun,
         UncheckedExit,
     },
+    states::FileStates,
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
 };
 
@@ -702,7 +703,7 @@ impl Builder<'_> {
             },
             TaskTrace {
                 keys,
-                accesses,
+                accesses: without_run_file(accesses, self.engine.file_states()),
                 observed: outcomes.map(|outcomes| {
                     RunObservations::new(
                         commands,
@@ -1054,6 +1055,22 @@ fn missing_paths(
         }
     }
     Ok(missing.into_iter().collect())
+}
+
+/// `accesses` without the preload file of the directory where kizz runs, as
+/// `states` knows it: that file is never a dependency, so a task program's access
+/// to it neither consumes a last writer's output nor makes a learned-order edge.
+fn without_run_file(
+    accesses: Accesses,
+    states: &FileStates,
+) -> Accesses {
+    let mut kept = Accesses::new();
+    for (path, kinds) in accesses {
+        if !states.is_run_file(path.as_path()) {
+            kept.record_kinds(path, kinds);
+        }
+    }
+    kept
 }
 
 /// The order of tasks whose producers, by index, are `producers`: `producers[i]`

@@ -171,7 +171,7 @@ use std::{
     io::{self, IsTerminal as _},
     mem,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -591,6 +591,22 @@ impl<'a> Engine<'a> {
         self.terminal.check()
     }
 
+    /// The engine, for a build that kizz runs in the directory `dir`: the preload
+    /// file `dir/.kizz.json` is never a dependency of any step or task ("Never a
+    /// dependency" in the architecture). Every access to it is left out of step
+    /// records and counted with the ignored ones, its entry is left out of the
+    /// listings of `dir` that are recorded and compared, and no write of it makes a
+    /// last writer or a learned-order edge. A `.kizz.json` anywhere else is an
+    /// ordinary file. No option, setting, or pattern changes this.
+    #[must_use]
+    pub fn with_run_directory(
+        mut self,
+        dir: &Path,
+    ) -> Self {
+        self.states = self.states.with_run_directory(dir);
+        self
+    }
+
     /// The engine, whose readers and steps wait at most `patience` for its shared
     /// state while another holder keeps it locked, and then fail with a
     /// [`LockError`] or a step error, instead of [`LOCK_PATIENCE`]. Tests use a
@@ -892,7 +908,8 @@ impl<'a> Engine<'a> {
     /// build, with the time of each change, and drop their cached hashes. A file
     /// whose last writer wrote it later, such as a step that the program ran after
     /// its write, keeps that writer, and a device gets no last writer (see
-    /// [`is_device_state`]).
+    /// [`is_device_state`]), and neither does the preload file of the directory where
+    /// kizz runs ([`Engine::with_run_directory`]).
     ///
     /// # Errors
     ///
@@ -912,7 +929,7 @@ impl<'a> Engine<'a> {
         self.states.forget_written(&written);
         let mut txn = self.store.write()?;
         for file in changes.files() {
-            if is_device(file.path.as_path()) {
+            if is_device(file.path.as_path()) || self.states.is_run_file(file.path.as_path()) {
                 continue;
             }
             let key = PathKey(file.path.as_path().to_path_buf());

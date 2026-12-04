@@ -312,7 +312,7 @@ fn compare(
             let Some(listing) = listing else {
                 return Compared::Same;
             };
-            match list(path) {
+            match list(path, context.states) {
                 Ok(current) => {
                     listing_change(listing, &current).map_or(Compared::Same, Compared::Changed)
                 },
@@ -832,6 +832,99 @@ mod tests {
         assert!(!checked.refresh);
         assert_eq!(checked.observations, observations);
         assert_eq!(states.files_hashed(), 0);
+    }
+
+    /// The listing of the directory where kizz runs leaves out its `.kizz.json`,
+    /// both when recorded and when checked, so the file appearing, changing, or
+    /// disappearing changes nothing; a subdirectory lists its `.kizz.json` like
+    /// any other entry.
+    #[test]
+    fn the_run_directory_listing_leaves_out_its_preload_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("other"), "").unwrap();
+        let states = || fresh_states().with_run_directory(&root);
+        let listed = |path: &Path| {
+            Observation {
+                state: path_state(path, AccessKinds::only(AccessKind::List), false, &states()),
+                path: path.to_path_buf(),
+                access: access_bits(AccessKinds::only(AccessKind::List)),
+                tracked: false,
+                attributes: None,
+            }
+        };
+        let observations = vec![listed(&root), listed(&root.join("sub"))];
+        let preload = root.join(".kizz.json");
+        fs::write(&preload, "{}").unwrap();
+        let hit = |observations: &[Observation]| {
+            check(observations, now(), false, &states(), &NoAttributes).is_hit()
+        };
+        assert!(hit(&observations));
+        fs::write(&preload, "{\"changed\": true}").unwrap();
+        assert!(hit(&observations));
+        let recorded_with_file = vec![listed(&root)];
+        fs::remove_file(&preload).unwrap();
+        assert!(hit(&observations));
+        assert!(hit(&recorded_with_file));
+        // Without the run directory, the entry is an ordinary one.
+        let ordinary = check(&observations, now(), false, &fresh_states(), &NoAttributes);
+        assert!(ordinary.is_hit());
+        fs::write(&preload, "{}").unwrap();
+        let ordinary = check(&observations, now(), false, &fresh_states(), &NoAttributes);
+        assert_eq!(ordinary.differences.len(), 1, "{ordinary:?}");
+
+        // A subdirectory's `.kizz.json` is an ordinary entry.
+        fs::write(root.join("sub/.kizz.json"), "{}").unwrap();
+        let checked = check(&observations, now(), false, &states(), &NoAttributes);
+        let changed: Vec<&Path> = checked
+            .differences
+            .iter()
+            .map(|difference| difference.path.as_path())
+            .collect();
+        assert_eq!(changed, [root.join("sub").as_path()]);
+        let with_sub = vec![listed(&root.join("sub"))];
+        fs::remove_file(root.join("sub/.kizz.json")).unwrap();
+        assert!(!hit(&with_sub));
+    }
+
+    /// Every access to the run directory's `.kizz.json` is left out of the
+    /// observations and counted as ignored, whatever the ignore patterns; one in a
+    /// subdirectory, or with no run directory, is observed.
+    #[test]
+    fn accesses_to_the_run_directory_preload_file_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let absolute = |name: &str| kizz_trace::AbsolutePath::new(root.join(name)).unwrap();
+        let mut accesses = kizz_trace::Accesses::new();
+        for kind in [
+            AccessKind::Read,
+            AccessKind::Probe,
+            AccessKind::Write,
+            AccessKind::Xattr,
+        ] {
+            accesses.record(absolute(".kizz.json"), kind);
+        }
+        accesses.record(absolute("sub/.kizz.json"), AccessKind::Read);
+        accesses.record(absolute("other"), AccessKind::Probe);
+        let none = crate::patterns::PathPatterns::default();
+        let states = fresh_states().with_run_directory(&root);
+        let observed = observe::observe(&accesses, &none, &none, &states, &NoAttributes);
+        let paths: Vec<&Path> = observed
+            .observations
+            .iter()
+            .map(|observation| observation.path.as_path())
+            .collect();
+        assert_eq!(paths, [
+            root.join("other").as_path(),
+            root.join("sub/.kizz.json").as_path()
+        ]);
+        assert_eq!(observed.ignored, 1);
+
+        let plain = observe::observe(&accesses, &none, &none, &fresh_states(), &NoAttributes);
+        assert_eq!(plain.observations.len(), 3);
+        assert_eq!(plain.ignored, 0);
     }
 
     #[test]

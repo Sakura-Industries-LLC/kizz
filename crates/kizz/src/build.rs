@@ -547,6 +547,7 @@ fn build_selected(
             .and_then(|home| AbsolutePath::new(home).ok()),
         &pool,
     )
+    .with_run_directory(cwd)
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
