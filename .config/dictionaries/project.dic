@@ -257,6 +257,7 @@ inotify
 interp
 iovec
 isdigit
+isnt
 JSET
 jsonl
 jsonschema
@@ -457,6 +458,7 @@ startswith
 statfs
 statvfs
 statx
+stdinput
 stylesheet
 subsec
 subshell
@@ -467,6 +469,7 @@ symlinkat
 SYSCALL
 syscalls
 sysconf
+tcsetpgrp
 Tgid
 tgkill
 thiserror
