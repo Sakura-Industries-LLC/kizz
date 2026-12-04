@@ -2199,6 +2199,7 @@ impl TaskSteps<'_> {
             duration_nanos: None,
             previous_duration_nanos: previous,
             rewritten: Vec::new(),
+            interactive: step.interactive,
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2262,6 +2263,7 @@ impl TaskSteps<'_> {
             duration_nanos: None,
             previous_duration_nanos: pending.previous_duration_nanos,
             rewritten: Vec::new(),
+            interactive: step.interactive,
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));

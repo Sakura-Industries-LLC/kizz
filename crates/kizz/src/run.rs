@@ -66,6 +66,18 @@
 //! starts, its result is not cached, and kizz releases the lock and exits with
 //! [`INTERRUPTED`]. Every line goes through the `ui` helpers, which drop a write
 //! that fails ("Kizz never panics").
+//!
+//! Interactive tasks ("Interactive tasks"): for a task marked `interactive=true`,
+//! `--quiet` and then `--output` are usage errors, with [`USAGE_ERROR`], found
+//! once the task is selected, after the cache lock is taken, and before anything
+//! of the task runs; the global `kizz --quiet` is allowed. Then the engine checks
+//! that kizz's standard input is a terminal, and fails the task with
+//! [`TASK_FAILED`] before its program starts when it is not. While a command
+//! marked interactive runs, kizz handles signals as `kizz execute` does, through
+//! the `signals` module: Ctrl-C and `SIGQUIT` belong to the command and do not
+//! cancel the run, and `SIGTERM` and `SIGHUP` are forwarded to it once and end
+//! the run with [`INTERRUPTED`] once it has ended. Outside such a command, signals
+//! act as in every task.
 
 use std::{
     collections::BTreeMap,
@@ -76,7 +88,7 @@ use std::{
 
 use kizz_core::{
     BuildEvents, Engine, Render, ReportFormat, ReportMode, RunReport, StepDecision, StepError,
-    StepEvents, StepOutcome, TaskInfo, detail_lines, select_by_name, task_label,
+    StepEvents, StepOutcome, Task, TaskInfo, detail_lines, select_by_name, task_label,
 };
 use kizz_store::{CacheLock, LockDetails, Store, cache_dir_from_env};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
@@ -85,12 +97,14 @@ use signal_hook::consts::SIGINT;
 
 use crate::{
     build::{
-        self, Output, failure, interrupt_signals, load_project, print_warnings, with_interrupts,
-        worker_pool, worse,
+        self, Output, failure, interrupt_signals, load_project, print_warnings,
+        with_interrupts_unless, worker_pool, worse,
     },
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    fetchers, ui,
+    fetchers,
+    signals::InteractiveSignals,
+    ui,
 };
 
 /// The error of `--compact` or `--json` without `--output`.
@@ -203,10 +217,16 @@ pub(crate) fn run(options: &Options) -> ExitCode {
         },
     };
     let cancel = Cancellation::new();
+    // Ctrl-C while a command marked interactive runs belongs to that command
+    // ("Interactive tasks"), which this tells the signal thread.
+    let interactive = InteractiveSignals::new();
     // When the signal thread cannot start, the run never starts: dropping it
     // releases the lock and deletes its file.
-    let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(&cache, &cwd, options, destination.as_ref(), &cancel);
+    let status = match with_interrupts_unless(signals, &cancel, &interactive, || {
+        let mut status = with_store(&cache, &cwd, options, destination.as_ref(), Stops {
+            cancel: &cancel,
+            interactive: &interactive,
+        });
         if let Err(error) = lock.release() {
             ui::print_error(&error.to_string());
             status = worse(status);
@@ -222,6 +242,16 @@ pub(crate) fn run(options: &Options) -> ExitCode {
     ExitCode::from(status)
 }
 
+/// How the run is stopped: the cancellation of its commands, and the state of
+/// the signals around its commands marked interactive.
+#[derive(Debug, Clone, Copy)]
+struct Stops<'s> {
+    /// Stops the running command and starts nothing new when set.
+    cancel: &'s Cancellation,
+    /// Which signals belong to a running command marked interactive.
+    interactive: &'s InteractiveSignals,
+}
+
 /// Open the store in `cache`, run the task that `options` names under `cwd`,
 /// writing its report to `destination`, if any, and close the store; return the
 /// exit status.
@@ -230,7 +260,7 @@ fn with_store(
     cwd: &Path,
     options: &Options,
     destination: Option<&Destination>,
-    cancel: &Cancellation,
+    stops: Stops<'_>,
 ) -> u8 {
     let store = match Store::open(cache) {
         Ok(store) => store,
@@ -239,7 +269,7 @@ fn with_store(
             return USAGE_ERROR;
         },
     };
-    let mut status = run_named(&store, cwd, options, destination, cancel);
+    let mut status = run_named(&store, cwd, options, destination, stops);
     if let Err(error) = store.close() {
         ui::print_error(&error.to_string());
         status = worse(status);
@@ -249,13 +279,15 @@ fn with_store(
 
 /// Discover the tasks under `cwd`, select the one that `options` names, run it
 /// once with `store`, and write its report to `destination`, if any; return the
-/// exit status.
+/// exit status. For a task marked interactive, `--quiet` and `--output` are
+/// usage errors, found before anything of the task runs; otherwise the handlers
+/// of the signals of its interactive commands are installed before it runs.
 fn run_named(
     store: &Store,
     cwd: &Path,
     options: &Options,
     destination: Option<&Destination>,
-    cancel: &Cancellation,
+    stops: Stops<'_>,
 ) -> u8 {
     let Some(pool) = worker_pool() else {
         return USAGE_ERROR;
@@ -273,11 +305,7 @@ fn run_named(
     } else {
         (print_warnings(&project.warnings), Vec::new())
     };
-    let task = match select_by_name(&project.tasks, &options.name)
-        .map_err(|error| error.to_string())
-        .and_then(|task| {
-            TaskInfo::for_run(task, options.args.clone()).map_err(|error| error.to_string())
-        }) {
+    let task = match select(&project.tasks, options, stops) {
         Ok(task) => task,
         Err(message) => {
             for message in &loose {
@@ -288,9 +316,7 @@ fn run_named(
             return USAGE_ERROR;
         },
     };
-    let home = env::var_os(kizz_store::location::HOME)
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute());
+    let home = home_directory();
     let caller: BTreeMap<String, String> = env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
@@ -299,7 +325,7 @@ fn run_named(
         &tracer,
         store,
         &StdioEcho,
-        cancel.clone(),
+        stops.cancel.clone(),
         home.as_deref()
             .and_then(|home| AbsolutePath::new(home).ok()),
         &pool,
@@ -320,6 +346,7 @@ fn run_named(
     let live = Live {
         render: render.clone(),
         explain: options.build.explain,
+        stops,
     };
     let output = Output::new(
         render.clone(),
@@ -359,6 +386,75 @@ fn run_named(
     };
     ui::print_warning_summary(&output.take_warnings());
     status
+}
+
+/// The caller's home directory, `HOME`, when it is an absolute path.
+fn home_directory() -> Option<PathBuf> {
+    env::var_os(kizz_store::location::HOME)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
+/// The task of `tasks` that `options` names, with its arguments, once
+/// [`prepare_interactive`] accepted it.
+///
+/// # Errors
+///
+/// The message of an unknown or ambiguous name, a path that is not absolute, or
+/// what [`prepare_interactive`] refuses.
+fn select(
+    tasks: &[Task],
+    options: &Options,
+    stops: Stops<'_>,
+) -> Result<TaskInfo, String> {
+    let task = select_by_name(tasks, &options.name).map_err(|error| error.to_string())?;
+    let task = TaskInfo::for_run(task, options.args.clone()).map_err(|error| error.to_string())?;
+    prepare_interactive(options, &task, stops)?;
+    Ok(task)
+}
+
+/// The error of `kizz run --quiet` for the interactive task `task`.
+fn quiet_refused(task: &str) -> String {
+    format!(
+        "--quiet cannot run the interactive task `{task}`: its interactive commands have \
+         the terminal and show their output as they run, which --quiet would hold"
+    )
+}
+
+/// The error of `kizz run --output` for the interactive task `task`.
+fn output_refused(task: &str) -> String {
+    format!(
+        "--output cannot run the interactive task `{task}`: every command of an \
+         interactive task runs untraced, so there is nothing to observe"
+    )
+}
+
+/// For a task marked interactive, refuse `--quiet` and then `--output`, the
+/// options of `kizz run` that such a task cannot have, and install the handlers
+/// of the signals of its interactive commands; nothing for any other task.
+///
+/// # Errors
+///
+/// The message of the refused option, which names it and the task, or of the
+/// signals that cannot be handled.
+fn prepare_interactive(
+    options: &Options,
+    task: &TaskInfo,
+    stops: Stops<'_>,
+) -> Result<(), String> {
+    if !task.interactive {
+        return Ok(());
+    }
+    let name = task.display_name();
+    if options.quiet {
+        return Err(quiet_refused(&name));
+    }
+    if options.output.is_some() {
+        return Err(output_refused(&name));
+    }
+    stops.interactive.install(stops.cancel).map_err(|error| {
+        format!("cannot handle the signals of the interactive task `{name}`: {error}")
+    })
 }
 
 /// Follows the steps of `kizz run --quiet` as a build follows them, in its one
@@ -475,15 +571,18 @@ fn summary_line(
     )
 }
 
-/// Prints each step of the run as it starts or comes from the cache.
-struct Live {
+/// Prints each step of the run as it starts or comes from the cache, and tells
+/// the signals when a command marked interactive starts and ends.
+struct Live<'s> {
     /// How commands and reasons read.
     render: Render,
     /// Print the full reasons under each step, `--explain`.
     explain: bool,
+    /// The cancellation of the run and the state of its signals.
+    stops: Stops<'s>,
 }
 
-impl Live {
+impl Live<'_> {
     /// The step `decision` as its line names it: `` `COMMAND` (step N) ``.
     fn named(decision: &StepDecision) -> String {
         format!(
@@ -506,7 +605,10 @@ impl Live {
     }
 }
 
-impl StepEvents for Live {
+impl StepEvents for Live<'_> {
+    /// Print the step's line and, with `--explain`, its reasons; a command marked
+    /// interactive then has its signals, as `kizz execute` handles them, until it
+    /// ends.
     fn step_started(
         &self,
         decision: &StepDecision,
@@ -521,6 +623,9 @@ impl StepEvents for Live {
             ));
         }
         self.details(decision);
+        if decision.interactive {
+            self.stops.interactive.started();
+        }
     }
 
     fn step_cached(
@@ -535,13 +640,18 @@ impl StepEvents for Live {
         }
     }
 
-    /// With `--explain`, the files that the step's run rewrote itself after it
-    /// first read them, under its output, once the run knows them.
+    /// The end of a command marked interactive, which cancels the run when a
+    /// `SIGTERM` or `SIGHUP` was forwarded to it; then, with `--explain`, the files
+    /// that the step's run rewrote itself after it first read them, under its
+    /// output, once the run knows them.
     fn step_finished(
         &self,
         decision: &StepDecision,
         _result: &Result<StepOutcome, StepError>,
     ) {
+        if decision.interactive {
+            self.stops.interactive.finished(self.stops.cancel);
+        }
         if !self.explain {
             return;
         }
@@ -661,6 +771,7 @@ mod tests {
             duration_nanos: None,
             previous_duration_nanos: None,
             rewritten: Vec::new(),
+            interactive: false,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

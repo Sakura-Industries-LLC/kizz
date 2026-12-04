@@ -146,6 +146,10 @@ pub struct StepDecision {
     /// as its record lists them ([`kizz_store::StepRecord::rewritten`]); empty for
     /// a step from the cache, and for a run that rewrote none or was not cached.
     pub rewritten: Vec<RewrittenInput>,
+    /// Whether the command is marked interactive, `run(..., interactive=True)`, so
+    /// that it has the terminal while it runs; `kizz run` handles signals for it as
+    /// `kizz execute` does.
+    pub interactive: bool,
 }
 
 /// A file that a run rewrote itself after it first read it, with the access kinds

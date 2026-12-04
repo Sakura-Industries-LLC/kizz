@@ -191,7 +191,9 @@ use signal_hook::{
 use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    fetchers, ui,
+    fetchers,
+    signals::InteractiveSignals,
+    ui,
 };
 
 /// What `kizz build` prints beyond the lines of the tasks that ran.
@@ -376,8 +378,25 @@ pub(crate) fn interrupt_signals(signal: c_int) -> Result<Signals, String> {
     Signals::new([signal]).map_err(|error| error.to_string())
 }
 
+/// [`with_interrupts_unless`] with no command marked interactive, as in every
+/// build: each signal that `signals` delivers cancels `cancel`.
+///
+/// # Errors
+///
+/// The error of a signal thread that cannot start, as
+/// [`with_interrupts_unless`] says.
+pub(crate) fn with_interrupts<T>(
+    signals: Signals,
+    cancel: &Cancellation,
+    work: impl FnOnce() -> T,
+) -> Result<T, StartError> {
+    with_interrupts_unless(signals, cancel, &InteractiveSignals::new(), work)
+}
+
 /// Run `work` while a thread cancels `cancel` at each signal that `signals`
-/// delivers, and return what `work` returns.
+/// delivers, unless `interactive` says that it belongs to a command marked
+/// interactive of `kizz run` ([`InteractiveSignals::takes_interrupt`]), and return
+/// what `work` returns.
 ///
 /// The thread starts through `kizz_threads`, which waits and retries while the
 /// system cannot start a thread for the moment. When it still cannot start, `work`
@@ -389,9 +408,10 @@ pub(crate) fn interrupt_signals(signal: c_int) -> Result<Signals, String> {
 /// error" when reading the delivery fails. The scope that runs it waits for it
 /// before it returns, also when `work` panics. A [`CloseOnDrop`] therefore closes
 /// the delivery whichever way `work` ends, and the thread ends at its next look.
-pub(crate) fn with_interrupts<T>(
+pub(crate) fn with_interrupts_unless<T>(
     signals: Signals,
     cancel: &Cancellation,
+    interactive: &InteractiveSignals,
     work: impl FnOnce() -> T,
 ) -> Result<T, StartError> {
     let handle = signals.handle();
@@ -406,7 +426,9 @@ pub(crate) fn with_interrupts<T>(
                 let mut signals = signals;
                 while !signals.is_closed() {
                     for _signal in signals.pending() {
-                        watcher.cancel();
+                        if interactive.takes_interrupt() {
+                            watcher.cancel();
+                        }
                     }
                     thread::sleep(SIGNAL_POLL);
                 }
@@ -2316,6 +2338,7 @@ mod tests {
                         duration_nanos: None,
                         previous_duration_nanos: None,
                         rewritten: Vec::new(),
+                        interactive: false,
                     }
                 })
                 .collect(),
