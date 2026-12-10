@@ -39,12 +39,12 @@
         "kizz.md#site",
         "kizz.md#format-starlark",
         "kizz.md#format-markdown",
+        "kizz.md#advisories",
         "kizz.md#licenses",
         "kizz.md#clippy",
         "kizz.md#test",
         "kizz.md#rustdoc",
         "kizz.md#spelling",
-        "kizz.md#advisories",
         "kizz.md#build-release"
       ]
     }

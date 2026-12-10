@@ -28,7 +28,7 @@
 mod support;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::{CStr, OsStr},
     fs::{self, File, OpenOptions},
@@ -653,7 +653,7 @@ fn clean_removes_a_deleted_projects_entries_and_keeps_the_others() -> TestResult
     let deleted = before.under(&one);
     assert_eq!(deleted.tasks.len(), 2, "{deleted:#?}");
     assert_eq!(deleted.positions.len(), 2, "{deleted:#?}");
-    assert_eq!(deleted.orders.len(), 1, "{deleted:#?}");
+    assert_eq!(deleted.orders.len(), 2, "{deleted:#?}");
     assert_eq!(deleted.steps.len(), 2, "{deleted:#?}");
     assert!(!deleted.writers.is_empty(), "{deleted:#?}");
     assert_eq!(before.under(&two).tasks.len(), 2, "{before:#?}");
@@ -2503,6 +2503,11 @@ fn a_write_to_the_terminal_makes_no_last_writer_and_no_order() -> TestResult {
             .all(|(key, _)| key.0 != tty && !is_device(&key.0)),
         "{entries:#?}"
     );
-    assert!(entries.orders.is_empty(), "{entries:#?}");
+    let orders: Vec<_> = entries
+        .orders
+        .iter()
+        .filter_map(|(_, order)| order.targets.as_ref()?.get("ci"))
+        .collect();
+    assert_eq!(orders, [&BTreeSet::new(), &BTreeSet::new()], "{entries:#?}");
     Ok(())
 }

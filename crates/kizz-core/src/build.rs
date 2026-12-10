@@ -110,9 +110,9 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, FetchExplanation, LastWriter, LearnedOrder, PathKey, PathState, Reason, StepKey,
-    StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, Writer,
-    path_prefix,
+    AccessBits, FetchExplanation, LastWriter, LearnedOrder, PathKey, PathState, PositionKey,
+    Reason, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord,
+    Txn, Verdict, Writer, path_prefix,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses};
 
@@ -473,6 +473,8 @@ impl BuildReport {
 struct TaskTrace {
     /// The key of each step of the run.
     keys: Vec<StepKey>,
+    /// Every pass reused the task's previous step sequence from the cache.
+    reused_steps: bool,
     /// Every file access the program made: module loads and the `fs` and `env`
     /// functions.
     accesses: Accesses,
@@ -635,6 +637,7 @@ impl Builder<'_> {
         let mut fetches = load.fetches;
         let mut fetch_nanos = load.fetch_nanos;
         let mut failed_step = None;
+        let mut reused_steps = false;
         let (result, decisions, keys, exits, commands) = match load.program {
             Err(failure) => (Err(failure), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             Ok(program) => {
@@ -674,14 +677,18 @@ impl Builder<'_> {
                     },
                     other => other,
                 };
+                let decisions = steps.decisions();
+                let keys = steps.keys();
+                reused_steps = result.is_ok()
+                    && changes.is_empty()
+                    && !keys.is_empty()
+                    && decisions.len() == keys.len()
+                    && decisions
+                        .iter()
+                        .all(|step| matches!(step.verdict, Verdict::Cached))
+                    && same_steps(self.engine.store(), &task_id(task), &keys)?;
                 steps.finish_with_fetches(result.is_ok(), fetches.clone())?;
-                (
-                    result,
-                    steps.decisions(),
-                    steps.keys(),
-                    run.unchecked,
-                    steps.kept(),
-                )
+                (result, decisions, keys, run.unchecked, steps.kept())
             },
         };
         let unchecked = self.note_ran(task, &decisions, &keys, exits);
@@ -707,6 +714,7 @@ impl Builder<'_> {
             },
             TaskTrace {
                 keys,
+                reused_steps,
                 accesses: without_run_file(accesses, self.engine.file_states()),
                 observed: outcomes.map(|outcomes| {
                     RunObservations::new(
@@ -770,8 +778,12 @@ impl Builder<'_> {
             if self.engine.is_cancelled() {
                 break;
             }
-            let (result, trace) = self.run_task(task)?;
-            traces.insert(task_id(task), trace);
+            let (result, mut trace) = self.run_task(task)?;
+            let id = task_id(task);
+            if let Some(previous) = traces.get(&id) {
+                trace.reused_steps &= previous.reused_steps;
+            }
+            traces.insert(id, trace);
             self.events.task_finished(number, &result);
             results.push(result);
         }
@@ -803,8 +815,32 @@ pub fn build(
     print: &dyn PrintSink,
     events: &dyn BuildEvents,
 ) -> Result<BuildReport, StoreError> {
+    build_scoped(
+        engine, tasks, preload, max_passes, caller, print, events, None,
+    )
+}
+
+/// Build using cached dependencies specific to `targets`, when given.
+///
+/// # Errors
+///
+/// A [`StoreError`] when a record cannot be read or written.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the build's existing inputs plus the target scope"
+)]
+pub fn build_scoped(
+    engine: &Engine<'_>,
+    tasks: &[TaskInfo],
+    preload: &[(TaskId, TaskId)],
+    max_passes: Option<NonZeroUsize>,
+    caller: &BTreeMap<String, String>,
+    print: &dyn PrintSink,
+    events: &dyn BuildEvents,
+    targets: Option<&str>,
+) -> Result<BuildReport, StoreError> {
     let store = engine.store();
-    let (order, known) = stored_order(store, tasks, preload)?;
+    let (order, known) = stored_order(store, tasks, preload, targets)?;
     let ordered: Vec<TaskInfo> = order
         .into_iter()
         .filter_map(|index| tasks.get(index).cloned())
@@ -849,7 +885,7 @@ pub fn build(
         }
     };
     if outcome != BuildOutcome::Interrupted {
-        learn(store, &traces)?;
+        learn(store, &traces, targets)?;
     }
     Ok(BuildReport {
         order: ordered.iter().map(task_id).collect(),
@@ -905,7 +941,11 @@ pub(crate) fn run_task_once(
     let (result, mut trace) = builder.run_task(task)?;
     let observed = trace.observed.take();
     if !engine.is_cancelled() {
-        learn(engine.store(), &BTreeMap::from([(task_id(task), trace)]))?;
+        learn(
+            engine.store(),
+            &BTreeMap::from([(task_id(task), trace)]),
+            None,
+        )?;
     }
     Ok((result, observed))
 }
@@ -1130,6 +1170,7 @@ fn stored_order(
     store: &Store,
     tasks: &[TaskInfo],
     preload: &[(TaskId, TaskId)],
+    targets: Option<&str>,
 ) -> Result<(Vec<usize>, bool), StoreError> {
     let ids: Vec<TaskId> = tasks.iter().map(task_id).collect();
     let index: HashMap<&TaskId, usize> = ids.iter().enumerate().map(|(i, id)| (id, i)).collect();
@@ -1137,15 +1178,21 @@ fn stored_order(
     let mut producers = Vec::with_capacity(ids.len());
     let mut known = Vec::with_capacity(ids.len());
     for id in &ids {
-        let before: Vec<usize> = txn.get::<LearnedOrder>(id)?.map_or_default(|order| {
-            order
-                .producers
-                .iter()
-                .filter_map(|producer| index.get(producer).copied())
-                .collect()
-        });
+        let record = txn.get::<LearnedOrder>(id)?;
+        let learned = record
+            .as_ref()
+            .and_then(|order| learned_producers(order, targets));
+        let before = learned
+            .into_iter()
+            .flatten()
+            .filter_map(|producer| index.get(producer).copied())
+            .collect();
         producers.push(before);
-        known.push(txn.get::<TaskRecord>(id)?.is_some());
+        known.push(if targets.is_some() {
+            learned.is_some()
+        } else {
+            txn.get::<TaskRecord>(id)?.is_some()
+        });
     }
     for (after, before) in preload {
         let (Some(&after), Some(&before)) = (index.get(after), index.get(before)) else {
@@ -1196,6 +1243,33 @@ fn leads_to(
     false
 }
 
+/// Whether `keys` are the task's last successful run's step keys, in order.
+fn same_steps(
+    store: &Store,
+    task: &TaskId,
+    keys: &[StepKey],
+) -> Result<bool, StoreError> {
+    let txn = store.read()?;
+    if !txn.get::<TaskRecord>(task)?.is_some_and(|record| {
+        record.succeeded && usize::try_from(record.steps).ok() == Some(keys.len())
+    }) {
+        return Ok(false);
+    }
+    for (index, key) in keys.iter().enumerate() {
+        let position = u32::try_from(index).unwrap_or(u32::MAX);
+        if txn
+            .get::<StepPosition>(&PositionKey {
+                task: task.clone(),
+                position,
+            })?
+            .is_none_or(|previous| previous.step != *key)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The paths a task run consumed, with whether it listed each one: every path its
 /// steps' records or its program accesses show it read, checked, listed, or ran.
 ///
@@ -1234,6 +1308,17 @@ fn consumed(
     Ok(paths)
 }
 
+/// The learned producers for a target expression, or the unscoped order.
+pub(crate) fn learned_producers<'a>(
+    order: &'a LearnedOrder,
+    targets: Option<&str>,
+) -> Option<&'a BTreeSet<TaskId>> {
+    match targets {
+        Some(targets) => order.targets.as_ref()?.get(targets),
+        None => Some(&order.producers),
+    }
+}
+
 /// Store the learned order of every task in `traces`: the tasks whose outputs its
 /// last run consumed, which are the last writers of the paths it consumed, the
 /// last writers of the paths written into a directory it listed, and the tasks whose
@@ -1246,6 +1331,7 @@ fn consumed(
 fn learn(
     store: &Store,
     traces: &BTreeMap<TaskId, TaskTrace>,
+    targets: Option<&str>,
 ) -> Result<(), StoreError> {
     let mut program_writes: BTreeMap<PathBuf, BTreeSet<TaskId>> = BTreeMap::new();
     for (task, trace) in traces {
@@ -1262,7 +1348,13 @@ fn learn(
     {
         let txn = store.read()?;
         for (task, trace) in traces {
-            let mut producers = BTreeSet::new();
+            let mut producers = if trace.reused_steps {
+                txn.get::<LearnedOrder>(task)?
+                    .and_then(|order| learned_producers(&order, targets).cloned())
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
             for (path, listed) in consumed(&txn, trace)? {
                 if let Some(writer) = txn.get::<LastWriter>(&PathKey(path.clone()))? {
                     producers.insert(writer.task);
@@ -1289,10 +1381,19 @@ fn learn(
     }
     let mut txn = store.write()?;
     for (task, producers) in learned {
-        if producers.is_empty() {
+        let mut order = txn.get::<LearnedOrder>(&task)?.unwrap_or_default();
+        if let Some(targets) = targets {
+            order
+                .targets
+                .get_or_insert_with(BTreeMap::new)
+                .insert(targets.to_owned(), producers);
+        } else {
+            order.producers = producers;
+        }
+        if order.producers.is_empty() && order.targets.is_none() {
             txn.delete::<LearnedOrder>(&task)?;
         } else {
-            txn.put(&task, &LearnedOrder { producers })?;
+            txn.put(&task, &order)?;
         }
     }
     txn.commit()

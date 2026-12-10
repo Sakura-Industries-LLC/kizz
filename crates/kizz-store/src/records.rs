@@ -35,7 +35,7 @@
 //! contents, and a change of encoding raises [`SCHEMA_VERSION`](crate::SCHEMA_VERSION).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fmt,
     os::unix::ffi::OsStrExt as _,
@@ -661,11 +661,15 @@ impl Record for LastWriter {
 }
 
 /// The tasks whose outputs a task consumed, in sorted order.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
 pub struct LearnedOrder {
     /// The producers.
     #[n(0)]
     pub producers: BTreeSet<TaskId>,
+    /// The producers learned separately for each target expression. An empty
+    /// set records that the expression ran this task and found no producers.
+    #[n(1)]
+    pub targets: Option<BTreeMap<String, BTreeSet<TaskId>>>,
 }
 
 impl Record for LearnedOrder {
@@ -892,9 +896,11 @@ mod tests {
     fn sets_encode_sorted_whatever_the_insertion_order() {
         let forward = LearnedOrder {
             producers: [task("a", 0), task("b", 0), task("c", 1)].into(),
+            ..LearnedOrder::default()
         };
         let backward = LearnedOrder {
             producers: [task("c", 1), task("b", 0), task("a", 0)].into(),
+            ..LearnedOrder::default()
         };
         assert_eq!(encode_stably(&forward), encode_stably(&backward));
     }

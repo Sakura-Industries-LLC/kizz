@@ -5,48 +5,24 @@
 //! `.kizz.json`, the file that preloads kizz with what it learned about a
 //! project, starting with the build order.
 //!
-//! The file is a hint and never a failure: [`parse`] turns any bytes into a result,
-//! the usable content or the reason the whole file is ignored, and the `order`
-//! section into its edges or the reason that section is ignored. Each reason has the
-//! text of the warning that `kizz build` holds for it ([`FileReason::warning`],
-//! [`SectionReason::warning`]).
-//!
-//! A task's identity in the file is the path of its `kizz.md`, `#`, and its name or,
-//! without one, its heading ([`task_identity`]). An identity that two or more tasks of
-//! the project share identifies none of them ([`identities`]). [`usable_edges`]
-//! resolves the edges to the tasks of the project, skipping every other edge
-//! silently, and [`build_edges`] hands them to [`build`](crate::build::build) as
-//! pairs of task ids, sorted by their identities.
-//!
-//! The merge with the cache: a task the cache knows, which has a task record, is
-//! ordered by the cache's learned order alone; a task the cache does not know takes
-//! its producers from the file's edges with it as `after` whose `before` is selected
-//! too. The edges are taken in sorted order, `after` and then `before`, and one that
-//! would close a cycle with the producers taken so far is left out, so the file never
-//! reverses an order the cache learned. It changes only the order of the tasks in a
-//! pass, never a step key, a program hash or the outcome of a build that settles.
-//!
-//! After a build that succeeded, kizz writes the file ([`edges_to_write`],
-//! [`rewrite`]): for each task the cache knows, the producers of its learned order,
-//! and for each task it does not know, the usable edges read before the build, so a
-//! build of one target keeps what the file says of the others. It writes only when
-//! those edges differ from the file's, or when the file or its `order` section was
-//! unusable for a reason other than a newer format; it keeps the file's unknown
-//! plain keys and sections, never writes a file of a newer format, and never writes
-//! only to restore `$comment`, `$format` or `$schema`.
-//!
-//! This module does no file access: `kizz build` reads the file of its current
-//! directory, hands its bytes here, and writes the text it gets back.
+//! Each target expression has a list of task identities in execution order. Kizz derives
+//! it from the cache's learned dependencies. Format 1 edges are decoded for
+//! migration. A file that cannot be read supplies only warnings.
+//! This module parses and renders the file without accessing the file system.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
 
-use kizz_store::{LearnedOrder, Store, StoreError, TaskId, TaskRecord};
+use kizz_store::{LearnedOrder, Store, StoreError, TaskId};
 use serde_json::{Map, Number, Value};
 
-use crate::{files::stable_json, tasks::Task};
+use crate::{
+    build::{learned_order, learned_producers},
+    files::stable_json,
+    tasks::Task,
+};
 
 /// The name of the file, read and written only in the directory where kizz runs.
 pub const PRELOAD_FILE_NAME: &str = ".kizz.json";
@@ -56,7 +32,7 @@ pub const PRELOAD_FORMAT: u64 = 1;
 
 /// The format of the `order` section that this kizz reads and writes, its
 /// `$format`.
-pub const ORDER_FORMAT: u64 = 1;
+pub const ORDER_FORMAT: u64 = 2;
 
 /// The key of the `order` section.
 pub const ORDER_SECTION: &str = "order";
@@ -153,6 +129,12 @@ pub enum SectionReason {
     /// An element of `edges` is not an object whose `after` and `before` are
     /// strings; its position, counting from 1.
     BadEdge(usize),
+    /// The section does not contain a map of target orders.
+    TargetsNotObject,
+    /// The target does not contain an array of task identities.
+    TasksNotArray(String),
+    /// An entry of the task list is not a string, at this one-based index.
+    BadTask(String, usize),
 }
 
 impl SectionReason {
@@ -185,6 +167,11 @@ impl fmt::Display for SectionReason {
                     "its `{FORMAT_KEY}` is {format}, and this kizz reads format {ORDER_FORMAT}"
                 )
             },
+            Self::TargetsNotObject => f.write_str("its `targets` is not an object"),
+            Self::TasksNotArray(target) => write!(f, "its order for `{target}` is not an array"),
+            Self::BadTask(target, position) => {
+                write!(f, "task {position} of `{target}` is not a string")
+            },
             Self::EdgesNotArray => f.write_str("its `edges` is not an array"),
             Self::BadEdge(position) => {
                 write!(
@@ -203,6 +190,8 @@ pub enum OrderSection {
     Absent,
     /// The section's edges, every pair as written, in file order, repeats included.
     Edges(Vec<Edge>),
+    /// Each target expression and its task identities in execution order.
+    Tasks(BTreeMap<String, Vec<String>>),
     /// The section is ignored, whole: why, and its value as the file holds it.
     Ignored {
         /// Why it is ignored.
@@ -228,7 +217,19 @@ impl Preload {
     pub fn edges(&self) -> &[Edge] {
         match &self.order {
             OrderSection::Edges(edges) => edges,
-            OrderSection::Absent | OrderSection::Ignored { .. } => &[],
+            OrderSection::Absent | OrderSection::Tasks(_) | OrderSection::Ignored { .. } => &[],
+        }
+    }
+
+    /// The saved order for this exact target expression.
+    #[must_use]
+    pub fn task_order(
+        &self,
+        targets: &str,
+    ) -> &[String] {
+        match &self.order {
+            OrderSection::Tasks(orders) => orders.get(targets).map_or(&[], Vec::as_slice),
+            OrderSection::Absent | OrderSection::Edges(_) | OrderSection::Ignored { .. } => &[],
         }
     }
 
@@ -237,7 +238,7 @@ impl Preload {
     pub fn warnings(&self) -> Vec<String> {
         match &self.order {
             OrderSection::Ignored { reason, .. } => vec![reason.warning()],
-            OrderSection::Absent | OrderSection::Edges(_) => Vec::new(),
+            OrderSection::Absent | OrderSection::Edges(_) | OrderSection::Tasks(_) => Vec::new(),
         }
     }
 }
@@ -308,17 +309,20 @@ pub fn parse(bytes: &[u8]) -> Result<Preload, FileReason> {
 
 /// The `order` section `value`: its edges, or why it is ignored.
 fn parse_order(value: Value) -> OrderSection {
-    match order_edges(&value) {
-        Ok(edges) => OrderSection::Edges(edges),
+    match decode_order(&value) {
+        Ok(order) => order,
         Err(reason) => OrderSection::Ignored { reason, value },
     }
 }
 
-/// The edges of the `order` section `value`, or why it is ignored.
-fn order_edges(value: &Value) -> Result<Vec<Edge>, SectionReason> {
+/// Decode either the current order or a legacy edge list.
+fn decode_order(value: &Value) -> Result<OrderSection, SectionReason> {
     let Value::Object(section) = value else {
         return Err(SectionReason::NotObject);
     };
+    if section.get(FORMAT_KEY).and_then(Value::as_u64) == Some(1) {
+        return order_edges(section).map(OrderSection::Edges);
+    }
     check_format(
         section,
         ORDER_FORMAT,
@@ -326,6 +330,30 @@ fn order_edges(value: &Value) -> Result<Vec<Edge>, SectionReason> {
         SectionReason::FormatNotInteger,
         SectionReason::OtherFormat,
     )?;
+    let Some(Value::Object(targets)) = section.get("targets") else {
+        return Err(SectionReason::TargetsNotObject);
+    };
+    let mut orders = BTreeMap::new();
+    for (target, value) in targets {
+        let items = value
+            .as_array()
+            .ok_or_else(|| SectionReason::TasksNotArray(target.clone()))?;
+        let tasks = (1_usize..)
+            .zip(items)
+            .map(|(position, value)| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| SectionReason::BadTask(target.clone(), position))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        orders.insert(target.clone(), tasks);
+    }
+    Ok(OrderSection::Tasks(orders))
+}
+
+/// Decode the edges of a format 1 section.
+fn order_edges(section: &Map<String, Value>) -> Result<Vec<Edge>, SectionReason> {
     let Some(Value::Array(items)) = section.get("edges") else {
         return Err(SectionReason::EdgesNotArray);
     };
@@ -425,147 +453,101 @@ pub enum Found {
     Usable(Preload),
 }
 
-/// What the cache knows of each of `tasks` after a build, in their order: for a task
-/// with a task record, the producers of its learned order, none when it has no
-/// learned order; `None` for a task the cache does not know.
+/// The producers the cache learned for the selected tasks of `targets`.
 ///
 /// # Errors
 ///
-/// A [`StoreError`] when a task or learned-order record cannot be read.
+/// A [`StoreError`] when a learned-order record cannot be read.
 pub fn cache_knowledge(
     store: &Store,
-    tasks: &[Task],
+    tasks: &[&Task],
+    targets: &str,
 ) -> Result<Vec<Option<BTreeSet<TaskId>>>, StoreError> {
     let txn = store.read()?;
-    let mut known = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let producers = if txn.get::<TaskRecord>(&task.id)?.is_some() {
-            Some(
-                txn.get::<LearnedOrder>(&task.id)?
-                    .map_or_default(|order| order.producers),
-            )
-        } else {
-            None
-        };
-        known.push(producers);
-    }
-    Ok(known)
+    tasks
+        .iter()
+        .map(|task| {
+            let order = txn.get::<LearnedOrder>(&task.id)?;
+            Ok(order
+                .as_ref()
+                .and_then(|order| learned_producers(order, Some(targets)))
+                .cloned())
+        })
+        .collect()
 }
 
-/// The edges kizz writes after a successful build, for every task of `tasks`, the
-/// whole project, that has an identity of its own: when the cache knows the task
-/// (`known`, as [`cache_knowledge`] gives it), one edge for each producer of its
-/// learned order that is a task of the project with an identity of its own, other
-/// than itself; when it does not, the edges of `usable`, the usable edges read
-/// before the build as positions in `tasks`, with that task as `after`. Sorted by
-/// `after` and then `before`, as bytes, without repeats.
+/// The task list to save, derived only from the cache's learned dependencies.
+/// Discovery order breaks ties. Tasks absent from the cache or without a
+/// unique identity are omitted from the list.
 #[must_use]
-pub fn edges_to_write(
-    tasks: &[Task],
+pub fn order_to_write(
+    tasks: &[&Task],
     known: &[Option<BTreeSet<TaskId>>],
-    usable: &BTreeSet<(usize, usize)>,
-) -> BTreeSet<Edge> {
-    let mut own: Vec<Option<String>> = vec![None; tasks.len()];
-    for (identity, position) in identities(tasks) {
-        if let Some(slot) = own.get_mut(position) {
-            *slot = Some(identity);
-        }
-    }
+    unique: &BTreeMap<String, usize>,
+) -> Vec<String> {
     let positions: BTreeMap<&TaskId, usize> = tasks
         .iter()
         .enumerate()
         .map(|(position, task)| (&task.id, position))
         .collect();
-    let mut edges = BTreeSet::new();
-    for (position, after) in own.iter().enumerate() {
-        let Some(after) = after else {
-            continue;
-        };
-        let earlier: Vec<usize> = match known.get(position) {
-            Some(Some(producers)) => {
-                producers
-                    .iter()
-                    .filter_map(|producer| positions.get(producer).copied())
-                    .collect()
-            },
-            Some(None) | None => {
-                usable
-                    .iter()
-                    .filter(|&&(from, _)| from == position)
-                    .map(|&(_, before)| before)
-                    .collect()
-            },
-        };
-        for before in earlier {
-            if before == position {
-                continue;
-            }
-            if let Some(Some(before)) = own.get(before) {
-                edges.insert(Edge {
-                    after: after.clone(),
-                    before: before.clone(),
-                });
-            }
-        }
-    }
-    edges
+    let producers: Vec<Vec<usize>> = known
+        .iter()
+        .map(|known| {
+            known
+                .iter()
+                .flat_map(|ids| ids.iter())
+                .filter_map(|id| positions.get(id).copied())
+                .collect()
+        })
+        .collect();
+    learned_order(&producers)
+        .into_iter()
+        .filter(|position| known.get(*position).is_some_and(Option::is_some))
+        .filter_map(|position| task_identity(tasks.get(position)?))
+        .filter(|identity| unique.contains_key(identity))
+        .collect()
 }
 
-/// The text kizz writes over the file that held `found`, given the edges `edges` of
-/// [`edges_to_write`], or `None` when kizz leaves the file untouched.
-///
-/// Kizz writes when the edges differ from the pairs the file's `order` section
-/// holds, or when the file or its `order` section is unusable for a reason other
-/// than a newer `$format`. A file with a newer top-level `$format`, or whose `order`
-/// section has one, is never written: a newer kizz owns it. Without a file and
-/// without an edge, kizz creates none. The `$comment`, the key order and the white
-/// space of a file never make a write. The text keeps every top-level key of a
-/// usable file that does not start with `$` and is not `order`, unchanged; its
-/// `$comment`, `$format` and `$schema` are kizz's own; and its `order` section holds
-/// `$format` 1 and the edges. It is stable JSON with an indent of 2.
+/// Render the cache-derived order when the saved list differs. Migrate legacy
+/// edges on save, preserving newer formats and unknown top-level sections.
 ///
 /// # Errors
 ///
-/// The [`serde_json::Error`] of [`stable_json`], which only a failed allocation
-/// gives.
+/// Returns the serialization error from [`stable_json`].
 pub fn rewrite(
     found: &Found,
-    edges: &BTreeSet<Edge>,
+    targets: &str,
+    tasks: &[String],
 ) -> Result<Option<String>, serde_json::Error> {
     let empty = Map::new();
+    let mut orders = BTreeMap::new();
     let kept = match found {
-        Found::Absent => (!edges.is_empty()).then_some(&empty),
-        Found::Ignored(reason) => (!reason.is_newer()).then_some(&empty),
+        Found::Absent if tasks.is_empty() => return Ok(None),
+        Found::Ignored(reason) if reason.is_newer() => return Ok(None),
+        Found::Absent | Found::Ignored(_) => &empty,
         Found::Usable(preload) => {
-            let write = match &preload.order {
-                OrderSection::Absent => !edges.is_empty(),
-                OrderSection::Edges(held) => {
-                    held.iter().collect::<BTreeSet<_>>() != edges.iter().collect()
+            match &preload.order {
+                OrderSection::Absent if tasks.is_empty() => return Ok(None),
+                OrderSection::Ignored { reason, .. } if reason.is_newer() => return Ok(None),
+                OrderSection::Tasks(saved) => {
+                    if saved.get(targets).is_some_and(|order| order == tasks) {
+                        return Ok(None);
+                    }
+                    orders.clone_from(saved);
                 },
-                OrderSection::Ignored { reason, .. } => !reason.is_newer(),
-            };
-            write.then_some(&preload.kept)
+                OrderSection::Absent | OrderSection::Edges(_) | OrderSection::Ignored { .. } => {},
+            }
+            &preload.kept
         },
     };
-    let Some(kept) = kept else {
-        return Ok(None);
-    };
+    orders.insert(targets.to_owned(), tasks.to_vec());
     let mut top = kept.clone();
     top.insert("$comment".to_owned(), Value::from(PRELOAD_COMMENT));
     top.insert(FORMAT_KEY.to_owned(), Value::from(PRELOAD_FORMAT));
     top.insert("$schema".to_owned(), Value::from(PRELOAD_SCHEMA));
-    let edges: Vec<Value> = edges
-        .iter()
-        .map(|edge| {
-            let mut object = Map::new();
-            object.insert("after".to_owned(), Value::from(edge.after.as_str()));
-            object.insert("before".to_owned(), Value::from(edge.before.as_str()));
-            Value::Object(object)
-        })
-        .collect();
     let mut order = Map::new();
     order.insert(FORMAT_KEY.to_owned(), Value::from(ORDER_FORMAT));
-    order.insert("edges".to_owned(), Value::Array(edges));
+    order.insert("targets".to_owned(), serde_json::to_value(orders)?);
     top.insert(ORDER_SECTION.to_owned(), Value::Object(order));
     stable_json(&Value::Object(top), 2).map(Some)
 }
@@ -584,7 +566,7 @@ mod tests {
 
     use super::{
         Edge, FileReason, Found, OrderSection, PRELOAD_COMMENT, SectionReason, build_edges,
-        edges_to_write, identities, parse, rewrite, task_identity, usable_edges,
+        identities, order_to_write, parse, rewrite, task_identity, usable_edges,
     };
     use crate::tasks::{Task, TaskOptions};
 
@@ -700,7 +682,9 @@ mod tests {
         let section = |text: &str| {
             match parse(text.as_bytes()).unwrap().order {
                 OrderSection::Ignored { reason, .. } => reason.is_newer(),
-                OrderSection::Absent | OrderSection::Edges(_) => panic!("{text}"),
+                OrderSection::Absent | OrderSection::Edges(_) | OrderSection::Tasks(_) => {
+                    panic!("{text}")
+                },
             }
         };
         assert!(section("{\"$format\": 1, \"order\": {\"$format\": 7}}"));
@@ -726,8 +710,8 @@ mod tests {
                 "its `$format` is not an integer",
             ),
             (
-                "{\"$format\": 2, \"edges\": []}",
-                "its `$format` is 2, and this kizz reads format 1",
+                "{\"$format\": 3, \"edges\": []}",
+                "its `$format` is 3, and this kizz reads format 2",
             ),
             ("{\"$format\": 1}", "its `edges` is not an array"),
             (
@@ -764,7 +748,9 @@ mod tests {
                         serde_json::from_str::<serde_json::Value>(section).unwrap()
                     );
                 },
-                OrderSection::Absent | OrderSection::Edges(_) => panic!("{section}"),
+                OrderSection::Absent | OrderSection::Edges(_) | OrderSection::Tasks(_) => {
+                    panic!("{section}")
+                },
             }
         }
         assert_eq!(
@@ -907,191 +893,53 @@ mod tests {
         ]);
     }
 
-    /// The file kizz writes for the example of the specification: `test` consumes
-    /// what `generate` writes, and `docs/kizz.md#site` consumes it too.
-    const EXAMPLE: &str = r#"{
-  "$comment": "Generated by kizz to preload what it learns about this project, such as the build order. Do not edit: kizz rewrites this file. It is only a hint; delete it, or pass --no-preload, to start without it.",
-  "$format": 1,
-  "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
-  "order": {
-    "$format": 1,
-    "edges": [
-      {
-        "after": "docs/kizz.md#site",
-        "before": "kizz.md#generate"
-      },
-      {
-        "after": "kizz.md#test",
-        "before": "kizz.md#generate"
-      }
-    ]
-  }
-}
-"#;
-
-    /// The edges of the example, as a set.
-    fn example_edges() -> BTreeSet<Edge> {
-        [
-            edge("docs/kizz.md#site", "kizz.md#generate"),
-            edge("kizz.md#test", "kizz.md#generate"),
-        ]
-        .into_iter()
-        .collect()
-    }
-
-    /// What `text`, a file, holds, as kizz reads it.
-    fn found(text: &str) -> Found {
-        match parse(text.as_bytes()) {
-            Ok(preload) => Found::Usable(preload),
-            Err(reason) => Found::Ignored(reason),
-        }
-    }
-
-    /// The edges of a task the cache knows come from its learned order, those of a
-    /// task it does not know from the file; an edge to a task without an identity of
-    /// its own, or to itself, is never written; the text of the example is byte for
-    /// byte the specification's.
+    /// Saving a target uses the cache and migrates an unscoped legacy list.
     #[test]
-    fn the_example_is_written_byte_for_byte() {
+    fn the_saved_list_comes_only_from_cached_producers() {
         let tasks = [
-            task("kizz.md", 0, Some("generate"), None),
-            task("kizz.md", 1, Some("test"), None),
-            task("docs/kizz.md", 0, None, Some("site")),
-            task("kizz.md", 2, None, Some("Twice")),
-            task("kizz.md", 3, None, Some("Twice")),
+            task("kizz.md", 0, Some("test"), None),
+            task("kizz.md", 1, Some("generate"), None),
+            task("kizz.md", 2, Some("unknown"), None),
         ];
-        let [generate, test, _, twice, _] = tasks.each_ref().map(|task| task.id.clone());
         let known = [
+            Some([tasks[1].id.clone()].into_iter().collect()),
             Some(BTreeSet::new()),
-            Some(
-                [generate.clone(), test.clone(), twice]
-                    .into_iter()
-                    .collect(),
-            ),
-            None,
-            Some([generate].into_iter().collect()),
             None,
         ];
-        // The file said `site` follows `generate`, and `test` follows `site`; the
-        // cache knows `test`, so only its learned order counts for it.
-        let usable = [(2, 0), (1, 2)].into_iter().collect();
-        let edges = edges_to_write(&tasks, &known, &usable);
-        assert_eq!(edges, example_edges());
-        assert_eq!(
-            rewrite(&Found::Absent, &edges).unwrap().as_deref(),
-            Some(EXAMPLE)
+        let order = order_to_write(
+            &tasks.iter().collect::<Vec<_>>(),
+            &known,
+            &identities(&tasks),
         );
-        // Without the file's edges, `site`, which the cache does not know, has none.
-        assert_eq!(
-            edges_to_write(&tasks, &known, &BTreeSet::new()),
-            [edge("kizz.md#test", "kizz.md#generate")]
-                .into_iter()
-                .collect()
-        );
-    }
+        assert_eq!(order, ["kizz.md#generate", "kizz.md#test"]);
 
-    /// Unknown plain top-level keys and unknown sections survive with their values;
-    /// other `$` keys are dropped and the three metadata keys are kizz's.
-    #[test]
-    fn unknown_keys_survive_a_rewrite() {
-        let text = r#"{"$format": 1, "$comment": "mine", "$schema": "elsewhere", "$extra": 1,
-            "zeta": [1, {"b": 2, "a": 1}], "later": {"$format": 9, "x": null},
-            "order": {"$format": 1, "edges": [], "note": 3}}"#;
-        let written = rewrite(&found(text), &example_edges()).unwrap().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&written).unwrap();
-        let expected: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
-        let mut expected = expected.as_object().unwrap().clone();
-        expected.insert("zeta".to_owned(), serde_json::json!([1, {"a": 1, "b": 2}]));
-        expected.insert(
-            "later".to_owned(),
-            serde_json::json!({"$format": 9, "x": null}),
-        );
-        assert_eq!(value, serde_json::Value::Object(expected));
-        assert!(!written.contains("$extra"), "{written}");
-        assert!(!written.contains("note"), "{written}");
-    }
-
-    /// Equal sets of edges mean no write, whatever the `$comment`, the `$schema`, the
-    /// key order, the edge order, repeats or the white space of the file.
-    #[test]
-    fn equal_edges_mean_no_write() {
-        assert_eq!(rewrite(&found(EXAMPLE), &example_edges()).unwrap(), None);
-        let odd = r#"{"order":{"edges":[{"before":"kizz.md#generate","after":"kizz.md#test"},
-            {"after":"docs/kizz.md#site","before":"kizz.md#generate","why":1},
-            {"after":"kizz.md#test","before":"kizz.md#generate"}],"$format":1},
-            "$format":1,"$comment":"edited"}"#;
-        assert_eq!(rewrite(&found(odd), &example_edges()).unwrap(), None);
-        // A pair the file holds that kizz would not write makes a write.
-        let extra = EXAMPLE.replace("docs/kizz.md#site", "gone/kizz.md#site");
-        assert_eq!(
-            rewrite(&found(&extra), &example_edges())
-                .unwrap()
-                .as_deref(),
-            Some(EXAMPLE)
-        );
-    }
-
-    /// A newer top-level or section `$format` means no write; an unusable file or
-    /// section for any other reason means a write.
-    #[test]
-    fn newer_formats_are_never_written() {
-        let edges = example_edges();
-        assert_eq!(rewrite(&found("{\"$format\": 2}"), &edges).unwrap(), None);
-        assert_eq!(
-            rewrite(
-                &found("{\"$format\": 1, \"order\": {\"$format\": 2, \"edges\": 1}}"),
-                &edges
-            )
-            .unwrap(),
-            None
-        );
-        for text in [
-            "not json",
-            "[]",
-            "{}",
-            "{\"$format\": 0}",
-            "{\"$format\": \"2\"}",
-        ] {
-            assert_eq!(
-                rewrite(&found(text), &edges).unwrap().as_deref(),
-                Some(EXAMPLE),
-                "{text}"
-            );
-        }
-        assert_eq!(
-            rewrite(
-                &Found::Ignored(FileReason::Unreadable("denied".to_owned())),
-                &edges
-            )
-            .unwrap()
-            .as_deref(),
-            Some(EXAMPLE)
-        );
-        let section = "{\"$format\": 1, \"keep\": true, \"order\": {\"$format\": 0}}";
-        let written = rewrite(&found(section), &BTreeSet::new()).unwrap().unwrap();
-        assert!(written.contains("\"keep\": true"), "{written}");
-        assert!(written.contains("\"edges\": []"), "{written}");
-    }
-
-    /// No file and no edge means no file; a file and no edge means `"edges": []`;
-    /// a file without an `order` section is written only for edges.
-    #[test]
-    fn no_edge_writes_only_over_a_file() {
-        let none = BTreeSet::new();
-        assert_eq!(rewrite(&Found::Absent, &none).unwrap(), None);
-        assert_eq!(rewrite(&found("{\"$format\": 1}"), &none).unwrap(), None);
-        let written = rewrite(&found(&EXAMPLE.replace("kizz.md#test", "kizz.md#x")), &none)
+        let legacy = br#"{"$format":1,"extra":true,"order":{"$format":1,"edges":[{"after":"kizz.md#test","before":"kizz.md#unknown"}]}}"#;
+        let text = rewrite(&Found::Usable(parse(legacy).unwrap()), "ci", &order)
             .unwrap()
             .unwrap();
-        assert!(
-            written.ends_with("  \"order\": {\n    \"$format\": 1,\n    \"edges\": []\n  }\n}\n"),
-            "{written}"
-        );
+        let saved = parse(text.as_bytes()).unwrap();
+        assert_eq!(saved.task_order("ci"), order);
+        assert_eq!(saved.edges(), []);
         assert_eq!(
-            rewrite(&found("{\"$format\": 1}"), &example_edges())
-                .unwrap()
-                .as_deref(),
-            Some(EXAMPLE)
+            saved.kept.get("extra"),
+            Some(&serde_json::Value::Bool(true))
         );
+        assert_eq!(rewrite(&Found::Usable(saved), "ci", &order).unwrap(), None);
+    }
+
+    /// A newer section must survive a save, even when its layout is unknown.
+    #[test]
+    fn newer_formats_are_never_written() {
+        let tasks = ["kizz.md#test".to_owned()];
+        for text in [
+            r#"{"$format":2}"#,
+            r#"{"$format":1,"order":{"$format":3,"tasks":1}}"#,
+        ] {
+            let found = match parse(text.as_bytes()) {
+                Ok(preload) => Found::Usable(preload),
+                Err(reason) => Found::Ignored(reason),
+            };
+            assert_eq!(rewrite(&found, "ci", &tasks).unwrap(), None);
+        }
     }
 }

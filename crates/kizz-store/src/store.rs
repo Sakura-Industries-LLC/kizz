@@ -163,7 +163,7 @@ fn tree_options(path: PathBuf) -> Options {
 /// interactive to the step specification, and the reason of an interactive command,
 /// which runs every time it is reached, to step records and to the explanations of
 /// step positions.
-pub const SCHEMA_VERSION: u32 = 27;
+pub const SCHEMA_VERSION: u32 = 28;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1039,7 +1039,7 @@ mod tests {
     /// after version 26 added the access kinds and the old and new values of changes.
     #[test]
     fn schema_version_27_records_the_interactive_flag_and_reason() {
-        assert_eq!(SCHEMA_VERSION, 27);
+        assert_eq!(SCHEMA_VERSION, 28);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a
