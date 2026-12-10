@@ -3,152 +3,50 @@
   "$format": 1,
   "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
-    "$format": 1,
-    "edges": [
-      {
-        "after": "kizz.md#advisories",
-        "before": "kizz.md#install-tools"
-      },
-      {
-        "after": "kizz.md#advisories",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#build-release",
-        "before": "kizz.md#advisories"
-      },
-      {
-        "after": "kizz.md#build-release",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#check-cspell",
-        "before": "kizz.md#install-tools"
-      },
-      {
-        "after": "kizz.md#check-rumdl",
-        "before": "kizz.md#install-tools"
-      },
-      {
-        "after": "kizz.md#clippy",
-        "before": "kizz.md#advisories"
-      },
-      {
-        "after": "kizz.md#clippy",
-        "before": "kizz.md#format-markdown"
-      },
-      {
-        "after": "kizz.md#clippy",
-        "before": "kizz.md#rustdoc"
-      },
-      {
-        "after": "kizz.md#clippy",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#clippy",
-        "before": "kizz.md#site"
-      },
-      {
-        "after": "kizz.md#clippy",
-        "before": "kizz.md#sort-dictionary"
-      },
-      {
-        "after": "kizz.md#format-markdown",
-        "before": "kizz.md#install-tools"
-      },
-      {
-        "after": "kizz.md#format-markdown",
-        "before": "kizz.md#rustdoc"
-      },
-      {
-        "after": "kizz.md#format-markdown",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#format-markdown",
-        "before": "kizz.md#site"
-      },
-      {
-        "after": "kizz.md#format-markdown",
-        "before": "kizz.md#sort-dictionary"
-      },
-      {
-        "after": "kizz.md#format-starlark",
-        "before": "kizz.md#format-markdown"
-      },
-      {
-        "after": "kizz.md#format-starlark",
-        "before": "kizz.md#rustdoc"
-      },
-      {
-        "after": "kizz.md#format-starlark",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#format-starlark",
-        "before": "kizz.md#site"
-      },
-      {
-        "after": "kizz.md#format-starlark",
-        "before": "kizz.md#sort-dictionary"
-      },
-      {
-        "after": "kizz.md#licenses",
-        "before": "kizz.md#advisories"
-      },
-      {
-        "after": "kizz.md#licenses",
-        "before": "kizz.md#install-tools"
-      },
-      {
-        "after": "kizz.md#licenses",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#rustdoc",
-        "before": "kizz.md#advisories"
-      },
-      {
-        "after": "kizz.md#rustdoc",
-        "before": "kizz.md#format-markdown"
-      },
-      {
-        "after": "kizz.md#rustdoc",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#site",
-        "before": "kizz.md#format-markdown"
-      },
-      {
-        "after": "kizz.md#site",
-        "before": "kizz.md#rustdoc"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#format-markdown"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#install-tools"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#rustdoc"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#rustfmt"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#site"
-      },
-      {
-        "after": "kizz.md#spelling",
-        "before": "kizz.md#sort-dictionary"
-      }
-    ]
+    "$format": 2,
+    "targets": {
+      "ci": [
+        "kizz.md#check-cspell",
+        "kizz.md#check-rumdl",
+        "kizz.md#check-ruff",
+        "kizz.md#sort-dictionary",
+        "kizz.md#rustfmt",
+        "kizz.md#advisories",
+        "kizz.md#rustdoc",
+        "kizz.md#site",
+        "kizz.md#format-markdown",
+        "kizz.md#format-starlark",
+        "kizz.md#clippy",
+        "kizz.md#test",
+        "kizz.md#spelling",
+        "kizz.md#licenses",
+        "kizz.md#build-release"
+      ],
+      "fix": [
+        "kizz.md#check-rumdl",
+        "kizz.md#check-ruff",
+        "kizz.md#sort-dictionary",
+        "kizz.md#rustfmt",
+        "kizz.md#format-markdown",
+        "kizz.md#format-starlark"
+      ],
+      "fix+ci": [
+        "kizz.md#check-cspell",
+        "kizz.md#check-rumdl",
+        "kizz.md#check-ruff",
+        "kizz.md#sort-dictionary",
+        "kizz.md#rustfmt",
+        "kizz.md#site",
+        "kizz.md#format-starlark",
+        "kizz.md#format-markdown",
+        "kizz.md#licenses",
+        "kizz.md#clippy",
+        "kizz.md#test",
+        "kizz.md#rustdoc",
+        "kizz.md#spelling",
+        "kizz.md#advisories",
+        "kizz.md#build-release"
+      ]
+    }
   }
 }
