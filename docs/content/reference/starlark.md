@@ -358,7 +358,7 @@ Paths that are not recorded as dependencies of this step.
 
 * Type and default: a list or tuple of pattern strings, empty by default.
 * What it does: when the command finishes, every path that a pattern matches is left out of the step's record.
-  An ignored path never makes the step run again.
+  When recording or checking a directory listing, kizz matches each entry by its full path and leaves out matching entries.
   So ignore only what the command can rebuild by itself, such as a tool's own cache.
   Kizz counts the ignored accesses, and `kizz why` reports the count for each step.
   Kizz adds no pattern of its own.

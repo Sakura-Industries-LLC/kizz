@@ -1258,6 +1258,7 @@ Devices, FIFOs and sockets are compared by type only, never by what they deliver
 
 The user, never kizz, decides what to leave out, except for the one exception below that kizz always makes.
 `run(..., ignore = [...])` takes a list of patterns, and matching paths are not recorded for that step.
+Kizz also omits matching children from directory listings when recording and checking a step.
 A pattern is a path, a glob, or a regular expression prefixed with `re:`, matched against absolute paths.
 Relative globs are anchored at the task directory, and a leading `~/` means the caller's home directory.
 Starlark variables make reusable sets, such as `GO_CACHE = ["~/.cache/go-build/**"]`.

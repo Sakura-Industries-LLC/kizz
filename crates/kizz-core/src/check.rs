@@ -68,6 +68,7 @@ use rayon::iter::{IntoParallelRefIterator as _, ParallelIterator as _};
 
 use crate::{
     observe::{self, failed, file_meta, list, record_attributes, special_kind},
+    patterns::PathPatterns,
     states::FileStates,
 };
 
@@ -120,6 +121,8 @@ struct Context<'a> {
     timestamps: bool,
     /// The build's file states and hashes.
     states: &'a FileStates,
+    /// The step's ignore patterns for entries of listed directories.
+    ignore: &'a PathPatterns,
 }
 
 /// Whether a step run with `timestamps` compares the times of a path it touched
@@ -149,12 +152,32 @@ pub fn check(
     states: &FileStates,
     tracer: &dyn Tracer,
 ) -> Checked {
+    check_with_ignores(
+        observations,
+        recorded_at_nanos,
+        timestamps,
+        states,
+        tracer,
+        &PathPatterns::default(),
+    )
+}
+
+/// Check the recorded observations, filtering ignored children from listings.
+pub(crate) fn check_with_ignores(
+    observations: &[Observation],
+    recorded_at_nanos: u64,
+    timestamps: bool,
+    states: &FileStates,
+    tracer: &dyn Tracer,
+    ignore: &PathPatterns,
+) -> Checked {
     let context = Context {
         racy_from: i64::try_from(recorded_at_nanos)
             .unwrap_or(i64::MAX)
             .saturating_sub(RACY_WINDOW_NANOS),
         timestamps,
         states,
+        ignore,
     };
     let compared: Vec<Compared> = states.pool().install(|| {
         observations
@@ -312,7 +335,7 @@ fn compare(
             let Some(listing) = listing else {
                 return Compared::Same;
             };
-            match list(path, context.states) {
+            match list(path, context.states, context.ignore) {
                 Ok(current) => {
                     listing_change(listing, &current).map_or(Compared::Same, Compared::Changed)
                 },

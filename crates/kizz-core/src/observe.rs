@@ -299,7 +299,7 @@ pub fn observe(
         .partition(|(path, _)| !ignore.matches(path) && !states.is_run_file(path.as_path()));
     let recorded: Vec<(Observation, Vec<Observation>)> = states.pool().install(|| {
         kept.par_iter()
-            .map(|&(path, kinds)| observation(path, kinds, track, states, tracer))
+            .map(|&(path, kinds)| observation(path, kinds, ignore, track, states, tracer))
             .collect()
     });
     let mut observations = BTreeMap::new();
@@ -328,6 +328,7 @@ pub fn observe(
 fn observation(
     path: &AbsolutePath,
     kinds: AccessKinds,
+    ignore: &PathPatterns,
     track: &PathPatterns,
     states: &FileStates,
     tracer: &dyn Tracer,
@@ -344,13 +345,13 @@ fn observation(
             path: path.as_path().to_path_buf(),
             access: access_bits(kinds),
             tracked,
-            state: path_state(path.as_path(), kinds, false, states),
+            state: path_state_with_ignores(path.as_path(), kinds, false, states, ignore),
             attributes: attributes(),
         };
         return (observation, Vec::new());
     };
     let state = if tracked {
-        path_state(path.as_path(), kinds, true, states)
+        path_state_with_ignores(path.as_path(), kinds, true, states, ignore)
     } else {
         // Only the object under `/proc` or `/sys` is untracked: a final link outside
         // them keeps its target.
@@ -434,19 +435,30 @@ pub fn path_state(
     force_hash: bool,
     states: &FileStates,
 ) -> PathState {
+    path_state_with_ignores(path, kinds, force_hash, states, &PathPatterns::default())
+}
+
+/// Record the path's state, filtering ignored children from its listing.
+fn path_state_with_ignores(
+    path: &Path,
+    kinds: AccessKinds,
+    force_hash: bool,
+    states: &FileStates,
+    ignore: &PathPatterns,
+) -> PathState {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => return failed(&error),
     };
     if !metadata.file_type().is_symlink() {
-        return state_of(path, &metadata, kinds, force_hash, states);
+        return state_of(path, &metadata, kinds, force_hash, states, ignore);
     }
     let target = match fs::read_link(path) {
         Ok(target) => target,
         Err(error) => return failed(&error),
     };
     let pointee = match fs::metadata(path) {
-        Ok(metadata) => state_of(path, &metadata, kinds, force_hash, states),
+        Ok(metadata) => state_of(path, &metadata, kinds, force_hash, states, ignore),
         Err(error) => failed(&error),
     };
     PathState::Symlink {
@@ -475,6 +487,7 @@ fn state_of(
     kinds: AccessKinds,
     force_hash: bool,
     states: &FileStates,
+    ignore: &PathPatterns,
 ) -> PathState {
     let file_type = metadata.file_type();
     if file_type.is_file() {
@@ -493,7 +506,7 @@ fn state_of(
         PathState::File { meta, hash }
     } else if file_type.is_dir() {
         let listing = if kinds.contains(AccessKind::List) {
-            match list(path, states) {
+            match list(path, states, ignore) {
                 Ok(listing) => Some(listing),
                 Err(error) => return failed(&error),
             }
@@ -594,19 +607,31 @@ fn entry_kind(file_type: FileType) -> EntryKind {
 }
 
 /// The listing of the directory at `path`, with its entries in the order the file
-/// system returns them (see [`listing`]). The listing of the directory where kizz
-/// runs, as `states` knows it, leaves out the entry of its preload file
-/// `.kizz.json`, which is never a dependency; every other listing keeps every entry.
+/// system returns them (see [`listing`]). Omit children whose paths match
+/// `ignore`, as well as the preload file in the run directory.
 pub(crate) fn list(
     path: &Path,
     states: &FileStates,
+    ignore: &PathPatterns,
 ) -> io::Result<Listing> {
     let mut entries = Vec::new();
+    let parent = if ignore.is_empty() {
+        None
+    } else {
+        AbsolutePath::new(path).ok()
+    };
     for entry in fs::read_dir(path)? {
         let entry = entry?;
+        let name = entry.file_name();
+        if parent
+            .as_ref()
+            .is_some_and(|parent| ignore.matches(&parent.join(&name)))
+        {
+            continue;
+        }
         let kind = entry.file_type().map_or(EntryKind::Unknown, entry_kind);
         entries.push(DirEntry {
-            name: entry.file_name().into_vec(),
+            name: name.into_vec(),
             kind,
         });
     }
@@ -993,6 +1018,7 @@ mod tests {
         let listed = list(
             dir.path(),
             &FileStates::new(crate::pool::WorkerPool::new().unwrap()),
+            &PathPatterns::default(),
         )
         .unwrap();
         assert_eq!(listed, listing(returned.clone()));

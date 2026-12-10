@@ -30,9 +30,9 @@
 //!
 //! The cache check ("Cache check"): with no record for the key, the step runs, and
 //! the reason is that it never ran. With a record, every recorded observation is
-//! compared with the file system by [`check`]; the step is a
-//! hit only when nothing changed, and otherwise it runs, with every difference as
-//! the reason.
+//! compared with the file system by the [cache checker](mod@crate::check). The step
+//! is a hit only when nothing changed, and otherwise it runs, with every
+//! difference as the reason.
 //!
 //! Machine state ("Machine state"): a cache hit queries no machine state to record.
 //! When the record names parts of the machine state, with `run(..., machine =
@@ -198,7 +198,7 @@ use thiserror::Error;
 
 use crate::{
     cells,
-    check::{Checked, check},
+    check::{Checked, check_with_ignores},
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
@@ -1941,6 +1941,7 @@ impl TaskSteps<'_> {
         &self,
         key: StepKey,
         step: &StepSpec,
+        ignore: &PathPatterns,
         marks: &mut Marks,
     ) -> Result<Decision, StepError> {
         if self.interactive {
@@ -1976,36 +1977,19 @@ impl TaskSteps<'_> {
             return Ok(Decision::Run(reason, None, None));
         }
         if let Some(run) = remembered {
-            let checked = check(
-                &run.observations,
-                run.recorded_at_nanos,
-                step.timestamps,
-                &self.engine.states,
-                self.engine.tracer,
-            );
-            return Ok(if checked.is_hit() {
-                Decision::Replay(run.result)
-            } else {
-                Decision::Run(
-                    RunReason::NotCached {
-                        why: run.why,
-                        differences: checked.differences,
-                    },
-                    Some(Baseline::new(&run.observations, run.recorded_at_nanos)),
-                    Some(run.duration_nanos),
-                )
-            });
+            return Ok(self.decide_remembered(run, step.timestamps, ignore));
         }
         let Some(record) = self.record(&key)? else {
             return Ok(Decision::Run(RunReason::NeverRun, None, None));
         };
         let checked_at_nanos = now_nanos();
-        let mut checked = check(
+        let mut checked = check_with_ignores(
             &record.observations,
             record.recorded_at_nanos,
             record.spec.timestamps,
             &self.engine.states,
             self.engine.tracer,
+            ignore,
         );
         // A run that changed the content of what it read is no cache hit: the step
         // runs again, to read what it wrote.
@@ -2049,6 +2033,35 @@ impl TaskSteps<'_> {
                 Some(record.duration_nanos),
             )
         })
+    }
+
+    /// Replay an uncached run from this build if its inputs still match.
+    fn decide_remembered(
+        &self,
+        run: NotCachedRun,
+        timestamps: bool,
+        ignore: &PathPatterns,
+    ) -> Decision {
+        let checked = check_with_ignores(
+            &run.observations,
+            run.recorded_at_nanos,
+            timestamps,
+            &self.engine.states,
+            self.engine.tracer,
+            ignore,
+        );
+        if checked.is_hit() {
+            Decision::Replay(run.result)
+        } else {
+            Decision::Run(
+                RunReason::NotCached {
+                    why: run.why,
+                    differences: checked.differences,
+                },
+                Some(Baseline::new(&run.observations, run.recorded_at_nanos)),
+                Some(run.duration_nanos),
+            )
+        }
     }
 
     /// The values of the machine state that the record `record`, stored under
@@ -2933,7 +2946,7 @@ impl StepExecutor for TaskSteps<'_> {
             return Err(failure);
         }
         let mut marks = Marks::default();
-        let decided = self.decide(key, step, &mut marks);
+        let decided = self.decide(key, step, &ignore, &mut marks);
         let (reason, baseline, previous_duration_nanos) = match decided {
             Ok(Decision::Run(reason, baseline, previous)) => (reason, baseline, previous),
             Ok(Decision::Hit {

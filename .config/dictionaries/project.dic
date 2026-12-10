@@ -353,6 +353,7 @@ projid
 pthread
 ptrace
 ptsname
+pycache
 QCMD
 quic
 quot
