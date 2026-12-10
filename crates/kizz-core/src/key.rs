@@ -43,7 +43,7 @@ use crate::{runtime::ProgramHash, step::StepSpec};
 
 /// The context string from which step keys are derived. A change to the values in
 /// the key or to their encoding changes the version at its end.
-pub const STEP_KEY_CONTEXT: &str = "kizz step key, version 5";
+pub const STEP_KEY_CONTEXT: &str = "kizz step key, version 6";
 
 /// The number of values in the key's encoding.
 const KEY_VALUES: u64 = 13;
@@ -271,11 +271,11 @@ mod tests {
         );
     }
 
-    /// The context names version 5, and the key is the derivation of the identity
+    /// The context names version 6, and the key is the derivation of the identity
     /// followed by the occurrence number.
     #[test]
-    fn the_key_derives_from_the_identity_and_the_occurrence_with_version_5() {
-        assert_eq!(STEP_KEY_CONTEXT, "kizz step key, version 5");
+    fn the_key_derives_from_the_identity_and_the_occurrence_with_version_6() {
+        assert_eq!(STEP_KEY_CONTEXT, "kizz step key, version 6");
         let program = ProgramHash::from_bytes([4; 32]);
         let mut bytes = encode_identity(program, &spec()).unwrap();
         bytes.push(0x02);

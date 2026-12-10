@@ -110,7 +110,7 @@ pub mod why;
 pub use build::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, FailedTask, INTERRUPTED,
     LEARNED_PASS_LIMIT, NoEvents, Pass, ProgramWrite, TaskResult, UncheckedStep, Unsettled, build,
-    learned_order, pass_limit, task_id, task_label,
+    build_scoped, learned_order, pass_limit, task_id, task_label,
 };
 pub use check::{Checked, RACY_WINDOW_NANOS, check};
 pub use cleanup::{
@@ -154,7 +154,7 @@ pub use pool::{MAX_WORKERS, PoolError, WorkerPool};
 pub use preload::{
     Edge, FileReason, Found, ORDER_FORMAT, ORDER_SECTION, OrderSection, PRELOAD_COMMENT,
     PRELOAD_FILE_NAME, PRELOAD_FORMAT, PRELOAD_SCHEMA, Preload, SectionReason, build_edges,
-    cache_knowledge, edges_to_write, identities, rewrite, task_identity, usable_edges,
+    cache_knowledge, identities, order_to_write, rewrite, task_identity, usable_edges,
 };
 pub use project::{ConfigError, LoadError, Project, load};
 pub use render::{

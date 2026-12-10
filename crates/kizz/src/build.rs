@@ -104,27 +104,15 @@
 //! output. `kizz run` without `--quiet` prints its warnings as they come, on
 //! standard error, and repeats them in a summary.
 //!
-//! Preload file ([`kizz_core::preload`]): after the project is loaded, under the cache
-//! lock, the build reads `.kizz.json` of the current directory, never of
-//! another. An absent file is nothing. A file that cannot be read, or whose content
-//! or `order` section is ignored, gives one held loose warning that names the file,
-//! the reason and "ignored". The usable edges order the selected tasks that the cache
-//! does not know, which have no task record; a task the cache knows keeps the order
-//! it learned, and an edge that would close a cycle is left out
-//! ([`kizz_core::build`]). The file never changes the exit status, a step key, a
-//! program hash or a record; only the order in a pass, and so the number of passes.
-//! After a build that succeeded, still under the cache lock and before the held
-//! warnings are printed, the build writes the file ([`kizz_core::preload::rewrite`])
-//! when its edges differ from the file's, through a new file renamed over it: the
-//! cache's learned order of each task it knows, and the file's usable edges of each
-//! task it does not know. A failed, unsettled or interrupted build, a build that
-//! ends with a cache error, and `kizz run` never write it. A write that fails holds
-//! the loose warning "`.kizz.json` was not saved: `<system error>`" and leaves
-//! the exit status as it was. With `--no-preload` the build does not read the file
-//! for the order and reports nothing about it; a build that succeeds still saves it,
-//! reading it then only to compare and to preserve, with each order from the cache
-//! alone. With `--no-save-preload` the file is never written; with both it is never
-//! opened.
+//! Preload file ([`kizz_core::preload`]): under the cache lock, the build reads
+//! the run directory's `.kizz.json` and uses the list for the current target
+//! expression to order selected tasks whose dependencies are unknown to that
+//! expression's cache. Errors in the file produce warnings.
+//!
+//! After a successful build with selected tasks, kizz saves a list derived from
+//! the cache's learned dependencies for that expression. Other expressions keep
+//! their saved lists. `--no-preload` disables reading hints for scheduling and
+//! `--no-save-preload` disables writes. A failed save gives a warning.
 //!
 //! Exit status: 0 on success, [`TASK_FAILED`] when a task fails or the build does not
 //! settle, [`USAGE_ERROR`] for usage and configuration errors and for a cache that
@@ -171,10 +159,10 @@ use kizz_core::{
     FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
     Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
     TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning, WorkerPool,
-    build, build_edges, cache_knowledge, detail_lines, edges_to_write, identities, load, preload,
+    build_scoped, cache_knowledge, detail_lines, identities, load, order_to_write, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
-    task_id, task_label, usable_edges,
+    task_id, task_label,
 };
 use kizz_store::{
     CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
@@ -503,34 +491,24 @@ fn build_selected(
     // Warnings that belong to no task are held, and printed whole when the build
     // ends, before the line of each kind.
     let mut loose: Vec<String> = project.warnings.iter().map(ToString::to_string).collect();
-    // The usable edges of the preload order the tasks that the cache does not know;
-    // with `--no-preload` the file is not read, and so orders nothing.
-    let (mut found, usable) = if preload.read {
-        read_preload(cwd, &project, &mut loose)
+    let mut found = if preload.read {
+        read_preload(cwd, &mut loose)
     } else {
-        (Found::Absent, BTreeSet::new())
+        Found::Absent
     };
-    let preload_edges = build_edges(&usable, &project.tasks);
     let selected = expression.select(&project.tasks);
+    let targets = expression.to_string();
+    let ids = identities(&project.tasks);
+    let preload_edges = preload_edges(&found, &targets, &project, &ids, &selected);
     if selected.is_empty() {
         loose.push(format!(
             "`{expression}` selects no task under `.`; {}",
             available_targets(&project)
         ));
     }
-    let mut tasks = Vec::with_capacity(selected.len());
-    for chosen in &selected {
-        match TaskInfo::new(chosen.task, &chosen.selected) {
-            Ok(task) => tasks.push(task),
-            Err(error) => {
-                for message in &loose {
-                    ui::print_warning(message);
-                }
-                ui::print_error(&error.to_string());
-                return USAGE_ERROR;
-            },
-        }
-    }
+    let Some(tasks) = selected_tasks(&selected, &loose) else {
+        return USAGE_ERROR;
+    };
     let home = env::var_os(kizz_store::location::HOME)
         .map(PathBuf::from)
         .filter(|home| home.is_absolute());
@@ -566,7 +544,7 @@ fn build_selected(
     )
     .holding_warnings(loose)
     .with_records(sink.map(|sink| sink.targets.clone()));
-    match build(
+    match build_scoped(
         &engine,
         &tasks,
         &preload_edges,
@@ -574,15 +552,17 @@ fn build_selected(
         &caller,
         &output,
         &output,
+        Some(&targets),
     ) {
         Ok(report) => {
-            if report.outcome == BuildOutcome::Succeeded && preload.save {
+            if report.outcome == BuildOutcome::Succeeded && preload.save && !tasks.is_empty() {
                 // With `--no-preload`, the file is read now only to compare and to
                 // preserve, and nothing about it is reported.
                 if !preload.read {
-                    found = read_preload(cwd, &project, &mut Vec::new()).0;
+                    found = read_preload(cwd, &mut Vec::new());
                 }
-                if let Some(warning) = save_preload(store, cwd, &project, &found, &usable) {
+                let selected: Vec<_> = selected.iter().map(|task| task.task).collect();
+                if let Some(warning) = save_preload(store, cwd, &selected, &ids, &found, &targets) {
                     output.hold_loose(warning);
                 }
             }
@@ -600,59 +580,99 @@ fn build_selected(
     }
 }
 
-/// Read the `.kizz.json` of `cwd`, the directory where kizz runs, and of no
-/// other directory: return what it held and its usable edges as positions in
-/// `project.tasks`. An absent file is nothing. The warning of each reason the file or
-/// its `order` section is ignored is pushed to `loose`; a file that exists and
-/// cannot be read is ignored with the system's error.
+/// Convert the selected tasks, reporting held warnings if any task is invalid.
+fn selected_tasks(
+    selected: &[kizz_core::Selected<'_>],
+    loose: &[String],
+) -> Option<Vec<TaskInfo>> {
+    let tasks: Result<Vec<_>, _> = selected
+        .iter()
+        .map(|chosen| TaskInfo::new(chosen.task, &chosen.selected))
+        .collect();
+    match tasks {
+        Ok(tasks) => Some(tasks),
+        Err(error) => {
+            for message in loose {
+                ui::print_warning(message);
+            }
+            ui::print_error(&error.to_string());
+            None
+        },
+    }
+}
+
+/// Read the preload of the run directory and collect any warnings.
 fn read_preload(
     cwd: &Path,
-    project: &Project,
     loose: &mut Vec<String>,
-) -> (Found, BTreeSet<(usize, usize)>) {
+) -> Found {
     let parsed = match fs::read(cwd.join(PRELOAD_FILE_NAME)) {
         Ok(bytes) => preload::parse(&bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (Found::Absent, BTreeSet::new());
+            return Found::Absent;
         },
         Err(error) => Err(FileReason::Unreadable(error.to_string())),
     };
     match parsed {
         Ok(content) => {
             loose.extend(content.warnings());
-            let usable = usable_edges(content.edges(), &identities(&project.tasks));
-            (Found::Usable(content), usable)
+            Found::Usable(content)
         },
         Err(reason) => {
             loose.push(reason.warning());
-            (Found::Ignored(reason), BTreeSet::new())
+            Found::Ignored(reason)
         },
     }
 }
 
-/// After a build that succeeded, under the cache lock, write the `.kizz.json`
-/// of `cwd` when [`preload::rewrite`] says so: the edges of [`edges_to_write`] for
-/// the tasks of `project`, from what `store` knows now and the usable edges `usable`
-/// read before the build, over the file that held `found`. The text goes to a new
-/// file in `cwd` that is renamed over it ([`replace`]), which removes the new file
-/// when a step fails. Return the warning of a write that failed, which kizz holds;
-/// it never changes the exit status. Kizz writes the file itself, untraced, so the
-/// write makes no step observation, no last-writer entry and no learned order.
+/// Consecutive selected tasks in the saved list supply ordering hints to the
+/// scheduler. Skip missing identities and repeated tasks before making pairs.
+fn preload_edges(
+    found: &Found,
+    targets: &str,
+    project: &Project,
+    identities: &BTreeMap<String, usize>,
+    selected: &[kizz_core::Selected<'_>],
+) -> Vec<(TaskId, TaskId)> {
+    let Found::Usable(preload) = found else {
+        return Vec::new();
+    };
+    let selected: BTreeSet<_> = selected.iter().map(|task| &task.task.id).collect();
+    let mut seen = BTreeSet::new();
+    let mut ordered = preload
+        .task_order(targets)
+        .iter()
+        .filter_map(|identity| project.tasks.get(*identities.get(identity)?))
+        .map(|task| &task.id)
+        .filter(|id| selected.contains(id) && seen.insert(*id));
+    let Some(mut previous) = ordered.next() else {
+        return Vec::new();
+    };
+    let mut edges = Vec::new();
+    for next in ordered {
+        edges.push((next.clone(), previous.clone()));
+        previous = next;
+    }
+    edges
+}
+
+/// Save the cache-derived list for the current target expression.
 fn save_preload(
     store: &Store,
     cwd: &Path,
-    project: &Project,
+    selected: &[&kizz_core::Task],
+    identities: &BTreeMap<String, usize>,
     found: &Found,
-    usable: &BTreeSet<(usize, usize)>,
+    targets: &str,
 ) -> Option<String> {
     let failed =
         |error: &dyn std::fmt::Display| format!("`{PRELOAD_FILE_NAME}` was not saved: {error}");
-    let known = match cache_knowledge(store, &project.tasks) {
+    let known = match cache_knowledge(store, selected, targets) {
         Ok(known) => known,
         Err(error) => return Some(failed(&error)),
     };
-    let edges = edges_to_write(&project.tasks, &known, usable);
-    match preload::rewrite(found, &edges) {
+    let order = order_to_write(selected, &known, identities);
+    match preload::rewrite(found, targets, &order) {
         Ok(Some(text)) => {
             replace(&cwd.join(PRELOAD_FILE_NAME), text.as_bytes())
                 .err()

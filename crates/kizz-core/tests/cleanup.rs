@@ -230,6 +230,7 @@ fn put_task(
     if !producers.is_empty() {
         txn.put(id, &LearnedOrder {
             producers: producers.iter().map(|&producer| producer.clone()).collect(),
+            ..LearnedOrder::default()
         })?;
     }
     Ok(())

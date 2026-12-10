@@ -1269,7 +1269,8 @@ fn touch(path: &Path) -> TestResult {
 
 /// `run("sh", "-c", "cat in.txt > out.txt", timestamps = True)` runs again after
 /// `touch in.txt`, with the old and new times of `in.txt` as its reason, and the
-/// same task without the option stays cached.
+/// same task without the option stays cached. Disable preload saves so changes
+/// to the run directory timestamps do not interfere with touching the input.
 #[test]
 fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
     let copy = "sh -c cat in.txt > out.txt";
@@ -1285,7 +1286,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             "Copy",
             &format!("run(\"sh\", \"-c\", \"cat in.txt > out.txt\"{option})"),
         )])?;
-        let first = project.run("", &["build", "ci"])?;
+        let first = project.run("", &["build", "--no-save-preload", "ci"])?;
         assert_eq!(first.status, Some(0), "{first:?}");
         assert_eq!(
             untimed(&first),
@@ -1299,7 +1300,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             "ok: 1 task unchanged",
             "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
         ]);
-        let second = project.run("", &["build", "ci"])?;
+        let second = project.run("", &["build", "--no-save-preload", "ci"])?;
         assert_eq!(
             (second.status, untimed(&second)),
             (Some(0), cached.clone()),
@@ -1311,7 +1312,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
         touch(&input)?;
         let new = times(&input)?;
         assert_ne!(old, new);
-        let third = project.run("", &["build", "ci"])?;
+        let third = project.run("", &["build", "--no-save-preload", "ci"])?;
         assert_eq!(third.status, Some(0), "{third:?}");
         if timestamps {
             let change = Change::Timestamps { old, new };
@@ -1328,7 +1329,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
             assert_eq!(untimed(&third), cached, "{third:?}");
         }
         assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "input\n");
-        let fourth = project.run("", &["build", "ci"])?;
+        let fourth = project.run("", &["build", "--no-save-preload", "ci"])?;
         assert_eq!(
             (fourth.status, untimed(&fourth)),
             (Some(0), cached),

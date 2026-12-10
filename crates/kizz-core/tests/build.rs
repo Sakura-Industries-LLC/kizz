@@ -839,6 +839,7 @@ fn a_preload_edge_never_reverses_the_learned_order() -> TestResult {
     let mut txn = store.write()?;
     txn.put(&fixture.id("", 1), &LearnedOrder {
         producers: [fixture.id("", 0)].into(),
+        ..LearnedOrder::default()
     })?;
     txn.commit()?;
     store.close()?;

@@ -2215,6 +2215,90 @@ fn a_listing_in_another_order_or_without_an_entry_runs_the_step_again() -> TestR
     Ok(())
 }
 
+/// Ignored children are omitted both when storing and checking a directory
+/// listing. The step still notices a change to a visible entry.
+#[test]
+fn ignored_entries_do_not_invalidate_a_directory_listing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_old("listed/input", "input")?;
+    fs::create_dir(fixture.path("listed/__pycache__"))?;
+    let listed = fixture.path("listed");
+    let reported = listed.clone();
+    let tracer = FakeTracer::new(move |request| {
+        finished(
+            request,
+            &[
+                (reported.clone(), AccessKind::List),
+                (reported.clone(), AccessKind::Probe),
+            ],
+            Termination::Exited(0),
+        )
+    });
+    let mut step = fixture.step(&["tool"])?;
+    step.ignore = vec![
+        "**/__pycache__".to_owned(),
+        "listed/exact.tmp".to_owned(),
+        "re:/listed/generated[.]tmp$".to_owned(),
+    ];
+    fixture.build(&tracer, &[&step])?;
+    let record = fixture.record(&step)?.ok_or("no record")?;
+    let PathState::Directory {
+        listing: Some(listing),
+        ..
+    } = &observation(&record, &listed)?.state
+    else {
+        return Err("the directory is not recorded as listed".into());
+    };
+    assert_eq!(
+        listing.entries.as_deref(),
+        Some(
+            &[DirEntry {
+                name: b"input".to_vec(),
+                kind: EntryKind::File,
+            }][..]
+        )
+    );
+
+    fs::remove_dir(listed.join("__pycache__"))?;
+    assert!(fixture.build(&tracer, &[&step])?.cached(0)?);
+    fs::create_dir(listed.join("__pycache__"))?;
+    fs::write(listed.join("exact.tmp"), "")?;
+    fs::write(listed.join("generated.tmp"), "")?;
+    assert!(fixture.build(&tracer, &[&step])?.cached(0)?);
+
+    fs::write(listed.join("visible.tmp"), "")?;
+    assert!(!fixture.build(&tracer, &[&step])?.cached(0)?);
+    assert_eq!(tracer.runs(), 2);
+    Ok(())
+}
+
+/// Match a listed child against the path the command used through a link.
+#[test]
+fn ignored_entries_are_matched_through_a_listed_symlink() -> TestResult {
+    let fixture = Fixture::new()?;
+    let listed = fixture.path("listed");
+    fs::create_dir(&listed)?;
+    let link = fixture.path("alias");
+    std::os::unix::fs::symlink(&listed, &link)?;
+    let tracer = FakeTracer::new(move |request| {
+        finished(
+            request,
+            &[(link.clone(), AccessKind::List)],
+            Termination::Exited(0),
+        )
+    });
+    let mut step = fixture.step(&["tool"])?;
+    step.ignore = vec!["alias/generated".to_owned()];
+    fixture.build(&tracer, &[&step])?;
+
+    fs::write(listed.join("generated"), "")?;
+    assert!(fixture.build(&tracer, &[&step])?.cached(0)?);
+    fs::write(listed.join("input"), "")?;
+    assert!(!fixture.build(&tracer, &[&step])?.cached(0)?);
+    assert_eq!(tracer.runs(), 2);
+    Ok(())
+}
+
 /// A listed directory and a directory that was only checked each run their step
 /// again after `chmod`, with the permission change as the reason.
 #[test]

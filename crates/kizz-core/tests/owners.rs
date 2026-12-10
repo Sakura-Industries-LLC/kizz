@@ -559,6 +559,7 @@ impl Scene {
         let mut txn = store.write()?;
         txn.put(&inside_shared.id, &LearnedOrder {
             producers: [outside_shared.id.clone()].into(),
+            ..LearnedOrder::default()
         })?;
         txn.commit()?;
         store.close()?;

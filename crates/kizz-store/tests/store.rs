@@ -251,6 +251,7 @@ fn records_survive_closing_and_reopening_the_store() {
     .unwrap();
     txn.put(&task("/w/b", 0), &LearnedOrder {
         producers: [task("/w/a", 0)].into(),
+        ..LearnedOrder::default()
     })
     .unwrap();
     txn.put(
@@ -297,6 +298,7 @@ fn records_survive_closing_and_reopening_the_store() {
         txn.get::<LearnedOrder>(&task("/w/b", 0)).unwrap(),
         Some(LearnedOrder {
             producers: [task("/w/a", 0)].into(),
+            ..LearnedOrder::default()
         })
     );
     assert_eq!(
@@ -439,6 +441,7 @@ fn a_prefix_scan_returns_exactly_the_records_under_the_prefix_in_key_order() {
         txn.put(id, &task_record(n)).unwrap();
         txn.put(id, &LearnedOrder {
             producers: [id.clone()].into(),
+            ..LearnedOrder::default()
         })
         .unwrap();
     }
@@ -547,12 +550,12 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
 /// kizz with the message that names both versions and the reset command, and it is
 /// kept.
 #[test]
-fn a_version_26_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 27);
+fn a_version_27_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 28);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 26 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 27 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -561,8 +564,8 @@ fn a_version_26_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 26,
-            expected: 27,
+            found: 27,
+            expected: 28,
             ..
         }),
         "{error:?}"
@@ -570,14 +573,14 @@ fn a_version_26_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 26, but this kizz uses schema \
-             version 27; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 27, but this kizz uses schema \
+             version 28; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
     assert_eq!(
         Store::inventory(dir.path()).unwrap().schema_version,
-        Some(26)
+        Some(27)
     );
 }
 
@@ -603,6 +606,7 @@ fn the_inventory_counts_any_cache_and_a_wipe_empties_it() {
     txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
     txn.put(&task("/w/b", 0), &LearnedOrder {
         producers: [task("/w/a", 0)].into(),
+        ..LearnedOrder::default()
     })
     .unwrap();
     for (id, position) in [

@@ -412,11 +412,7 @@ fn a_committed_file_orders_a_build_with_an_empty_cache() -> TestResult {
     assert_eq!(last_pass_that_ran(&plain.stdout)?, 2, "{plain:?}");
 
     fs::remove_file(project.root.join("out.txt"))?;
-    project.write(
-        ".kizz.json",
-        b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#test\", \
-          \"before\": \"kizz.md#generate\"}]}}",
-    )?;
+    assert_eq!(project.preload()?.as_deref(), Some(LEARNED.as_bytes()));
     let cache = tempfile::tempdir()?;
     let hinted = project.run_with(cache.path(), "", &["build", "--json", "ci"])?;
     assert_eq!(hinted.status, plain.status, "{hinted:?}");
@@ -448,13 +444,13 @@ const LEARNED: &str = r#"{
   "$format": 1,
   "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
-    "$format": 1,
-    "edges": [
-      {
-        "after": "kizz.md#test",
-        "before": "kizz.md#generate"
-      }
-    ]
+    "$format": 2,
+    "targets": {
+      "ci": [
+        "kizz.md#generate",
+        "kizz.md#test"
+      ]
+    }
   }
 }
 "#;
@@ -485,27 +481,6 @@ impl Project {
         }
         Ok(names)
     }
-}
-
-/// The edges of the `order` section of `bytes`, a file, as `(after, before)`.
-fn edges_of(bytes: &[u8]) -> TestResult<Vec<(String, String)>> {
-    let value: Value = serde_json::from_slice(bytes)?;
-    let mut edges = Vec::new();
-    for edge in value
-        .pointer("/order/edges")
-        .and_then(Value::as_array)
-        .ok_or("no edges")?
-    {
-        let side = |key: &str| -> TestResult<String> {
-            Ok(edge
-                .get(key)
-                .and_then(Value::as_str)
-                .ok_or("an edge side that is no string")?
-                .to_owned())
-        };
-        edges.push((side("after")?, side("before")?));
-    }
-    Ok(edges)
 }
 
 /// A successful build that learned an edge writes the file, with exactly the
@@ -539,6 +514,59 @@ fn a_successful_build_writes_the_learned_order() -> TestResult {
         fs::metadata(project.root.join(".kizz.json"))?.modified()?,
         modified
     );
+    Ok(())
+}
+
+/// An absent input can keep a cached probe valid after cache cleanup removes
+/// its last-writer record. The learned order and the preload retain that edge.
+#[test]
+fn cached_steps_keep_preload_edges_after_writer_cleanup() -> TestResult {
+    let project = Project::new(&[
+        (
+            "generate",
+            "env.inherit(\"PATH\")\nrun(\"rm\", \"-f\", \"out.txt\")",
+        ),
+        (
+            "test",
+            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"test ! -e out.txt\", expect=[0])",
+        ),
+    ])?;
+    project.write("out.txt", b"ready")?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(project.preload()?.as_deref(), Some(LEARNED.as_bytes()));
+
+    let cleaned = project.run("", &["cache", "clean"])?;
+    assert_eq!(cleaned.status, Some(0), "{cleaned:?}");
+    let store = Store::open(project.cache.path())?;
+    assert!(
+        store
+            .read()?
+            .get::<kizz_store::LastWriter>(&kizz_store::PathKey(project.root.join("out.txt")))?
+            .is_none()
+    );
+    store.close()?;
+
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(second.stdout.contains("0 ran, 2 cached"), "{second:?}");
+    assert_eq!(project.preload()?.as_deref(), Some(LEARNED.as_bytes()));
+    Ok(())
+}
+
+/// A target that matches no tasks leaves the preload alone, even when the cache
+/// knows a different order for the tasks in the file.
+#[test]
+fn an_unmatched_target_keeps_the_preload() -> TestResult {
+    let project = Project::new(&[("generate", "x = 1"), ("test", "x = 2")])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write(".kizz.json", NO_EDGE)?;
+
+    let empty = project.run("", &["build", "fix-ci"])?;
+    assert_eq!(empty.status, Some(0), "{empty:?}");
+    assert!(empty.stdout.contains("selects no task"), "{empty:?}");
+    assert_eq!(project.preload()?.as_deref(), Some(NO_EDGE));
     Ok(())
 }
 
@@ -645,31 +673,52 @@ fn an_interrupted_build_writes_nothing() -> TestResult {
     Ok(())
 }
 
-/// A build of one target keeps the file's usable edges of the tasks the cache does
-/// not know, replaces those of the tasks it knows with what it learned, and drops an
-/// edge of a task that no longer exists.
+/// Shared tasks can learn opposite orders in different target expressions.
+/// A later build of one expression keeps every other saved sequence.
 #[test]
-fn a_build_of_one_target_keeps_the_edges_of_tasks_it_did_not_run() -> TestResult {
+fn each_target_expression_learns_and_keeps_its_own_order() -> TestResult {
     let project = Project::new(&[])?;
     project.write(
         "kizz.md",
-        b"# gen\n\n```starlark a name=gen\nenv.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"echo made \
-          > out.txt\")\n```\n\n# use\n\n```starlark a name=use\nenv.inherit(\"PATH\")\nrun(\"cat\", \
-          \"out.txt\")\n```\n\n# other\n\n```starlark b name=other\nx = 1\n```\n",
+        br#"
+# A
+```starlark fix ci name=a
+fs.write("a.txt", "a")
+if "fix" in task.selected:
+    fs.read("b.txt")
+```
+
+# B
+```starlark fix ci name=b
+fs.write("b.txt", "b")
+if "fix" not in task.selected:
+    fs.read("a.txt")
+```
+
+# Check
+```starlark ci name=check
+x = 1
+```
+"#,
     )?;
-    project.write(
-        ".kizz.json",
-        b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \"kizz.md#other\", \
-          \"before\": \"kizz.md#gen\"}, {\"after\": \"kizz.md#use\", \"before\": \
-          \"kizz.md#other\"}, {\"after\": \"kizz.md#gone\", \"before\": \"kizz.md#gen\"}]}}",
-    )?;
-    let run = project.run("", &["build", "a"])?;
-    assert_eq!(run.status, Some(0), "{run:?}");
-    assert_eq!(run.warnings(), Vec::<&str>::new(), "{run:?}");
-    assert_eq!(edges_of(&project.preload()?.ok_or("no file")?)?, [
-        ("kizz.md#other".to_owned(), "kizz.md#gen".to_owned()),
-        ("kizz.md#use".to_owned(), "kizz.md#gen".to_owned()),
+    for target in ["ci", "fix", "fix+ci", "ci"] {
+        let run = project.run("", &["build", target])?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+    }
+    let bytes = project.preload()?.ok_or("no file")?;
+    let preload = kizz_core::preload::parse(&bytes).map_err(|error| error.to_string())?;
+    assert_eq!(preload.task_order("ci"), [
+        "kizz.md#a",
+        "kizz.md#b",
+        "kizz.md#check"
     ]);
+    assert_eq!(preload.task_order("fix"), ["kizz.md#b", "kizz.md#a"]);
+    assert_eq!(preload.task_order("fix+ci"), [
+        "kizz.md#b",
+        "kizz.md#a",
+        "kizz.md#check"
+    ]);
+    assert_eq!(preload.task_order("ci+fix"), Vec::<String>::new());
     Ok(())
 }
 
@@ -852,17 +901,14 @@ const EXAMPLE: &str = r#"{
   "$format": 1,
   "$schema": "https://sakura-industries-llc.github.io/kizz/schemas/kizz.schema.json",
   "order": {
-    "$format": 1,
-    "edges": [
-      {
-        "after": "docs/kizz.md#site",
-        "before": "kizz.md#generate"
-      },
-      {
-        "after": "kizz.md#test",
-        "before": "kizz.md#generate"
-      }
-    ]
+    "$format": 2,
+    "targets": {
+      "ci": [
+        "kizz.md#generate",
+        "docs/kizz.md#site",
+        "kizz.md#test"
+      ]
+    }
   }
 }
 "#;
@@ -945,7 +991,7 @@ fn the_schema_declares_its_own_metadata_keys() -> TestResult {
     Ok(())
 }
 
-/// Every property of the schema, at every level, and the edge object, is
+/// Every property of the schema and the target lists and their entries is
 /// read-only and has a title and a description.
 #[test]
 fn every_property_is_read_only_and_documented() -> TestResult {
@@ -958,6 +1004,9 @@ fn every_property_is_read_only_and_documented() -> TestResult {
                 pending.push((format!("{path}/properties/{key}"), property));
             }
         }
+        if let Some(value) = node.get("additionalProperties") {
+            pending.push((format!("{path}/additionalProperties"), value));
+        }
         if let Some(items) = node.get("items") {
             pending.push((format!("{path}/items"), items));
         }
@@ -969,7 +1018,7 @@ fn every_property_is_read_only_and_documented() -> TestResult {
         );
         checked = checked.saturating_add(1);
     }
-    assert_eq!(checked, 10, "the walk did not reach every property");
+    assert_eq!(checked, 9, "the walk did not reach every property");
     Ok(())
 }
 
@@ -999,29 +1048,28 @@ fn the_file_kizz_writes_validates() -> TestResult {
 }
 
 /// The schema accepts a newer file: an unknown section, an unknown `$` key and
-/// `$format` 2 at both levels.
+/// `$format` beyond the current version at both levels.
 #[test]
 fn the_schema_accepts_newer_files() -> TestResult {
     let newer = serde_json::json!({
         "$format": 2,
         "$later": true,
         "durations": {"$format": 1, "tasks": []},
-        "order": {"$format": 2, "edges": []},
+        "order": {"$format": 3, "later": []},
     });
     assert_eq!(schema_errors(&newer)?, Vec::<String>::new());
     Ok(())
 }
 
-/// The schema rejects a file without `$format`, an `order` without `edges` and an
-/// edge without `before`.
+/// The schema rejects missing metadata and invalid task lists.
 #[test]
 fn the_schema_rejects_missing_required_keys() -> TestResult {
     let invalid = [
         serde_json::json!({"order": {"$format": 1, "edges": []}}),
-        serde_json::json!({"$format": 1, "order": {"$format": 1}}),
+        serde_json::json!({"$format": 1, "order": {"$format": 2}}),
         serde_json::json!({
             "$format": 1,
-            "order": {"$format": 1, "edges": [{"after": "kizz.md#test"}]},
+            "order": {"$format": 2, "targets": {"ci": ["kizz.md#test", 1]}},
         }),
     ];
     for file in invalid {
