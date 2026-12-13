@@ -150,7 +150,7 @@ impl WhyReport {
                                 paths: explanation.repeated.clone(),
                             })
                         },
-                        Verdict::Ran(_) | Verdict::Cached => None,
+                        Verdict::Ran(_) | Verdict::Cached | Verdict::Restored { .. } => None,
                     }
                 })
             })

@@ -53,9 +53,9 @@ use std::{
 };
 
 use kizz_store::{
-    ContentHash, DestinationRecord, EntryCounts, LastWriter, LearnedOrder, PathKey, PathState,
-    PositionKey, SourceRecord, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId,
-    TaskRecord, Txn, path_prefix,
+    ContentHash, DestinationRecord, EntryCounts, LastWriter, LearnedOrder, OutputKind, PathKey,
+    PathState, PositionKey, SourceRecord, StepKey, StepPosition, StepRecord, Store, StoreError,
+    TaskId, TaskRecord, Txn, path_prefix,
 };
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 
@@ -166,17 +166,28 @@ pub fn clean(
         .filter(|key| gone.contains(key.0.as_path()))
         .collect();
     let gone = gone.len();
+    let removed_step_keys: HashSet<StepKey> = removed.steps.iter().copied().collect();
+    let referenced_outputs: BTreeSet<ContentHash> = steps
+        .iter()
+        .filter(|(key, _)| !removed_step_keys.contains(key))
+        .flat_map(|(_, record)| output_hashes(record))
+        .collect();
     removed.delete(&mut txn)?;
     txn.commit()?;
     let files = store.fetch_files();
-    let content_files = files.remove_unreferenced(|hash| referenced.contains(hash))?;
-    let temporary_files = files.remove_temporary()?;
+    let fetch_content = files.remove_unreferenced(|hash| referenced.contains(hash))?;
+    let fetch_temporary = files.remove_temporary()?;
+    let outputs = store.output_files();
+    let output_content = outputs.remove_unreferenced(&referenced_outputs)?;
+    let output_temporary = outputs.remove_temporary()?;
     Ok(Cleaned {
         checked,
         gone,
         removed: removed.counts(),
-        content_files,
-        temporary_files,
+        content_files: fetch_content
+            .saturating_add(usize::try_from(output_content).unwrap_or(usize::MAX)),
+        temporary_files: fetch_temporary
+            .saturating_add(usize::try_from(output_temporary).unwrap_or(usize::MAX)),
     })
 }
 
@@ -229,7 +240,20 @@ impl ResetPlan {
     ) -> Result<(), StoreError> {
         let mut txn = store.write()?;
         self.removal.delete(&mut txn)?;
-        txn.commit()
+        txn.commit()?;
+        if !self.removal.steps.is_empty() {
+            let read_txn = store.read()?;
+            let referenced_outputs: BTreeSet<ContentHash> = read_txn
+                .scan::<StepRecord>(&[])?
+                .iter()
+                .flat_map(|(_, record)| output_hashes(record))
+                .collect();
+            drop(read_txn);
+            let outputs = store.output_files();
+            let _ = outputs.remove_unreferenced(&referenced_outputs)?;
+            let _ = outputs.remove_temporary()?;
+        }
+        Ok(())
     }
 }
 
@@ -638,9 +662,31 @@ fn dependencies(record: &StepRecord) -> impl Iterator<Item = &Path> {
             .iter()
             .filter(|observation| {
                 !matches!(observation.state, PathState::Absent | PathState::Untracked)
+                    && !is_restorable_output(record, &observation.path)
             })
             .map(|observation| observation.path.as_path()),
     )
+}
+
+/// Whether `path` is a restorable pure output of `record`.
+fn is_restorable_output(
+    record: &StepRecord,
+    path: &Path,
+) -> bool {
+    record
+        .outputs
+        .as_deref()
+        .is_some_and(|outputs| outputs.iter().any(|output| output.path.as_path() == path))
+}
+
+/// Every output blob hash referenced by `record`.
+fn output_hashes(record: &StepRecord) -> impl Iterator<Item = ContentHash> + '_ {
+    record.outputs.iter().flatten().filter_map(|output| {
+        match output.kind {
+            OutputKind::File { hash, .. } => Some(hash),
+            OutputKind::Symlink { .. } | OutputKind::Directory { .. } => None,
+        }
+    })
 }
 
 /// Whether nothing exists at `path` any longer; a symbolic link counts as existing

@@ -184,9 +184,9 @@ use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
     MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
-    PositionKey, ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition,
-    StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy,
-    machine_changes,
+    PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, StepExit,
+    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn,
+    Verdict, WrittenBy, machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
@@ -210,6 +210,7 @@ use crate::{
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
     observe::{changed_after_read, is_device, is_device_state, observe},
+    outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
     patterns::PathPatterns,
     pool::WorkerPool,
     report::{CommandInput, CommandOutcome, Execution},
@@ -1212,6 +1213,17 @@ enum Decision {
         /// When the check began, in nanoseconds since the Unix epoch.
         checked_at_nanos: u64,
     },
+    /// The record is a cache hit after restoring missing or modified pure outputs.
+    Restore {
+        /// The record.
+        record: Box<StepRecord>,
+        /// Observations refreshed after restoring the changed outputs.
+        observations: Vec<Observation>,
+        /// The outputs restored on disk.
+        restored: Vec<RestorableOutput>,
+        /// When restoration began, in nanoseconds since the Unix epoch.
+        restored_at_nanos: u64,
+    },
     /// A result of this build that was not cached is returned again, because
     /// nothing it touched changed.
     Replay(Result<StepOutcome, StepError>),
@@ -2014,25 +2026,52 @@ impl TaskSteps<'_> {
             ));
         }
         let machine = self.changed_machine(key, &record, marks)?;
-        Ok(if checked.is_hit() && machine.is_empty() {
-            Decision::Hit {
+        if checked.is_hit() && machine.is_empty() {
+            return Ok(Decision::Hit {
                 record: Box::new(record),
                 checked,
                 checked_at_nanos,
-            }
-        } else {
-            Decision::Run(
-                RunReason::InputsChanged {
-                    differences: checked.differences,
-                    machine,
-                },
-                Some(
-                    Baseline::new(&record.observations, record.recorded_at_nanos)
-                        .with_rewritten(rewritten),
-                ),
-                Some(record.duration_nanos),
-            )
-        })
+            });
+        }
+        if machine.is_empty()
+            && let Some((observations, restored, restored_at_nanos)) =
+                self.try_restore(&record, &checked)
+        {
+            return Ok(Decision::Restore {
+                record: Box::new(record),
+                observations,
+                restored,
+                restored_at_nanos,
+            });
+        }
+        Ok(Decision::Run(
+            RunReason::InputsChanged {
+                differences: checked.differences,
+                machine,
+            },
+            Some(
+                Baseline::new(&record.observations, record.recorded_at_nanos)
+                    .with_rewritten(rewritten),
+            ),
+            Some(record.duration_nanos),
+        ))
+    }
+
+    /// Attempt to restore missing or modified pure outputs for `record` when every
+    /// difference in `checked` is covered by `record.outputs`.
+    fn try_restore(
+        &self,
+        record: &StepRecord,
+        checked: &Checked,
+    ) -> Option<(Vec<Observation>, Vec<RestorableOutput>, u64)> {
+        let outputs = record.outputs.as_deref()?;
+        let store_outputs = self.engine.store.output_files();
+        let to_restore = plan_restore(&checked.differences, outputs, &store_outputs)?;
+        let restored_at_nanos = now_nanos();
+        restore_outputs(&to_restore, &store_outputs, &self.engine.states).ok()?;
+        let mut refreshed = checked.observations.clone();
+        refresh_restored_observations(&mut refreshed, &to_restore, &self.engine.states);
+        Some((refreshed, to_restore, restored_at_nanos))
     }
 
     /// Replay an uncached run from this build if its inputs still match.
@@ -2223,11 +2262,17 @@ impl TaskSteps<'_> {
         step: &StepSpec,
         result: &Result<StepOutcome, StepError>,
         previous: Option<u64>,
+        restored: u64,
     ) -> Result<(), StepError> {
+        let verdict = if restored > 0 {
+            Verdict::Restored { count: restored }
+        } else {
+            Verdict::Cached
+        };
         let decision = StepDecision {
             position,
             command: step.command(),
-            verdict: Verdict::Cached,
+            verdict: verdict.clone(),
             duration_nanos: None,
             previous_duration_nanos: previous,
             rewritten: Vec::new(),
@@ -2247,14 +2292,14 @@ impl TaskSteps<'_> {
         if let Some(previous) = &previous
             && previous.build == self.engine.build
             && previous.step == key
-            && matches!(previous.verdict, Verdict::Ran(_))
+            && matches!(previous.verdict, Verdict::Ran(_) | Verdict::Restored { .. })
         {
             return Ok(());
         }
         let stored = StepPosition {
             step: key,
             build: self.engine.build,
-            verdict: Verdict::Cached,
+            verdict,
             carried: carried_from(previous.as_ref(), self.engine.build),
         };
         let cached = (
@@ -2376,6 +2421,50 @@ impl TaskSteps<'_> {
             record.recorded_at_nanos = checked_at_nanos;
             self.put(key, &mut record)?;
         }
+        replay(record)
+    }
+
+    /// Persist refreshed observations and last-writer records after restoring pure
+    /// outputs from cache, then replay the stored step result.
+    fn restore_hit(
+        &self,
+        position: u32,
+        key: &StepKey,
+        mut record: StepRecord,
+        observations: Vec<Observation>,
+        restored: &[RestorableOutput],
+        restored_at_nanos: u64,
+    ) -> Result<StepOutcome, StepError> {
+        record.observations = observations;
+        record.recorded_at_nanos = restored_at_nanos;
+        let write = |record: &mut StepRecord| -> Result<(), StoreError> {
+            let mut txn = self.engine.store.write()?;
+            if let Some(stored) = txn.get::<StepRecord>(key)? {
+                record.owners.extend(stored.owners);
+            }
+            txn.put(key, record)?;
+            if let Some(identity) = &self.identity {
+                for output in restored {
+                    txn.put(&PathKey(output.path.clone()), &LastWriter {
+                        task: identity.id.clone(),
+                        by: WrittenBy::Step {
+                            step: *key,
+                            position,
+                        },
+                        build: self.engine.build,
+                        written_at_nanos: restored_at_nanos,
+                    })?;
+                }
+            }
+            txn.commit()
+        };
+        write(&mut record).map_err(|error| store_error(&error))?;
+        step_lock(
+            &self.engine.not_cached,
+            NOT_CACHED,
+            self.engine.lock_patience,
+        )?
+        .remove(key);
         replay(record)
     }
 
@@ -2688,6 +2777,10 @@ impl TaskSteps<'_> {
             });
         }
         let Some(why) = why else {
+            record.outputs = Some(capture_outputs(
+                &record.observations,
+                &self.engine.store.output_files(),
+            ));
             return self.put_run(pending, &mut record);
         };
         record.not_cached = Some(why.clone());
@@ -2791,6 +2884,7 @@ impl TaskSteps<'_> {
             connections: finished.connections,
             machine: finished.machine,
             rewritten: Vec::new(),
+            outputs: None,
         }
     }
 
@@ -2957,12 +3051,32 @@ impl StepExecutor for TaskSteps<'_> {
                 self.keep(key, || cached_command(step, &record));
                 let previous = Some(record.duration_nanos);
                 let result = self.hit(&key, *record, checked, checked_at_nanos);
-                self.note_cached(position, key, step, &result, previous)?;
+                self.note_cached(position, key, step, &result, previous, 0)?;
+                return result;
+            },
+            Ok(Decision::Restore {
+                record,
+                observations,
+                restored,
+                restored_at_nanos,
+            }) => {
+                self.keep(key, || cached_command(step, &record));
+                let previous = Some(record.duration_nanos);
+                let count = u64::try_from(restored.len()).unwrap_or(u64::MAX);
+                let result = self.restore_hit(
+                    position,
+                    &key,
+                    *record,
+                    observations,
+                    &restored,
+                    restored_at_nanos,
+                );
+                self.note_cached(position, key, step, &result, previous, count)?;
                 return result;
             },
             Ok(Decision::Replay(result)) => {
                 self.keep(key, || self.replayed_command(key, step, &result));
-                self.note_cached(position, key, step, &result, None)?;
+                self.note_cached(position, key, step, &result, None, 0)?;
                 return result;
             },
             Err(error) => return Err(self.not_started(key, marks, error)),

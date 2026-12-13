@@ -32,6 +32,7 @@ pub mod identity;
 pub mod location;
 pub mod lock;
 pub mod machine;
+pub mod outputs;
 pub mod records;
 pub mod step;
 pub mod store;
@@ -59,6 +60,7 @@ pub use machine::{
     DiskRecord, FileSystemRecord, KernelRecord, LimitRecord, MachineChange, MachinePart,
     MachineStateRecord, MemoryRecord, machine_changes, machine_changes_text,
 };
+pub use outputs::{OUTPUTS_DIR, OutputFiles};
 pub use records::{
     Family, FetchDecision, FetchExplanation, FetchKind, LastWriter, LearnedOrder, ModuleHash,
     ModuleName, PathKey, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, StepKey,
@@ -67,10 +69,10 @@ pub use records::{
 pub use step::{
     AccessBits, Attribute, Attributes, Capture, Change, ChangedRead, Connection, ContentHash,
     Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, MAX_LISTED_NAMES,
-    NotCachedReason, Observation, Owner, PERMISSION_BITS, PathState, PathType, ProgramPath,
-    RecordedOutput, RunReason, SpecialKind, StepExit, StepRecord, StepSpecRecord, Times,
-    changed_reads_head, connections_text, permission_bits, system_call_numbers, time_text,
-    unknown_calls_head,
+    NotCachedReason, Observation, OutputKind, Owner, PERMISSION_BITS, PathState, PathType,
+    ProgramPath, RecordedOutput, RestorableOutput, RunReason, SpecialKind, StepExit, StepRecord,
+    StepSpecRecord, Times, changed_reads_head, connections_text, permission_bits,
+    system_call_numbers, time_text, unknown_calls_head,
 };
 pub use store::{
     DATABASE_DIR, EntryCounts, Inventory, SCHEMA_VERSION, STALL_THRESHOLD, Store, StoreError, Txn,

@@ -227,7 +227,8 @@ These build on the core and come after it:
 
 * Container image building, including the layer reuse from the original outline, keyed on what each layer step read.
 * Parallel execution of independent tasks behind `kizz build --parallel`, scheduled from the learned dependency graph.
-* Restoring outputs from the cache instead of re-running commands, which would also let a moved project reuse its cache entries.
+* Relocatable caches, so a project that moved to another path can reuse its cache entries
+  (in-place output restoration is already implemented).
 * An aarch64 tracer.
 * A working `kizz graph`, which is a stub in version 1.
 * A loud helper warning for `kizz.md` files that git might ignore.

@@ -263,16 +263,25 @@ impl TaskResult {
             .any(|decision| matches!(decision.verdict, Verdict::Ran(_)))
     }
 
+    /// Whether a command of the run restored cached outputs onto disk.
+    #[must_use]
+    pub fn restored(&self) -> bool {
+        self.decisions
+            .iter()
+            .any(|decision| matches!(decision.verdict, Verdict::Restored { .. }))
+    }
+
     /// Whether the task program changed a file in the run.
     #[must_use]
     pub const fn changed_files(&self) -> bool {
         !self.changed.is_empty()
     }
 
-    /// Whether the run did work: a command ran, or the program changed a file.
+    /// Whether the run did work: a command ran, restored outputs, or the program
+    /// changed a file.
     #[must_use]
     pub fn did_work(&self) -> bool {
-        self.ran() || self.changed_files()
+        self.ran() || self.restored() || self.changed_files()
     }
 
     /// Whether the task failed.

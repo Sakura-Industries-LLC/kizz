@@ -28,6 +28,7 @@
 //!   of `kizz execute`.
 //! * [`patterns`]: the path patterns of `ignore` and `track`.
 //! * [`observe`](mod@observe): the recorded state of every path a step touched.
+//! * [`outputs`]: capturing and restoring pure step outputs from the output cache.
 //! * [`states`]: the in-memory concurrent cache of file states and hashes of one build,
 //!   so a file is hashed once per build.
 //! * [`check`](mod@check): the cache check, which compares a step's recorded observations
@@ -89,6 +90,7 @@ pub mod key;
 pub mod lookup;
 pub mod mirror;
 pub mod observe;
+pub mod outputs;
 pub mod patterns;
 pub mod pool;
 pub mod preload;

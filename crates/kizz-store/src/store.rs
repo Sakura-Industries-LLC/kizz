@@ -56,6 +56,7 @@ use surrealkv::{
 use crate::{
     content::{ContentError, FETCH_DIR},
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
+    outputs::OUTPUTS_DIR,
     records::{
         Family, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, TaskId, database_key,
     },
@@ -69,6 +70,9 @@ const WIPED_DIR: &str = "db.wiped";
 
 /// The name the fetch store's directory has while [`Store::wipe`] removes it.
 const WIPED_FETCH_DIR: &str = "fetch.wiped";
+
+/// The name the output CAS directory has while [`Store::wipe`] removes it.
+const WIPED_OUTPUTS_DIR: &str = "outputs.wiped";
 
 /// The number of immutable memory tables, and of level-0 files, at which `SurrealKV`
 /// would stall writes, as the store sets it: the largest number there is.
@@ -163,7 +167,7 @@ fn tree_options(path: PathBuf) -> Options {
 /// interactive to the step specification, and the reason of an interactive command,
 /// which runs every time it is reached, to step records and to the explanations of
 /// step positions.
-pub const SCHEMA_VERSION: u32 = 28;
+pub const SCHEMA_VERSION: u32 = 29;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -452,7 +456,11 @@ impl Store {
     /// [`StoreError::Wipe`] when a directory cannot be renamed or removed.
     pub fn wipe(cache_dir: &Path) -> Result<(), StoreError> {
         wipe_dir(&cache_dir.join(DATABASE_DIR), &cache_dir.join(WIPED_DIR))?;
-        wipe_dir(&cache_dir.join(FETCH_DIR), &cache_dir.join(WIPED_FETCH_DIR))
+        wipe_dir(&cache_dir.join(FETCH_DIR), &cache_dir.join(WIPED_FETCH_DIR))?;
+        wipe_dir(
+            &cache_dir.join(OUTPUTS_DIR),
+            &cache_dir.join(WIPED_OUTPUTS_DIR),
+        )
     }
 
     /// Opens the database in the `db` directory of `cache_dir`, creating it if it does
@@ -1038,8 +1046,8 @@ mod tests {
     /// Version 27 adds whether a command is interactive and the interactive reason,
     /// after version 26 added the access kinds and the old and new values of changes.
     #[test]
-    fn schema_version_27_records_the_interactive_flag_and_reason() {
-        assert_eq!(SCHEMA_VERSION, 28);
+    fn schema_version_29_records_restorable_outputs() {
+        assert_eq!(SCHEMA_VERSION, 29);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

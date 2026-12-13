@@ -906,10 +906,11 @@ fn declining_changes_nothing_and_reset_all_empties_the_cache_after_confirmation(
 #[test]
 fn clean_never_asks_and_yes_skips_the_question() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"echo a > a.txt\")")])?;
+    project.write("a/in.txt", "a")?;
+    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"cat in.txt > a.txt\")")])?;
     project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\")")])?;
     project.build("")?;
-    fs::remove_file(project.path("a/a.txt"))?;
+    fs::remove_file(project.path("a/in.txt"))?;
     let before = project.entries()?;
     let files = project.files()?;
 

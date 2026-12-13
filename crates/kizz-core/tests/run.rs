@@ -110,6 +110,7 @@ impl StepEvents for LogEvents<'_> {
         let reasons = match &decision.verdict {
             Verdict::Ran(explanation) => format!("{:?}", explanation.reasons),
             Verdict::Cached => "cached".to_owned(),
+            Verdict::Restored { count } => format!("restored ({count})"),
         };
         self.0
             .push(format!("started {}: {reasons}", decision.command));

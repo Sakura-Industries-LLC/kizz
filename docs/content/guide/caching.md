@@ -63,14 +63,19 @@ Task options are not in it either.
 
 Keys use the absolute directory of each task, not the directory where kizz started.
 So building deep in a tree and then several directories higher reuses the results already built below.
-Moving a project to a new path builds it again.
-Planned: output restoration, which would let a moved project reuse its entries ([planned features](@/guide/planned.md)).
+Moving a project to a new path builds it again; relocatable caches are [planned](@/guide/planned.md).
 
 ## The cache check
 
 For a step with a record, kizz compares every recorded path with the file system, concurrently.
 If everything matches, the step is a cache hit: `run()` returns the recorded exit status and output, and nothing runs.
-If anything differs, the step runs, and its explanation lists every difference.
+If every difference is on a pure output of the step
+(a regular file, directory, or symbolic link that the command wrote without reading, executing, listing,
+or observing extended attributes on it),
+kizz restores the missing or modified outputs from `<cache>/outputs/` instead of re-running the command, and reports `restored (N)`.
+Read-write files (such as source files edited in place by a formatter) are never overwritten from the cache;
+changing one re-runs the command.
+If any input, read-write path, or tracked machine state differs, the step runs, and its explanation lists every difference.
 
 A regular file that was read is compared like this:
 

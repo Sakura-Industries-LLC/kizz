@@ -4433,6 +4433,7 @@ fn incomplete_step(
         connections: Vec::new(),
         machine: MachineStateRecord::default(),
         rewritten: Vec::new(),
+        outputs: None,
     }
 }
 

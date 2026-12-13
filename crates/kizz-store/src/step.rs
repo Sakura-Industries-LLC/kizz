@@ -1407,6 +1407,54 @@ pub enum RunReason {
     Interactive,
 }
 
+/// One pure output that a step created or wrote and that kizz can restore from
+/// the cache when inputs are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct RestorableOutput {
+    /// The absolute path of the output.
+    #[n(0)]
+    #[cbor(with = "path_bytes")]
+    pub path: PathBuf,
+    /// What kind of filesystem entry to restore and its content or metadata.
+    #[n(1)]
+    pub kind: OutputKind,
+}
+
+/// The content and metadata needed to restore a pure output.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum OutputKind {
+    /// A regular file whose bytes live in the output store under `hash`.
+    #[n(0)]
+    File {
+        /// The BLAKE3 hash of the file bytes stored in `<cache>/outputs/`.
+        #[n(0)]
+        hash: ContentHash,
+        /// The full `st_mode` recorded when the step finished (permission bits
+        /// `mode & 0o7777` are applied on restore).
+        #[n(1)]
+        mode: u32,
+        /// The file size in bytes.
+        #[n(2)]
+        size: u64,
+    },
+    /// A symbolic link pointing to `target`.
+    #[n(1)]
+    Symlink {
+        /// The symlink target path as raw bytes.
+        #[n(0)]
+        #[cbor(with = "path_bytes")]
+        target: PathBuf,
+    },
+    /// A directory created by the step.
+    #[n(2)]
+    Directory {
+        /// The full `st_mode` recorded when the step finished (permission bits
+        /// `mode & 0o7777` are applied on restore).
+        #[n(0)]
+        mode: u32,
+    },
+}
+
 /// What is recorded about one run of a step, by step key, and the tasks that own
 /// the record.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1492,6 +1540,10 @@ pub struct StepRecord {
     /// sorted by path, each with whether its content changed.
     #[n(16)]
     pub rewritten: Vec<ChangedRead>,
+    /// The pure outputs captured for restoration, sorted by path, or `None` when
+    /// the step was not cached or was recorded before output capture existed.
+    #[n(17)]
+    pub outputs: Option<Vec<RestorableOutput>>,
 }
 
 impl Record for StepRecord {
@@ -1696,6 +1748,26 @@ mod tests {
             connections: connections(),
             machine: machine_state(),
             rewritten: rewritten(),
+            outputs: Some(vec![
+                RestorableOutput {
+                    path: PathBuf::from("/p/out/dir"),
+                    kind: OutputKind::Directory { mode: 0o040_755 },
+                },
+                RestorableOutput {
+                    path: PathBuf::from("/p/out/file"),
+                    kind: OutputKind::File {
+                        hash: ContentHash([5; 32]),
+                        mode: 0o100_755,
+                        size: 42,
+                    },
+                },
+                RestorableOutput {
+                    path: PathBuf::from("/p/out/link"),
+                    kind: OutputKind::Symlink {
+                        target: PathBuf::from("file"),
+                    },
+                },
+            ]),
         }
     }
 
@@ -2249,9 +2321,9 @@ mod tests {
     #[test]
     fn records_use_definite_lengths() {
         let bytes = minicbor::to_vec(record()).unwrap();
-        // A definite-length array of seventeen fields, then the specification as a
+        // A definite-length array of eighteen fields, then the specification as a
         // definite-length array of sixteen.
-        assert_eq!(bytes.get(..2), Some(&[0x91, 0x90][..]));
+        assert_eq!(bytes.get(..2), Some(&[0x92, 0x90][..]));
         // The environment is a definite-length map of two entries, sorted by name
         // whatever the insertion order.
         let encoded_env = minicbor::to_vec(&record().spec.env).unwrap();
@@ -2282,6 +2354,7 @@ mod tests {
         let connections = minicbor::to_vec(&record.connections).unwrap();
         let machine = minicbor::to_vec(&record.machine).unwrap();
         let rewritten = minicbor::to_vec(&record.rewritten).unwrap();
+        let outputs = minicbor::to_vec(&record.outputs).unwrap();
         assert!(
             bytes.ends_with(
                 &[
@@ -2289,7 +2362,8 @@ mod tests {
                     numbers.as_slice(),
                     connections.as_slice(),
                     machine.as_slice(),
-                    rewritten.as_slice()
+                    rewritten.as_slice(),
+                    outputs.as_slice(),
                 ]
                 .concat()
             )
@@ -2306,7 +2380,8 @@ mod tests {
                     numbers.as_slice(),
                     connections.as_slice(),
                     machine.as_slice(),
-                    rewritten.as_slice()
+                    rewritten.as_slice(),
+                    outputs.as_slice(),
                 ]
                 .concat()
             )
@@ -2462,8 +2537,9 @@ mod tests {
         let state = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();
         let mut record = record();
+        let outputs = minicbor::to_vec(&record.outputs).unwrap();
         let bytes = minicbor::to_vec(&record).unwrap();
-        assert!(bytes.ends_with(&[state, rewritten].concat()));
+        assert!(bytes.ends_with(&[state, rewritten, outputs].concat()));
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
         record.machine = MachineStateRecord::default();
         let unknown = minicbor::to_vec(&record).unwrap();
@@ -2612,6 +2688,7 @@ mod tests {
         let connections = minicbor::to_vec(connections()).unwrap();
         let machine = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();
+        let outputs = minicbor::to_vec(&record().outputs).unwrap();
         for not_cached in [Some(why), None] {
             let mut record = record();
             record.not_cached = not_cached;
@@ -2623,7 +2700,8 @@ mod tests {
                         numbers.as_slice(),
                         connections.as_slice(),
                         machine.as_slice(),
-                        rewritten.as_slice()
+                        rewritten.as_slice(),
+                        outputs.as_slice(),
                     ]
                     .concat()
                 )
@@ -2695,14 +2773,23 @@ mod tests {
         assert_eq!(listed.first(), Some(&0x84));
         let machine = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();
+        let outputs = minicbor::to_vec(&record().outputs).unwrap();
         for not_cached in [Some(NotCachedReason::Signaled { signal: 9 }), None] {
             let mut record = record();
             record.not_cached = not_cached;
             let bytes = minicbor::to_vec(&record).unwrap();
             assert_eq!(bytes, minicbor::to_vec(&record).unwrap());
-            assert!(bytes.ends_with(
-                &[listed.as_slice(), machine.as_slice(), rewritten.as_slice()].concat()
-            ));
+            assert!(
+                bytes.ends_with(
+                    &[
+                        listed.as_slice(),
+                        machine.as_slice(),
+                        rewritten.as_slice(),
+                        outputs.as_slice(),
+                    ]
+                    .concat()
+                )
+            );
             let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
             assert_eq!(decoded, record);
             assert_eq!(decoded.connections, connections());
@@ -2710,7 +2797,17 @@ mod tests {
         let mut none = record();
         none.connections = Vec::new();
         let bytes = minicbor::to_vec(&none).unwrap();
-        assert!(bytes.ends_with(&[&[0x80][..], machine.as_slice(), rewritten.as_slice()].concat()));
+        assert!(
+            bytes.ends_with(
+                &[
+                    &[0x80][..],
+                    machine.as_slice(),
+                    rewritten.as_slice(),
+                    outputs.as_slice(),
+                ]
+                .concat()
+            )
+        );
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), none);
     }
 
@@ -2797,8 +2894,9 @@ mod tests {
         for files in [Vec::new(), rewritten()] {
             let mut record = record();
             record.rewritten = files.clone();
+            let outputs = minicbor::to_vec(&record.outputs).unwrap();
             let bytes = minicbor::to_vec(&record).unwrap();
-            assert!(bytes.ends_with(&minicbor::to_vec(&files).unwrap()));
+            assert!(bytes.ends_with(&[minicbor::to_vec(&files).unwrap(), outputs].concat()));
             let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
             assert_eq!(decoded.rewritten, files);
             assert_eq!(decoded, record);

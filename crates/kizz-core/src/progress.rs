@@ -263,6 +263,16 @@ const fn step_ran(decision: &StepDecision) -> bool {
     matches!(decision.verdict, Verdict::Ran(_))
 }
 
+/// Whether the decision `decision` restored cached outputs onto disk.
+const fn step_restored(decision: &StepDecision) -> bool {
+    matches!(decision.verdict, Verdict::Restored { .. })
+}
+
+/// Whether the decision `decision` ran a command or restored cached outputs.
+const fn step_active(decision: &StepDecision) -> bool {
+    step_ran(decision) || step_restored(decision)
+}
+
 /// The fetches of `result` that changed files, each with how long it took.
 pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u64)> {
     result
@@ -291,6 +301,13 @@ pub fn task_status(
     if let Some(decision) = result.decisions.iter().find(|decision| step_ran(decision)) {
         return render.status(&decision.verdict);
     }
+    if let Some(decision) = result
+        .decisions
+        .iter()
+        .find(|decision| step_restored(decision))
+    {
+        return render.status(&decision.verdict);
+    }
     if result.program_changed {
         return "program changed".to_owned();
     }
@@ -307,7 +324,8 @@ pub fn task_status(
     }
     let replayed = result.failed_step.is_some_and(|position| {
         result.decisions.iter().any(|decision| {
-            decision.position == position && matches!(decision.verdict, Verdict::Cached)
+            decision.position == position
+                && matches!(decision.verdict, Verdict::Cached | Verdict::Restored { .. })
         })
     });
     if replayed {
@@ -407,7 +425,7 @@ pub fn bare_step(
     let shown: Vec<&StepDecision> = result
         .decisions
         .iter()
-        .filter(|decision| verbose || step_ran(decision))
+        .filter(|decision| verbose || step_active(decision))
         .collect();
     let [only] = shown.as_slice() else {
         return None;
@@ -466,12 +484,12 @@ pub fn task_block(
     for decision in result
         .decisions
         .iter()
-        .filter(|decision| verbose || step_ran(decision))
+        .filter(|decision| verbose || step_active(decision))
     {
         let carries = bare != Some(decision.position);
         lines.push(ProgressLine {
             kind: LineKind::Step {
-                ran: step_ran(decision),
+                ran: step_active(decision),
             },
             text: step_line_with(render, decision, result.failed_step, carries),
         });
@@ -552,6 +570,7 @@ pub fn run_has_line(
     earlier: &[&TaskFailure],
 ) -> bool {
     result.ran()
+        || result.restored()
         || result.changed_files()
         || result.fetches.iter().any(|fetch| fetch.changed_files() > 0)
         || result

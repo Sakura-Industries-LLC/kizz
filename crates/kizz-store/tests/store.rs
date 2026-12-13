@@ -148,6 +148,7 @@ fn step_record(n: u8) -> StepRecord {
             ..MachineStateRecord::default()
         },
         rewritten: Vec::new(),
+        outputs: None,
     }
 }
 
@@ -551,12 +552,12 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
 /// kizz with the message that names both versions and the reset command, and it is
 /// kept.
 #[test]
-fn a_version_27_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 28);
+fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 29);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 27 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 28 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -565,8 +566,8 @@ fn a_version_27_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 27,
-            expected: 28,
+            found: 28,
+            expected: 29,
             ..
         }),
         "{error:?}"
@@ -574,14 +575,14 @@ fn a_version_27_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 27, but this kizz uses schema \
-             version 28; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 28, but this kizz uses schema \
+             version 29; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
     assert_eq!(
         Store::inventory(dir.path()).unwrap().schema_version,
-        Some(27)
+        Some(28)
     );
 }
 

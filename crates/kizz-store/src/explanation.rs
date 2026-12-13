@@ -429,6 +429,14 @@ pub enum Verdict {
     /// this build was returned again.
     #[n(1)]
     Cached,
+    /// The step's inputs were unchanged and kizz restored `count` missing or modified
+    /// pure outputs from the output cache instead of running the command.
+    #[n(2)]
+    Restored {
+        /// Number of output entries restored on disk.
+        #[n(0)]
+        count: u64,
+    },
 }
 
 /// Unit tests for the encoding of explanations.
@@ -623,6 +631,7 @@ mod tests {
     fn verdicts_round_trip_with_stable_bytes() {
         let verdicts = [
             Verdict::Cached,
+            Verdict::Restored { count: 3 },
             Verdict::Ran(Explanation {
                 reasons: reasons(),
                 repeated: vec![PathBuf::from("/w/in\u{e9}"), PathBuf::from("/w/b")],
