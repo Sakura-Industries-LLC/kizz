@@ -14,7 +14,7 @@ or under `kizz run --no-cache`.
 And a command whose previous result could not be cached, such as one that a signal killed, runs again.
 An explicit [`untraced = True`](@/reference/starlark.md#untraced) command also runs once per build,
 but its dependencies are not observed and its result is never reused across builds.
-Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) is untraced and never cached:
+Every command of a task marked [`interactive`](@/reference/kizz-md.md#interactive) is untraced and never cached:
 it runs every time `kizz run` reaches it.
 Every time a command runs, kizz says why.
 
@@ -205,7 +205,7 @@ ran because:
 ```
 
 A command that changes its own input on every run never settles:
-[the kizz.md page](@/guide/kizz-md.md#the-order-of-execution-and-passes) says how a build stops then.
+[the kizz.md page](@/guide/kizz-md.md#execution-order-passes-and-failure-handling) says how a build stops then.
 
 ## Specifying caching
 
@@ -321,7 +321,7 @@ So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no [ignore pattern](#ignore) turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file.
 [The .kizz.json file](@/reference/kizz-json.md) describes the file,
-and [recommended usage](@/guide/recommended-usage.md#commit-kizz-json) how to use it.
+and [recommended usage](@/guide/recommended-usage.md#other-good-habits) how to use it.
 
 ## The cache identity
 

@@ -258,7 +258,10 @@ impl Fixture {
             root,
             cache: tempfile::tempdir()?,
         };
-        fixture.write("kizz.md", "# Build\n\n```starlark ci\nrun(\"tool\")\n```\n")?;
+        fixture.write(
+            "kizz.md",
+            "# Build\n\n```starlark task-1 tags=[ci]\nrun(\"tool\")\n```\n",
+        )?;
         fixture.write("in.txt", "one")?;
         fixture.write("bin/tool", "#!/bin/sh\n")?;
         fs::set_permissions(
@@ -370,6 +373,7 @@ impl Fixture {
                     index,
                 },
                 line: index.saturating_mul(7).saturating_add(3),
+                name: Some((*heading).to_owned()),
                 heading: Some((*heading).to_owned()),
                 targets: vec!["ci".to_owned()],
                 program: ProgramHash::from_bytes([7; 32]),
@@ -933,7 +937,7 @@ fn why_selects_the_same_task_from_any_directory() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(
         "sub/kizz.md",
-        "# Sub\n\n```starlark ci\nrun(\"tool\")\n```\n",
+        "# Sub\n\n```starlark task-2 tags=[ci]\nrun(\"tool\")\n```\n",
     )?;
     let top = command_step(&fixture, &["top"], CaptureMode::Merged)?;
     let nested = command_step(&fixture, &["lines:1", "nested"], CaptureMode::Merged)?;
@@ -963,5 +967,37 @@ fn why_selects_the_same_task_from_any_directory() -> TestResult {
     let from_sub = fixture.why_in("sub", &[], &["kizz.md:3"])?;
     assert_eq!(from_sub.status, Some(0), "{from_sub:?}");
     assert_eq!(from_sub.stdout, report("kizz.md"), "{from_sub:?}");
+    Ok(())
+}
+
+/// `kizz why <name>` selects the task in `./kizz.md` first, or disambiguates
+/// multiple subdirectory tasks as `<subdir1>/<name> <subdir2>/<name>`.
+#[test]
+fn why_by_task_name_and_subdir_disambiguation() -> TestResult {
+    let fixture = Fixture::new()?;
+    let step_a = command_step(&fixture, &["lines:1", "a"], CaptureMode::Merged)?;
+    let step_b = command_step(&fixture, &["lines:1", "b"], CaptureMode::Merged)?;
+    let step_top = command_step(&fixture, &["lines:1", "top"], CaptureMode::Merged)?;
+    fixture.build_tasks(&[("Top", &[step_top])])?;
+    fixture.build_in("subdir1/kizz.md", &[("dup", &[step_a], Vec::new())])?;
+    fixture.build_in("subdir2/kizz.md", &[("dup", &[step_b], Vec::new())])?;
+
+    // Root task by name (case-insensitive)
+    let top = fixture.why(&[], &["top"])?;
+    assert_eq!(top.status, Some(0), "{top:?}");
+    assert!(top.stdout.contains("tool lines:1 top"), "{top:?}");
+
+    // Ambiguous subdirectory task lists subdir1/dup subdir2/dup
+    let ambiguous = fixture.why(&[], &["dup"])?;
+    assert_eq!(ambiguous.status, Some(2), "{ambiguous:?}");
+    assert!(
+        ambiguous.stderr.contains("subdir1/dup subdir2/dup"),
+        "{ambiguous:?}"
+    );
+
+    // Explicit subdir1/dup selects the first one cleanly
+    let one = fixture.why(&[], &["subdir1/dup"])?;
+    assert_eq!(one.status, Some(0), "{one:?}");
+    assert!(one.stdout.contains("tool lines:1 a"), "{one:?}");
     Ok(())
 }

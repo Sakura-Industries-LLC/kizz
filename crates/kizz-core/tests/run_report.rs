@@ -272,7 +272,7 @@ impl Fixture {
         };
         self.write(
             "kizz.md",
-            &format!("# Task\n\n```starlark name={name}\n{inherited}{body}\n```\n"),
+            &format!("# Task\n\n```starlark {name} runnable\n{inherited}{body}\n```\n"),
         )
     }
 

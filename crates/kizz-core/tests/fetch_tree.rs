@@ -277,7 +277,7 @@ impl Harness {
             relative_file: PathBuf::from("kizz.md"),
             line: 3,
             index: 0,
-            name: None,
+            name: "build".to_owned(),
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],
@@ -601,8 +601,8 @@ fn untracked_files_stop_the_mirror() -> TestResult {
     harness.write(
         "kizz.md",
         &format!(
-            "# Mirror\n\n```starlark ci\nfetch(\"{TREE}\", \"out/\")\n```\n\n# Other\n\n```starlark \
-             ci\nfetch(\"https://h/other.txt\", \"other.txt\")\n```\n"
+            "# Mirror\n\n```starlark mirror tags=[ci]\nfetch(\"{TREE}\", \"out/\")\n```\n\n# Other\n\n```starlark \
+             other tags=[ci]\nfetch(\"https://h/other.txt\", \"other.txt\")\n```\n"
         ),
     )?;
     let file = harness.path("kizz.md");
@@ -1152,7 +1152,7 @@ fn mirror_changes_are_work() -> TestResult {
     ])?;
     harness.write(
         "kizz.md",
-        &format!("# Mirror\n\n```starlark ci\nfetch(\"{TREE}\", \"out/\")\n```\n"),
+        &format!("# Mirror\n\n```starlark task-2 tags=[ci]\nfetch(\"{TREE}\", \"out/\")\n```\n"),
     )?;
     let file = harness.path("kizz.md");
     let parsed = parse_tasks(&file, Path::new("kizz.md"), &fs::read_to_string(&file)?);

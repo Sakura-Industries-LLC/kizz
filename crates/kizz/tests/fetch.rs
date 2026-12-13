@@ -225,7 +225,7 @@ impl Project {
     ) -> TestResult {
         fs::write(
             self.root.join("kizz.md"),
-            format!("# Use\n\n```starlark ci\nenv.inherit(\"PATH\")\n{body}\n```\n"),
+            format!("# Use\n\n```starlark Use tags=[ci]\nenv.inherit(\"PATH\")\n{body}\n```\n"),
         )?;
         Ok(())
     }
@@ -456,7 +456,9 @@ fn the_build_output_has_no_tagged_lines() -> TestResult {
     let project = Project::new()?;
     let url = server.url("/data/input.txt");
     let block = |heading: &str, body: &str| {
-        format!("# {heading}\n\n```starlark ci\nenv.inherit(\"PATH\")\n{body}\n```\n\n")
+        format!(
+            "# {heading}\n\n```starlark {heading} tags=[ci]\nenv.inherit(\"PATH\")\n{body}\n```\n\n"
+        )
     };
     let fixed = block("Fixed", "run(\"true\")");
     fs::write(project.root.join("kizz.md"), &fixed)?;
@@ -510,7 +512,7 @@ fn the_run_report_holds_the_fetches() -> TestResult {
     fs::write(
         project.root.join("kizz.md"),
         format!(
-            "# Use\n\n```starlark name=use\nenv.inherit(\"PATH\")\nfetch(\"{url}\", \
+            "# Use\n\n```starlark use runnable\nenv.inherit(\"PATH\")\nfetch(\"{url}\", \
              \"build/\")\n```\n"
         ),
     )?;

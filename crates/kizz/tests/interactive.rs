@@ -86,7 +86,7 @@ const CTRL_C: &[u8] = b"\x03";
 /// line to `log.txt`, and another reads `data.txt`.
 const TALK: &str = r#"# Talk
 
-```starlark name=talk interactive=true
+```starlark talk interactive
 env.inherit("PATH")
 r = run("sh", "-c", 'test -t 0 -a -t 1 -a -t 2 || exit 7; printf "%s? " name; read n; echo "hello, $n"', interactive=True)
 if r.rc != 0:
@@ -125,7 +125,7 @@ impl Project {
     /// `body` after `env.inherit("PATH")`; its block opens on line 3.
     fn talk(body: &str) -> TestResult<Self> {
         Self::new(&format!(
-            "# Talk\n\n```starlark name=talk interactive=true\nenv.inherit(\"PATH\")\n{body}\n```\n"
+            "# Talk\n\n```starlark talk interactive\nenv.inherit(\"PATH\")\n{body}\n```\n"
         ))
     }
 
@@ -653,10 +653,7 @@ fn quiet_and_output_are_refused_for_an_interactive_task() -> TestResult {
     assert!(!project.has("ran"));
     assert!(!project.has_lock_file());
 
-    let session = Session::start(
-        project.command(&["--quiet", "run", "talk"]),
-        Input::Terminal,
-    )?;
+    let session = Session::start(project.command(&["run", "talk"]), Input::Terminal)?;
     let (status, output) = session.finish()?;
     assert_eq!(status, Some(0), "{output}");
     assert!(project.has("ran"));
@@ -670,7 +667,7 @@ fn quiet_and_output_are_refused_for_an_interactive_task() -> TestResult {
 #[test]
 fn the_mark_outside_an_interactive_task_fails_the_task() -> TestResult {
     let project = Project::new(
-        "# Plain\n\n```starlark name=plain ci\nenv.inherit(\"PATH\")\nrun(\"touch\", \
+        "# Plain\n\n```starlark plain tags=[ci] runnable\nenv.inherit(\"PATH\")\nrun(\"touch\", \
          \"ran\", interactive=True)\n```\n",
     )?;
     let message = "run(): interactive=True is allowed only in a task marked \

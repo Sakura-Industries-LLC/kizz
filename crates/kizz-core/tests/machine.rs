@@ -308,6 +308,7 @@ impl Fixture {
                 index: 0,
             },
             line: 3,
+            name: Some("build".to_owned()),
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             program: ProgramHash::from_bytes([7; 32]),

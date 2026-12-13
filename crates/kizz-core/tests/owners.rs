@@ -273,6 +273,7 @@ impl Fixture {
                 index,
             },
             line: 3,
+            name: Some(format!("task-{index}")),
             heading: None,
             targets: vec!["ci".to_owned()],
             program: ProgramHash::from_bytes(PROGRAM),

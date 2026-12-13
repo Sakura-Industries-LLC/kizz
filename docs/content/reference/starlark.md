@@ -111,7 +111,7 @@ Each call goes through these stages:
 6. It stores the step record under the step key, and returns the result.
 
 The [caching guide](@/guide/caching.md) explains the cache check,
-and the [caching controls](@/reference/kizz-md.md#caching-controls) list every option that changes it.
+and the [caching controls](@/guide/caching.md) list every option that changes it.
 
 A step's record holds every parameter as the call gave it, with the positional arguments as their expanded strings,
 the program that ran, the exit status, the raw captured output, the paths with their states, the machine state,
@@ -253,7 +253,7 @@ Whether the command's output is also shown as it comes, under `kizz run`.
 
 ### `interactive`
 
-Give this one command the terminal, in a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true).
+Give this one command the terminal, in a task marked [`interactive`](@/reference/kizz-md.md#interactive).
 
 * Type and default: a bool, `False` by default.
 * What it does: with `True`, the command has kizz's standard input, output and error, the terminal, and kizz captures nothing of it:
@@ -316,7 +316,7 @@ Linux permits only one ptrace tracer per process.
   Later passes reuse only that build's result.
   Another build always runs it again, regardless of other cache options.
   Output capture, `stdin`, the exact environment, working directory, live echo and `expect` still work.
-  Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs this way,
+  Every command of a task marked [`interactive`](@/reference/kizz-md.md#interactive) runs this way,
   with or without `untraced = True`.
 * Step key: part of it, so traced and untraced commands cannot share a cache entry.
 * Tracks: only the engine's program lookup.
@@ -954,30 +954,29 @@ It takes no parameters, tracks nothing and has no side effect.
 
 ### `task.name`
 
-The name that the block's [`name=`](@/reference/kizz-md.md#name) option gives, as a string, or `None` when it has none.
-Before tasks had names, `task.name` held the heading, which is now `task.heading`.
-It takes no parameters, tracks nothing and has no side effect.
+The task's required name from its opening fence, as a string.
+It takes no parameters, tracks nothing, and has no side effect.
 
 ### `task.heading`
 
-The task's [heading](@/reference/kizz-md.md#the-heading), the nearest Markdown heading above the block, as plain text,
-or `None` when no heading is above it.
-It takes no parameters, tracks nothing and has no side effect.
+The task's matched Markdown heading above the block
+(from `doc="..."`, name matching, or the nearest heading above), as plain text, or `None` when no heading is above it.
+It takes no parameters, tracks nothing, and has no side effect.
 
-### `task.targets`
+### `task.tags`
 
-The targets on the block, as a list of strings, in the order written and without repeats.
-It is an empty list for a task that has only a name.
-It takes no parameters, tracks nothing and has no side effect.
+The canonical lowercase build tags on the block (`tags=[...]`), as a list of strings, in the order written and without repeats.
+Empty for a task without `tags=`.
+It takes no parameters, tracks nothing, and has no side effect.
 
 ### `task.selected`
 
-The requested targets that selected the task, as a list of strings, in the order of the target expression.
-This is the intersection of the requested targets and `task.targets`.
-For `kizz build fix+check+ci`, a task tagged `fix ci` sees `["fix", "ci"]` and a task tagged only `ci` sees `["ci"]`.
+The requested build tags that selected the task, as a list of canonical lowercase strings, in the order given to `kizz build`.
+This is the intersection of the requested tags and `task.tags`.
+For `kizz build fix check ci`, a task with `tags=[fix,ci]` sees `["fix", "ci"]` and a task with `tags=[ci]` sees `["ci"]`.
 A task that supports both modes can branch on `"fix" in task.selected`.
-Under `kizz run` it is an empty list, because no target selected the task.
-It takes no parameters, tracks nothing and has no side effect.
+Under `kizz run`, it is an empty list.
+It takes no parameters, tracks nothing, and has no side effect.
 
 ### `task.args`
 

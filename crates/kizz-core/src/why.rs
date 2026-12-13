@@ -32,8 +32,10 @@ use kizz_store::{
 };
 
 use crate::{
+    discovery::KIZZ_FILE_NAME,
     explain::{RepeatedWarning, RewrittenInput, rewritten_inputs},
     render::{Detail, Entry, Render, detail_lines},
+    targets::names_equal,
 };
 
 /// One step of a task in the report.
@@ -188,6 +190,195 @@ pub fn why_at(
     line: u32,
 ) -> Result<WhyReport, StoreError> {
     report(store, file, &file_prefix(file), Some(line))
+}
+
+/// Result of looking up a recorded task by `<name>` or `<subdir>/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhyNameLookup {
+    /// One recorded task matched, with full step output enabled.
+    Found(WhyReport),
+    /// Multiple subdirectories contain a recorded task with `<name>` (and the root
+    /// `kizz.md` does not).
+    Ambiguous {
+        /// The requested name.
+        name: String,
+        /// Disambiguated `<subdir>/<name>` selectors, sorted.
+        selectors: Vec<String>,
+    },
+    /// No recorded task matched the selector.
+    NotFound {
+        /// The requested selector.
+        selector: String,
+        /// Available recorded task selectors under the directory, sorted.
+        available: Vec<String>,
+    },
+}
+
+/// Format a recorded task's `<name>` or `<subdir>/<name>` selector relative to `root`.
+fn recorded_selector(
+    root: &Path,
+    file: &Path,
+    name: &str,
+) -> String {
+    let relative = file.strip_prefix(root).unwrap_or(file);
+    match relative.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => format!("{}/{name}", dir.display()),
+        _ => name.to_owned(),
+    }
+}
+
+/// Look up the most recent recorded run of the task identified by `selector`
+/// (`<name>` or `<subdir>/<name>`) under `root` in `store`.
+///
+/// # Errors
+///
+/// A [`StoreError`] when a record cannot be read.
+pub fn why_by_name(
+    store: &Store,
+    root: &Path,
+    selector: &str,
+) -> Result<WhyNameLookup, StoreError> {
+    let txn = store.read()?;
+    if let Some((subdir, name)) = selector.rsplit_once('/') {
+        let file = root.join(subdir).join(KIZZ_FILE_NAME);
+        let matching: Vec<(TaskId, TaskRecord)> = txn
+            .scan::<TaskRecord>(&file_prefix(&file))?
+            .into_iter()
+            .filter(|(_, record)| {
+                record
+                    .name
+                    .as_deref()
+                    .is_some_and(|recorded| names_equal(recorded, name))
+            })
+            .collect();
+        if let Some((id, record)) = matching.into_iter().max_by_key(|(_, r)| r.build) {
+            return Ok(WhyNameLookup::Found(single_task_report(
+                &txn, &file, id, record,
+            )?));
+        }
+        let available = available_selectors(&txn, root)?;
+        return Ok(WhyNameLookup::NotFound {
+            selector: selector.to_owned(),
+            available,
+        });
+    }
+
+    // Bare `<name>`: check `./kizz.md` first, then subdirectories.
+    let root_file = root.join(KIZZ_FILE_NAME);
+    let root_matches: Vec<(TaskId, TaskRecord)> = txn
+        .scan::<TaskRecord>(&file_prefix(&root_file))?
+        .into_iter()
+        .filter(|(_, record)| {
+            record
+                .name
+                .as_deref()
+                .is_some_and(|recorded| names_equal(recorded, selector))
+        })
+        .collect();
+    if let Some((id, record)) = root_matches.into_iter().max_by_key(|(_, r)| r.build) {
+        return Ok(WhyNameLookup::Found(single_task_report(
+            &txn, &root_file, id, record,
+        )?));
+    }
+
+    // Search subdirectories under `root`, keeping the latest build per `kizz.md`.
+    let mut by_file: std::collections::BTreeMap<PathBuf, (TaskId, TaskRecord)> =
+        std::collections::BTreeMap::new();
+    for (id, record) in txn.scan::<TaskRecord>(&path_prefix(root))? {
+        if !record
+            .name
+            .as_deref()
+            .is_some_and(|recorded| names_equal(recorded, selector))
+        {
+            continue;
+        }
+        by_file
+            .entry(id.file.clone())
+            .and_modify(|existing| {
+                if record.build > existing.1.build {
+                    *existing = (id.clone(), record.clone());
+                }
+            })
+            .or_insert((id, record));
+    }
+
+    match by_file.len() {
+        0 => {
+            let available = available_selectors(&txn, root)?;
+            Ok(WhyNameLookup::NotFound {
+                selector: selector.to_owned(),
+                available,
+            })
+        },
+        1 => {
+            if let Some((file, (id, record))) = by_file.into_iter().next() {
+                Ok(WhyNameLookup::Found(single_task_report(
+                    &txn, &file, id, record,
+                )?))
+            } else {
+                Ok(WhyNameLookup::NotFound {
+                    selector: selector.to_owned(),
+                    available: Vec::new(),
+                })
+            }
+        },
+        _ => {
+            let mut selectors: Vec<String> = by_file
+                .iter()
+                .map(|(file, (_, record))| {
+                    let name = record.name.as_deref().unwrap_or(selector);
+                    recorded_selector(root, file, name)
+                })
+                .collect();
+            selectors.sort();
+            Ok(WhyNameLookup::Ambiguous {
+                name: selector.to_owned(),
+                selectors,
+            })
+        },
+    }
+}
+
+/// Build a single-task `WhyReport` (with `line` set so full step output is shown).
+fn single_task_report(
+    txn: &kizz_store::Txn<'_>,
+    file: &Path,
+    id: TaskId,
+    record: TaskRecord,
+) -> Result<WhyReport, StoreError> {
+    let mut steps = Vec::new();
+    for (key, position) in txn.scan::<StepPosition>(&id.key_prefix())? {
+        if key.task != id || key.position >= record.steps {
+            continue;
+        }
+        steps.push(step(
+            txn.get::<StepRecord>(&position.step)?,
+            key.position,
+            position,
+        ));
+    }
+    let line = record.line;
+    let build = record.build;
+    Ok(WhyReport {
+        path: file.to_path_buf(),
+        line: Some(line),
+        build: Some(build),
+        tasks: vec![WhyTask { id, record, steps }],
+    })
+}
+
+/// Sorted list of `<name>` / `<subdir>/<name>` selectors for recorded tasks under `root`.
+fn available_selectors(
+    txn: &kizz_store::Txn<'_>,
+    root: &Path,
+) -> Result<Vec<String>, StoreError> {
+    let mut set = BTreeSet::new();
+    for (id, record) in txn.scan::<TaskRecord>(&path_prefix(root))? {
+        if let Some(name) = &record.name {
+            set.insert(recorded_selector(root, &id.file, name));
+        }
+    }
+    Ok(set.into_iter().collect())
 }
 
 /// The lines on which the recorded tasks of `file`, the absolute path of a

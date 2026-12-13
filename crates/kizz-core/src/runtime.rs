@@ -141,8 +141,8 @@ pub struct TaskInfo {
     pub line: usize,
     /// The index of the task block in its `kizz.md`, counting from zero.
     pub index: u32,
-    /// The name that the block's `name=` option gives the task, if it has one.
-    pub name: Option<String>,
+    /// The name of the task, as written on its opening fence.
+    pub name: String,
     /// The nearest heading above the block, the task's heading, if there is one.
     pub heading: Option<String>,
     /// The targets on the block, in the order written.
@@ -180,7 +180,7 @@ impl TaskInfo {
             relative_file: task.relative_file.clone(),
             line: task.line,
             index: task.id.index,
-            name: task.options.name.clone(),
+            name: task.name.clone(),
             heading: task.heading.clone(),
             targets: task.targets.clone(),
             selected: selected.to_vec(),
@@ -208,14 +208,10 @@ impl TaskInfo {
         })
     }
 
-    /// The name that prefixes the task's `print` output: its name, else its heading,
-    /// else `path/kizz.md:LINE`.
+    /// The name that prefixes the task's `print` output: the task's name.
     #[must_use]
     pub fn display_name(&self) -> String {
-        self.name
-            .clone()
-            .or_else(|| self.heading.clone())
-            .unwrap_or_else(|| format!("{}:{}", self.relative_file.display(), self.line))
+        self.name.clone()
     }
 }
 
@@ -2688,7 +2684,7 @@ pub const TASK_VALUE: &str = "task";
 /// The members of [`TASK_VALUE`], in the order the value holds them, under which
 /// the runtime sets the values that describe the running task.
 pub const TASK_MEMBERS: [&str; 8] = [
-    "dir", "file", "line", "name", "heading", "targets", "selected", "args",
+    "dir", "file", "line", "name", "heading", "tags", "selected", "args",
 ];
 
 /// The attributes of a `run()` result with `capture = "split"`, in the order the
@@ -2857,7 +2853,7 @@ fn set_task_value(
         heap.alloc(task.dir.to_string()),
         heap.alloc(task.file.to_string()),
         heap.alloc(task.line),
-        optional(task.name.as_deref()),
+        heap.alloc(task.name.as_str()),
         optional(task.heading.as_deref()),
         heap.alloc(task.targets.clone()),
         heap.alloc(task.selected.clone()),
@@ -3901,7 +3897,7 @@ mod tests {
             relative_file: PathBuf::from("kizz.md"),
             line: 1,
             index: 0,
-            name: None,
+            name: "task".to_owned(),
             heading: None,
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],
@@ -4257,7 +4253,7 @@ mod names_tests {
             relative_file: PathBuf::from("kizz.md"),
             line: 1,
             index: 0,
-            name: None,
+            name: "task".to_owned(),
             heading: None,
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],

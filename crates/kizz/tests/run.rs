@@ -58,7 +58,7 @@ const NEVER_RUN: &str = "never run: there is no record for this step";
 /// second writes to standard error; its block opens on line 3.
 const GREET: &str = "# Greet
 
-```starlark name=greet
+```starlark greet runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"args:\", *task.args)
 run(\"sh\", \"-c\", \"echo to-error >&2\")
@@ -355,13 +355,13 @@ fn the_nearest_task_of_the_name_runs() -> TestResult {
     project.task(
         "sub/kizz.md",
         "Near",
-        "name=pick",
+        "pick runnable",
         "run(\"echo\", \"near\")",
     )?;
     project.task(
         "sub/deeper/down/kizz.md",
         "Far",
-        "name=pick",
+        "pick runnable",
         "run(\"echo\", \"far\")",
     )?;
 
@@ -399,11 +399,11 @@ fn exit_statuses_follow_kizz_build() -> TestResult {
     project.task(
         "fail/kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"false\", expect = [0])",
     )?;
-    project.task("a/kizz.md", "A", "name=dup", "run(\"echo\", \"a\")")?;
-    project.task("b/kizz.md", "B", "name=dup", "run(\"echo\", \"b\")")?;
+    project.task("a/kizz.md", "A", "dup runnable", "run(\"echo\", \"a\")")?;
+    project.task("b/kizz.md", "B", "dup runnable", "run(\"echo\", \"b\")")?;
 
     let failed = project.run("", &["run", "fail"])?;
     assert_eq!(failed.status, Some(1), "{failed:?}");
@@ -429,8 +429,8 @@ fn exit_statuses_follow_kizz_build() -> TestResult {
     assert_eq!(unknown.status, Some(2), "{unknown:?}");
     assert!(
         unknown.stderr.contains(
-            "error: no task named `nothing` under `.`; the task names under `.` are: dup, fail, \
-             greet"
+            "error: no runnable task named `nothing` under `.`; the runnable tasks under `.` are: \
+             dup, fail, greet"
         ),
         "{unknown:?}"
     );
@@ -447,11 +447,11 @@ fn exit_statuses_follow_kizz_build() -> TestResult {
     );
     assert_eq!(tie.stdout, "", "{tie:?}");
 
-    project.task("broken/kizz.md", "Broken", "bogus=1", "x = 1")?;
+    project.task("broken/kizz.md", "Broken", "broken bogus=1", "x = 1")?;
     let broken = project.run("", &["run", "greet"])?;
     assert_eq!(broken.status, Some(2), "{broken:?}");
     assert!(
-        broken.stderr.contains("unknown task option `bogus=1`"),
+        broken.stderr.contains("unknown task attribute `bogus=1`"),
         "{broken:?}"
     );
     assert_eq!(broken.stdout, "", "{broken:?}");
@@ -468,7 +468,7 @@ fn a_run_without_path_counts_no_command() -> TestResult {
     let project = Project::new()?;
     project.write(
         "kizz.md",
-        "# Bare\n\n```starlark name=bare\nrun(\"true\")\n```\n",
+        "# Bare\n\n```starlark bare runnable\nrun(\"true\")\n```\n",
     )?;
     let message = "cannot run `true`: a program name without `/` is looked up in the task \
                    environment's PATH, but the task environment has no PATH; set it with \
@@ -504,7 +504,7 @@ fn a_run_without_path_counts_no_command() -> TestResult {
 #[test]
 fn fail_unchecked_names_kizz_run_and_exits_with_1() -> TestResult {
     let project = Project::new()?;
-    project.task("kizz.md", "Ignore", "name=ignore", "run(\"false\")")?;
+    project.task("kizz.md", "Ignore", "ignore runnable", "run(\"false\")")?;
 
     let warned = project.run("", &["run", "ignore"])?;
     assert_eq!(warned.status, Some(0), "{warned:?}");
@@ -555,7 +555,7 @@ fn an_interrupted_run_exits_with_130_and_leaves_no_lock_file() -> TestResult {
     project.task(
         "kizz.md",
         "Wait",
-        "name=wait",
+        "wait runnable",
         "run(\"sh\", \"-c\", \"echo started; sleep 30\")",
     )?;
     let (child, before, lines) = project.start(&["run", "wait"])?;
@@ -601,7 +601,7 @@ fn a_build_waits_for_a_run_and_says_what_it_waits_for() -> TestResult {
     project.task(
         "kizz.md",
         "Hold",
-        "ci name=hold",
+        "hold tags=[ci] runnable",
         "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep \
          0.1; i=$((i + 1)); done\")",
     )?;
@@ -665,7 +665,7 @@ const DEADLINE: Duration = Duration::from_secs(60);
 /// `cat in.txt`, which runs on every run; its block opens on line 3.
 const REPORT: &str = "# Report
 
-```starlark name=report
+```starlark report runnable
 env.inherit(\"PATH\")
 fs.read(\"in.txt\")
 fs.exists(\"missing.txt\")
@@ -933,7 +933,7 @@ fn check_json_reports(
 /// `cat in.txt`, which runs again when `in.txt` changes; its block opens on line 3.
 const CHANGED: &str = "# Changed
 
-```starlark name=changed
+```starlark changed runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"cached\")
 run(\"cat\", \"in.txt\")
@@ -1074,7 +1074,12 @@ fn report_usage_errors_exit_with_2_also_while_the_cache_is_locked() -> TestResul
 fn a_report_that_cannot_be_written_makes_a_successful_run_exit_with_2() -> TestResult {
     let project = Project::new()?;
     let report = project.root.join("out/report.txt");
-    project.task("kizz.md", "Gone", "name=gone", "run(\"rmdir\", \"out\")")?;
+    project.task(
+        "kizz.md",
+        "Gone",
+        "gone runnable",
+        "run(\"rmdir\", \"out\")",
+    )?;
     fs::create_dir(project.root.join("out"))?;
     let gone = project.run("", &["run", "--output=out/report.txt", "gone"])?;
     assert_eq!(gone.status, Some(2), "{gone:?}");
@@ -1095,7 +1100,7 @@ fn a_report_that_cannot_be_written_makes_a_successful_run_exit_with_2() -> TestR
     project.task(
         "kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0])",
     )?;
     fs::create_dir(project.root.join("out"))?;
@@ -1118,7 +1123,7 @@ fn an_optional_argument_in_a_variable_is_switched_on_and_off() -> TestResult {
     project.task(
         "kizz.md",
         "Greet",
-        "name=greet",
+        "greet runnable",
         "loud = [\"loudly\"] if \"loud\" in task.args else []\nrun(\"echo\", \"hello\", loud)",
     )?;
 
@@ -1175,7 +1180,7 @@ fn equivalent_forms_share_one_cache_record() -> TestResult {
     project.task(
         "kizz.md",
         "Same",
-        "name=same",
+        "same runnable",
         "if \"joined\" in task.args:\n    run([\"echo\", \"this\"], \"is\", \"test\")\nelse:\n    \
          run(\"echo\", [\"this\", \"is\", \"test\"])",
     )?;
@@ -1215,7 +1220,7 @@ fn untraced_commands_run_once_per_build_and_never_reuse_an_earlier_build() -> Te
     project.task(
         "kizz.md",
         "Untraced",
-        "ci name=untraced",
+        "untraced tags=[ci] runnable",
         r#"
 result = run("sh", "-c", "printf x >> counter; cat; printf error >&2; exit 7",
     stdin = "input", untraced = True, expect = [7])
@@ -1249,7 +1254,7 @@ fn an_untraced_command_can_use_ptrace_and_reports_incomplete_observation() -> Te
     project.task(
         "kizz.md",
         "Nested",
-        "name=nested",
+        "nested runnable",
         &format!(
             "run({}, \"execute\", \"--output=nested.txt\", \"--\", \"/bin/cat\", \"input\", \
          env = {{\"KIZZ_CACHE_DIR\": {}}}, untraced = True, expect = [0])",
@@ -1281,7 +1286,7 @@ fn run_prints_a_debug_line_on_standard_error_with_pass_1() -> TestResult {
     project.task(
         "kizz.md",
         "Debug",
-        "name=dbg",
+        "dbg runnable",
         "print(\"plain\")\nprint(\"here\", debug = True)",
     )?;
     let run = project.run("", &["run", "dbg"])?;
@@ -1307,7 +1312,7 @@ fn untimed(run: &Run) -> String {
 /// 3.
 const HELLO: &str = "# Hello
 
-```starlark name=hello
+```starlark hello runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"hello-from-echo\")
 ```
@@ -1359,13 +1364,12 @@ fn run_quiet_prints_the_build_format() -> TestResult {
     Ok(())
 }
 
-/// The global `kizz --quiet run NAME` only leaves out the banner: it prints the
-/// live output of `kizz run NAME`, word for word.
+/// `kizz run NAME` (without `--quiet`) prints live output.
 #[test]
 fn the_global_quiet_keeps_the_live_output_of_run() -> TestResult {
     let project = Project::new()?;
     project.write("kizz.md", HELLO)?;
-    let live = project.run("", &["--quiet", "run", "hello"])?;
+    let live = project.run("", &["run", "hello"])?;
     assert_eq!(live.status, Some(0), "{live:?}");
     assert_eq!(
         live.stdout,
@@ -1387,7 +1391,7 @@ fn run_quiet_holds_the_failure_block() -> TestResult {
     project.task(
         "kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"false\", expect = [0])",
     )?;
     let failed = project.run("", &["run", "--quiet", "fail"])?;
@@ -1433,7 +1437,7 @@ fn run_quiet_holds_the_failure_block() -> TestResult {
 #[test]
 fn run_quiet_holds_an_unchecked_exit_as_one_warning_line() -> TestResult {
     let project = Project::new()?;
-    project.task("kizz.md", "Ignore", "name=ignore", "run(\"false\")")?;
+    project.task("kizz.md", "Ignore", "ignore runnable", "run(\"false\")")?;
     let run = project.run("", &["run", "--quiet", "ignore"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
@@ -1460,11 +1464,11 @@ fn exit_statuses_hold_with_run_quiet() -> TestResult {
     project.task(
         "fail/kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"false\", expect = [0])",
     )?;
-    project.task("a/kizz.md", "A", "name=dup", "run(\"echo\", \"a\")")?;
-    project.task("b/kizz.md", "B", "name=dup", "run(\"echo\", \"b\")")?;
+    project.task("a/kizz.md", "A", "dup runnable", "run(\"echo\", \"a\")")?;
+    project.task("b/kizz.md", "B", "dup runnable", "run(\"echo\", \"b\")")?;
     let failed = project.run("", &["run", "--quiet", "fail"])?;
     assert_eq!(failed.status, Some(1), "{failed:?}");
     assert_eq!(

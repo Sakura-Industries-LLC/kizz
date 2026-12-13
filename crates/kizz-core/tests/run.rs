@@ -427,12 +427,15 @@ fn verdicts(report: &RunReport) -> Vec<Verdict> {
 fn the_nearest_task_wins_and_ties_and_unknown_names_fail() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("a/b/kizz.md", &[(
-        "name=pick",
+        "pick runnable",
         "run(\"tool\", \"out:deep\")",
     )])?;
-    fixture.kizz("c/kizz.md", &[("name=pick", "run(\"tool\", \"out:near\")")])?;
-    fixture.kizz("d/kizz.md", &[("name=same ci", "x = 1")])?;
-    fixture.kizz("e/kizz.md", &[("name=same", "x = 1")])?;
+    fixture.kizz("c/kizz.md", &[(
+        "pick runnable",
+        "run(\"tool\", \"out:near\")",
+    )])?;
+    fixture.kizz("d/kizz.md", &[("same tags=[ci] runnable", "x = 1")])?;
+    fixture.kizz("e/kizz.md", &[("same runnable", "x = 1")])?;
 
     let report = fixture.run("pick", Options::default())?;
     assert!(report.succeeded());
@@ -476,11 +479,11 @@ fn one_run_of_one_task_with_its_arguments() -> TestResult {
     fixture.kizz("kizz.md", &[
         ("ci", "run(\"tool\", \"out:other\")"),
         (
-            "name=greet",
+            "greet runnable",
             "print(task.args, task.selected)\nfs.write(\"gen.txt\", \"made\")\nrun(\"tool\", \
              \"out:fixed\")",
         ),
-        ("name=echo", "run(\"tool\", *task.args)"),
+        ("echo runnable", "run(\"tool\", *task.args)"),
     ])?;
 
     let printed = Printed::default();
@@ -534,7 +537,7 @@ impl Fixture {
 fn no_cache_runs_every_step_and_records_it() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[(
-        "name=two",
+        "two runnable",
         "run(\"tool\", \"out:one\")\nrun(\"tool\", \"out:two\")",
     )])?;
     let no_cache = Options {
@@ -580,10 +583,10 @@ fn always_and_cache_never_steps_run_without_the_option() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[
         (
-            "name=mixed",
+            "mixed runnable",
             "run(\"tool\", \"out:plain\")\nrun(\"tool\", \"out:always\", always = True)",
         ),
-        ("name=never cache=never", "run(\"tool\", \"out:never\")"),
+        ("never runnable cache=never", "run(\"tool\", \"out:never\")"),
     ])?;
     for options in [Options::default(), Options::default(), Options {
         no_cache: true,
@@ -622,7 +625,7 @@ fn always_and_cache_never_steps_run_without_the_option() -> TestResult {
 fn events_tell_when_a_step_starts_and_when_it_comes_from_the_cache() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[(
-        "name=say",
+        "say runnable",
         "run(\"tool\", \"out:hello\")\nrun(\"tool\", \"out:world\")",
     )])?;
 
@@ -648,7 +651,10 @@ fn events_tell_when_a_step_starts_and_when_it_comes_from_the_cache() -> TestResu
 #[test]
 fn unchecked_exits_warn_and_fail_unchecked_fails_the_task() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.kizz("kizz.md", &[("name=ignore", "run(\"tool\", \"exit:3\")")])?;
+    fixture.kizz("kizz.md", &[(
+        "ignore runnable",
+        "run(\"tool\", \"exit:3\")",
+    )])?;
 
     let warned = fixture.run("ignore", Options::default())?;
     assert!(warned.succeeded());
@@ -694,7 +700,7 @@ fn unchecked_exits_warn_and_fail_unchecked_fails_the_task() -> TestResult {
 #[test]
 fn cache_unknown_syscalls_caches_a_run_with_an_unknown_call() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.kizz("kizz.md", &[("name=odd", "run(\"tool\", \"unknown\")")])?;
+    fixture.kizz("kizz.md", &[("odd runnable", "run(\"tool\", \"unknown\")")])?;
 
     fixture.run("odd", Options::default())?;
     let again = fixture.run("odd", Options::default())?;
@@ -721,7 +727,7 @@ fn cache_unknown_syscalls_caches_a_run_with_an_unknown_call() -> TestResult {
 fn a_run_without_path_counts_no_command() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[(
-        "name=bare",
+        "bare runnable",
         "env.unset(\"PATH\")\nrun(\"tool\")",
     )])?;
     let expected = format!("run(): {}", NoPathError {

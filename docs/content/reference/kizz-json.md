@@ -120,7 +120,7 @@ Two options of [`kizz build`](@/reference/command-line.md#kizz-build) change how
 * [`--no-save-preload`](@/reference/command-line.md#no-save-preload) never writes the file.
   It is recommended in CI, so that a build never changes the checkout.
 
-[Recommended usage](@/guide/recommended-usage.md#commit-kizz-json) shows how to use them.
+[Recommended usage](@/guide/recommended-usage.md#other-good-habits) shows how to use them.
 
 ## JSON Schema
 

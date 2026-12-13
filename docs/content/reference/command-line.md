@@ -97,34 +97,10 @@ warning lines in yellow, and the header of each failure block bold, with `FAIL` 
 The option does not decide the banner or the live status line of `kizz build`, which need a terminal and not color:
 `--color always` on a pipe prints neither, and `--color never` on a terminal prints both.
 
-### `--quiet`
+### `--banner`
 
-Leaves out the banner on a terminal, as `--no-banner` does; output that is not a terminal never has it.
-It is off by default.
-Written before the command, it changes nothing else: `kizz --quiet run <name>` still prints the live output of `kizz run`.
-`kizz run --quiet`, written after `run`, is a different option of [`kizz run`](@/reference/command-line.md#kizz-run).
-
-### `--no-banner`
-
-Leaves out the banner, which every command except `kizz execute` prints to standard output before anything else,
-only when standard output is a terminal.
-It is off by default, so the banner is printed on a terminal.
-Output that is not a terminal, such as a pipe or a file, never has the banner, with or without this option,
-and `--color always` does not bring it back.
-Help, the version and command-line errors print no banner, and `kizz execute` never prints it.
-The banner is the name kizz in large letters, a line that says what kizz is, and a line with the version and commit:
-
-```text
-
- _    _
-| | _(_)________
-| |/ / |_  /_  /
-|   <| |/ / / /
-|_|\_\_/___/___|
-Traced, cached builds from kizz.md files
-v0.0.9 (d5186af) - Copyright (c) 2026, Sakura Industries LLC - AGPLv3 Only
-
-```
+Show the ASCII startup banner when writing to a terminal.
+Off by default.
 
 ### `-v`, `--verbose`
 
@@ -192,13 +168,13 @@ So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the current directory included, is an ordinary file.
 
-### `TARGETS`
+### `TAG`
 
-One target, or several joined with `+`, such as `ci+check`.
-A target name uses only letters, digits, `_`, `.` and `-`, and a name given twice counts once.
-The build selects every task tagged with any of the targets, and a task tagged with several of them runs once.
-There is no default: without it, `kizz build` exits with 2 and lists the available targets.
-An empty part, as in `ci+`, or an invalid name is an error, with status 2.
+One or more build tags separated by spaces, such as `kizz build fix ci`.
+Tag names use ASCII letters, digits, `_`, and `-`, and match case-insensitively.
+Passing `--help` after one or more tags
+(`kizz build ci --help`) renders any `## Tag: <name>` Markdown documentation alongside the matching tasks.
+Without any tag, `kizz build` exits with status 2 and lists the available tags.
 
 ### `--explain`
 
@@ -757,17 +733,16 @@ Omit the option to see every task, including tasks with no commands, such as a t
 The option selects by commands only: a task's fetches are shown with it, and do not count as commands.
 It filters a task selected by `<kizz.md>:<line>` the same way.
 
-### `PATH`
+### `TARGET`
 
-The directory whose tasks to show, relative to the current directory; the default is the current directory.
-The tasks of every `kizz.md` in that directory or below it are shown; a path to a `kizz.md` shows the tasks of that file.
-A path that no longer exists still shows the tasks recorded under it.
+Selects which recorded tasks to explain:
 
-`<kizz.md>:<line>`, such as `kizz.md:10` or `sub/kizz.md:3`, selects the one task of that file whose block opens on that line,
-the line that the output of `kizz build` names, and shows the whole stored output of each of its steps.
-A path that exists as written, a colon included, is still taken as a path.
-Text after the last colon that is not a line number is a usage error, and so is a line on which no recorded task of the file opens:
-the error lists the lines on which its recorded tasks open.
+* Omitted: all tasks from the most recent build under the current directory.
+* `<name>`: the task named `<name>` in `./kizz.md` (or the unique match in a subdirectory), showing full stdout/stderr.
+  If multiple subdirectories define `<name>`, kizz exits with status 2 and lists `<subdir1>/<name> <subdir2>/<name>`.
+* `<subdir>/<name>`: the task named `<name>` in `<subdir>/kizz.md`, showing full stdout/stderr.
+* An existing directory or `kizz.md` path: all recorded tasks under that path.
+* `<kizz.md>:<line>`: the recorded task opening on `<line>`, showing full stdout/stderr.
 
 ### `-h`, `--help`
 
@@ -880,19 +855,22 @@ No build has recorded a task under `sub`.
 
 ## `kizz list`
 
-Lists the tasks that kizz discovers in the current directory and below, with any discovery warnings.
+Lists runnable tasks and build tags discovered under the current directory,
+with one-line summaries from their Markdown documentation.
 
 ```text
-kizz list [<targets>]
+kizz list [--raw] [TAG...]
 ```
 
-It reads every `kizz.md` but runs no task, and it does not use the cache, so it runs while a build holds the cache lock.
+It reads `kizz.md` files without using the cache or taking the cache lock.
 
-### `TARGETS`
+### `--raw`
 
-Lists only the tasks of these targets: one target, or several joined with `+`, as for `kizz build`.
-By default, every task is listed, including tasks that have a name and no target.
-A target that selects no task is no error: no task is listed.
+Show the raw file, line number, matched heading, tags, and options for every discovered task instead of the grouped overview.
+
+### `TAG`
+
+Optional space-separated build tags to filter the listing (case-insensitive).
 
 ### `-h`, `--help`
 
@@ -1435,7 +1413,7 @@ Prints the help of `kizz run` and exits with 0.
 
 ### Interactive tasks
 
-A task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs only under `kizz run`.
+A task marked [`interactive=true`](@/reference/kizz-md.md#interactive) runs only under `kizz run`.
 Every command of such a task is untraced and runs every time,
 and its `run` line gives the reason `the task is interactive, so the command is untraced and runs every time`;
 the summary counts it among the commands that ran.
@@ -1674,6 +1652,25 @@ kizz --no-banner run --json greet
 ```text
 error: --compact and --json shape the report that --output writes, so they need --output
 ```
+
+## `kizz completions`
+
+Prints a dynamic shell tab-completion setup script for `kizz`.
+
+```text
+kizz completions <bash|zsh|fish|elvish>
+```
+
+The generated script calls `kizz` dynamically on `Tab` to complete build tags, runnable task names
+(with doc summaries), and `kizz why` task selectors (`<name>` and `<subdir>/<name>`).
+
+### `SHELL`
+
+Target shell: `bash`, `zsh`, `fish`, or `elvish`.
+
+### `-h`, `--help`
+
+Prints the help of `kizz completions` and exits with 0.
 
 ## `kizz graph`
 

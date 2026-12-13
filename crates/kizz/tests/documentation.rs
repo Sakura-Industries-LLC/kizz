@@ -376,7 +376,10 @@ fn check_task_options(
         .filter(|key| {
             let prefix = format!("{key}=");
             !options.iter().any(|heading| {
-                heading.level == 3 && heading.name().is_some_and(|name| name.starts_with(&prefix))
+                heading.level == 3
+                    && heading
+                        .name()
+                        .is_some_and(|name| name == **key || name.starts_with(&prefix))
             })
         })
         .map(|key| {
@@ -1709,20 +1712,6 @@ fn missing_command_line_entries_fail() -> io::Result<()> {
             COMMAND_LINE,
         );
     }
-    let unmarked = text.replacen("Planned: `kizz graph`", "Later: `kizz graph`", 1);
-    assert_ne!(unmarked, text);
-    assert_names(
-        &check_command_line(COMMAND_LINE, &unmarked, &helps),
-        "planned command `kizz graph`",
-        COMMAND_LINE,
-    );
-    let unmarked = text.replacen("Planned: `--parallel`", "Later: `--parallel`", 1);
-    assert_ne!(unmarked, text);
-    assert_names(
-        &check_command_line(COMMAND_LINE, &unmarked, &helps),
-        "planned option `--parallel` of `kizz build`",
-        COMMAND_LINE,
-    );
     Ok(())
 }
 
@@ -1783,7 +1772,9 @@ fn a_new_item_without_an_entry_fails() -> io::Result<()> {
     ] {
         assert_names(&problems, item, STARLARK);
     }
-    let problems = check_task_options(KIZZ_MD, &read_page(KIZZ_MD)?, &["name", "cache", "retry"]);
+    let problems = check_task_options(KIZZ_MD, &read_page(KIZZ_MD)?, &[
+        "runnable", "cache", "retry",
+    ]);
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_names(&problems, "`retry=`", KIZZ_MD);
     let problems = check_entries(

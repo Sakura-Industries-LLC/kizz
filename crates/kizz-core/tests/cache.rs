@@ -840,7 +840,7 @@ env.inherit("PATH", "MODE")
 r = run("tool", flag(), env.caller("ARG", "a"))
 print(r.cached)
 "#;
-    let markdown = |block: &str| format!("# Build\n\n```starlark ci\n{block}```\n");
+    let markdown = |block: &str| format!("# Build\n\n```starlark task-1 tags=[ci]\n{block}```\n");
     fixture.write("kizz.md", &markdown(block))?;
     fixture.write("lib.star", "def flag():\n    return \"--fast\"\n")?;
     let tracer = FakeTracer::reading(Vec::new());
@@ -1305,7 +1305,7 @@ fn a_hit_replays_the_exit_status_and_output_exactly() -> TestResult {
                  \"merged\")\nprint(r.rc, r.signal, r.cached)\nprint(r.output)\n";
     fixture.write(
         "kizz.md",
-        &format!("# Show\n\n```starlark ci\n{block}```\n"),
+        &format!("# Show\n\n```starlark Show tags=[ci]\n{block}```\n"),
     )?;
     let shown: Vec<Vec<String>> = (0..2)
         .map(|_| show(&fixture, &tracer))

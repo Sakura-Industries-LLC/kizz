@@ -43,7 +43,7 @@ use crate::{
     render::Render,
     report::{CommandInput, Report, TaskProgramInput},
     runtime::{PrintSink, TaskInfo},
-    targets::is_valid_target,
+    targets::{is_valid_target, names_equal},
     tasks::{TASK_NAME_RULE, Task},
 };
 
@@ -56,13 +56,25 @@ pub enum NameError {
         /// The name as given.
         name: String,
     },
-    /// No task under the current directory has the name.
-    #[error("no task named `{name}` under `.`; {}", names_clause(.names))]
+    /// No runnable task under the current directory has the name.
+    #[error("no runnable task named `{name}` under `.`; {}", names_clause(.names))]
     Unknown {
         /// The name as given.
         name: String,
-        /// The task names under the current directory, sorted and without repeats.
+        /// The runnable task names under the current directory, sorted and without
+        /// repeats.
         names: Vec<String>,
+    },
+    /// A task with the name exists, but it is not marked `runnable`.
+    #[error(
+        "task `{name}` ({task}) is not marked `runnable`; add `runnable` to its fence to run it \
+         with `kizz run`"
+    )]
+    NotRunnable {
+        /// The name as given.
+        name: String,
+        /// The task's location.
+        task: String,
     },
     /// Several tasks of the name are the fewest directory levels below the current
     /// directory.
@@ -92,12 +104,12 @@ fn levels(level: usize) -> String {
     }
 }
 
-/// The clause of [`NameError::Unknown`] that lists the task names `names`.
+/// The clause of [`NameError::Unknown`] that lists the runnable task names `names`.
 fn names_clause(names: &[String]) -> String {
     if names.is_empty() {
-        "there is no named task under `.`".to_owned()
+        "there is no runnable task under `.`".to_owned()
     } else {
-        format!("the task names under `.` are: {}", names.join(", "))
+        format!("the runnable tasks under `.` are: {}", names.join(", "))
     }
 }
 
@@ -132,15 +144,26 @@ pub fn select_by_name<'t>(
     }
     let matching: Vec<&Task> = tasks
         .iter()
-        .filter(|task| task.options.name.as_deref() == Some(name))
+        .filter(|task| task.options.runnable && names_equal(&task.name, name))
         .collect();
     let Some(level) = matching.iter().map(|task| task_level(task)).min() else {
+        if let Some(non_runnable) = tasks
+            .iter()
+            .filter(|task| names_equal(&task.name, name))
+            .min_by_key(|task| task_level(task))
+        {
+            return Err(NameError::NotRunnable {
+                name: name.to_owned(),
+                task: non_runnable.location(),
+            });
+        }
         let mut names: Vec<String> = tasks
             .iter()
-            .filter_map(|task| task.options.name.clone())
+            .filter(|task| task.options.runnable)
+            .map(|task| task.name.clone())
             .collect();
-        names.sort();
-        names.dedup();
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        names.dedup_by(|a, b| names_equal(a, b));
         return Err(NameError::Unknown {
             name: name.to_owned(),
             names,
@@ -341,12 +364,15 @@ mod tests {
             },
             relative_file: PathBuf::from(relative),
             line: 3,
+            name: name.unwrap_or("unnamed").to_owned(),
             heading: Some("Heading".to_owned()),
+            doc: None,
             targets: Vec::new(),
             options: TaskOptions {
-                name: name.map(str::to_owned),
+                runnable: name.is_some(),
                 cache_never: false,
                 interactive: false,
+                doc: None,
             },
             source: String::new(),
         }
@@ -391,17 +417,18 @@ mod tests {
         let unknown = select_by_name(&tasks, "build").unwrap_err();
         assert_eq!(
             unknown.to_string(),
-            "no task named `build` under `.`; the task names under `.` are: deep, lint, other"
+            "no runnable task named `build` under `.`; the runnable tasks under `.` are: deep, \
+             lint, other"
         );
         let none = select_by_name(&[task("kizz.md", 0, None)], "build").unwrap_err();
         assert_eq!(
             none.to_string(),
-            "no task named `build` under `.`; there is no named task under `.`"
+            "no runnable task named `build` under `.`; there is no runnable task under `.`"
         );
         let invalid = select_by_name(&tasks, "a b").unwrap_err();
         assert_eq!(
             invalid.to_string(),
-            "invalid task name `a b`: task names use only letters, digits, `_`, `.` and `-`"
+            "invalid task name `a b`: task names use only letters, digits, `_` and `-`"
         );
     }
 }

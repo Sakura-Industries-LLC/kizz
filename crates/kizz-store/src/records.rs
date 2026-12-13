@@ -467,6 +467,9 @@ pub struct TaskRecord {
     /// included, in the order its program made them ("Explaining decisions").
     #[n(9)]
     pub fetches: Vec<FetchExplanation>,
+    /// The task's name, as written on its fence.
+    #[n(10)]
+    pub name: Option<String>,
 }
 
 /// What a fetch got: one file, a mirrored tree, or a remote module.
@@ -861,6 +864,7 @@ mod tests {
                     adopted: 3,
                 },
             ],
+            name: Some("build".to_owned()),
         });
         let step_writer = encode_stably(&LastWriter {
             task: task("a", 0),

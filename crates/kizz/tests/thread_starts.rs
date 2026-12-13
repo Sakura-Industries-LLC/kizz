@@ -56,10 +56,10 @@ fn write_project(root: &Path) -> TestResult {
     fs::write(
         root.join("kizz.md"),
         [
-            "# Use\n\n```starlark ci",
+            "# Use\n\n```starlark task-1 tags=[ci]",
             "env.inherit(\"PATH\")",
             "run(\"cat\", \"out.txt\")",
-            "```\n\n# Make\n\n```starlark ci",
+            "```\n\n# Make\n\n```starlark task-2 tags=[ci]",
             "env.inherit(\"PATH\")",
             "run(\"sh\", \"-c\", \"echo made > out.txt\")",
             "```\n",

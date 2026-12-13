@@ -112,9 +112,9 @@ impl Project {
             content.extend([
                 "# ",
                 name,
-                "\n\n```starlark ci name=",
+                "\n\n```starlark ",
                 name,
-                "\n",
+                " tags=[ci] runnable\n",
                 body,
                 "\n```\n\n",
             ]);
@@ -682,27 +682,32 @@ fn each_target_expression_learns_and_keeps_its_own_order() -> TestResult {
         "kizz.md",
         br#"
 # A
-```starlark fix ci name=a
+```starlark a tags=[fix,ci] runnable
 fs.write("a.txt", "a")
 if "fix" in task.selected:
     fs.read("b.txt")
 ```
 
 # B
-```starlark fix ci name=b
+```starlark b tags=[fix,ci] runnable
 fs.write("b.txt", "b")
 if "fix" not in task.selected:
     fs.read("a.txt")
 ```
 
 # Check
-```starlark ci name=check
+```starlark check tags=[ci] runnable
 x = 1
 ```
 "#,
     )?;
-    for target in ["ci", "fix", "fix+ci", "ci"] {
-        let run = project.run("", &["build", target])?;
+    for args in [
+        &["build", "ci"][..],
+        &["build", "fix"][..],
+        &["build", "fix", "ci"][..],
+        &["build", "ci"][..],
+    ] {
+        let run = project.run("", args)?;
         assert_eq!(run.status, Some(0), "{run:?}");
     }
     let bytes = project.preload()?.ok_or("no file")?;
@@ -713,12 +718,12 @@ x = 1
         "kizz.md#check"
     ]);
     assert_eq!(preload.task_order("fix"), ["kizz.md#b", "kizz.md#a"]);
-    assert_eq!(preload.task_order("fix+ci"), [
+    assert_eq!(preload.task_order("fix ci"), [
         "kizz.md#b",
         "kizz.md#a",
         "kizz.md#check"
     ]);
-    assert_eq!(preload.task_order("ci+fix"), Vec::<String>::new());
+    assert_eq!(preload.task_order("ci fix"), Vec::<String>::new());
     Ok(())
 }
 

@@ -75,7 +75,8 @@ impl fmt::Display for Warning {
             } => {
                 write!(
                     f,
-                    "{}: this starlark block has neither targets nor a name, so it is not a task",
+                    "{}: this named starlark block has neither tags nor `runnable`, so nothing \
+                     can run it",
                     location(file, *line, heading.as_deref())
                 )
             },

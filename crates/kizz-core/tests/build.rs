@@ -401,8 +401,9 @@ impl Fixture {
         tasks: &[(&str, &str)],
     ) -> TestResult {
         let mut markdown = String::from("# Tasks\n");
-        for (heading, program) in tasks {
-            let block = ["```starlark ci", "env.inherit(\"PATH\")", program, "```"].join("\n");
+        for (index, (heading, program)) in tasks.iter().enumerate() {
+            let fence = format!("```starlark task-{index} tags=[ci]");
+            let block = [fence.as_str(), "env.inherit(\"PATH\")", program, "```"].join("\n");
             write!(markdown, "\n## {heading}\n\n{block}\n")?;
         }
         let file = if dir.is_empty() {
@@ -2256,11 +2257,11 @@ fn every_command_of_a_cache_never_task_runs_in_each_build() -> TestResult {
         "kizz.md",
         &format!(
             "# Tasks\n\n{}\n{}",
-            block("Count", "ci cache=never", &[
+            block("Count", "count tags=[ci] cache=never", &[
                 "read:in.txt",
                 "read:other.txt"
             ]),
-            block("Plain", "ci", &["read:in.txt"])
+            block("Plain", "plain tags=[ci]", &["read:in.txt"])
         ),
     )?;
     let tracer = FakeTracer::default();
@@ -2329,18 +2330,18 @@ fn a_named_task_without_targets_is_never_built() -> TestResult {
         "kizz.md",
         &format!(
             "# Tasks\n\n{}\n{}",
-            block("Deploy", "name=deploy", &["write:deployed.txt=yes"]),
-            block("Check", "ci", &["read:in.txt"])
+            block("Deploy", "deploy runnable", &["write:deployed.txt=yes"]),
+            block("Check", "check tags=[ci]", &["read:in.txt"])
         ),
     )?;
     let project = load(fixture.project.path(), &WorkerPool::new()?)?;
     assert!(project.warnings.is_empty(), "{:?}", project.warnings);
-    let named: Vec<(Option<&str>, usize)> = project
+    let named: Vec<(&str, usize)> = project
         .tasks
         .iter()
-        .map(|task| (task.options.name.as_deref(), task.targets.len()))
+        .map(|task| (task.name.as_str(), task.targets.len()))
         .collect();
-    assert_eq!(named, [(Some("deploy"), 0), (None, 1)]);
+    assert_eq!(named, [("deploy", 0), ("check", 1)]);
     let selected: Vec<Option<String>> = fixture
         .tasks()?
         .into_iter()
@@ -2376,9 +2377,9 @@ fn adding_task_options_changes_no_step_key() -> TestResult {
     let tracer = FakeTracer::default();
     let mut keys = Vec::new();
     for (info, runs) in [
-        ("ci", 1_usize),
-        ("ci name=count", 1),
-        ("name=count ci cache=never", 2),
+        ("count tags=[ci]", 1_usize),
+        ("count tags=[ci] runnable", 1),
+        ("count tags=[ci] runnable cache=never", 2),
     ] {
         fixture.write(
             "kizz.md",
@@ -2424,7 +2425,8 @@ fn failure_of(
 /// The project's `kizz.md` with the task `Bare` of target `ci`, whose `run("tool")`
 /// has no `PATH`, because its program inherits nothing, then the blocks `others`.
 fn bare_project(others: &[String]) -> String {
-    let mut markdown = "# Tasks\n\n## Bare\n\n```starlark ci\nrun(\"tool\")\n```\n".to_owned();
+    let mut markdown =
+        "# Tasks\n\n## Bare\n\n```starlark task-2 tags=[ci]\nrun(\"tool\")\n```\n".to_owned();
     for other in others {
         markdown.push('\n');
         markdown.push_str(other);
@@ -2476,7 +2478,7 @@ fn a_run_without_path_does_not_keep_a_build_from_settling() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(
         "kizz.md",
-        &bare_project(&[block("Make", "ci", &["write:out.txt=made"])]),
+        &bare_project(&[block("Make", "make tags=[ci]", &["write:out.txt=made"])]),
     )?;
     let tracer = FakeTracer::default();
     let report = fixture.build(&tracer)?.report;

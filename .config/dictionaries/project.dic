@@ -9,6 +9,7 @@ bavail
 binfmt
 binprm
 bpaf
+cacache
 cacheinfo
 cachyos
 CBOR
@@ -20,6 +21,7 @@ CLOEXEC
 cmark
 cmdline
 codegen
+compdef
 containerenv
 cowextsize
 cpus
@@ -195,6 +197,7 @@ filesz
 flistxattr
 flowinfo
 fopen
+fpath
 fprog
 fremovexattr
 frsize
@@ -274,6 +277,7 @@ linkat
 listxattr
 listxattrat
 llistxattr
+lockfiles
 lremovexattr
 lsetxattr
 MAXINSNS
@@ -299,6 +303,7 @@ monospace
 mprotect
 msghdr
 msgqueue
+mtimes
 munmap
 namelen
 nenv
@@ -317,6 +322,7 @@ nofile
 NOGLOB
 NONBLOCK
 nonblocking
+nosort
 NOSYSTEM
 NOTIF
 nsec
@@ -334,6 +340,7 @@ partialclonefilter
 pathspec
 pathspecs
 PDEATHSIG
+peekable
 permalink
 phentsize
 phnum
@@ -413,8 +420,10 @@ SETOPTIONS
 setpgid
 setsid
 SETSIGMASK
+setuid
 setxattr
 setxattrat
+SHLVL
 SIGABRT
 sigaction
 sigaddset
@@ -477,6 +486,7 @@ thiserror
 timeformat
 TIOCSCTTY
 TIOCSWINSZ
+tmpline
 totalram
 TRACECLONE
 tracee

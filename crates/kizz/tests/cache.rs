@@ -399,10 +399,27 @@ impl Project {
         tasks: &[(&str, &str)],
     ) -> TestResult {
         let mut content = String::new();
-        for (heading, body) in tasks {
+        for (index, (heading, body)) in tasks.iter().enumerate() {
+            let name: String = heading
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let name = if name.is_empty() {
+                format!("task-{index}")
+            } else {
+                name
+            };
             content.push_str("# ");
             content.push_str(heading);
-            content.push_str("\n\n```starlark ci\n");
+            content.push_str("\n\n```starlark ");
+            content.push_str(&name);
+            content.push_str(" tags=[ci]\n");
             content.push_str("env.inherit(\"PATH\")\n");
             content.push_str(body);
             content.push_str("\n```\n\n");

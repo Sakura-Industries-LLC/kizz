@@ -369,6 +369,7 @@ impl Fixture {
                 index,
             },
             line,
+            name: Some(heading.to_owned()),
             heading: Some(heading.to_owned()),
             targets: vec!["ci".to_owned()],
             program: ProgramHash::from_bytes(PROGRAM),
@@ -640,7 +641,7 @@ fn a_changed_program_names_its_block_or_the_loaded_module() -> TestResult {
         [
             "# Build",
             "",
-            "```starlark ci",
+            "```starlark task-1 tags=[ci]",
             "load(\"lib.star\", \"flags\")",
             "env.inherit(\"PATH\")",
             &format!("{extra}run(\"tool\", flags)"),

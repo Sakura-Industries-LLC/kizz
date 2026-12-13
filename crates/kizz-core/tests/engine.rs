@@ -538,7 +538,7 @@ fn task_programs_run_their_steps_through_the_engine() -> TestResult {
     let fixture = Fixture::new()?;
     let markdown = r#"# Build
 
-```starlark ci
+```starlark task-1 tags=[ci]
 env.set("PATH", task.dir + "/bin")
 for _ in range(2):
     run("tool", "x")

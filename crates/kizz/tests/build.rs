@@ -326,10 +326,27 @@ impl Project {
         tasks: &[(&str, &str)],
     ) -> TestResult {
         let mut content = String::new();
-        for (heading, body) in tasks {
+        for (index, (heading, body)) in tasks.iter().enumerate() {
+            let name: String = heading
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let name = if name.is_empty() {
+                format!("task-{index}")
+            } else {
+                name
+            };
             content.push_str("# ");
             content.push_str(heading);
-            content.push_str("\n\n```starlark ci\n");
+            content.push_str("\n\n```starlark ");
+            content.push_str(&name);
+            content.push_str(" tags=[ci]\n");
             content.push_str("env.inherit(\"PATH\")\n");
             content.push_str(body);
             content.push_str("\n```\n\n");
@@ -549,14 +566,14 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
 /// write `deployed.txt`.
 const CACHE_NEVER_AND_NAMED: &str = "# Fresh
 
-```starlark ci cache=never
+```starlark Fresh tags=[ci] cache=never
 env.inherit(\"PATH\")
 run(\"cat\", \"in.txt\")
 ```
 
 # Deploy
 
-```starlark name=deploy
+```starlark deploy runnable
 env.inherit(\"PATH\")
 run(\"sh\", \"-c\", \"echo deployed > deployed.txt\")
 ```
@@ -1143,7 +1160,7 @@ const NO_PATH: &str = "cannot run `true`: a program name without `/` is looked u
 
 /// The task `Bare` of target `ci`, whose `run("true")` has no `PATH`, because its
 /// program inherits nothing; its block opens on line 3.
-const BARE: &str = "# Bare\n\n```starlark ci name=bare\nrun(\"true\")\n```\n";
+const BARE: &str = "# Bare\n\n```starlark bare tags=[ci] runnable\nrun(\"true\")\n```\n";
 
 /// `kizz build` of a task whose `run("true")` has no `PATH` fails before kizz
 /// starts anything: it exits with 1, prints the task's line with no step line, then
@@ -1184,7 +1201,7 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
     let make = [
         "# Make",
         "",
-        "```starlark ci",
+        "```starlark Make tags=[ci]",
         "env.inherit(\"PATH\")",
         "run(\"sh\", \"-c\", \"echo made > out.txt\")",
         "```",
@@ -1347,15 +1364,15 @@ fn build_without_a_target_lists_the_available_targets() -> TestResult {
     let project = Project::new()?;
     project.write(
         "kizz.md",
-        "# One\n\n```starlark ci check\nx = 1\n```\n\n# Two\n\n```starlark lint\nx = 1\n```\n",
+        "# One\n\n```starlark task-4 tags=[ci,check]\nx = 1\n```\n\n# Two\n\n```starlark task-5 tags=[lint]\nx = 1\n```\n",
     )?;
     let run = project.run("", &["build"])?;
     assert_eq!(run.status, Some(2), "{run:?}");
     assert_eq!(run.stdout, "", "{run:?}");
     assert_eq!(
         run.stderr,
-        "error: no target given; give one target, or several joined with `+`; the available \
-         targets are: check, ci, lint\n"
+        "error: no tag given; give one or more tags, such as `kizz build fix ci`; the available \
+         tags are: check, ci, lint\n"
     );
     assert!(!project.has_lock_file());
 
@@ -1364,8 +1381,8 @@ fn build_without_a_target_lists_the_available_targets() -> TestResult {
     assert_eq!(run.status, Some(2), "{run:?}");
     assert_eq!(
         run.stderr,
-        "error: no target given; give one target, or several joined with `+`; there is no task \
-         under `.`\n"
+        "error: no tag given; give one or more tags, such as `kizz build fix ci`; there is no \
+         build task under `.`\n"
     );
     Ok(())
 }
@@ -1378,7 +1395,7 @@ fn a_malformed_target_expression_is_a_usage_error() -> TestResult {
     assert_eq!(run.status, Some(2), "{run:?}");
     assert!(
         run.stderr
-            .starts_with("error: invalid target expression `ci+`"),
+            .starts_with("error: invalid tag expression `ci+`"),
         "{run:?}"
     );
     Ok(())
@@ -1392,12 +1409,12 @@ fn a_discovery_warning_is_held_and_printed_whole_once() -> TestResult {
     let project = Project::new()?;
     project.write(
         "kizz.md",
-        "# Untagged\n\n```starlark\nx = 1\n```\n\n# Task\n\n```starlark ci\nx = 1\n```\n",
+        "# Untagged\n\n```starlark orphan\nx = 1\n```\n\n# Task\n\n```starlark task-6 tags=[ci]\nx = 1\n```\n",
     )?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
-    let message = "warning: kizz.md:3 (Untagged): this starlark block has neither targets nor a \
-                   name, so it is not a task";
+    let message = "warning: kizz.md:3 (Untagged): this named starlark block has neither tags nor \
+                   `runnable`, so nothing can run it";
     assert_eq!(
         untimed(&run),
         text(&[
@@ -1526,7 +1543,7 @@ fn a_target_that_selects_no_task_warns() -> TestResult {
     assert_eq!(
         untimed(&run),
         text(&[
-            "warning: `nothing` selects no task under `.`; the available targets are: ci",
+            "warning: `nothing` selects no task under `.`; the available tags are: ci",
             "build succeeded: 0 tasks, 0 failed, 0 ran, 0 cached",
         ])
     );
@@ -2428,7 +2445,7 @@ fn a_step_whose_rewrite_no_pass_followed_runs_again_in_the_next_build() -> TestR
     project.write(
         "kizz.md",
         &format!(
-            "# Rewrite\n\n```starlark ci name=rewrite\nenv.inherit(\"PATH\")\n{REWRITE_INPUT}\n\
+            "# Rewrite\n\n```starlark rewrite tags=[ci] runnable\nenv.inherit(\"PATH\")\n{REWRITE_INPUT}\n\
              ```\n"
         ),
     )?;
@@ -4629,6 +4646,7 @@ fn a_changed_program_is_an_exec_input() -> TestResult {
         .arg(project.root.join("prog"))
         .status()?;
     assert!(status.success());
+    fs::set_permissions(project.root.join("prog"), fs::Permissions::from_mode(0o755))?;
     project.kizz_md("", &[("Exec", "run(\"./prog\", \"-c\", \"exit 0\")")])?;
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");

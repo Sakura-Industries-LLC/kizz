@@ -3,106 +3,107 @@ title = "What kizz is"
 weight = 1
 +++
 
-This page explains what kizz does, the principles it follows, what it deliberately is not, and the tools it learned from.
+Kizz is a Linux build engine that treats build definitions as executable Markdown (`kizz.md`)
+and discovers dependencies automatically by tracing every command it runs.
 
-## What kizz does
+## Positive space vs. negative space
 
-Kizz is a build engine for Linux.
-Its work is described in `kizz.md` files: ordinary Markdown files whose fenced `starlark` blocks are tasks.
-Each task is a small program in [Starlark][starlark-spec].
-A task program runs commands, inspects their results, reads and writes files, and decides what happens next.
+Most build tools—Make, Bazel, Moon, Turborepo—are **negative-space build tools**.
+They start from an empty dependency graph and require you to manually and accurately populate every input, output,
+environment variable, and transitive relationship.
+Even when plugins or code generators help, the underlying model is still filling in negative space:
+anything you forget to declare becomes a silent stale-cache bug.
 
-When kizz runs a command for a task, it traces the command and its whole process tree.
-It records every path that the command read, checked, listed, wrote or ran, including lookups that found nothing,
-apart from the paths that the task leaves out with `ignore` patterns and the run directory's `.kizz.json`,
-which is [never a dependency](@/reference/kizz-json.md#never-a-dependency).
-Those observations are the command's dependencies, and kizz stores them in a cache with the command's exit status and output.
-On the next build, kizz checks each recorded path against the file system.
-When nothing has changed, it normally skips the command and gives the task program the recorded result instead.
-Some commands run again anyway, such as one marked to run on every build or one whose last result could not be cached;
-[caching](@/guide/caching.md) lists every case.
+AI coding agents are especially poor at managing negative space.
+To keep a negative-space build accurate, an agent has to infer hidden file reads, compiler probes, config lookups,
+and transitive dependencies from imperfect information.
 
-These are the commands of `kizz`:
+**Kizz is a positive-space build tool.**
+It starts by observing *everything* a command and its entire process tree touch at the Linux kernel boundary:
 
-* `kizz build <targets>` runs every task tagged with the targets, in the current directory and below.
-  It prints one line for each task that ran, counts the fully cached tasks, holds failures and warnings until the end,
-  and ends with one line that says how the build ended.
-* `kizz run <name>` runs one task by its name, once, showing each command and its output live;
-  `kizz run --quiet <name>` prints as a build does instead.
-* `kizz execute` runs any command under the tracer and reports what it touched, without a `kizz.md` and without the cache.
-* `kizz why` explains why each command of the most recent build ran or was cached, and `kizz list` lists the tasks.
-* `kizz cache clean` and `kizz cache reset` clean up the shared cache.
+* every file read or executed,
+* every directory listed,
+* every `stat` / existence probe (including paths that did not exist),
+* every file written, and
+* every network or Unix socket connection.
 
-A task program can also bring network inputs into a build by URL, which kizz fetches, caches and checks itself:
-a remote Starlark module with `load()`, and a file or a mirrored tree with `fetch()`,
-as [fetching and vendoring](@/guide/fetching.md) explains.
+Instead of guessing what to include, you only **carve out exclusions** with `ignore=[...]` when a tool touches disposable state
+(like a compiler's own incremental cache).
+When a task re-runs, `kizz why <name>` shows the exact paths and access kinds that changed—giving both humans
+and AI agents complete, verifiable ground truth.
 
-Planned: `kizz graph`, to show the learned task graph, and `kizz image`, to build container images.
-Today both are parsed but not implemented, as [planned features](@/guide/planned.md) explains.
+```text
+Negative space (Make, Bazel, Moon):
+  Empty graph  ──▶  Human/agent guesses & declares every input  ──▶  Missed input = stale cache
 
-## Philosophy
+Positive space (kizz):
+  Full syscall trace  ──▶  Every touched path recorded  ──▶  Human/agent carves out noise with ignore=[]
+```
 
-Kizz follows a few principles, which the [getting started](@/guide/getting-started.md) page and the rest of the guide put to work.
+## How kizz works
 
-* Builds should be fast, cacheable and reliable without hand-written dependency lists, which nobody can maintain accurately.
-  Nobody declares dependencies; kizz observes them.
-* Anything read during the build is an input,
-  apart from the run directory's [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency).
-  Kizz is oblivious to why something was read: a configuration file that a tool looks for and does not find is a dependency too.
-* Kizz has no knowledge of tools.
-  A tool that makes itself uncacheable is reported, not special-cased.
-* The user drives exceptions, never dependencies.
-  A task leaves out paths with `ignore` patterns.
-  Kizz adds exactly one exception of its own: the run directory's `.kizz.json`,
-  which is [never a dependency](@/reference/kizz-json.md#never-a-dependency) and which no pattern changes.
-* Every decision is explainable: kizz says what changed, how the command used it, and why it ran a command.
-  Whether a changed path is safe to leave out is the user's call, never kizz's.
-* Discovery and build identity never depend on Git or on a repository.
-  A build starts in the current directory and uses every `kizz.md` below it.
-  Git is needed only by a build that fetches from a `git+` URL.
-* Behavior kizz cannot observe, such as time, randomness and the network, is assumed absent.
-  The user marks the commands that break that assumption, and kizz warns about the network connections it sees.
-  The exception is the network access that kizz performs and validates itself, for remote modules and `fetch()`.
-* A non-zero exit code never fails anything by itself.
-  The task program decides which exit codes matter, and kizz warns loudly about the ones that it leaves unchecked.
-* Each task starts with an empty environment, and the task chooses every variable that its commands see.
+1. **Discover**: Starting in the current directory,
+   kizz finds every `kizz.md` file at or below it and parses its named `starlark` blocks and `## Tag:` documentation sections.
+2. **Evaluate**: Each task is a small [Starlark][starlark-spec] program that constructs its environment
+   (starting from empty), calls `run(...)`, reads or writes files with `fs`, and decides what counts as failure.
+3. **Check & trace**: Before executing a `run()` command, kizz checks its recorded dependencies against the file system in parallel.
+   If nothing changed, it replays the cached exit status and output.
+   Otherwise, it runs the command under `ptrace` + seccomp-BPF and records every path the process tree touched.
+4. **Settle**: If any command ran or a task program modified a file,
+   kizz learns producer-consumer edges and checks tasks again in a confirming pass until nothing changes.
+
+## Commands at a glance
+
+| Command | Purpose |
+| --- | --- |
+| `kizz build <tag...>` | Run all tasks matching any of the given tags (e.g. `kizz build fix ci`). |
+| `kizz run <name> [-- args...]` | Run one `runnable` task with live output and optional arguments. |
+| `kizz list [tag...]` | List runnable tasks and build tags with their Markdown doc summaries. |
+| `kizz why [target]` | Explain why commands ran or were cached in the most recent build. |
+| `kizz execute --output=FILE -- <cmd>` | Trace any command outside `kizz.md` and report every path it touched. |
+| `kizz cache clean \| reset` | Prune stale entries or wipe cached records. |
+| `kizz completions <shell>` | Emit dynamic tab-completion setup for Bash, Zsh, Fish, or Elvish. |
+
+Pass `--help` after a task name (`kizz run <name> --help`) or build tag
+(`kizz build <tag> --help`) to render its Markdown documentation directly in your terminal.
+
+## Core design principles
+
+* **No hand-written dependency lists.**
+  Kizz observes dependencies from real execution; missing paths that a tool probed are dependencies too.
+* **Tool-agnostic.**
+  Kizz has no built-in knowledge of Cargo, Go, npm, or any other tool.
+  Tool caches are tracked like normal files until you exclude them with `ignore=[...]`.
+* **Explicit environments.**
+  Every task starts with an empty environment and opts into only the variables it needs (`env.inherit("PATH")`).
+* **Explainable by default.**
+  Every re-run has a concrete reason, access kind, and last-writer attribution in `kizz why` and `--explain`.
+* **Explicit error handling.**
+  A non-zero exit code never fails a task silently—either pass `expect=[0]` or inspect `result.rc`.
+  Unchecked non-zero exits produce warnings (or fail under `--fail-unchecked`).
+* **Git-independent.**
+  Discovery depends only on the directory tree, never on Git.
 
 ## What kizz is not
 
-Kizz is deliberately narrow.
-It is not:
-
-* Hermetic.
-  Commands see the real file system, and kizz records what they use instead of limiting what they may use.
-* A sandbox.
-  Task programs read and write files anywhere and run any command, and a path such as `../../common.txt` is never a violation.
-  Run kizz in a container when you want isolation.
-* A dependency manager.
-  It resolves no versions and no transitive dependencies.
-  It fetches exactly the modules and files that a task program names by URL, and nothing else.
-* A remote cache.
-  The cache belongs to one machine and one user, and a shared remote cache is not wanted.
-* A host for build daemons, such as the Gradle or Kotlin daemons or an `sccache` server.
-  Their work happens outside the traced process tree, so kizz cannot track it; builds that need them should use another tool.
-* A tool with knowledge of other tools.
-  It tracks a tool's caches at file level like any other files, and adds no exceptions for any tool.
-* A tool for any system but Linux on x86_64.
-  Other operating systems are not a goal.
-  Planned: an aarch64 tracer; today kizz traces only on x86_64, as [planned features](@/guide/planned.md) says.
-
-`kizz execute` is a diagnostic tool, not a replacement for `strace`: it reports paths and how they were used, not every call.
+* **Not a sandbox or hermetic runner.** Tasks see the real file system.
+  Use a container when you need isolation.
+* **Not a package manager.**
+  `fetch()` and remote `load()` retrieve exact URLs you specify, without version solving.
+* **Not a remote cache.**
+  The cache is local to one machine and user.
+* **Not a daemon host.**
+  Background build daemons (Gradle, `sccache`, etc.) do work outside the traced process tree,
+  so kizz cannot observe their file accesses.
+* **Linux x86_64 only** today (Linux 5.4+ with `ptrace` and seccomp-BPF).
+  An aarch64 tracer is listed in [Planned features](@/guide/planned.md).
 
 ## Prior art
 
-Kizz belongs to a known family of tracing build systems.
-These are the closest:
-
-* [Riker](https://www.usenix.org/conference/atc22/presentation/curtsinger) traces plain build scripts with `ptrace` and seccomp-BPF,
-  as kizz does; its tracer design and system-call coverage are the reference for kizz's tracer.
-* [Rattle](https://arxiv.org/abs/2007.12737) runs traced commands speculatively and detects ordering hazards.
-  It informs kizz's learned order and its passes.
-* [BuildXL's two-phase cache lookup][buildxl] matches kizz's cache check: a key built from what is known before running,
-  followed by the recorded inputs.
+* [Riker](https://www.usenix.org/conference/atc22/presentation/curtsinger) — tracing build scripts with `ptrace` and seccomp-BPF;
+  the reference for kizz's tracer.
+* [Rattle](https://arxiv.org/abs/2007.12737) — speculative execution and learned ordering passes.
+* [BuildXL's two-phase cache lookup][buildxl] — step-key lookup followed by observed input validation.
 
 [buildxl]: https://github.com/microsoft/BuildXL/blob/master/Documentation/Wiki/Advanced-Features/Two-Phase-Cache-Lookup.md
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"

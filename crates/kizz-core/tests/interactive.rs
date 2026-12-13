@@ -410,8 +410,14 @@ fn failure(report: &RunReport) -> TestResult<String> {
 #[test]
 fn the_mark_in_a_task_not_marked_interactive_fails_the_task() -> TestResult {
     let fixture = Fixture::new(&[
-        ("name=plain", "run(\"tool\", \"out:x\", interactive = True)"),
-        ("ci", "run(\"tool\", \"out:y\", interactive = True)"),
+        (
+            "plain runnable",
+            "run(\"tool\", \"out:x\", interactive = True)",
+        ),
+        (
+            "build tags=[ci]",
+            "run(\"tool\", \"out:y\", interactive = True)",
+        ),
     ])?;
     let (report, asked) = fixture.run("plain", Options::default())?;
     let message = failure(&report)?;
@@ -431,7 +437,7 @@ fn the_mark_in_a_task_not_marked_interactive_fails_the_task() -> TestResult {
     let tasks: Vec<TaskInfo> = project
         .tasks
         .iter()
-        .filter(|task| task.options.name.is_none())
+        .filter(|task| !task.targets.is_empty())
         .map(|task| TaskInfo::new(task, &["ci".to_owned()]))
         .collect::<Result<_, _>>()?;
     let store = Store::open(fixture.cache.path())?;
@@ -464,7 +470,7 @@ fn the_mark_in_a_task_not_marked_interactive_fails_the_task() -> TestResult {
         .ok_or("the build did not fail")?
         .to_string();
     assert!(
-        failed.contains("the task `Task 1` is not marked `interactive=true`"),
+        failed.contains("the task `build` is not marked `interactive=true`"),
         "{failed}"
     );
     assert_eq!(answer.take(), 0);
@@ -480,11 +486,11 @@ fn the_mark_in_a_task_not_marked_interactive_fails_the_task() -> TestResult {
 fn stdin_with_the_mark_fails_and_untraced_is_no_error() -> TestResult {
     let fixture = Fixture::new(&[
         (
-            "name=both interactive=true",
+            "both interactive",
             "run(\"tool\", \"out:x\", interactive = True, stdin = \"y\")",
         ),
         (
-            "name=untraced interactive=true",
+            "untraced interactive",
             "a = run(\"tool\", \"out:a\", interactive = True, untraced = True)\nb = \
              run(\"tool\", \"out:b\", untraced = True)\nprint(a.stdout == \"\", b.stdout.strip())",
         ),
@@ -523,7 +529,7 @@ fn stdin_with_the_mark_fails_and_untraced_is_no_error() -> TestResult {
 #[test]
 fn every_command_of_an_interactive_task_is_untraced_and_runs_every_time() -> TestResult {
     let fixture = Fixture::new(&[(
-        "name=shell interactive=true",
+        "shell interactive",
         "a = run(\"tool\", \"out:before\", stdin = \"text\")\nb = run(\"tool\", \"out:typed\", \
          interactive = True)\nc = run(\"tool\", \"out:after\")\nprint(a.stdout.strip(), \
          a.cached, b.stdout == \"\", b.stderr == \"\", b.rc, b.cached, c.stdout.strip(), c.cached)",
@@ -601,7 +607,7 @@ fn every_command_of_an_interactive_task_is_untraced_and_runs_every_time() -> Tes
 #[test]
 fn identical_commands_of_an_interactive_task_both_run() -> TestResult {
     let fixture = Fixture::new(&[(
-        "name=twice interactive=true",
+        "twice interactive",
         "run(\"tool\", \"out:same\")\nrun(\"tool\", \"out:same\")",
     )])?;
     for no_cache in [false, true] {
@@ -619,7 +625,7 @@ fn identical_commands_of_an_interactive_task_both_run() -> TestResult {
 #[test]
 fn a_marked_command_with_merged_capture_has_empty_output() -> TestResult {
     let fixture = Fixture::new(&[(
-        "name=merged interactive=true",
+        "merged interactive",
         "r = run(\"tool\", \"out:x\", interactive = True, capture = \"merged\")\nprint(r.output == \"\", \
          r.cached)",
     )])?;
@@ -636,11 +642,11 @@ fn a_marked_command_with_merged_capture_has_empty_output() -> TestResult {
 fn expect_and_unchecked_exits_work_for_a_marked_command() -> TestResult {
     let fixture = Fixture::new(&[
         (
-            "name=expect interactive=true",
+            "expect interactive",
             "run(\"tool\", \"exit:3\", interactive = True, expect = [0])",
         ),
         (
-            "name=unchecked interactive=true",
+            "unchecked interactive",
             "run(\"tool\", \"exit:3\", interactive = True)",
         ),
     ])?;
@@ -671,7 +677,7 @@ fn expect_and_unchecked_exits_work_for_a_marked_command() -> TestResult {
 #[test]
 fn every_other_parameter_works_with_the_mark() -> TestResult {
     let fixture = Fixture::new(&[(
-        "name=all interactive=true",
+        "all interactive",
         "r = run(\"tool\", \"out:x\", interactive = True, stream = True, always = True, untraced \
          = True, env = {\"A\": \"1\"}, cwd = \"bin\", network = True, ignore = [\"tmp/**\"], \
          track = [\"/proc/cpuinfo\"], timestamps = True, machine = [\"kernel\"], expect = [0])\n\
@@ -698,15 +704,12 @@ fn every_other_parameter_works_with_the_mark() -> TestResult {
 fn without_a_terminal_an_interactive_task_fails_before_its_program() -> TestResult {
     let fixture = Fixture::new(&[
         (
-            "name=shell interactive=true",
+            "shell interactive",
             "print(\"started\")\nrun(\"tool\", \"out:before\")\nrun(\"tool\", \"out:typed\", \
              interactive = True)",
         ),
-        ("name=first interactive=true", "fail(\"the program ran\")"),
-        (
-            "name=quiet interactive=true",
-            "run(\"tool\", \"out:plain\")",
-        ),
+        ("first interactive", "fail(\"the program ran\")"),
+        ("quiet interactive", "run(\"tool\", \"out:plain\")"),
     ])?;
     let no_terminal = Options {
         no_terminal: true,
@@ -731,7 +734,7 @@ fn without_a_terminal_an_interactive_task_fails_before_its_program() -> TestResu
 /// The terminal check is never asked for a task that is not marked interactive.
 #[test]
 fn the_terminal_check_is_not_asked_for_other_tasks() -> TestResult {
-    let fixture = Fixture::new(&[("name=plain", "run(\"tool\", \"out:x\")")])?;
+    let fixture = Fixture::new(&[("plain runnable", "run(\"tool\", \"out:x\")")])?;
     let (report, asked) = fixture.run("plain", Options {
         no_terminal: true,
         ..Options::default()
@@ -748,7 +751,7 @@ fn the_terminal_check_is_not_asked_for_other_tasks() -> TestResult {
 #[test]
 fn the_mark_changes_the_step_key() -> TestResult {
     let fixture = Fixture::new(&[(
-        "name=keys interactive=true",
+        "keys interactive",
         "run(\"tool\", \"out:x\")\nrun(\"tool\", \"out:x\", interactive = True)",
     )])?;
     fixture.run("keys", Options::default())?;

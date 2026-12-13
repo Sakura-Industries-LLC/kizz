@@ -300,7 +300,7 @@ impl Harness {
             relative_file: PathBuf::from("kizz.md"),
             line: 3,
             index,
-            name: None,
+            name: "build".to_owned(),
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],
@@ -976,13 +976,13 @@ fn a_remote_module_may_use_fs_but_not_run_at_top_level() -> TestResult {
 
 /// The `kizz.md` of three tasks of target `ci` that load `https://h/lib.star`, and
 /// of a fourth that loads nothing.
-const THREE_TASKS: &str = "# One\n\n```starlark ci\nload(\"https://h/lib.star\", \
+const THREE_TASKS: &str = "# One\n\n```starlark task-1 tags=[ci]\nload(\"https://h/lib.star\", \
                            \"flag\")\nenv.inherit(\"PATH\")\nrun(\"tool\", flag)\n```\n\n# \
-                           Two\n\n```starlark ci\nload(\"https://h/lib.star\", \
+                           Two\n\n```starlark task-2 tags=[ci]\nload(\"https://h/lib.star\", \
                            \"flag\")\nenv.inherit(\"PATH\")\nrun(\"tool\", flag, \"2\")\n```\n\n# \
-                           Three\n\n```starlark ci\nload(\"https://h/lib.star\", \
+                           Three\n\n```starlark task-3 tags=[ci]\nload(\"https://h/lib.star\", \
                            \"flag\")\nenv.inherit(\"PATH\")\nrun(\"tool\", flag, \"3\")\n```\n\n# \
-                           Other\n\n```starlark ci\nenv.inherit(\"PATH\")\nrun(\"tool\", \
+                           Other\n\n```starlark task-4 tags=[ci]\nenv.inherit(\"PATH\")\nrun(\"tool\", \
                            \"other\")\n```\n";
 
 /// The tasks of the project's `kizz.md`.

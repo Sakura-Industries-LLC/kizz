@@ -93,8 +93,8 @@ impl Project {
         fs::write(
             root.join("kizz.md"),
             format!(
-                "# Deep\n\n```starlark deep name=deep\nnested = []\nfor _ in range({DEPTH}):\n    nested = \
-                 [nested]\nprint(\"built\")\n```\n\n# Ok\n\n```starlark ok name=ok\nprint(\"ok\", debug = True)\n```\n"
+                "# Deep\n\n```starlark deep tags=[deep] runnable\nnested = []\nfor _ in range({DEPTH}):\n    nested = \
+                 [nested]\nprint(\"built\")\n```\n\n# Ok\n\n```starlark ok tags=[ok] runnable\nprint(\"ok\", debug = True)\n```\n"
             ),
         )?;
         Ok(Self {

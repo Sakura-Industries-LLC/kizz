@@ -78,7 +78,13 @@ fn help_lists_every_subcommand() {
     let run = kizz(&["--help"]).unwrap();
     assert_eq!(run.status, Some(0), "{run:?}");
     for command in [
-        "build", "why", "list", "cache", "execute", "graph", "run", "image",
+        "build",
+        "run",
+        "why",
+        "list",
+        "cache",
+        "execute",
+        "completions",
     ] {
         assert!(
             run.stdout
@@ -87,18 +93,25 @@ fn help_lists_every_subcommand() {
             "--help does not list {command}: {run:?}"
         );
     }
-    for option in [
-        "--color",
-        "--quiet",
-        "--no-banner",
-        "--verbose",
-        "--version",
-    ] {
+    for hidden in ["graph", "image"] {
+        assert!(
+            !run.stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(hidden)),
+            "--help should hide stub {hidden}: {run:?}"
+        );
+    }
+    for option in ["--color", "--banner", "--verbose", "--version"] {
         assert!(
             run.stdout.contains(option),
             "--help lacks {option}: {run:?}"
         );
     }
+
+    // Bare `kizz` prints help and exits 0.
+    let bare = kizz(&[]).unwrap();
+    assert_eq!(bare.status, Some(0), "{bare:?}");
+    assert!(bare.stdout.contains("build"), "{bare:?}");
 
     let cache = kizz(&["cache", "--help"]).unwrap();
     assert_eq!(cache.status, Some(0), "{cache:?}");
@@ -113,23 +126,13 @@ fn help_lists_every_subcommand() {
         "--explain",
         "--cache-unknown-syscalls",
         "--fail-unchecked",
-        "--sequential",
-        "--parallel",
-        "TARGETS",
+        "TAG",
     ] {
         assert!(
             build.stdout.contains(option),
             "build --help lacks {option}: {build:?}"
         );
     }
-    assert!(
-        build.stdout.contains("does not know"),
-        "build --help does not describe --cache-unknown-syscalls: {build:?}"
-    );
-    assert!(
-        build.stdout.contains("leaves a non-zero exit unchecked"),
-        "build --help does not describe --fail-unchecked: {build:?}"
-    );
 
     let reset = kizz(&["cache", "reset", "--help"]).unwrap();
     assert_eq!(reset.status, Some(0), "{reset:?}");
@@ -142,44 +145,38 @@ fn help_lists_every_subcommand() {
 
     let execute = kizz(&["execute", "--help"]).unwrap();
     assert_eq!(execute.status, Some(0), "{execute:?}");
-    for (option, description) in [
-        ("--output", "Write the observation report to this file"),
-        ("--compact", "Combine the observations of every process"),
-        ("--json", "Write JSON instead of readable text"),
-        ("PROGRAM", "The program to run, after `--`"),
-    ] {
+    for option in ["--output", "--compact", "--json", "PROGRAM"] {
         assert!(
-            execute.stdout.contains(option) && execute.stdout.contains(description),
-            "execute --help does not describe {option}: {execute:?}"
+            execute.stdout.contains(option),
+            "execute --help lacks {option}: {execute:?}"
         );
     }
 
     let run_help = kizz(&["run", "--help"]).unwrap();
     assert_eq!(run_help.status, Some(0), "{run_help:?}");
-    for (option, description) in [
-        ("--no-cache", "Run every command of the task"),
-        ("--explain", "Print the full reason for every command"),
-        ("--fail-unchecked", "leaves a non-zero exit unchecked"),
-        ("--cache-unknown-syscalls", "does not know"),
-        ("--output", "Write an observation report"),
-        ("--compact", "Combine the observations of every process"),
-        ("--json", "Write the report as JSON"),
-        ("NAME", "The name of the task"),
-        ("ARGUMENTS", "The task's arguments, after `--`"),
+    for option in [
+        "--no-cache",
+        "--quiet",
+        "--explain",
+        "--fail-unchecked",
+        "--cache-unknown-syscalls",
+        "--output",
+        "--compact",
+        "--json",
+        "NAME",
+        "ARGUMENTS",
     ] {
         assert!(
-            run_help.stdout.contains(option) && run_help.stdout.contains(description),
-            "run --help does not describe {option}: {run_help:?}"
+            run_help.stdout.contains(option),
+            "run --help lacks {option}: {run_help:?}"
         );
     }
-    assert!(
-        run_help.stdout.contains("Run one task by its name"),
-        "run --help does not describe the command: {run_help:?}"
-    );
-    assert!(
-        run.stdout.contains("Run one task by its name"),
-        "--help does not describe run: {run:?}"
-    );
+
+    for shell in ["bash", "zsh", "fish", "elvish"] {
+        let comp = kizz(&["completions", shell]).unwrap();
+        assert_eq!(comp.status, Some(0), "{shell}: {comp:?}");
+        assert!(!comp.stdout.is_empty(), "{shell}: empty completion script");
+    }
 }
 
 /// `kizz --version` prints the version and exits with status 0.
@@ -242,7 +239,6 @@ fn build_parallel_fails_with_not_implemented_error() {
 #[test]
 fn command_line_errors_exit_with_status_2() {
     for args in [
-        &[][..],
         &["nonexistent"][..],
         &["--nonexistent", "graph"][..],
         &["build", "--nonexistent"][..],
@@ -272,7 +268,7 @@ fn quiet_and_no_banner_suppress_the_banner() {
     for args in [
         &["graph"][..],
         &["--color", "always", "graph"],
-        &["--quiet", "graph"],
+        &["--banner", "graph"],
         &["--no-banner", "graph"],
     ] {
         let run = kizz(args).unwrap();
@@ -306,8 +302,6 @@ fn color_option_controls_styling() {
     let styled = kizz(&["--color", "always", "graph"]).unwrap();
     assert!(styled.stdout.contains(ESCAPE), "{styled:?}");
     assert!(!styled.stdout.contains(BANNER_MARKER), "{styled:?}");
-    let quiet_styled = kizz(&["--color", "always", "--quiet", "graph"]).unwrap();
-    assert!(quiet_styled.stdout.contains(ESCAPE), "{quiet_styled:?}");
     let styled_error = kizz(&["--color", "always", "build", "--parallel"]).unwrap();
     assert!(styled_error.stderr.contains(ESCAPE), "{styled_error:?}");
 

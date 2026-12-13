@@ -270,7 +270,7 @@ fn a_mirror_follows_a_local_repository() -> TestResult {
     fs::write(
         fixture.project.join("kizz.md"),
         format!(
-            "# Mirror\n\n```starlark ci\nfetch(\"{url}\", \"mirror/\", match=[\"**/*.md\"])\n```\n"
+            "# Mirror\n\n```starlark task-1 tags=[ci]\nfetch(\"{url}\", \"mirror/\", match=[\"**/*.md\"])\n```\n"
         ),
     )?;
 
@@ -329,8 +329,8 @@ fn a_vendoring_task_runs_only_by_its_name() -> TestResult {
     fs::write(
         fixture.project.join("kizz.md"),
         format!(
-            "# Project\n\n## Vendor the docs\n\n```starlark name=vendor-docs\nfetch(\"{url}\", \
-             \"vendored/\", vendor=True)\n```\n\n## Build\n\n```starlark ci\nfs.write(\"out.txt\", \
+            "# Project\n\n## Vendor the docs\n\n```starlark vendor-docs runnable\nfetch(\"{url}\", \
+             \"vendored/\", vendor=True)\n```\n\n## Build\n\n```starlark task-2 tags=[ci]\nfs.write(\"out.txt\", \
              \"built\\n\")\n```\n"
         ),
     )?;

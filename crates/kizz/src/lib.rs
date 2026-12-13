@@ -13,10 +13,13 @@
 mod build;
 mod cache;
 pub mod cli;
+mod complete;
 pub mod environment;
 mod execute;
 mod fetchers;
+mod help;
 mod list;
+mod markdown;
 mod run;
 mod signals;
 mod ui;

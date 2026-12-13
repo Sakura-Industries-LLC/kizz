@@ -3,161 +3,163 @@ title = "Getting started"
 weight = 2
 +++
 
-This page takes you from building kizz to a first `kizz.md`, a first build, and first uses of `kizz execute` and `kizz run`.
+Go from installing kizz to running your first cached build, interactive help, and tab completion in a few minutes.
 
-## What kizz needs
+## Requirements
 
-* Linux 5.4 or later, on x86_64.
-  Kizz needs Linux 5.4 or later because its tracer collects the first process of each command by a process descriptor:
-  it opens the descriptor with `pidfd_open` and collects the process with `waitid` and `P_PIDFD`, which Linux 5.4 added.
-  There is no fallback for older kernels.
-* Permission to trace: kizz traces commands with `ptrace` and installs a seccomp-bpf filter in each process it starts.
-  Where `ptrace` or seccomp is refused, for example by the security settings of a container, kizz cannot run commands.
-* No other operating system or processor: the tracer is for x86_64 Linux.
-  Planned: an aarch64 tracer, which [planned features](@/guide/planned.md) describes.
+* **Linux 5.4 or later on x86_64** (`pidfd_open` and `waitid` with `P_PIDFD` are required by the tracer).
+* **Permission to trace**: `ptrace` and seccomp-BPF must be allowed (some locked-down containers restrict them).
+* Commands run under `no_new_privs`, so setuid binaries such as `sudo` will not elevate privileges.
 
-Each command that kizz starts also runs with the `no_new_privs` flag of Linux,
-so a set-user-ID program such as `sudo` does not gain privileges under kizz.
+## Installation
 
-## Building kizz
+### Prebuilt binary
 
-Kizz is written in Rust and needs Rust 1.100 or later.
-Build it with Cargo from a checkout of its repository:
+Download the latest release archive from [GitHub Releases](https://github.com/Sakura-Industries-LLC/kizz/releases/latest),
+extract `kizz`, and place it on your `PATH`.
+
+### Build from source
+
+Requires Rust 1.100 or later:
 
 ```sh
-cargo build --release
+cargo install --path crates/kizz
 ```
 
-The binary is `target/release/kizz`; put it, or a link to it, in a directory on your `PATH`.
-`kizz --help` lists the commands, and `kizz <command> --help` describes each one.
+If you are developing kizz itself, run `./bootstrap.sh` from the repository root to install `kizz` and its pinned `mise` tools.
 
-Every command except `kizz execute` prints a banner first, unless `--quiet` or `--no-banner` is given.
-The examples in this guide pass `--no-banner`, so their output shows only what the command itself prints.
+### Enable shell tab completion
 
-## A first kizz.md
+Kizz includes dynamic tab completion for build tags, runnable task names (with doc summaries), and `kizz why` targets:
 
-Make a directory with a file named `notes.txt` that holds `one two three`, and a file named `kizz.md`:
+```sh
+# Bash
+kizz completions bash >> ~/.bash_completion
+
+# Zsh (ensure the directory is in $fpath)
+kizz completions zsh > "${fpath[1]}/_kizz"
+
+# Fish
+kizz completions fish > ~/.config/fish/completions/kizz.fish
+
+# Elvish
+kizz completions elvish >> ~/.config/elvish/rc.elv
+```
+
+Restart your shell (or `source` the file) and press `Tab` after `kizz build `, `kizz run `, or `kizz why `.
+
+## Write your first `kizz.md`
+
+Create a directory with `notes.txt` containing `one two three`, and add `kizz.md`:
 
 ````markdown
 # Hello
 
-## Count the words
+## Tag: ci
 
-```starlark ci
+Checks and generates artifacts for continuous integration.
+
+## Count words
+
+Counts the words in `notes.txt` and writes the total to `out/count.txt`.
+
+```starlark count-words tags=[ci] runnable
 env.inherit("PATH")
-count = run("wc", "-w", "notes.txt", expect = [0])
+count = run("wc", "-w", "notes.txt", expect=[0])
 fs.write("out/count.txt", count.stdout)
 ```
 
 ## Greet
 
-```starlark name=greet
+Prints a greeting. Pass a name after `--` to customize it.
+
+```starlark greet runnable
 env.inherit("PATH")
 who = task.args[0] if task.args else "world"
-run("echo", "hello,", who, expect = [0])
+run("echo", "hello,", who, expect=[0])
 ```
 ````
 
-The file holds two tasks:
+Notice two things:
 
-* "Count the words" has the target `ci`, so `kizz build ci` selects it.
-  It copies `PATH` from your environment into its own, which starts empty, runs `wc`, and writes what `wc` printed to a file.
-  `expect = [0]` fails the task if `wc` exits with anything but 0.
-* "Greet" has no target and the name `greet`, so only `kizz run greet` runs it.
-  It greets its first argument, or the world.
+* Every task begins with a **name** (`count-words`, `greet`),
+  followed by optional `tags=[...]` for `kizz build` and `runnable` for `kizz run`.
+* Each task automatically binds to the Markdown heading above it
+  (`## Count words` matches `count-words`), and `## Tag: ci` documents the `ci` build tag.
 
-The [kizz.md page](@/guide/kizz-md.md) explains every part of the file.
+## Explore tasks and console help
 
-## Listing the tasks
-
-`kizz list` shows every task under the current directory, with its file, line, heading, targets and options,
-and marks each task with a name as one that `kizz run` can run, interactive or not:
+List runnable tasks and build tags:
 
 ```sh
-kizz --no-banner list
+kizz list
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci]
-kizz.md:13 (Greet) [] name=greet; runnable, not interactive
-2 tasks in 1 kizz.md file.
+Runnable tasks:
+  count-words  Counts the words in notes.txt and writes the total to out/count.txt.
+  greet        Prints a greeting.
+
+Build tags:
+  ci        (1 task)  Checks and generates artifacts for continuous integration.
+
+2 tasks in 1 kizz.md file. Use `kizz run <name> --help` or `kizz build <tag> --help` for details.
 ```
 
-## A first build
-
-`kizz build ci` runs every task tagged `ci`, in the current directory and below:
+Read a task's or tag's full Markdown documentation in your terminal:
 
 ```sh
-kizz --no-banner build ci
+kizz run count-words --help
+kizz build ci --help
+```
+
+## Run your first build
+
+```sh
+kizz build ci
 ```
 
 ```text
-Count the words  kizz.md:5  new  OK  0.1s
+count-words  kizz.md:11  new  OK  0.1s
   step 1  wc -w notes.txt  OK  0.1s
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
-Kizz printed one line for the task that ran, with its status, `new`, and its time, and one line under it for each command that ran.
-The task's one command has the task's status, so its line leaves the status out rather than repeat it.
-Because a command ran, kizz checked the task again in a second pass, in which nothing ran, so the build was finished;
-the second pass prints nothing.
-The last line says how the build ended: 1 task, none failed, 1 ran, none fully cached, and how long the build took.
-[The kizz.md page](@/guide/kizz-md.md) explains passes,
-and [the command-line reference](@/reference/command-line.md#output-of-a-build) every status.
+Run it again—nothing `wc` touched has changed, so kizz replays the cached result:
 
-Build again, and the task is fully cached, so kizz only counts it:
+```sh
+kizz build ci
+```
 
 ```text
 ok: 1 task unchanged  0.0s
 build succeeded: 1 task, 0 failed, 0 ran, 1 cached  0.0s
 ```
 
-The task program itself ran again, as it does in every build, but `run()` gave it the recorded result of `wc`.
-
-Now change `notes.txt` to `one two three four` and build again:
+Edit `notes.txt` to `one two three four` and build again:
 
 ```text
-Count the words  kizz.md:5  changed (1 read)  OK  0.1s
+count-words  kizz.md:11  changed (1 read)  OK  0.1s
   step 1  wc -w notes.txt  OK  0.1s
 build succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.2s
 ```
 
-The status says how many inputs changed, counted by how the command used them, here one that it read, and never which: `kizz why`,
-`--explain` and `--verbose` name them.
-
-## Asking why
-
-`kizz why` prints the reasons that the most recent build recorded, and how each command ended:
+Pass multiple tags separated by spaces to build their union (a task with both tags runs once):
 
 ```sh
-kizz --no-banner why
+kizz build fix ci
+```
+
+## Ask why a task ran
+
+```sh
+kizz why count-words
 ```
 
 ```text
-The most recent build ran 1 task under `.`.
+The most recent build ran 1 task under `kizz.md:11`.
 
-kizz.md:5 (Count the words) [ci]
-  step 1: `wc -w notes.txt`
-    exit: 0
-    ran because:
-      1 input changed:
-        read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
-    untracked /proc and /sys accesses: none
-    connections: none
-    ignored accesses: 0
-    stdout: 1 line, stderr: 0 lines
-```
-
-The build named the task `kizz.md:5`; give that to `kizz why` to see that task alone, with the whole output of each command:
-
-```sh
-kizz --no-banner why kizz.md:5
-```
-
-```text
-The most recent build ran 1 task under `kizz.md:5`.
-
-kizz.md:5 (Count the words) [ci]
+kizz.md:11 (Count words) [ci]
   step 1: `wc -w notes.txt`
     exit: 0
     ran because:
@@ -171,75 +173,39 @@ kizz.md:5 (Count the words) [ci]
     stderr: none
 ```
 
-Each changed input begins with its access kind: `read` here, because `wc` read the file.
-A `probe` would mean that the command only checked the path's existence or metadata, and never read it.
-`kizz build --explain` prints the full reasons as the build runs, for cached commands too.
-[Caching](@/guide/caching.md) lists every reason and every access kind.
+If tasks with the same name exist in subdirectories, disambiguate with `<subdir>/<name>` (for example, `kizz why crates/api/test`).
 
-## Where the cache lives
+## Run a single task with `kizz run`
 
-One cache serves every build on the machine, wherever it starts.
-Kizz finds it in this order:
+```sh
+kizz run greet -- kizz
+```
 
-1. `KIZZ_CACHE_DIR`, when it is set and not empty; it must be an absolute path.
-2. `$XDG_CACHE_HOME/kizz`, when `XDG_CACHE_HOME` is an absolute path.
-3. `~/.cache/kizz`, from an absolute `HOME`.
+```text
+run `echo hello, kizz` (step 1): never run: there is no record for this step
+hello, kizz
+run succeeded: kizz.md:21 (Greet); 1 command ran, 0 cached
+```
 
-The cache directory holds the database, in `db`, and the lock file `kizz.lock` while a command uses the cache.
-Only one command uses a cache at a time: another one waits, and says which command it is waiting for.
-The cache belongs to the machine and the user that created it: kizz refuses to use it when its recorded host name, credentials,
-umask, architecture or CPU model differ from the current ones.
-`kizz cache clean` and `kizz cache reset` clean it up, as [caching](@/guide/caching.md) explains.
+Pass `--quiet` after `run` for compact build-style output without live streaming.
+Run `kizz run` with no arguments to list all runnable tasks.
 
-## A first kizz execute
-
-`kizz execute` runs any command and writes a report of every path that it touched, process by process.
-It needs no `kizz.md`, and it never uses the cache.
-Here it runs a pipeline through `sh` in the same directory:
+## Trace any command with `kizz execute`
 
 ```sh
 kizz execute --output=report.txt -- sh -c 'cat notes.txt | wc -w'
 ```
 
-The command's output, `4`, goes to the terminal as usual, and `report.txt` holds the report.
-[Observing a command](@/guide/execute.md) shows the report and explains how to read it.
+The command's output goes to your terminal as usual, and `report.txt` records every file, directory,
+and program touched across the whole process tree.
 
-## A first kizz run
+## Where the cache lives
 
-`kizz run` runs one task by its name, and shows each command and its output as it runs:
+Kizz uses one local cache per machine and user, resolved in this order:
 
-```sh
-kizz --no-banner run greet
-```
+1. `KIZZ_CACHE_DIR` (must be an absolute path)
+2. `$XDG_CACHE_HOME/kizz`
+3. `~/.cache/kizz`
 
-```text
-run `echo hello, world` (step 1): never run: there is no record for this step
-hello, world
-run succeeded: kizz.md:13 (Greet); 1 command ran, 0 cached
-```
-
-The words after `--` are the task's arguments:
-
-```sh
-kizz --no-banner run greet -- kizz
-```
-
-```text
-run `echo hello, kizz` (step 1): the arguments changed (1 word)
-hello, kizz
-run succeeded: kizz.md:13 (Greet); 1 command ran, 0 cached
-```
-
-With `--quiet` after `run`, it prints what a build prints, without the command's output:
-
-```sh
-kizz --no-banner run --quiet greet -- again
-```
-
-```text
-greet  kizz.md:13  args changed  OK  0.0s
-  step 1  echo hello, again  OK
-run succeeded: 1 task, 0 failed, 1 ran, 0 cached  0.1s
-```
-
-[Running one task](@/guide/run.md) explains `kizz run` in full.
+Use `kizz cache clean` to prune entries for deleted files, or `kizz cache reset` to wipe cached entries for the current directory
+(or `--all` for the whole cache).

@@ -58,6 +58,8 @@ pub struct TaskIdentity {
     pub id: TaskId,
     /// The line of the block's opening fence, counting from 1.
     pub line: u32,
+    /// The task's name, if any.
+    pub name: Option<String>,
     /// The nearest heading above the block, if there is one.
     pub heading: Option<String>,
     /// The targets on the block, in the order written.
@@ -81,6 +83,7 @@ impl TaskIdentity {
                 index: task.index,
             },
             line: u32::try_from(task.line).unwrap_or(u32::MAX),
+            name: Some(task.name.clone()),
             heading: task.heading.clone(),
             targets: task.targets.clone(),
             program: program.hash(),
@@ -120,6 +123,7 @@ impl TaskIdentity {
             block: ContentHash(self.parts.block),
             modules: self.parts.modules.clone(),
             fetches,
+            name: self.name.clone(),
         }
     }
 }
@@ -755,6 +759,7 @@ mod tests {
                 remote("https://h/r.star", 6, "\"1\""),
             ],
             fetches: Vec::new(),
+            name: Some("old".to_owned()),
         }
     }
 

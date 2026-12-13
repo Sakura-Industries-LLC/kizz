@@ -58,7 +58,7 @@ fn info(
         relative_file: "kizz.md".into(),
         line,
         index,
-        name: name.map(str::to_owned),
+        name: name.or(heading).unwrap_or("task").to_owned(),
         heading: heading.map(str::to_owned),
         targets: vec!["ci".to_owned()],
         selected: vec!["ci".to_owned()],
@@ -733,10 +733,10 @@ fn a_task_line_names_the_task_and_shows_the_pass_from_pass_two() {
         progress::task_line(&render(), 1, &headed),
         "Build  kizz.md:7  new  OK  1.2s"
     );
-    let bare = run(info(None, None, 7, 0), decisions(), 0);
+    let bare = run(info(Some("bare"), None, 7, 0), decisions(), 0);
     assert_eq!(
         progress::task_line(&render(), 3, &bare),
-        "kizz.md:7  kizz.md:7  pass 3  new  OK  1.2s"
+        "bare  kizz.md:7  pass 3  new  OK  1.2s"
     );
 }
 

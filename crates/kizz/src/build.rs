@@ -248,10 +248,10 @@ struct RecordSink {
     file: Option<PathBuf>,
 }
 
-/// Build the tasks that `targets` selects under the current directory, and return
+/// Build the tasks that `tags` selects under the current directory, and return
 /// the exit status.
 pub(crate) fn run(
-    targets: Option<&str>,
+    tags: &[String],
     options: Options,
     records: &Records,
     preload: Preload,
@@ -273,16 +273,16 @@ pub(crate) fn run(
         Some(Err(message)) => return failure(&message),
         None => None,
     };
-    let Some(targets) = targets else {
+    if tags.is_empty() {
         return missing_target(&cwd);
-    };
-    let expression = match targets.parse::<TargetExpr>() {
+    }
+    let expression = match TargetExpr::from_tags(tags) {
         Ok(expression) => expression,
         Err(error) => return failure(&error.to_string()),
     };
     let sink = (records.json || file.is_some()).then(|| {
         RecordSink {
-            targets: targets.to_owned(),
+            targets: expression.to_string(),
             json: records.json,
             file,
         }
@@ -763,7 +763,7 @@ fn missing_target(cwd: &Path) -> ExitCode {
     };
     let warnings = print_warnings(&project.warnings);
     ui::print_error(&format!(
-        "no target given; give one target, or several joined with `+`; {}",
+        "no tag given; give one or more tags, such as `kizz build fix ci`; {}",
         available_targets(&project)
     ));
     ui::print_warning_summary(&warnings);
@@ -778,10 +778,10 @@ fn available_targets(project: &Project) -> String {
         .flat_map(|task| task.targets.iter().map(String::as_str))
         .collect();
     if targets.is_empty() {
-        "there is no task under `.`".to_owned()
+        "there is no build task under `.`".to_owned()
     } else {
         let targets: Vec<&str> = targets.into_iter().collect();
-        format!("the available targets are: {}", targets.join(", "))
+        format!("the available tags are: {}", targets.join(", "))
     }
 }
 
@@ -2332,7 +2332,7 @@ mod tests {
                 relative_file: "kizz.md".into(),
                 line: 3,
                 index: 0,
-                name: None,
+                name: "build".to_owned(),
                 heading: Some("Build".to_owned()),
                 targets: vec!["ci".to_owned()],
                 selected: vec!["ci".to_owned()],

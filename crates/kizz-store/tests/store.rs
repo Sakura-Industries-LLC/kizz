@@ -175,6 +175,7 @@ fn task_record(n: u8) -> TaskRecord {
         block: ContentHash([n; 32]),
         modules: Vec::new(),
         fetches: Vec::new(),
+        name: Some(format!("task-{n}")),
     }
 }
 

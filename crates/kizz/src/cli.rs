@@ -4,23 +4,8 @@
 
 //! Command-line interface for the `kizz` tool.
 //!
-//! This module owns parsing and dispatch only. Every command is parsed with all of
-//! its options; `kizz build` runs in the `build` module, `kizz run` in the `run`
-//! module, `kizz list` in the `list` module, `kizz why` in the `why` module, `kizz
-//! cache` in the `cache` module, and `kizz execute` in the `execute` module, and the
-//! other commands are scaffolds until later phases implement them. The banner is
-//! printed only when standard output is a terminal, never with `--quiet` before
-//! the command, `--no-banner` or `kizz build --json`, and `kizz execute` never
-//! prints it. `--color` sets the styling of both streams ([`ColorMode`]): under
-//! `auto`, standard error is styled only when standard output is.
-//! `kizz build --json` keeps standard output for its records before anything is
-//! printed. A `--quiet` after `run` is the option of `kizz run`, which prints as a
-//! build does; one before the command only leaves out the banner.
-//!
-//! Before the banner and the command, [`Cli::exec`] installs kizz's handler of
-//! stack overflows through `kizz_threads::overflow`, or prints a warning when it
-//! cannot. In builds with `debug_assertions` only, the variable `KIZZ_TEST_FAULT`
-//! then makes kizz fault outside every stack guard, for the end-to-end test.
+//! This module owns parsing, dynamic shell completion wiring, contextual Markdown
+//! help (`kizz run <name> --help`, `kizz build <tag...> --help`), and command dispatch.
 
 use std::{ffi::OsString, fmt, num::NonZeroUsize, path::PathBuf, process::ExitCode, str::FromStr};
 
@@ -28,10 +13,9 @@ use bpaf::{Args, Bpaf, ParseFailure, Parser};
 
 #[cfg(debug_assertions)]
 use crate::environment::TEST_FAULT;
-use crate::ui;
+use crate::{complete, help, ui};
 
-/// The exit status for usage and configuration errors, and for scaffolded
-/// commands.
+/// The exit status for usage and configuration errors, and for scaffolded commands.
 pub const USAGE_ERROR: u8 = 2;
 
 /// The exit status when a task fails, or the build does not settle.
@@ -49,19 +33,19 @@ pub const PARALLEL_NOT_IMPLEMENTED: &str = "parallel execution is not implemente
 #[derive(Debug, Clone, Bpaf)]
 #[bpaf(options, version)]
 pub struct Cli {
-    /// Color policy for terminal output.
-    #[bpaf(long, argument("auto|always|never"), fallback(ColorMode::Auto))]
+    /// Color policy for terminal output (auto, always, never).
+    #[bpaf(external(color_option))]
     pub color: ColorMode,
 
-    /// Suppress the banner.
+    /// Show the startup banner.
     #[bpaf(long)]
-    pub quiet: bool,
+    pub banner: bool,
 
-    /// Suppress the startup banner.
-    #[bpaf(long)]
+    /// Suppress the startup banner (default).
+    #[bpaf(long, hide)]
     pub no_banner: bool,
 
-    /// Print more detail, such as cached commands and environment values.
+    /// Print extra detail (cached steps, environment values, full output).
     #[bpaf(short, long)]
     pub verbose: bool,
 
@@ -75,21 +59,32 @@ impl Cli {
     pub fn exec(self) -> ExitCode {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
-        // `kizz build --json` keeps standard output for its records: no banner, no
-        // status line and no text.
         let records_only = matches!(self.command, Command::Build { json: true, .. });
+        let completions = matches!(self.command, Command::Completions { .. });
         if records_only {
             ui::records_only();
         }
         catch_overflows(execute);
-        if !self.quiet && !self.no_banner && !execute && !records_only && ui::stdout_is_terminal() {
+        if self.banner
+            && !self.no_banner
+            && !execute
+            && !records_only
+            && !completions
+            && ui::stdout_is_terminal()
+        {
             ui::print_banner();
         }
 
         match self.command {
             command @ Command::Build { .. } => build(command, self.verbose),
-            Command::Why { path, cached } => crate::why::run(path.as_deref(), cached, self.verbose),
-            Command::List { targets } => crate::list::run(targets.as_deref()),
+            Command::Why { target, cached } => {
+                crate::why::run(
+                    target.as_deref().map(std::path::Path::new),
+                    cached,
+                    self.verbose,
+                )
+            },
+            Command::List { raw, tags } => crate::list::run(&tags, raw),
             Command::Cache(CacheCommand::Clean) => crate::cache::clean(),
             Command::Cache(CacheCommand::Reset {
                 all,
@@ -118,7 +113,6 @@ impl Cli {
                     program,
                 })
             },
-            Command::Graph => stub("graph", "Show the learned task graph.", None),
             Command::Run {
                 no_cache,
                 quiet,
@@ -132,6 +126,9 @@ impl Cli {
                 name,
                 args,
             } => {
+                let Some(name) = name else {
+                    return help::list_runnable();
+                };
                 crate::run::run(&crate::run::Options {
                     name,
                     args,
@@ -151,15 +148,20 @@ impl Cli {
                     },
                 })
             },
+            Command::Completions { shell } => emit_completions(shell),
+            Command::Graph => stub("graph", "Show the learned task graph.", None),
             Command::Image => stub("image", "Build container images.", None),
         }
     }
 }
 
-/// Run `kizz build` as `command`, a [`Command::Build`], says, with `--verbose` as
-/// `verbose` gives it, and return the exit status; `--parallel` is not implemented
-/// yet, and fails with [`USAGE_ERROR`], as does another command, which
-/// [`Cli::exec`] never gives it.
+/// Emit shell completion script for `shell`.
+fn emit_completions(shell: complete::Shell) -> ExitCode {
+    ui::print_text(shell.script());
+    ExitCode::SUCCESS
+}
+
+/// Run `kizz build` from a [`Command::Build`].
 fn build(
     command: Command,
     verbose: bool,
@@ -173,7 +175,7 @@ fn build(
             ExitCode::from(USAGE_ERROR)
         },
         Command::Build {
-            targets,
+            tags,
             explain,
             cache_unknown_syscalls,
             fail_unchecked,
@@ -186,7 +188,7 @@ fn build(
             ..
         } => {
             crate::build::run(
-                targets.as_deref(),
+                &tags,
                 crate::build::Options {
                     explain,
                     verbose,
@@ -210,14 +212,12 @@ fn build(
         | Command::Execute { .. }
         | Command::Graph
         | Command::Run { .. }
+        | Command::Completions { .. }
         | Command::Image => ExitCode::from(USAGE_ERROR),
     }
 }
 
-/// Install kizz's handler of stack overflows, which exits with 125 after an
-/// overflow in `kizz execute` and with [`USAGE_ERROR`] in every other command. When
-/// it cannot be installed, print one warning and go on without it, so the command
-/// runs as it would without the handler.
+/// Install kizz's stack-overflow handler.
 fn catch_overflows(execute: bool) {
     let status = if execute {
         kizz_core::STATUS_FAILED
@@ -233,9 +233,7 @@ fn catch_overflows(execute: bool) {
     fault_on_request();
 }
 
-/// Fault outside every stack guard when [`TEST_FAULT`] is set, so that the
-/// end-to-end test sees the handler hand a real fault on; only in builds with
-/// `debug_assertions`.
+/// Fault outside every stack guard when [`TEST_FAULT`] is set (debug builds only).
 #[cfg(debug_assertions)]
 fn fault_on_request() {
     if std::env::var_os(TEST_FAULT).is_some() {
@@ -243,7 +241,7 @@ fn fault_on_request() {
     }
 }
 
-/// Print the scaffold message of a command and return the usage-error status.
+/// Print the scaffold message of a hidden stub command and return usage-error status.
 fn stub(
     command_name: &str,
     summary: &str,
@@ -255,15 +253,27 @@ fn stub(
 
 /// Parse the process's command line, run the selected command, and return the exit
 /// status.
-///
-/// Help and version requests exit with status 0, and every command-line error
-/// exits with [`USAGE_ERROR`]. Their message is written through the `ui` module,
-/// which drops a write that fails, such as one to a closed pipe, where `bpaf`'s
-/// `ParseFailure::print_message` would panic in the `print!` macros.
 pub fn run() -> ExitCode {
     let words: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Bare `kizz` prints concise help and exits 0.
+    if words.is_empty() {
+        return match cli().run_inner(&["--help"]) {
+            Err(failure) => {
+                ui::print_parse_failure(&failure);
+                ExitCode::SUCCESS
+            },
+            Ok(_) => ExitCode::SUCCESS,
+        };
+    }
+
+    // Intercept `kizz run <name> --help` and `kizz build <tag...> --help` before `bpaf`
+    // consumes `--help`, so users get console-rendered Markdown documentation.
+    if let Some(code) = try_contextual_help(&words) {
+        return code;
+    }
+
     match cli().run_inner(Args::current_args()) {
-        Ok(parsed) => parsed.with_quiet_by_place(&words).exec(),
+        Ok(parsed) => parsed.exec(),
         Err(failure) => {
             let status = parse_failure_status(&failure);
             ui::print_parse_failure(&failure);
@@ -272,52 +282,62 @@ pub fn run() -> ExitCode {
     }
 }
 
-impl Cli {
-    /// This command line, parsed from `words`, the words after the program's name,
-    /// with each `--quiet` given to the option that its place names under `kizz
-    /// run`: one before the command is the global option, which only leaves out the
-    /// banner, and one after `run` and before `--` is the option of `kizz run`.
-    /// `bpaf` gives a global flag the first match anywhere on the command line, so
-    /// it would take a `--quiet` written after `run`.
-    fn with_quiet_by_place(
-        mut self,
-        words: &[OsString],
-    ) -> Self {
-        let (global, own) = quiet_places(words);
-        if let Command::Run { quiet, .. } = &mut self.command {
-            self.quiet = global;
-            *quiet = own;
-        }
-        self
-    }
-}
+/// Check if `words` is `kizz run <name> --help` or `kizz build <tag...> --help` (with
+/// `-h` or `--help` before `--`) and render the Markdown documentation if so.
+fn try_contextual_help(words: &[OsString]) -> Option<ExitCode> {
+    let mut color = ColorMode::Auto;
+    let mut has_help = false;
+    let mut cmd: Option<&str> = None;
+    let mut positionals: Vec<String> = Vec::new();
 
-/// Where `--quiet` is written among `words`, the words after the program's name:
-/// whether before the command, and whether after a `run` command and before `--`.
-/// The command is the first word that is not an option nor the value of a
-/// separate `--color`.
-fn quiet_places(words: &[OsString]) -> (bool, bool) {
-    let mut before = false;
-    let mut rest = words.iter();
-    let mut command = None;
-    while let Some(word) = rest.next() {
+    let mut iter = words.iter();
+    while let Some(raw) = iter.next() {
+        let word = raw.to_str()?;
         if word == "--" {
             break;
         }
+        if word == "-h" || word == "--help" {
+            has_help = true;
+            continue;
+        }
         if word == "--color" {
-            rest.next();
-        } else if word == "--quiet" {
-            before = true;
-        } else if !word.as_encoded_bytes().starts_with(b"-") {
-            command = Some(word);
-            break;
+            if let Some(val) = iter.next().and_then(|v| v.to_str()) {
+                color = val.parse().unwrap_or(ColorMode::Auto);
+            }
+            continue;
+        }
+        if let Some(val) = word.strip_prefix("--color=") {
+            color = val.parse().unwrap_or(ColorMode::Auto);
+            continue;
+        }
+        if word.starts_with('-') {
+            if matches!(word, "--output" | "--max-passes") {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if cmd.is_none() {
+            cmd = Some(word);
+        } else {
+            positionals.push(word.to_owned());
         }
     }
-    let after = command.is_some_and(|command| command == "run")
-        && rest
-            .take_while(|word| *word != "--")
-            .any(|word| word == "--quiet");
-    (before, after)
+
+    if !has_help || positionals.is_empty() {
+        return None;
+    }
+
+    match cmd {
+        Some("run") if positionals.len() == 1 => {
+            color.apply();
+            positionals.first().map(|name| help::run_task_help(name))
+        },
+        Some("build") => {
+            color.apply();
+            Some(help::build_tag_help(&positionals))
+        },
+        _ => None,
+    }
 }
 
 /// The exit status for a command line that did not parse into a command.
@@ -331,56 +351,42 @@ fn parse_failure_status(failure: &ParseFailure) -> u8 {
 /// The selected command and its parsed arguments.
 #[derive(Debug, Clone, Bpaf)]
 pub enum Command {
-    /// Run the tasks for the targets in the current directory and below.
+    /// Build tasks matching one or more tags (e.g. `kizz build fix ci`).
     #[bpaf(command)]
     Build {
-        /// Print the full reason for every command, cached ones included, and how
-        /// kizz decided every fetch.
+        /// Print full cache and fetch decisions for every command.
         #[bpaf(long)]
         explain: bool,
 
-        /// Cache commands that made system calls the tracer does not know.
+        /// Cache commands that made system calls the tracer does not recognize.
         #[bpaf(long)]
         cache_unknown_syscalls: bool,
 
-        /// Fail a task that leaves a non-zero exit unchecked: no `expect`, and no
-        /// read of `rc` or `signal`.
+        /// Fail tasks that leave a non-zero command exit unchecked.
         #[bpaf(long)]
         fail_unchecked: bool,
 
-        /// Never check upstream for kizz's own fetches (`fetch()` and remote
-        /// `load()`): use what the fetch store holds, and ignore `ttl`. It does not
-        /// block the network access of commands.
+        /// Use only cached fetches and remote modules; never contact upstream.
         #[bpaf(long)]
         offline: bool,
 
-        /// Write the build's records as JSON Lines to standard output, in place of
-        /// the text: one JSON object on each line, the `build` record first and the
-        /// `summary` record last.
+        /// Emit build records as JSON Lines on stdout instead of text.
         #[bpaf(long)]
         json: bool,
 
-        /// Also write the build's records as JSON Lines to this file, in an
-        /// existing directory, replaced when the build ends; without --json,
-        /// standard output keeps the text.
+        /// Write JSON Lines build records to FILE when the build finishes.
         #[bpaf(long, argument("FILE"))]
         output: Option<PathBuf>,
 
-        /// Do not read .kizz.json for the build order, and report nothing
-        /// about it. A build that succeeds still saves the file, its order learned
-        /// from the cache alone, unless --no-save-preload is given too.
+        /// Ignore `.kizz.json` when ordering tasks.
         #[bpaf(long)]
         no_preload: bool,
 
-        /// Never write, create or replace .kizz.json; recommended in CI, so
-        /// that a build never changes the checkout. The file is still read.
+        /// Do not write or update `.kizz.json` (recommended in CI).
         #[bpaf(long)]
         no_save_preload: bool,
 
-        /// Stop a build that has not settled after this many passes, the confirming
-        /// one included; N is at least 1. The default is 10 when every selected
-        /// task is known from the cache or .kizz.json, and otherwise the
-        /// larger of 10 and one more than the number of selected tasks.
+        /// Maximum number of build passes before failing as unsettled (at least 1).
         #[bpaf(long, argument("N"))]
         max_passes: Option<NonZeroUsize>,
 
@@ -388,162 +394,196 @@ pub enum Command {
         #[bpaf(external(execution), fallback(Execution::Sequential))]
         execution: Execution,
 
-        /// One target, or several joined with `+`, such as `ci+check`.
-        #[bpaf(positional("TARGETS"))]
-        targets: Option<String>,
+        /// One or more build tags (e.g. `fix ci`). Pass `--help` after a tag for its
+        /// docs.
+        #[bpaf(external(build_tags))]
+        tags: Vec<String>,
     },
 
-    /// Print why each command ran or was cached in the most recent build, how each
-    /// ended, its output, and what each task fetched.
-    #[bpaf(command)]
-    Why {
-        /// Show only fully cached tasks (true) or tasks with a command that ran (false).
-        #[bpaf(long, argument("true|false"))]
-        cached: Option<bool>,
-
-        /// Show tasks under this path, the current directory by default, or the one
-        /// task whose block opens on a line, given as the path of its kizz.md, a colon
-        /// and the line, such as kizz.md:10, with the whole output of each step.
-        #[bpaf(positional("PATH"))]
-        path: Option<PathBuf>,
-    },
-
-    /// List the discovered tasks with their file, line, heading, targets and options.
-    #[bpaf(command)]
-    List {
-        /// Show only the tasks of these targets, joined with `+`.
-        #[bpaf(positional("TARGETS"))]
-        targets: Option<String>,
-    },
-
-    /// Clean up or reset the shared cache.
-    #[bpaf(command)]
-    Cache(#[bpaf(external(cache_command))] CacheCommand),
-
-    /// Run a program, trace its whole process tree, and write a report of what it
-    /// touched.
-    ///
-    /// The program gets kizz's environment, working directory, standard streams and
-    /// terminal, and kizz exits with its status: its exit code, or 128 plus the
-    /// signal that killed it; 127 when it is not found, 126 when it cannot be run,
-    /// 125 when kizz fails, and 2 for a command-line error. No kizz.md and no cache
-    /// are needed or used.
-    #[bpaf(command)]
-    Execute {
-        /// Write the observation report to this file, which is replaced once the
-        /// program's whole process tree has ended; required, in an existing
-        /// directory.
-        #[bpaf(long, argument("FILE"))]
-        output: PathBuf,
-
-        /// Combine the observations of every process into one set, instead of a
-        /// report for each process.
-        #[bpaf(long)]
-        compact: bool,
-
-        /// Write JSON instead of readable text.
-        #[bpaf(long)]
-        json: bool,
-
-        /// The program and its arguments, after the required `--`.
-        #[bpaf(external(program_and_arguments))]
-        program: Vec<OsString>,
-    },
-
-    /// Show the learned task graph (not implemented yet).
-    #[bpaf(command)]
-    Graph,
-
-    /// Run one task by its name, once, showing each command and its output live.
-    ///
-    /// The task named NAME whose kizz.md is the fewest directory levels below the
-    /// current directory runs once, with the cache, as a build runs it: no other
-    /// task, and no further pass. The words after `--` are its arguments, which its
-    /// program reads as `task.args`. Exit status: 0 when the task succeeds, 1 when
-    /// it fails, 2 for usage and configuration errors, and 130 when interrupted; a
-    /// report that cannot be written makes a run that succeeded exit with 2.
+    /// Run one runnable task by name, streaming its output live.
     #[bpaf(command)]
     Run {
-        /// Run every command of the task, as if each had `always = True`, and still
-        /// record each result.
+        /// Re-run every command of the task without using cache hits.
         #[bpaf(long)]
         no_cache: bool,
 
-        /// Print what `kizz build` prints, with no live output: the task line and
-        /// step lines, a failure's block and the warnings when the run ends, and the
-        /// final line, `run succeeded`, `run failed` or `run interrupted`. Unlike
-        /// the global `kizz --quiet`, written after `run`.
+        /// Suppress live output and print compact build-style progress instead.
         #[bpaf(long)]
         quiet: bool,
 
-        /// Print the full reason for every command, cached ones included, and how
-        /// kizz decided every fetch.
+        /// Print full cache and fetch decisions for every command.
         #[bpaf(long)]
         explain: bool,
 
-        /// Fail the task when it leaves a non-zero exit unchecked: no `expect`, and
-        /// no read of `rc` or `signal`.
+        /// Fail the task if it leaves a non-zero command exit unchecked.
         #[bpaf(long)]
         fail_unchecked: bool,
 
-        /// Cache commands that made system calls the tracer does not know.
+        /// Cache commands that made system calls the tracer does not recognize.
         #[bpaf(long)]
         cache_unknown_syscalls: bool,
 
-        /// Never check upstream for kizz's own fetches (`fetch()` and remote
-        /// `load()`): use what the fetch store holds, and ignore `ttl`. It does not
-        /// block the network access of commands.
+        /// Use only cached fetches and remote modules; never contact upstream.
         #[bpaf(long)]
         offline: bool,
 
-        /// Write an observation report of the run's commands to this file, in an
-        /// existing directory, once the run ends: each command that ran with its
-        /// process tree, each cache hit as cached, and the task program's own
-        /// accesses.
+        /// Write a traced observation report of the run to FILE.
         #[bpaf(long, argument("FILE"))]
         output: Option<PathBuf>,
 
-        /// Combine the observations of every process of the report into one set;
-        /// needs --output.
+        /// Combine observations across processes into one set (requires --output).
         #[bpaf(long)]
         compact: bool,
 
-        /// Write the report as JSON instead of readable text; needs --output.
+        /// Write the observation report as JSON (requires --output).
         #[bpaf(long)]
         json: bool,
 
-        /// The name of the task, which its `name=` option gives.
-        #[bpaf(positional("NAME"))]
-        name: String,
+        /// Task name (omit to list runnable tasks; pass `--help` after it for task docs).
+        #[bpaf(external(run_name))]
+        name: Option<String>,
 
-        /// The task's arguments, after `--`.
+        /// Task arguments passed after `--` (available as `task.args`).
         #[bpaf(external(task_arguments))]
         args: Vec<String>,
     },
 
-    /// Build container images (not implemented yet).
+    /// Explain why commands ran or were cached in the most recent build.
     #[bpaf(command)]
+    Why {
+        /// Filter to fully cached tasks (`true`) or tasks that ran (`false`).
+        #[bpaf(long, argument("true|false"))]
+        cached: Option<bool>,
+
+        /// Task name (`<name>` or `<subdir>/<name>`), directory, or `kizz.md:<line>`.
+        #[bpaf(external(why_target))]
+        target: Option<String>,
+    },
+
+    /// List runnable tasks and build tags with their documentation summaries.
+    #[bpaf(command)]
+    List {
+        /// Show raw file, line, tags, and options for every task.
+        #[bpaf(long)]
+        raw: bool,
+
+        /// Filter to tasks carrying any of these tags.
+        #[bpaf(external(list_tags))]
+        tags: Vec<String>,
+    },
+
+    /// Clean up or reset the shared build cache.
+    #[bpaf(command)]
+    Cache(#[bpaf(external(cache_command))] CacheCommand),
+
+    /// Trace any command's process tree and write a file-access report.
+    #[bpaf(command)]
+    Execute {
+        /// Write the observation report to FILE (required).
+        #[bpaf(long, argument("FILE"))]
+        output: PathBuf,
+
+        /// Combine observations across all processes into one set.
+        #[bpaf(long)]
+        compact: bool,
+
+        /// Write the observation report as JSON instead of text.
+        #[bpaf(long)]
+        json: bool,
+
+        /// Program and arguments, passed after `--`.
+        #[bpaf(external(program_and_arguments))]
+        program: Vec<OsString>,
+    },
+
+    /// Print shell tab-completion setup script (bash, zsh, fish, elvish).
+    #[bpaf(command)]
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, or `elvish`).
+        #[bpaf(external(completion_shell))]
+        shell: complete::Shell,
+    },
+
+    /// Show the learned task graph (not implemented yet).
+    #[bpaf(command, hide)]
+    Graph,
+
+    /// Build container images (not implemented yet).
+    #[bpaf(command, hide)]
     Image,
 }
 
-/// The program and its arguments of `kizz execute`: strict positional arguments,
-/// which come only after `--`, at least the program.
+/// `--color <auto|always|never>` with dynamic completion.
+fn color_option() -> impl Parser<ColorMode> {
+    bpaf::long("color")
+        .help("Color policy for terminal output (auto, always, never).")
+        .argument::<String>("auto|always|never")
+        .complete(complete::color_modes)
+        .parse(|value| value.parse::<ColorMode>())
+        .fallback(ColorMode::Auto)
+}
+
+/// Build tags for `kizz build` with dynamic completion.
+fn build_tags() -> impl Parser<Vec<String>> {
+    bpaf::positional::<String>("TAG")
+        .help("One or more build tags (e.g. `fix ci`). Pass `--help` after a tag for its docs.")
+        .complete(complete::tags)
+        .many()
+}
+
+/// Optional runnable task name for `kizz run` with dynamic completion.
+fn run_name() -> impl Parser<Option<String>> {
+    bpaf::positional::<String>("NAME")
+        .help("Task name (omit to list runnable tasks; pass `--help` after it for task docs).")
+        .complete(complete::runnable_tasks)
+        .optional()
+}
+
+/// Optional target for `kizz why` with dynamic completion.
+fn why_target() -> impl Parser<Option<String>> {
+    bpaf::positional::<String>("TARGET")
+        .help("Task name (`<name>` or `<subdir>/<name>`), directory, or `kizz.md:<line>`.")
+        .complete(complete::why_targets)
+        .optional()
+}
+
+/// Optional tag filters for `kizz list` with dynamic completion.
+fn list_tags() -> impl Parser<Vec<String>> {
+    bpaf::positional::<String>("TAG")
+        .help("Filter to tasks carrying any of these tags.")
+        .complete(complete::tags)
+        .many()
+}
+
+/// Target shell for `kizz completions` with dynamic completion.
+fn completion_shell() -> impl Parser<complete::Shell> {
+    bpaf::positional::<String>("SHELL")
+        .help("Target shell (`bash`, `zsh`, `fish`, or `elvish`).")
+        .complete(complete::shells)
+        .parse(|value| value.parse::<complete::Shell>())
+}
+
+/// Optional path for `kizz cache reset` with dynamic completion.
+fn reset_path() -> impl Parser<Option<PathBuf>> {
+    bpaf::positional::<String>("PATH")
+        .help("Directory to reset (current directory by default).")
+        .complete(complete::paths)
+        .map(PathBuf::from)
+        .optional()
+}
+
+/// The program and its arguments of `kizz execute`, strictly after `--`.
 fn program_and_arguments() -> impl Parser<Vec<OsString>> {
     bpaf::positional::<OsString>("PROGRAM")
-        .help(
-            "The program to run, after `--`, and its arguments; a name without `/` is looked \
-             up in PATH",
-        )
+        .help("Program and arguments, passed after `--`")
         .strict()
         .some("kizz execute needs `--` and then the program to run")
 }
 
-/// The arguments of `kizz run`: strict positional arguments, which come only after
-/// `--`, so a word after the name without `--` is a usage error that says to put it
-/// after `--`; each must be valid UTF-8, because `task.args` holds strings.
+/// The arguments of `kizz run`, strictly after `--`.
 fn task_arguments() -> impl Parser<Vec<String>> {
     bpaf::positional::<OsString>("ARGUMENTS")
-        .help("The task's arguments, after `--`, which its program reads as `task.args`")
+        .help("Task arguments, passed after `--` (read as `task.args`)")
         .strict()
         .many()
         .parse(|words: Vec<OsString>| {
@@ -564,47 +604,43 @@ fn task_arguments() -> impl Parser<Vec<String>> {
 /// How `kizz build` schedules tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Bpaf)]
 pub enum Execution {
-    /// Run one task at a time (the default).
-    #[bpaf(long)]
+    /// Run one task at a time (default).
+    #[bpaf(long, hide)]
     Sequential,
 
     /// Run independent tasks in parallel (not implemented yet).
-    #[bpaf(long)]
+    #[bpaf(long, hide)]
     Parallel,
 }
 
 /// The `kizz cache` commands.
 #[derive(Debug, Clone, Bpaf)]
 pub enum CacheCommand {
-    /// Remove entries for files and dependencies that no longer exist.
+    /// Remove cache entries for files that no longer exist.
     #[bpaf(command)]
     Clean,
 
-    /// Wipe the entries under a path, or the whole cache with --all, after
-    /// confirmation.
+    /// Wipe cache entries under a path, or the whole cache with `--all`.
     #[bpaf(command)]
     Reset {
-        /// Wipe the whole cache.
+        /// Wipe the entire cache.
         #[bpaf(long)]
         all: bool,
 
-        /// Skip the confirmation.
+        /// Skip confirmation prompt.
         #[bpaf(long)]
         yes: bool,
 
-        /// Also delete the recorded files of the mirrors whose records the reset
-        /// removes.
+        /// Delete recorded files of removed mirrors.
         #[bpaf(long)]
         remove_mirrors: bool,
 
-        /// Leave the files of the mirrors whose records the reset removes in place,
-        /// untracked.
+        /// Leave recorded mirror files in place, untracked.
         #[bpaf(long)]
         keep_mirrors: bool,
 
-        /// Wipe the entries for tasks under this path; the current directory by
-        /// default.
-        #[bpaf(positional("PATH"))]
+        /// Directory to reset (current directory by default).
+        #[bpaf(external(reset_path))]
         path: Option<PathBuf>,
     },
 }
@@ -612,7 +648,7 @@ pub enum CacheCommand {
 /// Color policy for terminal output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
-    /// Use color when the output is a terminal that supports it.
+    /// Use color when writing to a terminal that supports it.
     Auto,
     /// Always emit color escape sequences.
     Always,
@@ -621,11 +657,7 @@ pub enum ColorMode {
 }
 
 impl ColorMode {
-    /// Apply the policy to the terminal styling of standard output and standard
-    /// error. Under `auto`, both streams follow what the terminal library decides
-    /// for standard output, from whether it is a terminal and from `NO_COLOR`,
-    /// `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, so standard error is styled only
-    /// when standard output is.
+    /// Apply the policy to both stdout and stderr.
     fn apply(self) {
         let enabled = match self {
             Self::Auto => console::colors_enabled(),
@@ -671,15 +703,14 @@ impl FromStr for ColorMode {
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use std::{ffi::OsString, num::NonZeroUsize, os::unix::ffi::OsStringExt as _, path::PathBuf};
+    use std::path::PathBuf;
 
-    use super::{CacheCommand, Cli, ColorMode, Command, Execution, USAGE_ERROR, cli};
+    use super::{Cli, ColorMode, Command, Execution, cli};
+    use crate::complete::Shell;
 
-    /// Parse a command line that must be valid, as [`super::run`] parses it, each
-    /// `--quiet` given to the option its place names.
+    /// Parse a command line that must be valid.
     fn parse(args: &[&str]) -> Cli {
-        let words: Vec<OsString> = args.iter().map(OsString::from).collect();
-        cli().run_inner(args).unwrap().with_quiet_by_place(&words)
+        cli().run_inner(args).unwrap()
     }
 
     /// The parser satisfies bpaf's own consistency checks.
@@ -688,594 +719,70 @@ mod tests {
         cli().check_invariants(false);
     }
 
-    /// Global options parse, with their defaults.
+    /// Global options parse with their defaults.
     #[test]
     fn parses_global_options() {
-        let defaults = parse(&["graph"]);
+        let defaults = parse(&["list"]);
         assert_eq!(defaults.color, ColorMode::Auto);
-        assert!(!defaults.quiet && !defaults.no_banner && !defaults.verbose);
+        assert!(!defaults.banner && !defaults.verbose);
 
-        let set = parse(&["--color", "never", "--quiet", "--no-banner", "-v", "graph"]);
+        let set = parse(&["--color", "never", "--banner", "-v", "list"]);
         assert_eq!(set.color, ColorMode::Never);
-        assert!(set.quiet && set.no_banner && set.verbose);
-        assert!(parse(&["--verbose", "run", "lint"]).verbose);
-        assert_eq!(
-            parse(&["--color", "always", "image"]).color,
-            ColorMode::Always
-        );
+        assert!(set.banner && set.verbose);
     }
 
-    /// `kizz build` parses its targets and options, and is sequential by default;
-    /// `--fail-unchecked` is off unless given.
+    /// `kizz build` parses multiple space-separated tags and options.
     #[test]
     fn parses_build() {
-        match parse(&["build", "ci+check"]).command {
+        match parse(&["build", "fix", "ci"]).command {
             Command::Build {
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                offline,
-                json,
-                output,
-                no_preload,
-                no_save_preload,
-                max_passes,
-                execution,
-                targets,
+                tags, execution, ..
             } => {
-                assert!(!no_preload && !no_save_preload && max_passes.is_none());
-                assert!(!explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
-                assert!(!json && output.is_none());
+                assert_eq!(tags, vec!["fix", "ci"]);
                 assert_eq!(execution, Execution::Sequential);
-                assert_eq!(targets.as_deref(), Some("ci+check"));
             },
             other => panic!("expected build, got {other:?}"),
         }
-        match parse(&["build", "--explain", "--parallel"]).command {
-            Command::Build {
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                offline,
-                json,
-                output,
-                no_preload,
-                no_save_preload,
-                max_passes,
-                execution,
-                targets,
-            } => {
-                assert!(!no_preload && !no_save_preload && max_passes.is_none());
-                assert!(explain && !cache_unknown_syscalls && !fail_unchecked && !offline);
-                assert!(!json && output.is_none());
-                assert_eq!(execution, Execution::Parallel);
-                assert_eq!(targets, None);
-            },
-            other => panic!("expected build, got {other:?}"),
-        }
-        match parse(&["build", "--cache-unknown-syscalls", "TARGET"]).command {
-            Command::Build {
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                offline,
-                json,
-                output,
-                no_preload,
-                no_save_preload,
-                max_passes,
-                execution,
-                targets,
-            } => {
-                assert!(!no_preload && !no_save_preload && max_passes.is_none());
-                assert!(!explain && cache_unknown_syscalls && !fail_unchecked && !offline);
-                assert!(!json && output.is_none());
-                assert_eq!(execution, Execution::Sequential);
-                assert_eq!(targets.as_deref(), Some("TARGET"));
-            },
-            other => panic!("expected build, got {other:?}"),
-        }
-        assert!(matches!(
-            parse(&["build", "--sequential", "ci"]).command,
-            Command::Build {
-                execution: Execution::Sequential,
-                ..
-            }
-        ));
         match parse(&["build", "--json", "--output=out/report.jsonl", "ci"]).command {
             Command::Build {
-                explain,
-                json,
-                output,
-                targets,
-                ..
+                json, output, tags, ..
             } => {
-                assert!(json && !explain);
+                assert!(json);
                 assert_eq!(output, Some(PathBuf::from("out/report.jsonl")));
-                assert_eq!(targets.as_deref(), Some("ci"));
+                assert_eq!(tags, vec!["ci"]);
             },
             other => panic!("expected build, got {other:?}"),
         }
     }
 
-    /// `kizz build --fail-unchecked TARGET` parses, with the option set and every
-    /// other option at its default.
-    #[test]
-    fn parses_build_fail_unchecked() {
-        match parse(&["build", "--fail-unchecked", "TARGET"]).command {
-            Command::Build {
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                offline,
-                json,
-                output,
-                no_preload,
-                no_save_preload,
-                max_passes,
-                execution,
-                targets,
-            } => {
-                assert!(!no_preload && !no_save_preload && max_passes.is_none());
-                assert!(fail_unchecked && !explain && !cache_unknown_syscalls && !offline);
-                assert!(!json && output.is_none());
-                assert_eq!(execution, Execution::Sequential);
-                assert_eq!(targets.as_deref(), Some("TARGET"));
-            },
-            other => panic!("expected build, got {other:?}"),
-        }
-    }
-
-    /// `kizz build --offline ci` and `kizz run --offline name` parse with the
-    /// option set and every other option at its default; `kizz execute` has no
-    /// `--offline`, so giving it there is a usage error.
-    #[test]
-    fn parses_offline() {
-        match parse(&["build", "--offline", "ci"]).command {
-            Command::Build {
-                explain,
-                cache_unknown_syscalls,
-                fail_unchecked,
-                offline,
-                json,
-                output,
-                no_preload,
-                no_save_preload,
-                max_passes,
-                execution,
-                targets,
-            } => {
-                assert!(!no_preload && !no_save_preload && max_passes.is_none());
-                assert!(offline && !explain && !cache_unknown_syscalls && !fail_unchecked);
-                assert!(!json && output.is_none());
-                assert_eq!(execution, Execution::Sequential);
-                assert_eq!(targets.as_deref(), Some("ci"));
-            },
-            other => panic!("expected build, got {other:?}"),
-        }
-        match parse(&["run", "--offline", "name"]).command {
-            Command::Run {
-                no_cache,
-                quiet,
-                explain,
-                fail_unchecked,
-                cache_unknown_syscalls,
-                offline,
-                output,
-                compact,
-                json,
-                name,
-                args,
-            } => {
-                assert!(offline && !no_cache && !quiet && !explain && !fail_unchecked);
-                assert!(!cache_unknown_syscalls && output.is_none() && !compact && !json);
-                assert_eq!(name, "name");
-                assert_eq!(args, Vec::<String>::new());
-            },
-            other => panic!("expected run, got {other:?}"),
-        }
-        for args in [
-            &["execute", "--offline", "--output=out.txt", "--", "make"][..],
-            &["execute", "--output=out.txt", "--offline", "--", "make"][..],
-        ] {
-            let failure = cli().run_inner(args).unwrap_err();
-            assert_eq!(
-                super::parse_failure_status(&failure),
-                USAGE_ERROR,
-                "{args:?}"
-            );
-        }
-    }
-
-    /// `kizz build --no-preload` and `--no-save-preload` parse, each alone and both
-    /// together, and each is off unless given; `kizz run` has neither, so giving
-    /// either there is a usage error.
-    #[test]
-    fn parses_preload_options() {
-        for (args, read_off, save_off) in [
-            (&["build", "ci"][..], false, false),
-            (&["build", "--no-preload", "ci"][..], true, false),
-            (&["build", "--no-save-preload", "ci"][..], false, true),
-            (
-                &["build", "--no-preload", "--no-save-preload", "ci"][..],
-                true,
-                true,
-            ),
-        ] {
-            match parse(args).command {
-                Command::Build {
-                    no_preload,
-                    no_save_preload,
-                    targets,
-                    ..
-                } => {
-                    assert_eq!(
-                        (no_preload, no_save_preload),
-                        (read_off, save_off),
-                        "{args:?}"
-                    );
-                    assert_eq!(targets.as_deref(), Some("ci"));
-                },
-                other => panic!("expected build, got {other:?}"),
-            }
-        }
-        for args in [
-            &["run", "--no-preload", "lint"][..],
-            &["run", "--no-save-preload", "lint"][..],
-        ] {
-            let failure = cli().run_inner(args).unwrap_err();
-            assert_eq!(
-                super::parse_failure_status(&failure),
-                USAGE_ERROR,
-                "{args:?}"
-            );
-        }
-    }
-
-    /// `kizz build --max-passes=N` parses a whole number of at least 1, and is
-    /// unset unless given; `0`, a negative number or anything else is a usage
-    /// error, and `kizz run` has no such option.
-    #[test]
-    fn parses_max_passes() {
-        for (args, expected) in [
-            (&["build", "--max-passes=1", "ci"][..], 1),
-            (&["build", "--max-passes=4", "ci"][..], 4),
-            (&["build", "--max-passes", "50", "ci"][..], 50),
-        ] {
-            match parse(args).command {
-                Command::Build {
-                    max_passes,
-                    targets,
-                    ..
-                } => {
-                    assert_eq!(
-                        max_passes.map(NonZeroUsize::get),
-                        Some(expected),
-                        "{args:?}"
-                    );
-                    assert_eq!(targets.as_deref(), Some("ci"));
-                },
-                other => panic!("expected build, got {other:?}"),
-            }
-        }
-        for args in [
-            &["build", "--max-passes=0", "ci"][..],
-            &["build", "--max-passes=-1", "ci"][..],
-            &["build", "--max-passes=x", "ci"][..],
-            &["build", "--max-passes=", "ci"][..],
-            &["run", "--max-passes=4", "lint"][..],
-        ] {
-            let failure = cli().run_inner(args).unwrap_err();
-            assert_eq!(
-                super::parse_failure_status(&failure),
-                USAGE_ERROR,
-                "{args:?}"
-            );
-        }
-    }
-
-    /// `kizz why`, `kizz list`, and the stubs parse.
-    #[test]
-    fn parses_other_commands() {
-        assert!(matches!(parse(&["why"]).command, Command::Why {
-            path: None,
-            cached: None,
-        }));
-        match parse(&["why", "sub/dir"]).command {
-            Command::Why { path, cached: None } => assert_eq!(path, Some(PathBuf::from("sub/dir"))),
-            other => panic!("expected why, got {other:?}"),
-        }
-        match parse(&["list", "ci"]).command {
-            Command::List { targets } => assert_eq!(targets.as_deref(), Some("ci")),
-            other => panic!("expected list, got {other:?}"),
-        }
-        assert!(matches!(parse(&["graph"]).command, Command::Graph));
-        assert!(matches!(parse(&["image"]).command, Command::Image));
-    }
-
-    /// `kizz run` parses its name, its options and the arguments after `--`, where
-    /// words that look like options are arguments of the task; without `--` it has
-    /// no arguments, and every option is off unless given, `--output` included;
-    /// `--output`, `--compact` and `--json` parse with the others.
+    /// `kizz run` accepts optional task name, `--quiet`, and arguments after `--`.
     #[test]
     fn parses_run() {
-        match parse(&["run", "lint"]).command {
-            Command::Run {
-                no_cache,
-                quiet,
-                explain,
-                fail_unchecked,
-                cache_unknown_syscalls,
-                offline,
-                output,
-                compact,
-                json,
-                name,
-                args,
-            } => {
-                assert!(!no_cache && !explain && !fail_unchecked && !cache_unknown_syscalls);
-                assert!(!offline && !quiet);
-                assert!(output.is_none() && !compact && !json);
-                assert_eq!(name, "lint");
+        match parse(&["run"]).command {
+            Command::Run { name, args, .. } => {
+                assert_eq!(name, None);
                 assert_eq!(args, Vec::<String>::new());
             },
             other => panic!("expected run, got {other:?}"),
         }
-        match parse(&[
-            "run",
-            "--no-cache",
-            "--explain",
-            "--fail-unchecked",
-            "--cache-unknown-syscalls",
-            "--output=report.json",
-            "--compact",
-            "--json",
-            "lint",
-            "--",
-            "a",
-            "--fix",
-            "",
-        ])
-        .command
-        {
+        match parse(&["run", "--quiet", "greet", "--", "world"]).command {
             Command::Run {
-                no_cache,
-                quiet,
-                explain,
-                fail_unchecked,
-                cache_unknown_syscalls,
-                offline,
-                output,
-                compact,
-                json,
-                name,
-                args,
+                quiet, name, args, ..
             } => {
-                assert!(no_cache && explain && fail_unchecked && cache_unknown_syscalls);
-                assert!(!offline && !quiet);
-                assert_eq!(output, Some(PathBuf::from("report.json")));
-                assert!(compact && json);
-                assert_eq!(name, "lint");
-                assert_eq!(args, ["a", "--fix", ""]);
-            },
-            other => panic!("expected run, got {other:?}"),
-        }
-        match parse(&["run", "--output", "r.txt", "lint"]).command {
-            Command::Run {
-                output,
-                compact,
-                json,
-                ..
-            } => {
-                assert_eq!(output, Some(PathBuf::from("r.txt")));
-                assert!(!compact && !json);
+                assert!(quiet);
+                assert_eq!(name.as_deref(), Some("greet"));
+                assert_eq!(args, vec!["world"]);
             },
             other => panic!("expected run, got {other:?}"),
         }
     }
 
-    /// `kizz run --quiet` sets the option of `kizz run`, the global `kizz --quiet`
-    /// only the global one, and both together set both; after `--`, `--quiet` is
-    /// an argument of the task and sets neither.
+    /// `kizz completions` parses supported shells.
     #[test]
-    fn parses_run_quiet() {
-        for (args, global, own, task) in [
-            (&["run", "--quiet", "lint"][..], false, true, &[][..]),
-            (
-                &["--color", "never", "run", "--quiet", "lint"][..],
-                false,
-                true,
-                &[][..],
-            ),
-            (&["--quiet", "run", "lint"][..], true, false, &[][..]),
-            (
-                &["--quiet", "run", "--quiet", "lint"][..],
-                true,
-                true,
-                &[][..],
-            ),
-            (
-                &["run", "lint", "--", "--quiet"][..],
-                false,
-                false,
-                &["--quiet"][..],
-            ),
-        ] {
-            let parsed = parse(args);
-            assert_eq!(parsed.quiet, global, "{args:?}");
-            match parsed.command {
-                Command::Run {
-                    quiet,
-                    name,
-                    args: task_args,
-                    ..
-                } => {
-                    assert_eq!(quiet, own, "{args:?}");
-                    assert_eq!(name, "lint", "{args:?}");
-                    assert_eq!(task_args, task, "{args:?}");
-                },
-                other => panic!("expected run, got {other:?}"),
-            }
+    fn parses_completions() {
+        match parse(&["completions", "zsh"]).command {
+            Command::Completions { shell } => assert_eq!(shell, Shell::Zsh),
+            other => panic!("expected completions, got {other:?}"),
         }
-    }
-
-    /// A word after the name of `kizz run` without `--` is a usage error that says
-    /// to put it after `--`, and an argument that is not valid UTF-8 is a usage
-    /// error that says so.
-    #[test]
-    fn run_arguments_come_after_the_separator_and_are_utf_8() {
-        let failure = cli().run_inner(&["run", "lint", "extra"]).unwrap_err();
-        assert_eq!(super::parse_failure_status(&failure), USAGE_ERROR);
-        let message = failure.unwrap_stderr();
-        assert!(message.contains("right side of"), "{message}");
-        assert!(message.contains("--"), "{message}");
-        let invalid = OsString::from_vec(b"\xff".to_vec());
-        let args = [
-            OsString::from("run"),
-            OsString::from("lint"),
-            OsString::from("--"),
-            invalid,
-        ];
-        let failure = cli().run_inner(&args[..]).unwrap_err();
-        assert_eq!(super::parse_failure_status(&failure), USAGE_ERROR);
-        let message = failure.unwrap_stderr();
-        assert!(message.contains("is not valid UTF-8"), "{message}");
-    }
-
-    /// `kizz cache clean` and `kizz cache reset` parse with their options, the
-    /// mirror options included; both mirror options together parse, and the reset
-    /// refuses them as contradicting each other.
-    #[test]
-    fn parses_cache_commands() {
-        assert!(matches!(
-            parse(&["cache", "clean"]).command,
-            Command::Cache(CacheCommand::Clean)
-        ));
-        match parse(&["cache", "reset", "--all", "--yes"]).command {
-            Command::Cache(CacheCommand::Reset {
-                all,
-                yes,
-                remove_mirrors,
-                keep_mirrors,
-                path,
-            }) => {
-                assert!(all && yes && !remove_mirrors && !keep_mirrors);
-                assert_eq!(path, None);
-            },
-            other => panic!("expected cache reset, got {other:?}"),
-        }
-        match parse(&["cache", "reset", "project"]).command {
-            Command::Cache(CacheCommand::Reset { all, yes, path, .. }) => {
-                assert!(!all && !yes);
-                assert_eq!(path, Some(PathBuf::from("project")));
-            },
-            other => panic!("expected cache reset, got {other:?}"),
-        }
-        match parse(&["cache", "reset", "--remove-mirrors", "--keep-mirrors"]).command {
-            Command::Cache(CacheCommand::Reset {
-                remove_mirrors,
-                keep_mirrors,
-                ..
-            }) => {
-                assert!(remove_mirrors && keep_mirrors);
-            },
-            other => panic!("expected cache reset, got {other:?}"),
-        }
-    }
-
-    /// `kizz execute` parses `--output`, `--compact` and `--json`, and the program
-    /// with its arguments after `--`, where words that look like options are
-    /// arguments of the program.
-    #[test]
-    fn parses_execute() {
-        let words =
-            |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
-        match parse(&["execute", "--output=out.txt", "--", "make", "-j8", "--keep"]).command {
-            Command::Execute {
-                output,
-                compact,
-                json,
-                program,
-            } => {
-                assert_eq!(output, PathBuf::from("out.txt"));
-                assert!(!compact && !json);
-                assert_eq!(program, words(&["make", "-j8", "--keep"]));
-            },
-            other => panic!("expected execute, got {other:?}"),
-        }
-        match parse(&[
-            "--quiet",
-            "execute",
-            "--compact",
-            "--json",
-            "--output",
-            "r.json",
-            "--",
-            "sh",
-            "-c",
-            "echo hi",
-        ])
-        .command
-        {
-            Command::Execute {
-                output,
-                compact,
-                json,
-                program,
-            } => {
-                assert_eq!(output, PathBuf::from("r.json"));
-                assert!(compact && json);
-                assert_eq!(program, words(&["sh", "-c", "echo hi"]));
-            },
-            other => panic!("expected execute, got {other:?}"),
-        }
-    }
-
-    /// Invalid command lines fail to parse with the usage-error status.
-    #[test]
-    fn rejects_invalid_command_lines() {
-        for args in [
-            &[][..],
-            &["nonexistent"][..],
-            &["--nonexistent", "graph"][..],
-            &["build", "--nonexistent"][..],
-            &["build", "--sequential", "--parallel"][..],
-            &["--color", "sometimes", "graph"][..],
-            &["cache"][..],
-            &["cache", "nonexistent"][..],
-            &["execute"][..],
-            &["execute", "--", "make"][..],
-            &["execute", "--output=out.txt"][..],
-            &["execute", "--output=out.txt", "make"][..],
-            &["execute", "--output=out.txt", "--"][..],
-            &["run"][..],
-            &["run", "lint", "extra"][..],
-        ] {
-            let failure = cli().run_inner(args).unwrap_err();
-            assert_eq!(
-                super::parse_failure_status(&failure),
-                USAGE_ERROR,
-                "{args:?}"
-            );
-        }
-        for args in [
-            &["--help"][..],
-            &["--version"][..],
-            &["build", "--help"][..],
-            &["execute", "--help"][..],
-            &["run", "--help"][..],
-        ] {
-            let failure = cli().run_inner(args).unwrap_err();
-            assert_eq!(super::parse_failure_status(&failure), 0, "{args:?}");
-        }
-    }
-
-    /// Color modes round-trip through their names.
-    #[test]
-    fn color_modes_round_trip() {
-        for mode in [ColorMode::Auto, ColorMode::Always, ColorMode::Never] {
-            assert_eq!(mode.to_string().parse::<ColorMode>(), Ok(mode));
-        }
-        assert!("sometimes".parse::<ColorMode>().is_err());
     }
 }

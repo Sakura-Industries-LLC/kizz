@@ -164,6 +164,7 @@ fn task_record() -> TaskRecord {
         build: BuildId(1),
         steps: 1,
         line: 3,
+        name: Some("task".to_owned()),
         heading: None,
         targets: vec!["ci".to_owned()],
         block: ContentHash([0; 32]),

@@ -199,7 +199,7 @@ impl Project {
     ) -> TestResult {
         fs::write(
             self.root.join("kizz.md"),
-            format!("# Use\n\n```starlark ci\nenv.inherit(\"PATH\")\n{body}\n```\n"),
+            format!("# Use\n\n```starlark Use tags=[ci]\nenv.inherit(\"PATH\")\n{body}\n```\n"),
         )?;
         Ok(())
     }

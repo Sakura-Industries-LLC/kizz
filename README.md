@@ -6,28 +6,107 @@
 [![Latest release](https://img.shields.io/github/v/release/Sakura-Industries-LLC/kizz)](https://github.com/Sakura-Industries-LLC/kizz/releases/latest)
 [![Documentation](https://img.shields.io/badge/docs-online-blue)](https://sakura-industries-llc.github.io/kizz/)
 
-Kizz is a build engine for Linux.
-It runs small Starlark programs found in `kizz.md` files, traces every command those programs run,
-and records what each command touched as that command's dependencies, so nobody writes dependency lists by hand.
+Kizz is a **positive-space build engine** for Linux.
+Instead of starting from an empty graph and asking you to declare every input by hand,
+kizz traces every command your tasks run via Linux `ptrace` and seccomp-BPF, records everything they touch as dependencies,
+and lets you carve out only what should be ignored.
 
-## See what a command touches
+Build tasks live as fenced `starlark` blocks inside `kizz.md` Markdown files—so your build definitions
+and your project documentation are the same file.
 
-`kizz execute` runs any command and reports what it touched, without a `kizz.md` or a cache.
-It uses Linux `ptrace` and seccomp-BPF to follow the whole process tree and categorize its file accesses.
+## Quick example
 
-The following shows running `cat LICENSE` inside a container; `kizz` tracks and categorizes everything neatly.
+Create a `kizz.md` in your project:
+
+````markdown
+# My Project
+
+## Tag: ci
+
+Runs all formatting, lint, and test checks.
+
+## Count words
+
+Counts the words in `notes.txt` and writes the total to `out/count.txt`.
+
+```starlark count-words tags=[ci] runnable
+env.inherit("PATH")
+count = run("wc", "-w", "notes.txt", expect=[0])
+fs.write("out/count.txt", count.stdout)
+```
+
+## Greet
+
+Prints a greeting. Pass a name after `--`.
+
+```starlark greet runnable
+env.inherit("PATH")
+who = task.args[0] if task.args else "world"
+run("echo", "hello,", who, expect=[0])
+```
+````
+
+Run builds, tasks, and console-rendered Markdown help directly from the terminal:
+
+```sh
+kizz list                       # List runnable tasks and build tags with doc summaries
+kizz build ci                   # Run all tasks tagged `ci` (second run is cached)
+kizz build fix ci               # Run tasks matching `fix` or `ci`
+kizz build ci --help            # Render `## Tag: ci` docs and matching tasks
+kizz run greet -- kizz          # Run one runnable task with arguments
+kizz run greet --help           # Render the task's Markdown documentation
+kizz why count-words            # Explain why a task ran or was cached
+```
+
+## Why positive space?
+
+Traditional build tools (Make, Bazel, Moon, Turborepo) are **negative-space** systems:
+they start with an empty dependency model and require humans—or AI agents—to manually and accurately fill in every file, config,
+and transitive input.
+AI agents are especially poor at managing negative space
+because they have to infer hidden build relationships from imperfect information.
+
+Kizz flips the model to **positive space**:
+
+* Kizz sees every file read, directory listing, `stat` probe, and executable your commands touch.
+* When a step re-runs unexpectedly, `kizz why <name>` tells you the exact path and access kind
+  (`read`, `probe`, `list`, `exec`, `missing`).
+* You carve out noise with `ignore=[...]` instead of guessing what you forgot to declare.
+
+## Install
+
+Download the latest Linux x86_64 binary from [GitHub Releases](https://github.com/Sakura-Industries-LLC/kizz/releases/latest),
+or build from source (requires Rust 1.100+):
+
+```sh
+cargo install --path crates/kizz
+```
+
+### Enable shell tab completion
+
+Kizz ships dynamic tab completion for build tags, runnable task names (with descriptions), and `kizz why` targets:
+
+```sh
+# Bash
+kizz completions bash >> ~/.bash_completion
+
+# Zsh
+kizz completions zsh > "${fpath[1]}/_kizz"
+
+# Fish
+kizz completions fish > ~/.config/fish/completions/kizz.fish
+```
+
+## Inspect any command with `kizz execute`
+
+Before writing a task, run any program under `kizz execute` to see every file it reads, probes, writes,
+or executes—no `kizz.md` or cache needed:
+
+```sh
+kizz execute --output=deps.txt -- cat LICENSE
+```
 
 ```text
-root@sjbox:/repo# kizz execute --output=kizz.out -- cat LICENSE
-
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-   ...
-
-root@sjbox:/repo# cat kizz.out
 kizz observation report, version 1, hierarchical
 trace: complete
 totals: commands 1, cached 0, processes 1, programs 1, paths 16, connections 0
@@ -35,38 +114,22 @@ paths by access: read 3, probe 12, list 0, write 0, exec 2, xattr 0
 
 command 1: cat LICENSE
   program: /usr/bin/cat
-  directory: /repo
   outcome: exited with 0
-  trace: complete
   process 1, pid 7, exited with 0
     program /usr/bin/cat: cat LICENSE
       read:
         /etc/ld.so.cache: ok
         /lib/x86_64-linux-gnu/libc.so.6: ok
         /repo/LICENSE: ok
-      probe:
-        /etc/ld.so.preload: ENOENT
-        /opt/android-ndk/cat: ENOENT
-        /opt/android-sdk/cmdline-tools/latest/bin/cat: ENOENT
-        /opt/android-sdk/emulator/cat: ENOENT
-        /opt/android-sdk/platform-tools/cat: ENOENT
-        /opt/toolchain/bin/cat: ENOENT
-        /root/.cargo/bin/cat: ENOENT
-        /root/go/cat: ENOENT
-        /usr/bin/cat: ok
-        /usr/local/bin/cat: ENOENT
-        /usr/local/sbin/cat: ENOENT
-        /usr/sbin/cat: ENOENT
       exec:
         /lib64/ld-linux-x86-64.so.2: ok
         /usr/bin/cat: ok
 ```
 
-## Network assets
+## Remote modules and assets
 
-A task program can load shared Starlark modules from a URL and fetch files or whole trees into the project.
-Kizz fetches them itself, keeps them in its cache, checks them upstream once per build,
-and writes a fetched file only when its content changes, so the commands that read it stay cached.
+Tasks can load shared Starlark modules and fetch or vendor files and directory trees over `https`, `http`, `github`, `git+`,
+and `s3` URLs:
 
 ```starlark
 load("git+https://git.example.com/team/build.git//lib/go.star?ref=v3", "go_build")
@@ -76,49 +139,41 @@ schema = fetch("https://example.com/schemas/v2/api.json", "build/schemas/")
 run("validate", "--schema", schema.path, "api.yaml", expect=[0])
 ```
 
-Sources can be `https`, `http`, `github`, `git+` and `s3` URLs; `git+` and `s3` trees can be mirrored or vendored,
-and `kizz build --offline` builds from the cache.
-Read [fetching and vendoring](https://sakura-industries-llc.github.io/kizz/guide/fetching/) in the guide.
+Kizz caches fetched assets, checks upstream at most once per build, skips rewriting unchanged files,
+and supports `kizz build --offline`.
+See [Fetching and vendoring](https://sakura-industries-llc.github.io/kizz/guide/fetching/).
 
-## Build tasks
+## Documentation
 
-```text
-kizz build ci
+Read the [online documentation](https://sakura-industries-llc.github.io/kizz/), or build and preview it locally from [docs](docs):
+
+```sh
+kizz build docs
+zola --root docs serve
 ```
 
-A build prints one line for each task that ran, with its steps under it, and one line that counts the fully cached tasks.
-Failures and warnings are held until the build ends, and the last line says how it ended,
-such as `build succeeded: 12 tasks, 0 failed, 1 ran, 11 cached  41.2s`.
-`kizz build --json` writes the same as JSON records, and `kizz why <kizz.md>:<line>` shows a task's full output.
-
-The design and the version 1 plan are in [architecture.md](architecture.md).
-Read the [published documentation](https://sakura-industries-llc.github.io/kizz/)
-or follow the [documentation build](https://github.com/Sakura-Industries-LLC/kizz/actions/workflows/release.yml).
-The site source is in [docs](docs).
-Run `kizz build docs` to build the site and its Rust API appendix.
-After the build, `zola --root docs serve` previews the complete site locally.
+The architectural specification lives in [architecture.md](architecture.md).
 
 ## Development
 
 Tool versions are pinned in [mise.toml](mise.toml).
-Git LFS supplies the binary branding assets in a checkout.
-Install [mise](https://mise.jdx.dev/getting-started.html), then run `./bootstrap.sh` to build kizz and install the pinned tools.
-Ruff formats Starlark modules and, through rumdl, Starlark code blocks in Markdown.
-Run `kizz build fix+ci` for the quality gate.
-The [build tasks](kizz.md) list the individual checks and fixers.
-For release tags, GitHub runs `./bootstrap.sh` and `kizz build ci` and publishes the resulting executable and documentation site.
+Install [mise](https://mise.jdx.dev/getting-started.html), then bootstrap and run the quality gate:
 
-Tasks read machine-specific settings from an optional root `.env`, which Git ignores.
-If a seccomp filter refuses calls before kizz's tracer sees them, `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1` there skips their checks.
+```sh
+./bootstrap.sh
+kizz build fix ci
+```
+
+See [kizz.md](kizz.md) for every check, fixer, and release task.
+Machine-local overrides go in an optional, Git-ignored root `.env`
+(for example, `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1` inside restricted containers).
 
 ## Vendored SurrealKV
 
-Kizz vendors [SurrealKV 1.4.0](vendor/surrealkv), the embedded database for its build cache,
-to carry patches that prevent panics when the system cannot start a thread.
-The patches let its clock run without a background thread, remove thread creation from write pacing,
-and fall back to log recovery on the calling thread when worker threads cannot start.
-See the [patch details and rationale](vendor/surrealkv/KIZZ-PATCHES.md).
-SurrealKV is licensed under [Apache-2.0](vendor/surrealkv/LICENSE).
+Kizz vendors [SurrealKV 1.4.0](vendor/surrealkv)
+(licensed under [Apache-2.0](vendor/surrealkv/LICENSE))
+with patches that eliminate background-thread panics when the OS refuses thread creation.
+See [KIZZ-PATCHES.md](vendor/surrealkv/KIZZ-PATCHES.md).
 
 ## License
 

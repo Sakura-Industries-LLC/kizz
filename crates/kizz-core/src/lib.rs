@@ -174,10 +174,13 @@ pub use runtime::{
 };
 pub use states::FileStates;
 pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};
-pub use targets::{Selected, TARGET_NAME_RULE, TargetExpr, TargetExprError, is_valid_target};
+pub use targets::{
+    Selected, TARGET_NAME_RULE, TargetExpr, TargetExprError, canonical_name, is_valid_target,
+    names_equal,
+};
 pub use tasks::{
-    OptionProblem, ParsedFile, TASK_LANGUAGE, TASK_NAME_RULE, TASK_OPTION_KEYS, Task, TaskOptions,
-    parse_tasks,
+    OptionProblem, ParsedFile, TASK_LANGUAGE, TASK_NAME_RULE, TASK_OPTION_KEYS, TagDoc, Task,
+    TaskOptions, doc_summary, parse_tasks,
 };
 pub use warning::Warning;
-pub use why::{WhyReport, WhyStep, WhyTask, task_lines, why, why_at};
+pub use why::{WhyNameLookup, WhyReport, WhyStep, WhyTask, task_lines, why, why_at, why_by_name};

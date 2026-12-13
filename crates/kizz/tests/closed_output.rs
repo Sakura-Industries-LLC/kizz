@@ -54,7 +54,7 @@ const PANIC_STATUS: i32 = 101;
 const KIZZ_MD: &str = concat!(
     "# Echo\n",
     "\n",
-    "```starlark ci\n",
+    "```starlark task-1 tags=[ci]\n",
     "env.inherit(\"PATH\")\n",
     "print(\"from the program\")\n",
     "print(\"debugging\", debug = True)\n",
