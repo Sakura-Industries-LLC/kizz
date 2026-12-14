@@ -191,8 +191,8 @@ use kizz_store::{
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    FirstReads, MachineState, Observations, ProcessTree, RunRequest, RunResult, Termination,
-    TraceError, Tracer,
+    FirstReads, MachineState, NetworkAccess, Observations, ProcessTree, RunRequest, RunResult,
+    Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
@@ -1503,6 +1503,7 @@ fn run_request(
         echo: live_output.echoes() && !step.interactive,
         tree,
         terminal: step.interactive,
+        network: NetworkAccess::AllowAll,
     }
 }
 

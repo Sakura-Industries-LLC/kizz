@@ -166,6 +166,7 @@ fn finished(
         unknown_system_calls: reported.unknown,
         connections: reported.connections,
         tree: None,
+        denial: None,
     };
     if request.tree {
         result.tree = Some(ProcessTree::of_run(request, &result));

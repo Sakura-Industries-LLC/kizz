@@ -31,6 +31,13 @@
 //! [`RunResult::connections`], and the engine records it, warns about it and still
 //! caches the result.
 //!
+//! A request says with [`RunRequest::network`] which IPv4 and IPv6 network calls
+//! its command may make, in one of three modes: none ([`NetworkAccess::Deny`]),
+//! the destinations of a list of rules (an allow-list, which a later version adds),
+//! or all of them ([`NetworkAccess::AllowAll`]), which only records them as before.
+//! When a call is not allowed, the tracer skips it, kills the command's process
+//! tree and reports a [`NetworkDenial`] in [`RunResult::denial`].
+//!
 //! A request can also ask, with [`RunRequest::tree`], for the [`ProcessTree`] of the
 //! run, which the result then holds besides the combined accesses: each traced
 //! process, a thread group whose threads fold into it, with its number, its process
@@ -833,6 +840,9 @@ pub struct RunRequest {
     /// runs in a process group of its own, with pipes or `/dev/null` as its
     /// standard streams, and a terminal's Ctrl-C reaches only kizz.
     pub terminal: bool,
+    /// Which IPv4 and IPv6 network calls the command may make, as
+    /// [`NetworkAccess`] describes.
+    pub network: NetworkAccess,
 }
 
 /// The stream a chunk of live output came from.
@@ -1168,6 +1178,141 @@ impl fmt::Display for Connection {
     }
 }
 
+/// The transport protocol of a socket, as the kernel names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Protocol {
+    /// TCP, and MPTCP, which counts as TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+    /// Any other protocol, by its kernel number.
+    Other(i32),
+}
+
+impl Protocol {
+    /// The kernel's number for MPTCP, `IPPROTO_MPTCP`.
+    const MPTCP: i32 = 262;
+    /// The kernel's number for TCP, `IPPROTO_TCP`.
+    const TCP: i32 = 6;
+    /// The kernel's number for UDP, `IPPROTO_UDP`.
+    const UDP: i32 = 17;
+
+    /// The protocol of the kernel's protocol number, such as `SO_PROTOCOL`
+    /// returns: 6 is TCP, 17 is UDP, MPTCP (262) counts as TCP, and any other
+    /// number is [`Protocol::Other`].
+    #[must_use]
+    pub const fn from_number(number: i32) -> Self {
+        match number {
+            Self::TCP | Self::MPTCP => Self::Tcp,
+            Self::UDP => Self::Udp,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    /// `TCP`, `UDP`, or `protocol` and the number, such as `protocol 132`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::Tcp => write!(f, "TCP"),
+            Self::Udp => write!(f, "UDP"),
+            Self::Other(number) => write!(f, "protocol {number}"),
+        }
+    }
+}
+
+/// Which IPv4 and IPv6 network calls the command of a request may make.
+///
+/// It governs only `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an
+/// address, to an IPv4 or IPv6 destination; Unix sockets are only recorded, in
+/// every mode. The engine asks for [`NetworkAccess::Deny`] for a step without
+/// `network`, and for [`NetworkAccess::AllowAll`] for a step with
+/// `network=True`; a step with a list of rules will get an allow-list of its own.
+/// A command run without a trace, an `untraced` one, is never checked.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetworkAccess {
+    /// Every governed call is denied: the tracer skips it, kills the command's
+    /// process tree, and reports the [`NetworkDenial`] in
+    /// [`RunResult::denial`].
+    Deny,
+    /// Every call is allowed and only recorded in [`RunResult::connections`], with
+    /// no check: the tracer's behavior without a network policy.
+    AllowAll,
+}
+
+/// Why the tracer denied a network call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DenialReason {
+    /// The destination is not allowed.
+    NotAllowed,
+    /// The call was made through a non-native system call interface, such as
+    /// `int 0x80` or x32, which the tracer does not check while checks are on.
+    NonNativeCall {
+        /// What the call was, such as the interface and its number.
+        detail: String,
+    },
+}
+
+impl fmt::Display for DenialReason {
+    /// `not allowed`, or `non-native call` and its detail.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::NotAllowed => write!(f, "not allowed"),
+            Self::NonNativeCall { detail } => write!(f, "non-native call ({detail})"),
+        }
+    }
+}
+
+/// A network call that the tracer denied: it skipped the call, killed the
+/// command's process tree and reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkDenial {
+    /// The name of the system call, such as `connect`.
+    pub system_call: String,
+    /// The protocol of the socket, or `None` when the tracer did not learn it.
+    pub protocol: Option<Protocol>,
+    /// The destination of the call.
+    pub destination: SocketAddr,
+    /// The peer that the socket reached instead of the approved destination, or
+    /// `None` when there is no such mismatch.
+    pub peer: Option<SocketAddr>,
+    /// The program that made the call, or `None` when the tracer could not tell.
+    pub program: Option<AbsolutePath>,
+    /// The process ID of the process that made the call.
+    pub pid: u32,
+    /// Why the call was denied.
+    pub reason: DenialReason,
+}
+
+impl fmt::Display for NetworkDenial {
+    /// One line, such as `connect to TCP 192.0.2.1:443 by /usr/bin/curl (process
+    /// 42): not allowed`; the protocol, the peer and the program appear only when
+    /// known.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(f, "{} to ", self.system_call)?;
+        if let Some(protocol) = self.protocol {
+            write!(f, "{protocol} ")?;
+        }
+        write!(f, "{}", self.destination)?;
+        if let Some(peer) = self.peer {
+            write!(f, " (reached {peer})")?;
+        }
+        if let Some(program) = &self.program {
+            write!(f, " by {program}")?;
+        }
+        write!(f, " (process {}): {}", self.pid, self.reason)
+    }
+}
+
 /// The answer of [`Tracer::error_name`] for an error number that has no name, and
 /// its default answer for every number: `errno` and the number, such as
 /// `errno 200`.
@@ -1378,6 +1523,8 @@ pub struct Program {
     /// Every reason that the program made the trace incomplete, in the order the
     /// tracer found them.
     pub incomplete: Vec<IncompleteReason>,
+    /// The network call of the program that the tracer denied, or `None`.
+    pub denial: Option<NetworkDenial>,
 }
 
 impl Program {
@@ -1399,17 +1546,19 @@ impl Program {
             connections: BTreeSet::new(),
             unknown_system_calls: BTreeSet::new(),
             incomplete: Vec::new(),
+            denial: None,
         }
     }
 
     /// Whether nothing is attributed to the program: no observation, connection,
-    /// unknown system call or incomplete reason.
+    /// unknown system call, incomplete reason or denial.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.observations.is_empty()
             && self.connections.is_empty()
             && self.unknown_system_calls.is_empty()
             && self.incomplete.is_empty()
+            && self.denial.is_none()
     }
 }
 
@@ -1472,9 +1621,10 @@ impl ProcessTree {
     /// The tree of one process, the command of `request`, built from the run's
     /// whole `result`, as [`ProcessTree::of_request`] builds it from the result's
     /// accesses and termination, with the result's reason that the trace is
-    /// incomplete, when it has one, its unknown system calls and its connections
-    /// on the one program, where the Linux tracer puts them: on the program that
-    /// made them. So the tree carries everything that the run reports, and a report
+    /// incomplete, when it has one, its unknown system calls, its connections and
+    /// its network denial on the one program, where the Linux tracer puts them: on
+    /// the program that made them. So the tree carries everything that the run
+    /// reports, and a report
     /// built from it says what the run says. Fake tracers whose runs a test builds a
     /// report from build their trees with it; the tree of a failed start, which
     /// reports none of these, keeps the shape that `of_request` gives it.
@@ -1493,6 +1643,7 @@ impl ProcessTree {
                 program
                     .connections
                     .extend(result.connections.iter().cloned());
+                program.denial.clone_from(&result.denial);
             }
         }
         tree
@@ -1580,6 +1731,9 @@ pub struct RunResult {
     /// The process tree of the run when the request asked for it with
     /// [`RunRequest::tree`], and `None` otherwise.
     pub tree: Option<ProcessTree>,
+    /// The first network call that the tracer denied in the run, or `None` when it
+    /// denied none.
+    pub denial: Option<NetworkDenial>,
 }
 
 impl RunResult {
@@ -1874,10 +2028,10 @@ mod tests {
 
     use super::{
         AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
-        CapturedOutput, Connection, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
-        IncompleteReason, MachineState, NotAbsoluteError, Observations, Outcome, Process,
-        ProcessTree, Program, RunRequest, RunResult, Signal, Termination, TraceError, Tracer,
-        unnamed_error,
+        CapturedOutput, Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata,
+        FirstReads, IncompleteReason, MachineState, NetworkAccess, NetworkDenial, NotAbsoluteError,
+        Observations, Outcome, Process, ProcessTree, Program, Protocol, RunRequest, RunResult,
+        Signal, Termination, TraceError, Tracer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -2214,6 +2368,7 @@ mod tests {
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
             tree: None,
+            denial: None,
         };
         assert!(result.is_complete());
         result.incomplete = Some(IncompleteReason::NonNativeSystemCall {
@@ -2345,6 +2500,7 @@ mod tests {
             echo: false,
             tree: true,
             terminal: false,
+            network: NetworkAccess::AllowAll,
         }
     }
 
@@ -2555,6 +2711,15 @@ mod tests {
             Connection::Ip("127.0.0.1:80".parse().unwrap()),
             Connection::UnixAbstract(b"kizz".to_vec()),
         ]);
+        let denial = NetworkDenial {
+            system_call: "connect".to_owned(),
+            protocol: None,
+            destination: "192.0.2.1:443".parse().unwrap(),
+            peer: None,
+            program: Some(path("/bin/tool")),
+            pid: 42,
+            reason: DenialReason::NotAllowed,
+        };
         let result = RunResult {
             termination: Termination::Exited(4),
             output: CapturedOutput::empty(CaptureMode::Split),
@@ -2564,6 +2729,7 @@ mod tests {
             unknown_system_calls: BTreeSet::from([400, 1_000_000]),
             connections: connections.clone(),
             tree: None,
+            denial: Some(denial.clone()),
         };
         let tree = ProcessTree::of_run(&request, &result);
         assert_eq!(tree.accesses(), accesses);
@@ -2580,6 +2746,7 @@ mod tests {
             panic!("expected one program, got {process:?}");
         };
         assert_eq!(program.incomplete, vec![reason]);
+        assert_eq!(program.denial, Some(denial));
         for (_, kinds) in &program.observations {
             for outcomes in kinds.values() {
                 assert_eq!(outcomes, &BTreeSet::from([Outcome::Ok]));
@@ -2589,11 +2756,67 @@ mod tests {
             incomplete: None,
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
             ..result
         };
         assert_eq!(
             ProcessTree::of_run(&request, &plain),
             ProcessTree::of_request(&request, &accesses, Some(Termination::Exited(4)))
+        );
+    }
+
+    /// The kernel's protocol numbers map to TCP, UDP and MPTCP as TCP, and any
+    /// other number stays as it is, each with its display.
+    #[test]
+    fn protocols_come_from_the_kernel_numbers() {
+        assert_eq!(Protocol::from_number(6), Protocol::Tcp);
+        assert_eq!(Protocol::from_number(17), Protocol::Udp);
+        assert_eq!(Protocol::from_number(262), Protocol::Tcp);
+        assert_eq!(Protocol::from_number(132), Protocol::Other(132));
+        assert_eq!(Protocol::Tcp.to_string(), "TCP");
+        assert_eq!(Protocol::Udp.to_string(), "UDP");
+        assert_eq!(Protocol::Other(132).to_string(), "protocol 132");
+    }
+
+    /// A denial displays on one line, with the protocol only when it is known,
+    /// for IPv4 and IPv6 destinations.
+    #[test]
+    fn a_denial_displays_on_one_line() {
+        let mut denial = NetworkDenial {
+            system_call: "connect".to_owned(),
+            protocol: Some(Protocol::Tcp),
+            destination: "192.0.2.1:443".parse().unwrap(),
+            peer: None,
+            program: Some(path("/usr/bin/curl")),
+            pid: 42,
+            reason: DenialReason::NotAllowed,
+        };
+        assert_eq!(
+            denial.to_string(),
+            "connect to TCP 192.0.2.1:443 by /usr/bin/curl (process 42): not allowed"
+        );
+        denial.protocol = None;
+        assert_eq!(
+            denial.to_string(),
+            "connect to 192.0.2.1:443 by /usr/bin/curl (process 42): not allowed"
+        );
+        denial.system_call = "sendto".to_owned();
+        denial.destination = "[2001:db8::1]:53".parse().unwrap();
+        denial.protocol = Some(Protocol::Udp);
+        denial.program = None;
+        denial.reason = DenialReason::NonNativeCall {
+            detail: "int 0x80".to_owned(),
+        };
+        assert_eq!(
+            denial.to_string(),
+            "sendto to UDP [2001:db8::1]:53 (process 42): non-native call (int 0x80)"
+        );
+        denial.protocol = None;
+        denial.peer = Some("[2001:db8::2]:53".parse().unwrap());
+        assert_eq!(
+            denial.to_string(),
+            "sendto to [2001:db8::1]:53 (reached [2001:db8::2]:53) (process 42): non-native call \
+             (int 0x80)"
         );
     }
 

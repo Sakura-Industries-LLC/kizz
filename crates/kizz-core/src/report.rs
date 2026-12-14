@@ -705,6 +705,8 @@ fn report_program(
         connections,
         unknown_system_calls,
         incomplete,
+        // The report gains its denial fields in a later version.
+        denial: _,
     } = program;
     reasons.extend(
         incomplete

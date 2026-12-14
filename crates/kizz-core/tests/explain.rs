@@ -180,6 +180,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
         first_reads,
         unknown_system_calls: unknown,
         connections,
+        denial: None,
     })
 }
 

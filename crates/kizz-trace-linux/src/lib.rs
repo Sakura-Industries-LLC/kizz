@@ -634,6 +634,7 @@ impl Tracer for LinuxTracer {
             unknown_system_calls: outcome.unknown_system_calls,
             connections: outcome.connections,
             tree: outcome.tree,
+            denial: None,
         })
     }
 

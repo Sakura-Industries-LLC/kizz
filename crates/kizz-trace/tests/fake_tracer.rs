@@ -24,8 +24,8 @@ use std::{
 use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, Cancellation, CaptureMode, CapturedOutput,
     Connection, Disk, EchoSink, ExtendedAttributes, FileSystem, FirstReads, Kernel, MachineState,
-    Memory, OutputStream, ProcessTree, ResourceLimit, RunRequest, RunResult, Termination,
-    TraceError, Tracer,
+    Memory, NetworkAccess, OutputStream, ProcessTree, ResourceLimit, RunRequest, RunResult,
+    Termination, TraceError, Tracer,
 };
 
 /// The signal number the fake reports for a cancelled request.
@@ -131,6 +131,7 @@ impl Tracer for FakeTracer {
                 first_reads,
                 unknown_system_calls: BTreeSet::new(),
                 connections: BTreeSet::new(),
+                denial: None,
             });
         }
 
@@ -178,6 +179,7 @@ impl Tracer for FakeTracer {
             first_reads,
             unknown_system_calls: script.unknown_system_calls.clone(),
             connections: script.connections.clone(),
+            denial: None,
         })
     }
 
@@ -278,6 +280,7 @@ fn request(
         echo,
         tree: false,
         terminal: false,
+        network: NetworkAccess::AllowAll,
     })
 }
 

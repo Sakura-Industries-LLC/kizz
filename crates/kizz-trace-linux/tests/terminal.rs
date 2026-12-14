@@ -37,8 +37,8 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Cancellation, CaptureMode, CapturedOutput, RunRequest, RunResult, Signal,
-    StdioEcho, Termination, TraceError, Tracer,
+    AbsolutePath, Cancellation, CaptureMode, CapturedOutput, NetworkAccess, RunRequest, RunResult,
+    Signal, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 use libc::c_int;
@@ -78,6 +78,7 @@ fn request(
         echo: false,
         tree: false,
         terminal,
+        network: NetworkAccess::AllowAll,
     })
 }
 

@@ -148,6 +148,7 @@ impl FakeTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         }
     }
 }

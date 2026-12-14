@@ -51,8 +51,8 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Cancellation, CaptureMode, Connection, Observations, Process, ProcessTree,
-    Program, RunRequest, RunResult, StdioEcho, Termination, Tracer,
+    AbsolutePath, Cancellation, CaptureMode, Connection, NetworkAccess, Observations, Process,
+    ProcessTree, Program, RunRequest, RunResult, StdioEcho, Termination, Tracer,
 };
 
 use crate::{
@@ -189,6 +189,7 @@ pub fn execute(
                 echo: false,
                 tree: true,
                 terminal: true,
+                network: NetworkAccess::AllowAll,
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {
                 Ok(result) => {

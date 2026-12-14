@@ -361,6 +361,7 @@ pub(crate) fn run(
         unknown_system_calls: BTreeSet::new(),
         connections: BTreeSet::new(),
         tree: None,
+        denial: None,
     };
     if request.tree {
         result.tree = Some(ProcessTree::of_run(request, &result));

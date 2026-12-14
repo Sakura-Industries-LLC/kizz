@@ -261,6 +261,7 @@ ilog
 inotify
 interp
 iovec
+IPPROTO
 isdigit
 isnt
 JSET

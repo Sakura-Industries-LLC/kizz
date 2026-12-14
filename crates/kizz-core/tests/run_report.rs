@@ -149,6 +149,7 @@ impl Tracer for ReportTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: unknown,
             connections: BTreeSet::new(),
+            denial: None,
         };
         if request.tree {
             result.tree = Some(ProcessTree::of_run(request, &result));

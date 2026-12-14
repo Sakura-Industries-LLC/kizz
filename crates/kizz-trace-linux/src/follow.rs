@@ -1373,7 +1373,9 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use kizz_trace::{AbsolutePath, Cancellation, CaptureMode, EchoSink, RunRequest};
+    use kizz_trace::{
+        AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, RunRequest,
+    };
     use libc::c_long;
 
     use super::*;
@@ -1544,6 +1546,7 @@ mod tests {
             echo: false,
             tree: false,
             terminal: false,
+            network: NetworkAccess::AllowAll,
         }
     }
 

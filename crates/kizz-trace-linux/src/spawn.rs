@@ -622,7 +622,7 @@ pub(crate) fn start(
 mod tests {
     use std::{collections::BTreeMap, ffi::OsString};
 
-    use kizz_trace::{AbsolutePath, AccessKind, CaptureMode};
+    use kizz_trace::{AbsolutePath, AccessKind, CaptureMode, NetworkAccess};
 
     use super::*;
 
@@ -638,6 +638,7 @@ mod tests {
             echo: false,
             tree: false,
             terminal: false,
+            network: NetworkAccess::AllowAll,
         }
     }
 

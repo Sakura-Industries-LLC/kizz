@@ -83,8 +83,8 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
-    CapturedOutput, FileMetadata, FirstReads, IncompleteReason, RunRequest, RunResult, StdioEcho,
-    Termination, TraceError, Tracer,
+    CapturedOutput, FileMetadata, FirstReads, IncompleteReason, NetworkAccess, RunRequest,
+    RunResult, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::{LinuxTracer, TRACKED_SYSTEM_CALLS, UNTRACEABLE_SYSTEM_CALLS};
 use libc::{c_int, c_long};
@@ -194,6 +194,7 @@ fn request(
         echo: false,
         tree: false,
         terminal: false,
+        network: NetworkAccess::AllowAll,
     })
 }
 
@@ -3129,6 +3130,7 @@ fn finished(
         unknown_system_calls: unknown.iter().copied().collect(),
         connections: std::collections::BTreeSet::new(),
         tree: None,
+        denial: None,
     }
 }
 
