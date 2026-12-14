@@ -225,6 +225,11 @@ They also ignore Cargo's global cache database under `CARGO_HOME`, which Cargo u
 Source files, manifests, `Cargo.lock`, the toolchain files and final binaries such as `target/release/kizz` remain tracked,
 so a task that uses a built binary still depends on the task that builds it.
 
+Kizz denies network access to every traced command unless its `run` sets `network=True`.
+The Cargo tasks that resolve dependencies set it, since Cargo downloads any crate that `Cargo.lock` names and `CARGO_HOME` lacks;
+with a filled `CARGO_HOME` they make no connection.
+`cargo fmt` and `cargo metadata --no-deps` resolve no dependencies and need no network.
+
 ```starlark clippy tags=[ci] runnable
 load("build/common.star", "cargo_ignores", "task_env")
 task_env(
@@ -236,6 +241,10 @@ task_env(
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_JOBS",
     "CARGO_NET_OFFLINE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
     "RUSTFLAGS",
     "CC",
     "AR",
@@ -251,6 +260,7 @@ run(
     "-D",
     "warnings",
     ignore=cargo_ignores(),
+    network=True,
     stream=True,
     expect=[0],
 )
@@ -289,6 +299,7 @@ run("cargo", "test", "--workspace", "--all-features", ignore=cargo_ignores(), un
 ## Build Rust documentation
 
 Cargo generates the workspace API reference and the task exposes it to Zola under `docs/static/rustdoc`.
+`cargo doc` sets `network=True` because it downloads the crates that `CARGO_HOME` lacks.
 
 ```starlark rustdoc tags=[docs,ci] runnable
 load("build/docs.star", "build_rustdoc")
@@ -337,6 +348,7 @@ run("mise", "install", "cargo-deny", network=True, stream=True, expect=[0])
 
 Advisory findings are informational and do not fail the build.
 Always fetch current advisories, since network responses are not tracked file dependencies.
+The check needs the network to fetch the advisory database, and to download crates that `CARGO_HOME` lacks.
 
 ```starlark advisories tags=[ci] runnable
 load("build/common.star", "cargo_ignores", "mise_task_env", "mise_tool")
@@ -358,6 +370,7 @@ if result.rc != 0:
 ## Check dependency policy
 
 License, source and dependency bans are required checks.
+The check sets `network=True` because cargo-deny has Cargo download the crates that `CARGO_HOME` lacks.
 
 ```starlark licenses tags=[ci] runnable
 load("build/common.star", "cargo_ignores", "mise_task_env", "mise_tool")
@@ -366,8 +379,22 @@ mise_task_env(
     "CARGO_TARGET_DIR",
     "RUSTUP_HOME",
     "RUSTUP_TOOLCHAIN",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
 )
-run(mise_tool("cargo-deny"), "check", "bans", "licenses", "sources", ignore=cargo_ignores(), stream=True, expect=[0])
+run(
+    mise_tool("cargo-deny"),
+    "check",
+    "bans",
+    "licenses",
+    "sources",
+    ignore=cargo_ignores(),
+    network=True,
+    stream=True,
+    expect=[0],
+)
 ```
 
 ## Build release binaries
@@ -375,6 +402,7 @@ run(mise_tool("cargo-deny"), "check", "bans", "licenses", "sources", ignore=carg
 Build all workspace release binaries into Cargo's target directory.
 `./bootstrap.sh` rebuilds and installs kizz with Cargo; it does not install this existing release artifact.
 Because `cargo install` is not locked, bootstrap may resolve newer dependencies than the release task used.
+The build sets `network=True` because Cargo downloads the crates that `CARGO_HOME` lacks.
 
 ```starlark build-release tags=[build,ci] runnable
 load("build/common.star", "cargo_ignores", "task_env")
@@ -387,12 +415,16 @@ task_env(
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_JOBS",
     "CARGO_NET_OFFLINE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
     "RUSTFLAGS",
     "CC",
     "AR",
     "PKG_CONFIG_PATH",
 )
-run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), stream=True, expect=[0])
+run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), network=True, stream=True, expect=[0])
 ```
 
 ## Trigger a release
