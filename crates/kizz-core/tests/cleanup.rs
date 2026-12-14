@@ -103,7 +103,7 @@ fn step(
             stderr: Vec::new(),
         },
         duration_nanos: 1,
-        ran_at_nanos: 1,
+        run_started: 1,
         reason: RunReason::NeverRun,
         recorded_at_nanos: 1,
         failure: None,
@@ -114,6 +114,11 @@ fn step(
         machine: kizz_store::MachineStateRecord::default(),
         rewritten: Vec::new(),
         outputs: None,
+        run_finished: kizz_store::Stamp::from_millis(1),
+        last_hit: None,
+        total_runs: 1,
+        cumulative_run_time: 1,
+        total_hits: 0,
     }
 }
 

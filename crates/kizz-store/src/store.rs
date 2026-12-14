@@ -189,7 +189,12 @@ fn tree_options(path: PathBuf) -> Options {
 /// with the stamp, a `UUIDv7`, of when it was written, adds the generation,
 /// `meta/generation`, to the `meta/` family, and makes the build identity of step
 /// positions, task records and last writers a stamp taken when the build started.
-pub const SCHEMA_VERSION: u32 = 30;
+/// Version 31 adds the step metadata to every step record: when the last execution
+/// started, in Unix milliseconds, in place of the time the command ran, and the
+/// stamps of when it finished and of the last cache hit, the counts of executions
+/// and of hits, and the cumulative run time; the envelope's stamp of a step record
+/// is the later of its last execution and its last hit.
+pub const SCHEMA_VERSION: u32 = 31;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -871,8 +876,8 @@ impl Txn<'_> {
     }
 
     /// Writes `record` at `key`, replacing any record there, when the transaction
-    /// commits. A record outside `meta/` gets the next stamp of the process's
-    /// generator.
+    /// commits. A record outside `meta/` gets its own stamp ([`Record::own_stamp`])
+    /// when it holds one, and otherwise the next stamp of the process's generator.
     ///
     /// # Errors
     ///
@@ -885,7 +890,10 @@ impl Txn<'_> {
         record: &R,
     ) -> Result<(), StoreError> {
         let stamp = if R::FAMILY.is_stamped() {
-            Some(Stamp::now()?)
+            Some(match record.own_stamp() {
+                Some(stamp) => stamp,
+                None => Stamp::now()?,
+            })
         } else {
             None
         };
@@ -1400,11 +1408,11 @@ mod tests {
         }
     }
 
-    /// Version 30 stores every value outside `meta/` with a stamp and adds the
-    /// generation.
+    /// Version 31 adds the step metadata to step records, after version 30 stored
+    /// every value outside `meta/` with a stamp and added the generation.
     #[test]
-    fn schema_version_30_stamps_every_value() {
-        assert_eq!(SCHEMA_VERSION, 30);
+    fn schema_version_31_adds_the_step_metadata() {
+        assert_eq!(SCHEMA_VERSION, 31);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

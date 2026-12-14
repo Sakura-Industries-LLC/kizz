@@ -335,6 +335,63 @@ run(
     Ok(())
 }
 
+/// A deleted output whose blob is gone from `<cache>/outputs/`, as `kizz cache
+/// clean` may leave it, is a miss and not an error: the step runs again and
+/// succeeds, and its explanation is a normal one, of the changed output.
+#[test]
+fn a_deleted_output_whose_blob_is_gone_reruns_the_step() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "hello\n")?;
+    project.write(
+        "kizz.md",
+        "\
+# Build
+
+```starlark gen tags=[build]
+env.inherit(\"PATH\")
+run(
+    \"sh\", \"-c\",
+    \"echo ran >> runs.log; cat in.txt > out.txt\",
+    ignore=[\"runs.log\"],
+    expect=[0],
+)
+```
+",
+    )?;
+
+    let first = project.kizz(&["build", "build"])?;
+    assert_eq!(first.status, Some(0), "stderr: {}", first.stderr);
+    assert!(project.output_blob_count() > 0);
+
+    fs::remove_file(project.root.join("out.txt"))?;
+    fs::remove_dir_all(project.cache.join(OUTPUTS_DIR).join("content"))?;
+    assert_eq!(project.output_blob_count(), 0);
+
+    let second = project.kizz(&["build", "build"])?;
+    assert_eq!(second.status, Some(0), "stderr: {}", second.stderr);
+    assert!(
+        !second.stdout.contains("restored"),
+        "expected a run, not a restore:\n{}",
+        second.stdout
+    );
+    assert!(
+        !second.stderr.contains("error"),
+        "expected no error:\n{}",
+        second.stderr
+    );
+    assert_eq!(project.read("runs.log")?.lines().count(), 2);
+    assert_eq!(project.read("out.txt")?, "hello\n");
+
+    let why = project.kizz(&["why"])?;
+    assert_eq!(why.status, Some(0), "stderr: {}", why.stderr);
+    assert!(
+        why.stdout.contains("out.txt") && !why.stdout.contains("restored"),
+        "expected the changed output as the reason:\n{}",
+        why.stdout
+    );
+    Ok(())
+}
+
 #[test]
 fn read_write_file_is_never_clobbered_by_restore() -> TestResult {
     let project = Project::new()?;

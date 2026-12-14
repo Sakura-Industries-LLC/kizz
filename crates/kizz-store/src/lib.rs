@@ -89,7 +89,7 @@ pub use step::{
     Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, MAX_LISTED_NAMES,
     NotCachedReason, Observation, OutputKind, Owner, PERMISSION_BITS, PathState, PathType,
     ProgramPath, RecordedOutput, RestorableOutput, RunReason, SpecialKind, StepExit, StepRecord,
-    StepSpecRecord, Times, changed_reads_head, connections_text, permission_bits,
+    StepSpecRecord, Times, changed_reads_head, connections_text, permission_bits, run_millis,
     system_call_numbers, time_text, unknown_calls_head,
 };
 pub use store::{

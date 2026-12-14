@@ -1773,11 +1773,11 @@ fn a_reset_follows_the_owners_of_step_records_not_their_working_directories() ->
     let again = project.entries()?;
     let mine_again = record_of(&again, &owned.elsewhere, FIRST)?;
     assert_eq!(mine_again.0, mine_first.0);
-    assert!(mine_again.1.ran_at_nanos > mine_first.1.ran_at_nanos);
+    assert!(mine_again.1.run_finished > mine_first.1.run_finished);
     assert_eq!(owners(&mine_again), slice::from_ref(&owned.mine));
     let theirs_again = record_of(&again, &owned.work, FIRST)?;
     assert_eq!(theirs_again.0, theirs_first.0);
-    assert_eq!(theirs_again.1.ran_at_nanos, theirs_first.1.ran_at_nanos);
+    assert_eq!(theirs_again.1.run_finished, theirs_first.1.run_finished);
     assert_eq!(owners(&theirs_again), slice::from_ref(&owned.theirs));
     assert_eq!(owners(&record_of(&again, &owned.common, "shared.txt")?), [
         owned.inside_shared.clone(),

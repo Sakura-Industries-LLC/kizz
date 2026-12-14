@@ -130,7 +130,7 @@ fn step_record(n: u8) -> StepRecord {
             stderr: Vec::new(),
         },
         duration_nanos: u64::from(n),
-        ran_at_nanos: u64::from(n),
+        run_started: u64::from(n),
         reason: RunReason::NeverRun,
         recorded_at_nanos: u64::from(n),
         failure: None,
@@ -138,19 +138,29 @@ fn step_record(n: u8) -> StepRecord {
         owners: [task(&format!("/w/{n}"), u32::from(n)), task("/w/shared", 0)].into(),
         unknown_system_calls: Vec::new(),
         connections: Vec::new(),
-        machine: MachineStateRecord {
-            kernel: Some(KernelRecord {
-                release: format!("6.{n}.0"),
-                version: "#1".to_owned(),
-            }),
-            memory: Some(MemoryRecord {
-                total: u64::from(n),
-                available: u64::from(n),
-            }),
-            ..MachineStateRecord::default()
-        },
+        machine: machine_state(n),
         rewritten: Vec::new(),
         outputs: None,
+        run_finished: Stamp::from_millis(u64::from(n)),
+        last_hit: None,
+        total_runs: u64::from(n),
+        cumulative_run_time: u64::from(n),
+        total_hits: u64::from(n),
+    }
+}
+
+/// A machine state with the kernel and the memory, which vary with `n`.
+fn machine_state(n: u8) -> MachineStateRecord {
+    MachineStateRecord {
+        kernel: Some(KernelRecord {
+            release: format!("6.{n}.0"),
+            version: "#1".to_owned(),
+        }),
+        memory: Some(MemoryRecord {
+            total: u64::from(n),
+            available: u64::from(n),
+        }),
+        ..MachineStateRecord::default()
     }
 }
 
@@ -549,17 +559,17 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
     assert!(message.contains("kizz cache reset --all"), "{message}");
 }
 
-/// A cache of version 29, the version before every value carried a stamp and the
-/// database a generation, is refused by this kizz with the message that names both
-/// versions and the reset command, and it is kept; the inventory of
-/// `kizz cache reset --all` still counts it, and a wipe empties it.
+/// A cache of version 30, the version before step records carried their step
+/// metadata, is refused by this kizz with the message that names both versions and
+/// the reset command, and it is kept; the inventory of `kizz cache reset --all`
+/// still counts it, and a wipe empties it.
 #[test]
-fn a_version_29_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 30);
+fn a_version_30_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 31);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 29 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 30 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -568,8 +578,8 @@ fn a_version_29_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 29,
-            expected: 30,
+            found: 30,
+            expected: 31,
             ..
         }),
         "{error:?}"
@@ -577,13 +587,13 @@ fn a_version_29_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 29, but this kizz uses schema \
-             version 30; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 30, but this kizz uses schema \
+             version 31; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
     let inventory = Store::inventory(dir.path()).unwrap();
-    assert_eq!(inventory.schema_version, Some(29));
+    assert_eq!(inventory.schema_version, Some(30));
     assert_eq!(inventory.entries.steps, 1);
     Store::wipe(dir.path()).unwrap();
     assert_eq!(Store::inventory(dir.path()).unwrap(), Inventory::default());
@@ -982,14 +992,29 @@ fn check_stamped<R: Record + PartialEq + std::fmt::Debug>(
 }
 
 /// Every record of every family outside `meta/` round-trips with a stamp, and two
-/// puts of the same record differ only in their stamps; the journal's entries
-/// carry stamps too.
+/// puts of the same record differ only in their stamps, except a step record,
+/// whose stamp is always the later of its `run_finished` and `last_hit`; the
+/// journal's entries carry stamps too.
 #[test]
 fn every_value_outside_meta_round_trips_with_a_stamp() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     let store = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
-    check_stamped(&store, &StepKey([1; 32]), &step_record(1)).unwrap();
+    let mut step = step_record(1);
+    for hit in [None, Some(Stamp::from_millis(7))] {
+        step.last_hit = hit;
+        let mut txn = store.write().unwrap();
+        txn.put(&StepKey([1; 32]), &step).unwrap();
+        txn.commit().unwrap();
+        let txn = store.read().unwrap();
+        let (stamp, read) = txn
+            .get_stamped::<StepRecord>(&StepKey([1; 32]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, step);
+        assert_eq!(stamp, hit.unwrap_or(step.run_finished));
+        assert_eq!(stamp, step.stamp());
+    }
     check_stamped(
         &store,
         &PositionKey {

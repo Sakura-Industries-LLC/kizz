@@ -165,7 +165,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsString,
     fmt,
     io::{self, IsTerminal as _},
@@ -997,6 +997,7 @@ impl<'a> Engine<'a> {
             keys: Cell::new(Vec::new()),
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
+            hits: Cell::new(Vec::new()),
             cache_never: false,
             interactive: false,
             commands: Cell::new(Vec::new()),
@@ -1022,6 +1023,7 @@ impl<'a> Engine<'a> {
             keys: Cell::new(Vec::new()),
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
+            hits: Cell::new(Vec::new()),
             cache_never: false,
             interactive: false,
             commands: Cell::new(Vec::new()),
@@ -1135,6 +1137,9 @@ pub struct TaskSteps<'a> {
     /// The step positions of the cached steps, stored by [`TaskSteps::finish`],
     /// which also makes the task an owner of the record each of them names.
     cached_positions: Cell<Vec<(PositionKey, StepPosition)>>,
+    /// The keys of the cache hits whose record the hit did not write, one entry per
+    /// hit, which [`TaskSteps::finish`] stamps and counts in its transaction.
+    hits: Cell<Vec<StepKey>>,
     /// Whether the task is marked `cache=never`, so every step runs as if it were
     /// marked `always`.
     cache_never: bool,
@@ -1257,10 +1262,8 @@ struct Finished {
     exit: StepExit,
     /// The raw captured output.
     output: CapturedOutput,
-    /// How long the command ran.
+    /// How long the command ran, measured with the monotonic clock.
     duration: Duration,
-    /// When the command started.
-    ran_at: SystemTime,
     /// The failure message of a missing or non-executable program, or of a command
     /// that could not start.
     failure: Option<String>,
@@ -1746,17 +1749,19 @@ impl TaskSteps<'_> {
         }
     }
 
-    /// End the run of the task: store the step positions of its cached steps, add
-    /// the task to the owners of the record each of them names, remove the positions
-    /// beyond its last step, and store its task record, all in one transaction, with
-    /// `succeeded` saying whether the run succeeded. Without a task identity this
-    /// stores nothing.
+    /// End the run of the task: count the cache hits whose record the hit did not
+    /// write, each with a new stamp ([`StepRecord::record_hit`]), store the step
+    /// positions of its cached steps, add the task to the owners of the record each
+    /// of them names, remove the positions beyond its last step, and store its task
+    /// record, all in one transaction, with `succeeded` saying whether the run
+    /// succeeded. Without a task identity this stores only the hits.
     ///
     /// Every way a step is noted as cached makes its task an owner here: a hit on a
     /// stored record, and a result reused within the build, an `always` result or a
     /// result that was not cached, whose run stored the record under the key. A
-    /// record that the task already owns is not written again for its owners. A step
-    /// that ran stored its position and became its record's owner when it ran.
+    /// record that the task already owns and that had no hit is not written again.
+    /// A step that ran stored its position and became its record's owner when it
+    /// ran.
     ///
     /// The task record holds no fetch; [`TaskSteps::finish_with_fetches`] stores
     /// the fetches of the run.
@@ -1789,19 +1794,42 @@ impl TaskSteps<'_> {
         succeeded: bool,
         fetches: Vec<FetchExplanation>,
     ) -> Result<(), StoreError> {
-        let Some(identity) = &self.identity else {
+        let mut hits = BTreeMap::<StepKey, u64>::new();
+        for key in self.hits.take() {
+            let count = hits.entry(key).or_default();
+            *count = count.saturating_add(1);
+        }
+        if self.identity.is_none() && hits.is_empty() {
             return Ok(());
-        };
+        }
         let steps = u32::try_from(cells::update(&self.keys, |keys| keys.len())).unwrap_or(u32::MAX);
         let mut txn = self.engine.store.write()?;
-        for (key, position) in self.cached_positions.take() {
-            if let Some(mut record) = txn.get::<StepRecord>(&position.step)?
-                && record.owners.insert(identity.id.clone())
-            {
-                txn.put(&position.step, &record)?;
+        if let Some(identity) = &self.identity {
+            for (key, position) in self.cached_positions.take() {
+                if let Some(mut record) = txn.get::<StepRecord>(&position.step)? {
+                    let owned = record.owners.insert(identity.id.clone());
+                    let count = hits.remove(&position.step).unwrap_or(0);
+                    for _ in 0..count {
+                        record.record_hit(Stamp::now()?);
+                    }
+                    if owned || count > 0 {
+                        txn.put(&position.step, &record)?;
+                    }
+                }
+                txn.put(&key, &position)?;
             }
-            txn.put(&key, &position)?;
         }
+        for (key, count) in hits {
+            if let Some(mut record) = txn.get::<StepRecord>(&key)? {
+                for _ in 0..count {
+                    record.record_hit(Stamp::now()?);
+                }
+                txn.put(&key, &record)?;
+            }
+        }
+        let Some(identity) = &self.identity else {
+            return txn.commit();
+        };
         for (key, _) in txn.scan::<StepPosition>(&identity.id.key_prefix())? {
             if key.task == identity.id && key.position >= steps {
                 txn.delete::<StepPosition>(&key)?;
@@ -1842,8 +1870,9 @@ impl TaskSteps<'_> {
     }
 
     /// Store `record`, the record of a cache hit with refreshed observations, under
-    /// `key`, keeping the owners of the record stored there; and forget any result
-    /// of the build under `key` that was not cached.
+    /// `key`, with a new stamp of the hit ([`StepRecord::record_hit`]), which is
+    /// also its envelope's stamp, keeping the owners of the record stored there; and
+    /// forget any result of the build under `key` that was not cached.
     fn put(
         &self,
         key: &StepKey,
@@ -1854,6 +1883,7 @@ impl TaskSteps<'_> {
             if let Some(stored) = txn.get::<StepRecord>(key)? {
                 record.owners.extend(stored.owners);
             }
+            record.record_hit(Stamp::now()?);
             txn.put(key, record)?;
             txn.commit()
         };
@@ -1876,7 +1906,10 @@ impl TaskSteps<'_> {
     /// The record keeps the owners of the record it replaces under the same key,
     /// whether the run is a run for changed inputs or one whose result is not
     /// cached, and with a task identity it adds the task to them, in the same
-    /// transaction, so the task owns the record that its step position names.
+    /// transaction, so the task owns the record that its step position names. Its
+    /// step metadata counts the run on top of the replaced record's
+    /// ([`StepRecord::record_run`]), with a new stamp of when the run finished,
+    /// which is also its envelope's stamp.
     fn put_run(
         &self,
         pending: &Pending,
@@ -1884,7 +1917,9 @@ impl TaskSteps<'_> {
     ) -> Result<(), StepError> {
         let write = |record: &mut StepRecord| -> Result<(), StoreError> {
             let mut txn = self.engine.store.write()?;
-            if let Some(stored) = txn.get::<StepRecord>(&pending.key)? {
+            let stored = txn.get::<StepRecord>(&pending.key)?;
+            record.record_run(stored.as_ref(), Stamp::now()?);
+            if let Some(stored) = stored {
                 record.owners.extend(stored.owners);
             }
             if let Some(identity) = &self.identity {
@@ -2054,7 +2089,9 @@ impl TaskSteps<'_> {
     }
 
     /// Attempt to restore missing or modified pure outputs for `record` when every
-    /// difference in `checked` is covered by `record.outputs`.
+    /// difference in `checked` is covered by `record.outputs`. A blob that is gone
+    /// from `<cache>/outputs/`, which `kizz cache clean` may have removed, makes it
+    /// `None`, so the step is a miss and runs, with no error.
     fn try_restore(
         &self,
         record: &StepRecord,
@@ -2403,8 +2440,10 @@ impl TaskSteps<'_> {
 
     /// Return the result of the cache hit on `record`, stored under `key`, after
     /// storing the new metadata in `checked` when it has any, with the owners of the
-    /// stored record. The task becomes an owner when [`TaskSteps::finish`] stores
-    /// the step's position, and only if it is not one already.
+    /// stored record and the stamp of the hit. Without new metadata the hit is
+    /// counted when [`TaskSteps::finish`] ends the task's run, in its transaction.
+    /// The task becomes an owner when [`TaskSteps::finish`] stores the step's
+    /// position, and only if it is not one already.
     fn hit(
         &self,
         key: &StepKey,
@@ -2416,12 +2455,14 @@ impl TaskSteps<'_> {
             record.observations = checked.observations;
             record.recorded_at_nanos = checked_at_nanos;
             self.put(key, &mut record)?;
+        } else {
+            cells::update(&self.hits, |hits| hits.push(*key));
         }
         replay(record)
     }
 
-    /// Persist refreshed observations and last-writer records after restoring pure
-    /// outputs from cache, then replay the stored step result.
+    /// Persist refreshed observations, the stamp of the hit and last-writer records
+    /// after restoring pure outputs from cache, then replay the stored step result.
     fn restore_hit(
         &self,
         position: u32,
@@ -2438,6 +2479,7 @@ impl TaskSteps<'_> {
             if let Some(stored) = txn.get::<StepRecord>(key)? {
                 record.owners.extend(stored.owners);
             }
+            record.record_hit(Stamp::now()?);
             txn.put(key, record)?;
             if let Some(identity) = &self.identity {
                 for output in restored {
@@ -2517,7 +2559,6 @@ impl TaskSteps<'_> {
     ) -> Result<StepOutcome, StepError> {
         let tree = self.engine.reports();
         let request = run_request(step, program.clone(), self.engine.live_output, tree);
-        let ran_at = SystemTime::now();
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();
@@ -2549,7 +2590,6 @@ impl TaskSteps<'_> {
                     exit: step_exit(result.termination),
                     output,
                     duration,
-                    ran_at,
                     failure: None,
                     first_reads: result.first_reads,
                     unknown_system_calls: result.unknown_system_calls.into_iter().collect(),
@@ -2576,7 +2616,6 @@ impl TaskSteps<'_> {
                     exit,
                     output: CapturedOutput::empty(step.capture),
                     duration,
-                    ran_at,
                     failure: Some(message.clone()),
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
@@ -2598,7 +2637,6 @@ impl TaskSteps<'_> {
                     exit: StepExit::NotStarted,
                     output: CapturedOutput::empty(step.capture),
                     duration,
-                    ran_at,
                     failure: Some(message.clone()),
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
@@ -2870,7 +2908,7 @@ impl TaskSteps<'_> {
             exit: finished.exit,
             output: recorded_output(finished.output),
             duration_nanos: nanos(finished.duration),
-            ran_at_nanos: epoch_nanos(finished.ran_at),
+            run_started: 0,
             reason: pending.reason.clone(),
             recorded_at_nanos,
             failure: finished.failure,
@@ -2881,6 +2919,11 @@ impl TaskSteps<'_> {
             machine: finished.machine,
             rewritten: Vec::new(),
             outputs: None,
+            run_finished: Stamp::from_millis(0),
+            last_hit: None,
+            total_runs: 0,
+            cumulative_run_time: 0,
+            total_hits: 0,
         }
     }
 
@@ -2994,7 +3037,6 @@ impl TaskSteps<'_> {
             exit,
             output: CapturedOutput::empty(step.capture),
             duration: Duration::ZERO,
-            ran_at: SystemTime::now(),
             failure: Some(message.clone()),
             first_reads: FirstReads::new(),
             unknown_system_calls: Vec::new(),

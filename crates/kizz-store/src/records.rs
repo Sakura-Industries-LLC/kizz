@@ -175,6 +175,13 @@ pub trait Record: Encode<()> + for<'b> Decode<'b, ()> {
 
     /// The family of this record type.
     const FAMILY: Family;
+
+    /// The stamp that the record's envelope must carry, when the record holds it
+    /// itself, as a step record does (the later of its last execution and its last
+    /// hit); `None`, the default, takes the next stamp of the process's generator.
+    fn own_stamp(&self) -> Option<crate::stamp::Stamp> {
+        None
+    }
 }
 
 /// The full database key of the record of type `R` at `key`.
