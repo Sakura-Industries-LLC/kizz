@@ -2,7 +2,7 @@
 
 License: AGPL-3.0-only.
 Status: working plan for the first version, revised on 2026-10-23 from the original outline,
-and amended on 2026-11-25 with [network assets](#network-assets).
+amended on 2026-11-25 with [network assets](#network-assets), and on 2026-12-14 with [cache clones](#cache-clones).
 
 This plan turns the original outline into a design for the first version of kizz.
 It records every decision made so far and fills in the remaining design.
@@ -31,6 +31,12 @@ Anything marked *Proposed* has not been decided yet;
   and the directories it created.
 * Vendored tree: a mirror that the project commits,
   whose record is the `.kizz.vendor` file in its root instead of a destination record.
+* Canonical database: the database in `<cache>/db/`, which holds what every run has merged.
+* Clone: a private copy of the canonical database in `<cache>/clones/<uuid>/`,
+  which one `kizz build` or `kizz run` builds against and merges back when it ends; see [Cache clones](#cache-clones).
+* Journal: the keys that a clone wrote or deleted, which the clone records in its own database with each commit.
+* Stamp: a UUIDv7 that every stored value outside `meta/` carries, of when it was written;
+  the merge keeps the value with the newest stamp.
 
 ## Decision record
 
@@ -54,7 +60,7 @@ These decisions came out of the review of the original outline.
 | Cache scope | Builds started anywhere share the cache. Building deep in a tree and then several directories higher reuses the results already built below. The cache belongs to one machine and user: it is not portable between builders. |
 | Database | SurrealKV. |
 | Record encoding | CBOR, which suits binary data such as hashes and captured output, encoded with the `minicbor` library. |
-| Lock file | Two builds cannot use the cache together: the first wins and the other waits. The waiting build is told who and what it is waiting for. The lock cleans itself up when a build stops, even if the build does not stop cleanly. |
+| Lock file | Two builds never hold the cache lock together: the first wins and the other waits. The waiting build is told who and what it is waiting for. The lock cleans itself up when a build stops, even if the build does not stop cleanly. Since [cache clones](#cache-clones) a build or a run holds it only to clone the database and to merge back, so builds no longer wait for each other's whole run. |
 | No git | No git for discovery or build identity, and no idea of a repository there. A build starts in the current directory and collects every `kizz.md` below it. Git is one fetch transport, needed only by builds that use `git+` URLs. |
 | Ignored `kizz.md` | Discovery uses every `kizz.md`, including ones git ignores. The helper warning for those files is deferred; see the answers below. |
 | Other Markdown | Only `kizz.md` files are read. Every other Markdown file is documentation. |
@@ -184,6 +190,19 @@ and ALL run's within it are not tracked or cached."
 | `kizz list` | Every task with a name ends its line with `; runnable, interactive` or `; runnable, not interactive`. |
 | Cost | The step key's context version and the store's schema version rise once, so every command runs once more after the upgrade, and a cache of an older kizz is refused. |
 
+Cache clones were decided on 2026-12-14, in the agreed design "Kizz: per-run cache clones with merge-back",
+and [Cache clones](#cache-clones) describes them.
+
+| Topic | Decision |
+| --- | --- |
+| Clones | Parallel `kizz build` and `kizz run` invocations on one cache never wait for each other for a whole build, and never start from an empty cache. Each takes `kizz.lock` briefly, clones the canonical database into `<cache>/clones/<uuid>/`, builds against its clone, and merges its changes back under `kizz.lock` when it ends. `fetch/` and `outputs/` stay shared. |
+| Merge | For each key that the clone wrote or deleted, the value with the newest stamp wins, whole, with its metadata. Reset and delete markers count as stamps. The merge is idempotent. |
+| Failed merges | A permanent failure drops the clone with a notice; a possibly temporary one leaves it for the next lock holder, at most 3 attempts. A merge failure never changes the exit status of the build. |
+| Crashed runs | The next lock holder recovers the clones of crashed runs: `kizz build`, `kizz run` and `kizz cache optimize` merge them, `kizz cache clean` and `kizz cache reset` delete them unread. |
+| Compaction | After a merge, kizz compacts only when the top-level table count exceeds a limit or 6 hours have passed since the last compaction. `kizz cache optimize` compacts fully on demand. |
+| Step metadata | Step records carry when the step last ran and was last restored, its run and hit counts and its cumulative run time; `kizz why` shows them. |
+| Cost | The store's schema version rises, so a cache of an older kizz is refused. |
+
 ## Purpose and principles
 
 Kizz is a build engine for Linux.
@@ -289,6 +308,8 @@ Version 1 implements these commands:
 * `kizz cache clean` removes stale entries from the shared cache, and `kizz cache reset` wipes the entries under a path,
   or the whole cache with `--all`, after confirmation (see [Cleaning up the cache](#cleaning-up-the-cache)).
   When a reset would leave mirrored files without a record, `--remove-mirrors` deletes them and `--keep-mirrors` keeps them.
+  `kizz cache optimize` merges the clones that crashed runs left and compacts the database
+  (see [Cleaning up the cache](#cleaning-up-the-cache)).
 * `kizz execute --output=<file> -- <program> [arguments...]` runs any program and reports what it touched in `<file>`.
   `--compact` combines the observations of every process, and `--json` writes JSON instead of text.
   It needs no `kizz.md` and no cache; see [Observing any command](#observing-any-command-with-kizz-execute).
@@ -1279,7 +1300,10 @@ Kizz adds no other exception.
   Running `kizz build ci` deep in a tree and then again four directories up reuses the results already built below.
 * Moving a project to a new path means building it again; keys that survive a move need output restoration,
   which is a later extension.
-* The cache only grows during builds; `kizz cache` cleans it up, as described in [Cleaning up the cache](#cleaning-up-the-cache).
+* The cache only grows during builds; `kizz cache` cleans it up and `kizz cache optimize` compacts it,
+  as described in [Cleaning up the cache](#cleaning-up-the-cache).
+* The cache directory holds the canonical database `db/`, the fetched content `fetch/`, the restorable outputs `outputs/`,
+  the lock file `kizz.lock`, and, for [cache clones](#cache-clones), the directory `clones/` and the lock file `clones.lock`.
 
 ### Cache identity
 
@@ -1294,12 +1318,13 @@ The kernel, resource limits, memory and the rest of the machine state are per st
 
 ### Database
 
-The cache is a key-value store: SurrealKV, embedded, in the `db` directory of the cache.
+The cache is a key-value store: SurrealKV, embedded, in the `db` directory of the cache, the canonical database.
+Each `kizz build` and `kizz run` works on a [clone](#cache-clones) of it and merges its changes back.
 Records are CBOR, encoded with `minicbor`; CBOR stores binary data such as hashes and captured output directly.
 The store holds these records:
 
 * step records, by step key: the full step specification for explanations, the observations with their recorded states,
-  the exit status, the captured output, the duration, when the step ran and why it ran,
+  the exit status, the captured output, the duration, the step metadata below, and why it ran,
   with the access kinds of each changed input and the old and new values of each change, and the self-written inputs of the run,
   sorted by path, each with whether its content changed (yes, no, or not compared, for a race file)
 * step positions: the step key each task used last time at each step position,
@@ -1321,8 +1346,43 @@ The store holds these records:
   and the directories it created
 * a schema version, which rises whenever a record changes its form, as it did for the access kinds of changed inputs,
   the old and new values of their changes, and the self-written inputs of a run with whether their content changed,
-  and again for the interactive flag of a step key
+  again for the interactive flag of a step key, and for the stamps of cache clones and the step metadata
 * the cache identity: the stamp of the machine and user that the cache belongs to
+* the generation, `meta/generation`: a UUIDv7 written when the database is created,
+  so a new one after `kizz cache reset --all` differs from the old
+* `meta/last-compacted`: when kizz last compacted the database (see [Cache clones](#cache-clones))
+* the journal, `journal/<database key>`, only in a clone: for each key that the clone wrote or deleted,
+  the stamp of its last change and whether it was a write or a delete
+* delete markers, `deleted/<database key>`, and reset markers, `reset/<absolute path>`, each with a stamp:
+  a key that `kizz cache clean`, a path reset or a merged delete removed, and a path that a path reset wiped
+
+Every stored value outside `meta/` carries a stamp, a UUIDv7: the value is stored in an envelope,
+a CBOR array of the stamp and the record, so the merge reads the stamp of any value without knowing its type.
+The `meta/` keys are never merged.
+Last writers, learned order, fetched sources, step positions, task records,
+destination records and the markers each carry one stamp, of when they were written.
+Stamps come from one generator that is strictly increasing within a process, by the counter method of RFC 9562.
+
+Step records carry this step metadata:
+
+| Field | Type | Set when |
+| --- | --- | --- |
+| `run_started` | ms timestamp | the step executes (the `run_finished` time minus the duration) |
+| `run_finished` | UUIDv7 | the step executes, when it ends and its record is written |
+| `last_hit` | UUIDv7 | a cache hit restores the step (re-stamp on hit) |
+| `total_runs` | counter | +1 for each execution |
+| `cumulative_run_time` | ms counter | + the execution's duration, measured with the monotonic clock, rounded up, at least 1 ms; a saturating `u64` |
+| `total_hits` | counter | +1 for each hit |
+
+* `run_started` replaces the time when the step ran.
+  The duration stays, and `run_started` is derived from it.
+  The time when kizz began writing the observations, before it read the state of any path, stays too,
+  as the base of the two-second rule of the [cache check](#cache-check).
+* A step record's stamp is the later of `run_finished` and `last_hit`.
+  A cache hit therefore writes its step record, in the transaction that ends its task.
+* The counters are metadata of the record: when a record wins the merge, its counters replace the other side's.
+  There is no additive merge, and a slight undercount under contention is accepted.
+* A record's owners belong to it: a record that loses the merge loses its owners too.
 
 The database is shared by concurrent threads within a build; SurrealKV provides concurrent transactions.
 The store's runtime runs SurrealKV's work on the threads that use the store and starts no thread of its own.
@@ -1349,23 +1409,147 @@ The records of the [fetch store](#the-fetch-store) are in the database, and its 
   The refs accumulate: `kizz cache clean` and a path reset keep the repositories, and only `kizz cache reset --all` removes them,
   with the rest of `<cache>/fetch/`.
 
-Everything under `fetch/` is used under the cache lock, as the database is.
+Live runs share `fetch/`: each run builds against its own [clone](#cache-clones) of the database,
+but the content files are written to a temporary file and renamed into place by content hash, which is safe concurrently.
+Two runs can fetch into the same git repository at once; git's own locking guards it,
+and a fetch that fails because of it follows the [failure policy](#failure-policy).
+
+Restorable outputs are files under `<cache>/outputs/`, named by content hash,
+which a step record's outputs name and a cache hit restores from.
+They follow the same rule: written through a temporary file and a rename, and shared by live runs.
 
 ### Lock file
 
 * The cache directory holds `kizz.lock`.
-  A build holds an exclusive lock on it (`flock`) for its whole run, so only one build uses a cache at a time.
-* `kizz run` holds the lock for its whole run, as a build does.
-* The first build wins and any other build waits.
+  A process holds an exclusive lock on it (`flock`) only for short work on the canonical database:
+  a build or a run holds it to recover crashed clones and to clone the database, and again to merge back,
+  as [Cache clones](#cache-clones) says; these holds take milliseconds.
+  No build or run holds it while its tasks run, so parallel builds do not wait for each other's whole run.
+* A cache command holds it for its whole work, and `kizz why` while it reads the canonical database.
+* The first process to ask for it wins, and any other waits for that short hold.
 * The holder writes its details into the file: process ID, user, host, working directory, command line and start time.
-* A waiting build prints those details at once, and prints them again if a different build takes the lock while it waits.
+* A waiting process prints those details at once, and prints them again if a different process takes the lock while it waits.
+  The notice applies to the short holds of builds and runs and to the cache commands.
 * The kernel releases the lock when the holding process exits for any reason, including a crash or `SIGKILL`,
   so a dead build never blocks another.
 * On a normal or interrupted exit, kizz also deletes the file, and a file left behind by a crash is taken over by the next build.
   It also deletes the file when a thread overflows its stack, as [Kizz never panics](#kizz-never-panics) says.
-* After taking the lock, a build checks that the file it locked is still the file at that path, and retries if not.
-  This closes the race between one build deleting the file and another build locking it.
-* Builds that need to run at the same time can use separate caches through `KIZZ_CACHE_DIR`.
+* After taking the lock, a process checks that the file it locked is still the file at that path, and retries if not.
+  This closes the race between one process deleting the file and another locking it.
+* The cache directory also holds `clones.lock`, which is never deleted and so needs no inode check.
+  Each running clone holds a shared lock on it; `kizz cache clean` and `kizz cache reset` take it exclusively.
+* The lock order: every process takes `clones.lock` before `kizz.lock`, and never the other way round.
+  A build or a run takes `clones.lock` shared, then `kizz.lock`;
+  it releases `kizz.lock` after cloning and keeps `clones.lock` until its merge is done.
+  `kizz cache clean` and `kizz cache reset` take `clones.lock` exclusively, then `kizz.lock`.
+  Any other order would deadlock a finishing run, which needs `kizz.lock` to merge, against a waiting `clean`.
+* Two builds in the same worktree at the same time are not made safe by clones: they overwrite each other's files.
+  Builds that must not share a cache can still use separate caches through `KIZZ_CACHE_DIR`.
+
+### Cache clones
+
+Each `kizz build` and `kizz run` builds against a private clone of the canonical database and merges its changes back when it ends,
+so parallel runs on one cache neither wait for each other's whole run nor start from an empty cache.
+
+The flow of every `kizz build` and `kizz run`:
+
+1. Take `clones.lock` shared, then `kizz.lock`, as [Lock file](#lock-file) says.
+2. Recover: merge, then delete, every clone under `<cache>/clones/` that no process holds a lock on, because its owner crashed;
+   print a notice for each clone that was dropped or left.
+3. Clone `db/` into `<cache>/clones/<uuid>/`, a sibling of `db/` and never inside it:
+   SurrealKV deletes unknown table files in its own directory, and the cache commands treat `db/` as a unit.
+   The canonical database is closed and nobody writes it while `kizz.lock` is held, so a file-by-file copy is consistent.
+4. Take an exclusive `flock` on the clone's directory, then release `kizz.lock`.
+5. Build against the clone.
+   The store takes the database directory separately from the cache root: the clone's database is private,
+   and `fetch/` and `outputs/` stay shared at the cache root, as [Fetched content](#fetched-content) says.
+6. Every commit syncs, and writes the keys it wrote or deleted into the journal in the same commit,
+   so a crashed clone still knows what it changed.
+7. At the end, on a normal exit and after a handled Ctrl-C, close the clone's database, take `kizz.lock` again and merge.
+   Only the handled interrupt merges: `SIGTERM`,
+   `SIGKILL` and a stack overflow end the process and leave a clone that the next lock holder recovers.
+8. Apply the journal, close and so sync the canonical database, and only then delete the clone.
+9. Check whether to compact, still under `kizz.lock`.
+10. Release `kizz.lock`, then `clones.lock`.
+
+The clone method:
+
+* Reflink each file (`FICLONE`) where the file system supports it.
+* Otherwise hard-link the table files, `sstables/*.sst`, which are immutable once written, as SurrealKV's own checkpoint does,
+  and copy the log (`wal/`), the manifest and the value log, which are appended or replaced in place and are never hard-linked.
+  A file whose hard link is refused is copied.
+* SurrealKV's `LOCK` file only holds a process ID; copying it is harmless.
+
+The layout of a clone:
+
+* `<cache>/clones/<uuid>/`, where `<uuid>` is a UUIDv7 in its usual text form, holds `db/`, the copy of the database, `holder`,
+  the run's lock details for waiting notices, and `merge-attempts`.
+* The `flock` of the run is on the directory `<cache>/clones/<uuid>/` itself.
+* A clone is built as `<cache>/clones/<uuid>.tmp/` and renamed when the copy is complete;
+  recovery deletes a `.tmp` directory unread.
+
+The merge, for each key in the journal:
+
+* The value with the newest stamp wins, and its metadata goes with it.
+  The canonical side's stamp is the newest of its value's stamp and of the markers that apply to the key.
+* A reset marker or a delete marker counts as a stamp: a record under a path that was reset after the clone was taken is dropped,
+  and a winning delete removes the canonical value and leaves a delete marker.
+* The comparison of a step key is the later of `run_finished` and `last_hit`; the larger wins,
+  and ties are broken by UUIDv7 byte order, the random bits.
+* Identical values are skipped, as an optimization only.
+* Records are never spliced: a step record wins or loses whole.
+* The merge is idempotent: applying a journal again gives the same result, wherever an earlier attempt stopped.
+* Markers are removed during a compaction check when `<cache>/clones/` holds no clone at all,
+  because then no older value can arrive.
+
+Failed merges:
+
+* A permanent failure, because the schema version, the identity or the generation differs
+  (a `kizz cache reset --all` happened since the clone was taken), deletes the clone and prints a notice.
+* A failure that may be temporary, such as an I/O error or a full disk, leaves the clone for the next lock holder to recover.
+  The process about to merge a clone, its owner or a recoverer, first increments its `merge-attempts`;
+  a clone whose count is already 3 is deleted with a notice.
+  A clone that cannot be opened at all counts as a temporary failure.
+* The run prints, for example, `this run's results were not merged into the cache yet: <reason>`.
+  The build's exit status is the build's own; a merge failure does not change it.
+
+Recovery and pruning of clones that crashed runs left, the clones nobody holds a lock on:
+
+| Command | What it does with them |
+| --- | --- |
+| `kizz build`, `kizz run` | merged, then deleted |
+| `kizz cache optimize` | merged, then deleted, then a full compaction |
+| `kizz cache clean` | deleted unread |
+| `kizz cache reset` | deleted unread |
+
+A live clone is never touched.
+
+The compaction check, after the merge and still under `kizz.lock`:
+
+* Compact when the top-level (L0) table count exceeds a hard-coded `COMPACT_TABLE_LIMIT` of 8,
+  or when more than a hard-coded `COMPACT_INTERVAL` of 6 hours has passed since `meta/last-compacted`.
+  A missing stamp is overdue, and a stamp in the future is due; the arithmetic is checked, because kizz never panics.
+* `meta/last-compacted` is written before compacting, with the memtable flushed, so its own write is compacted in.
+  The compaction is SurrealKV's `Tree::compact_range` over the whole key range.
+* Kizz does not compact at every merge: step keys are BLAKE3 hashes, so any compaction rewrites nearly the whole database,
+  and live clones keep old tables alive.
+
+Correctness:
+
+* Different worktrees and projects never collide: step keys include the absolute working directory,
+  and the path-keyed records use absolute paths.
+* In the same worktree the newest stamp wins.
+  A wrong pick only causes a cache miss, because a step record is reused only when every recorded input matches the disk,
+  and its outputs come from that one real run.
+* A restore from a record whose output file `kizz cache clean` removed is a miss, not an error.
+* Two concurrent builds in the same worktree are not made safe by this, because they overwrite each other's files;
+  that is out of scope.
+* `kizz why` reads the canonical database only, so a run's results are visible after its merge.
+
+With `KIZZ_CACHE_TIMINGS=1`, `kizz build` and `kizz run` print one line on standard error for the clone
+(its method, files and time)
+and one for the merge (journal entries, applied, skipped and dropped ones, its time, the L0 and total table counts after it,
+and whether it compacted and how long that took), so the cost of clones can be measured on a busy cache.
 
 ### Step keys
 
@@ -1404,6 +1588,7 @@ Adding the flag raised the version of the context string, so every step got a ne
 2. With a record, compare every recorded observation with the current file system, concurrently.
    If everything matches, the step is a cache hit.
    If anything differs, the step runs, and the explanation lists every difference.
+3. A hit whose restore needs an output file that is gone from `<cache>/outputs/` is a miss: the step runs, and it is no error.
 
 A regular file that was read is compared like this:
 
@@ -1538,8 +1723,23 @@ They change cache entries only, never project files, with one exception:
   It keeps source records and content, which are shared by URL and belong to no path.
 * Both resets show what they will remove, such as the number of tasks and records, and ask for confirmation first.
   `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.
-* Every cache command takes the cache lock, so none runs during a build, and a waiting command says what it is waiting for,
-  as a waiting build does.
+* `kizz cache clean` and `kizz cache reset` take `clones.lock` exclusively, then `kizz.lock`, as [Lock file](#lock-file) says,
+  so they run only when no clone is live; while they wait for live clones, the waiting notice names the clones' holders.
+  Because `flock` gives a waiting exclusive locker no priority, they can wait as long as new runs keep starting.
+  A reset asks its question while it holds both locks.
+* Both delete every orphaned clone unread before they read the database, and say how many when any.
+* `kizz cache clean` and a path reset write a delete marker for every key they remove,
+  and a path reset also writes the reset marker of its path; since no clone is live, they then remove the markers.
+  Both end with a full compaction and set `meta/last-compacted`.
+  `kizz cache reset --all` also removes `<cache>/clones/`, and the next database has a new generation.
+* `kizz cache optimize` takes `kizz.lock`, waiting with the notice like every cache command, and not `clones.lock`:
+  compacting the canonical database is safe while clones are live, because they hold their own links.
+  It merges and deletes the orphaned clones, writes `meta/last-compacted`, and compacts the whole database down to the last level,
+  with the memtable flushed, which frees the space of deletions.
+  It reports, for example, `cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s`.
+  It removes the markers only when no clone exists.
+  An empty or missing cache prints that there is nothing to optimize and exits with status 0.
+* A waiting cache command says what it is waiting for, as a waiting build does.
 
 A reset that removes destination records would leave the files of those mirrors without a record.
 "If they cache-reset which would leave dangling mirrored files they should opt in and say yes leave dangling mirrored files":
@@ -2080,7 +2280,7 @@ ran because:
 For each step, it also shows how the command ended, its exit code or signal, and,
 when the task is selected by `<kizz.md>:<line>` or with `--verbose`, its whole stored output;
 otherwise it shows the number of output lines.
-It reads only what the store already holds.
+It reads only what the store already holds, and only the canonical database, so a run's results appear after its merge.
 `kizz why` also lists each step's untracked `/proc` and `/sys` accesses, one to a line with their access kinds,
 so the user can decide whether any should be tracked.
 It also lists each step's connections to the network and to Unix sockets, one to a line.
@@ -2088,6 +2288,10 @@ It also lists the system calls that a step made and that the tracer does not kno
 For every command of an interactive task, `kizz why` shows its command line, the reason that the task is interactive,
 so the command is untraced and runs every time, and how it ended, with no observed accesses.
 For a command marked `interactive = True` it also states that no output is stored because the command had the terminal.
+For each step, `kizz why` also shows its step metadata: the run duration, when the step last ran, when it was last restored,
+the total runs, the cumulative and the average run time, and the total hits,
+for example `cached; 37 hits, last restored at …; ran 4 times, 56s in total, 14s on average`.
+The average is the cumulative time divided by the runs; a step that was never hit shows no restore time.
 
 Kizz also records the fetches of each task's last run, remote modules included, with the task.
 When a task runs in several passes of a build, its record combines them:
@@ -2426,7 +2630,8 @@ This is the first version of the rule, to be refined later.
 * On Ctrl-C, kizz starts nothing new, the running command receives the interrupt, and its result is not cached.
   Kizz kills every process of the command that is still running 2 seconds after the interrupt.
   A fetch in progress is aborted within the same 2 seconds, and nothing partial is stored.
-  Kizz then releases and deletes the lock file, closes the database, and exits with status 130.
+  Kizz then closes the clone's database, merges it back into the canonical one, releases and deletes the lock file,
+  and exits with status 130, as [Cache clones](#cache-clones) says.
   While an [interactive command](#interactive-commands) runs, Ctrl-C belongs to that command and interrupts no run,
   as [Interactive tasks](#interactive-tasks) says.
 
@@ -2460,7 +2665,8 @@ The workspace lints forbid code that panics, and `clippy.toml` bans the library 
   It deletes the lock file when kizz holds one, and exits with the status of kizz's own errors: 2, or 125 for `kizz execute`.
   It hands every other fault to the handler that was there before, so a real crash is never swallowed.
   A command that kizz still traces dies with it, because the kernel kills a tracee whose tracer ends.
-  The cache stays as a crash leaves it, and the next build runs normally.
+  The cache stays as a crash leaves it, the run's clone becomes an orphan that the next lock holder recovers,
+  and the next build runs normally.
   When kizz cannot install the handler, it prints a warning and runs without it, so an overflow aborts kizz as before.
   A thread that cannot get its alternate stack or its guard region runs without them, and its overflow aborts kizz as before.
 
@@ -2507,7 +2713,8 @@ Exit status:
 * The words after `--` are the task's arguments, which its program reads as `task.args`, and nothing else follows the name.
 * Under `kizz run`, `task.selected` is empty, because no target selected the task.
 * The task runs once: no other task runs, and no pass follows, even when its program changes a file.
-* It takes the cache lock, and it uses and updates the cache as a build does.
+* It uses and updates the cache as a build does: it takes the cache lock briefly, builds against a [clone](#cache-clones),
+  and merges it back when it ends.
 * `--no-cache` runs every command of the task, as if each had `always = True`, and still records each result.
 * No option forces caching: a command marked `always`, or of a task marked `cache=never`, always runs.
 * `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls` and `--offline` work as they do for `kizz build`.
@@ -2547,7 +2754,7 @@ The terminal check:
    Standard output and standard error are not checked.
 3. When a precondition fails, the task fails at once with exit status 1, as a failed task and not as a usage error.
    The message names the task, says that it is interactive and needs a terminal, and names the precondition that failed.
-4. Nothing of the task runs, no step record is stored, and kizz releases the lock.
+4. Nothing of the task runs, no step record is stored, and kizz closes its clone, merges it back and releases the locks.
 5. The check depends on the task's mark alone:
    an interactive task whose program would reach no interactive command fails the same way without a terminal.
    No second check is made when an interactive command is reached.
@@ -2557,9 +2764,9 @@ Options:
 
 * `--quiet`, written after `run`, and `--output=<file>` are usage errors, with exit status 2, for an interactive task.
   `--compact` and `--json` need `--output`, so they cannot be used.
-  Whether a task is interactive is known only after discovery, so these errors are found after kizz has taken the cache lock,
+  Whether a task is interactive is known only after discovery, so these errors are found after kizz has made its clone,
   unlike the other report-option errors, which are found before it.
-  Nothing of the task runs, and kizz releases the lock.
+  Nothing of the task runs, and kizz closes its clone, merges it back and releases the locks.
 * `--no-cache`, `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`,
   `--offline` and the global options work as for any task.
 
@@ -2572,8 +2779,8 @@ Signals while an interactive command runs are handled as `kizz execute` handles 
 * Kizz drops `SIGINT` and `SIGQUIT`, which the terminal delivers to the command itself, in kizz's process group.
   So Ctrl-C belongs to the command and does not interrupt the run.
 * Kizz forwards a `SIGTERM` or `SIGHUP` that it receives to the command once.
-  The run is then interrupted once that command has ended: nothing new starts, kizz closes the database, releases the lock,
-  and exits with 130.
+  The run is then interrupted once that command has ended: nothing new starts, kizz closes the clone's database, merges it back,
+  releases the lock, and exits with 130.
 * A signal that was ignored when kizz started stays ignored and is never forwarded.
 * Ctrl-Z stops kizz with the command, as for `kizz execute`.
 * A command that Ctrl-C killed is like any command that a signal killed: its result has `rc = None` and `signal = 2`,
@@ -2724,8 +2931,8 @@ crates/
   kizz-fetch/        the fetch interface: the URL grammar and canonical form, fragment options and their expansion,
                      the fetcher trait, the scheme registry, validators, error classes and a fake fetcher
   kizz-fetch-net/    the fetchers for https and http, github, git and s3
-  kizz-store/        the cache location, the lock file, the SurrealKV store of typed records,
-                     and the content files of the fetch store
+  kizz-store/        the cache location, the lock files, the SurrealKV store of typed records, stamps,
+                     cache clones, the merge and compaction, and the content files of the fetch store
   kizz-threads/      the one place that starts threads, waiting and retrying while the system cannot start one
   kizz-trace/        the tracer interface: the run request, the result, the process tree, access kinds,
                      the tracer trait and the platform queries of the core: extended attributes, machine state
@@ -2998,7 +3205,7 @@ Acceptance, end to end with the real tracer and a temporary cache:
 
 * Two tasks in the wrong order settle in two passes on the first build and in one pass on the second.
 * Building in a subdirectory and then in a parent directory reuses the subdirectory's results.
-* A second build waits for the first and reports what it is waiting for.
+* A second build that starts while the first holds the cache lock waits for that short hold and reports what it is waiting for.
 * An interrupted build leaves no lock file and no cache entry for the interrupted command.
 * A task that fails because a file it looks for does not exist yet runs again, and succeeds, once a later task creates it.
 * A task whose program a later task builds runs again once the program exists.
@@ -3024,7 +3231,7 @@ Acceptance, with a temporary cache:
 * Declining the confirmation changes nothing, and `kizz cache reset --all` empties the cache after confirmation.
 * `kizz cache clean` never asks for confirmation.
 * Without a terminal, a reset refuses to run unless `--yes` is given, and `--yes` skips the confirmation.
-* A cache command started during a build waits for the lock and says what it is waiting for.
+* A cache command started while a build holds the lock waits for it and says what it is waiting for.
 
 ### Phase 9: measurement and hardening
 
@@ -3451,6 +3658,44 @@ In this order:
 Acceptance: every rule of [Interactive commands](#interactive-commands) and [Interactive tasks](#interactive-tasks) has a test,
 and an end-to-end test on a pseudo-terminal types input to an interactive command and sees its output live.
 
+### Phase 26: cache clones
+
+Depends on phase 25.
+
+In this order:
+
+1. The store takes the database directory separately from the cache root.
+2. The stamp: a UUIDv7 generator, strictly increasing within a process.
+3. Clone creation: reflink, hard link and copy.
+4. The clone lock, `clones.lock`, and finding orphaned clones.
+5. The journal.
+6. Stamps on every value, the generation, and `BuildId` as a UUIDv7 taken at the start of the build; the schema version rises.
+7. The step metadata in step records, the re-stamp on a hit, and a restore with a missing output file as a miss;
+   the schema version rises again.
+8. Delete markers and reset markers.
+9. The merge.
+10. Finishing a clone, failed merges, and recovery.
+11. The compaction check and `meta/last-compacted`.
+12. `kizz build` and `kizz run` on clones.
+13. `kizz cache clean` and `kizz cache reset` with clones.
+14. `kizz cache optimize`.
+15. `kizz why` shows the step metadata.
+16. Measurement, with `KIZZ_CACHE_TIMINGS`.
+17. The guide and reference pages.
+
+Acceptance:
+
+* Two builds on one cache run at the same time, and neither waits for the other's whole run.
+* A build after a merged run reuses its results; a run's results are visible to `kizz why` after its merge.
+* A clone that a killed run left is merged by the next build or `kizz cache optimize`,
+  and deleted unread by `kizz cache clean` and `kizz cache reset`.
+* The merge keeps the newest stamp, never splices a record, honors the markers, and gives the same result when applied twice.
+* A permanent merge failure drops the clone with a notice; a temporary one leaves it, and the third attempt drops it;
+  neither changes the exit status.
+* `clean` and `reset` wait for live clones and name their holders; `kizz cache optimize` reports its tables, sizes and time.
+* A cache of the previous schema version is refused with the message that names both versions.
+* Every new command, option and environment variable has a reference entry, which the documentation test checks.
+
 ## Testing
 
 * Each crate has unit tests.
@@ -3481,6 +3726,16 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
   one types input to an interactive command and sees its output live, and others check Ctrl-C, a forwarded `SIGTERM`,
   and the terminal check with standard input that is not a terminal.
   No test depends on the standard input, output or error of the test process, because the gate may run without a terminal.
+* Clone tests use temporary caches.
+  A test that needs reflink passes where the file system lacks it, with a printed notice,
+  and the hard-link and copy methods are tested everywhere by naming the method explicitly.
+* Merge tests build the clone and canonical sides directly and check every rule of [Cache clones](#cache-clones): the newest stamp,
+  ties, markers, whole records, idempotence and a merge stopped part way.
+  Reset markers, delete markers and the generation check are tested at the store level by constructing the case directly,
+  because the lock order keeps a reset and a live clone apart.
+* Merge failures are injected through a test switch that release builds lack; no test depends on file permissions,
+  because the gate may run as root.
+* Concurrency tests run two `kizz build` processes on one temporary cache, and kill a run to leave an orphaned clone.
 * A documentation test requires a reference entry for every Starlark global and every member of `env`, `fs` and `task`.
   It also requires one for every `run()` and `fetch()` parameter and result attribute, task option,
   and environment variable that kizz reads.

@@ -193,6 +193,7 @@ FDCWD
 fdff
 febf
 fgetxattr
+FICLONE
 filesz
 flistxattr
 flowinfo
@@ -371,6 +372,7 @@ RDWR
 readlink
 readlinkat
 readv
+reflink
 reflog
 refspecs
 regs
@@ -463,6 +465,7 @@ SIGXFSZ
 sjbox
 sockaddr
 socklen
+sstables
 Starlark
 startswith
 statfs
@@ -502,6 +505,7 @@ TRUNC
 TSTP
 uapi
 uncacheable
+undercount
 uninit
 unlinkat
 unlockpt
