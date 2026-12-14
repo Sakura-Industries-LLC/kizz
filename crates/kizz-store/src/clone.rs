@@ -43,10 +43,15 @@
 //! The lock order is the caller's duty and is the one that [`crate::lock`] documents:
 //! `clones.lock` before `kizz.lock`, never the other way round. [`create_clone`] and
 //! [`orphans`] run under `kizz.lock`.
+//!
+//! A clone ends in [`finish`](crate::merge::finish), which takes it as a
+//! [`HeldClone`] and counts its merge attempts in its `merge-attempts` file;
+//! [`discard_orphans`] deletes every orphan and `.tmp` directory unread, for
+//! `kizz cache clean` and `kizz cache reset`.
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io,
+    io::{self, Write as _},
     os::{
         fd::AsRawFd as _,
         unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink},
@@ -66,6 +71,10 @@ pub const CLONES_DIR: &str = "clones";
 
 /// The name of the file in a clone's directory that holds the run's [`LockDetails`].
 pub const HOLDER_FILE: &str = "holder";
+
+/// The name of the file in a clone's directory that counts the attempts to merge it,
+/// in decimal; a clone without it has had none.
+pub const MERGE_ATTEMPTS_FILE: &str = "merge-attempts";
 
 /// The suffix of a clone's directory while it is being built.
 pub const BUILDING_SUFFIX: &str = ".tmp";
@@ -195,6 +204,139 @@ pub struct Orphans {
     /// The `.tmp` directories of creations that stopped part way, in name order;
     /// recovery deletes them unread.
     pub building: Vec<PathBuf>,
+}
+
+/// A clone whose lock this process holds: its own [`CacheClone`] or an
+/// [`OrphanClone`] that [`orphans`] found, as
+/// [`finish`](crate::merge::finish) takes it.
+#[derive(Debug)]
+pub struct HeldClone {
+    /// The clone's stamp, when its directory's name is one.
+    pub id: Option<Stamp>,
+    /// The clone's directory, `<cache>/clones/<uuid>`.
+    pub dir: PathBuf,
+    /// The open directory that holds the clone's lock.
+    lock: File,
+}
+
+impl From<CacheClone> for HeldClone {
+    fn from(clone: CacheClone) -> Self {
+        Self {
+            id: Some(clone.id),
+            dir: clone.dir,
+            lock: clone.lock,
+        }
+    }
+}
+
+impl From<OrphanClone> for HeldClone {
+    fn from(clone: OrphanClone) -> Self {
+        Self {
+            id: clone.id,
+            dir: clone.dir,
+            lock: clone.lock,
+        }
+    }
+}
+
+impl HeldClone {
+    /// The clone's database directory, `<cache>/clones/<uuid>/db`.
+    #[must_use]
+    pub fn database_dir(&self) -> PathBuf {
+        self.dir.join(DATABASE_DIR)
+    }
+
+    /// The details of the run that made the clone, if its `holder` file holds them.
+    #[must_use]
+    pub fn holder(&self) -> Option<LockDetails> {
+        LockDetails::read(&self.dir.join(HOLDER_FILE))
+    }
+
+    /// How many attempts to merge the clone were counted in its `merge-attempts`
+    /// file. A clone without the file has had none; a file that cannot be read or
+    /// holds no number counts as none too, and the next count overwrites it.
+    #[must_use]
+    pub fn merge_attempts(&self) -> u32 {
+        fs::read_to_string(self.dir.join(MERGE_ATTEMPTS_FILE))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Writes `attempts` into the clone's `merge-attempts` file and syncs it to disk.
+    ///
+    /// # Errors
+    ///
+    /// [`CloneError::Io`] when the file cannot be written or synced.
+    pub fn record_merge_attempts(
+        &self,
+        attempts: u32,
+    ) -> Result<(), CloneError> {
+        let path = self.dir.join(MERGE_ATTEMPTS_FILE);
+        let written = File::create(&path).and_then(|mut file| {
+            file.write_all(attempts.to_string().as_bytes())?;
+            file.sync_all()
+        });
+        written.map_err(|source| CloneError::Io { path, source })
+    }
+
+    /// Deletes the clone's directory while its lock is still held, then releases the
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// [`CloneError::Io`] when the directory cannot be deleted; the lock is released
+    /// anyway.
+    pub fn delete(self) -> Result<(), CloneError> {
+        delete_locked(&self.dir, self.lock)
+    }
+}
+
+/// What [`discard_orphans`] deleted, and what it could not.
+#[derive(Debug, Default)]
+pub struct Discarded {
+    /// The directories deleted: orphaned clones and `.tmp` directories.
+    pub removed: Vec<PathBuf>,
+    /// The directories that could not be deleted, each with its error.
+    pub failed: Vec<CloneError>,
+}
+
+/// Deletes, unread, every clone under `<cache>/clones/` that no process holds and
+/// every `.tmp` directory, as `kizz cache clean` and `kizz cache reset` do. A live
+/// clone is never touched.
+///
+/// The caller holds the cache lock, `kizz.lock`, as for [`orphans`].
+///
+/// # Errors
+///
+/// As for [`orphans`]; a directory that cannot be deleted is reported in
+/// [`Discarded::failed`] instead, and the others are still deleted.
+pub fn discard_orphans(cache_dir: &Path) -> Result<Discarded, CloneError> {
+    let found = orphans(cache_dir)?;
+    let mut discarded = discard_building(found.building);
+    for clone in found.clones {
+        let dir = clone.dir.clone();
+        match clone.delete() {
+            Ok(()) => discarded.removed.push(dir),
+            Err(error) => discarded.failed.push(error),
+        }
+    }
+    Ok(discarded)
+}
+
+/// Deletes the `.tmp` directories `building` unread; one that is already gone
+/// counts as deleted.
+pub(crate) fn discard_building(building: Vec<PathBuf>) -> Discarded {
+    let mut discarded = Discarded::default();
+    for dir in building {
+        match fs::remove_dir_all(&dir) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                discarded.failed.push(CloneError::Io { path: dir, source });
+            },
+            _ => discarded.removed.push(dir),
+        }
+    }
+    discarded
 }
 
 /// Deletes `dir` while `lock` still holds its lock, then releases the lock.

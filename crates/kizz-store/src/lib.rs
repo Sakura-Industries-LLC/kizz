@@ -30,9 +30,11 @@
 //!   the process.
 //! * [`clone`]: clones of the database under `<cache>/clones/`, made by reflink, hard
 //!   link or copy, which a build or a run uses as its private database and holds locked;
-//!   [`orphans`] finds the clones that no process holds.
+//!   [`orphans`] finds the clones that no process holds, and [`discard_orphans`] deletes
+//!   them unread.
 //! * [`merge`](mod@merge): the merge of a clone's journal into the canonical database,
-//!   where the newest stamp of each key wins.
+//!   where the newest stamp of each key wins; [`finish`] ends a clone, counting its
+//!   failed attempts, and [`recover`] finishes every clone that no process holds.
 
 pub mod clone;
 pub mod content;
@@ -50,8 +52,9 @@ pub mod step;
 pub mod store;
 
 pub use clone::{
-    BUILDING_SUFFIX, CLONES_DIR, CacheClone, CloneCounts, CloneError, CloneMethod, HOLDER_FILE,
-    OrphanClone, Orphans, clones_dir, create_clone, create_clone_with, live_clone_holders, orphans,
+    BUILDING_SUFFIX, CLONES_DIR, CacheClone, CloneCounts, CloneError, CloneMethod, Discarded,
+    HOLDER_FILE, HeldClone, MERGE_ATTEMPTS_FILE, OrphanClone, Orphans, clones_dir, create_clone,
+    create_clone_with, discard_orphans, live_clone_holders, orphans,
 };
 pub use content::{
     COPY_BUFFER_SIZE, ContentError, ContentWriter, FETCH_DIR, FetchFiles, StoredContent,
@@ -79,7 +82,10 @@ pub use machine::{
     DiskRecord, FileSystemRecord, KernelRecord, LimitRecord, MachineChange, MachinePart,
     MachineStateRecord, MemoryRecord, machine_changes, machine_changes_text,
 };
-pub use merge::{MERGE_BATCH, MergeError, MergeFailure, MergeReport, Mismatch, merge};
+pub use merge::{
+    FinishFailure, FinishOutcome, Finished, MAX_MERGE_ATTEMPTS, MERGE_BATCH, MergeError,
+    MergeFailure, MergeReport, Mismatch, Recovery, finish, merge, recover,
+};
 pub use outputs::{OUTPUTS_DIR, OutputFiles};
 pub use records::{
     DeleteMarker, DeletedKey, Family, FetchDecision, FetchExplanation, FetchKind, Generation,

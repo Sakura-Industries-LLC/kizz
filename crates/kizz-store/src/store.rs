@@ -48,6 +48,9 @@
 //! `journal/` family for every key that the transaction put or deleted, with the
 //! stamp of that change, so a clone whose run crashed still knows what it changed.
 //! A store opened on the canonical database writes no journal entry.
+//! [`Store::open_existing_clone`] opens a clone's database for its merge and never
+//! creates one: a clone without a database directory, or whose database holds no
+//! schema version, is refused.
 //!
 //! Every value outside `meta/` is stored in an envelope, a CBOR array of its
 //! [`Stamp`] and its record: [`Txn::put`] takes the stamp from the process's
@@ -298,6 +301,20 @@ pub enum StoreError {
         /// The database directory.
         path: PathBuf,
     },
+    /// The database has no schema version, and it was opened with
+    /// [`Store::open_existing_clone`], which never creates a database.
+    #[error("the cache clone's database at `{}` has no schema version", path.display())]
+    SchemaMissing {
+        /// The database directory.
+        path: PathBuf,
+    },
+    /// The database directory does not exist, and it was opened with
+    /// [`Store::open_existing_clone`], which never creates one.
+    #[error("the cache clone has no database directory at `{}`", path.display())]
+    DatabaseMissing {
+        /// The database directory that is missing.
+        path: PathBuf,
+    },
     /// The database directory, or the fetch store's directory, could not be removed.
     #[error("cannot remove `{}` from the cache", path.display())]
     Wipe {
@@ -458,7 +475,7 @@ impl Store {
         database_dir: &Path,
     ) -> Result<Self, StoreError> {
         let store = Self::open_tree(cache_dir, database_dir)?;
-        store.check_stamp(&CacheIdentity::current())?;
+        store.check_stamp(&CacheIdentity::current(), true)?;
         Ok(store)
     }
 
@@ -477,6 +494,31 @@ impl Store {
         database_dir: &Path,
     ) -> Result<Self, StoreError> {
         let mut store = Self::open_at(cache_dir, database_dir)?;
+        store.journaling = true;
+        Ok(store)
+    }
+
+    /// Opens the database of an existing cache clone in `database_dir`, as
+    /// [`Store::open_clone`] does, but never creates a database: the merge of a clone
+    /// opens it with this. The schema version and the identity are checked as
+    /// [`Store::open`] checks them, and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::DatabaseMissing`] when `database_dir` is not a directory,
+    /// [`StoreError::SchemaMissing`] when the database holds no schema version, and
+    /// otherwise as for [`Store::open`].
+    pub fn open_existing_clone(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        if !database_dir.is_dir() {
+            return Err(StoreError::DatabaseMissing {
+                path: database_dir.to_path_buf(),
+            });
+        }
+        let mut store = Self::open_tree(cache_dir, database_dir)?;
+        store.check_stamp(&CacheIdentity::current(), false)?;
         store.journaling = true;
         Ok(store)
     }
@@ -737,16 +779,32 @@ impl Store {
         Ok(())
     }
 
+    /// Hands the write-ahead log to the disk and waits until it is there, so every
+    /// committed record survives a crash of the machine; the merge of a clone syncs
+    /// the canonical database this way before it deletes the clone.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the log cannot be written or synced.
+    pub fn sync(&self) -> Result<(), StoreError> {
+        self.tree.flush_wal(true)?;
+        Ok(())
+    }
+
     /// Writes the schema version, `current`, the identity of this process, and a new
-    /// generation into a new database, in one transaction, or checks the version of
-    /// an existing one first and then its identity against `current`.
+    /// generation into a new database, in one transaction, when `create` is true, or
+    /// checks the version of an existing one first and then its identity against
+    /// `current`.
     ///
     /// A database of this schema version always gets its identity in the transaction
     /// that creates it, so one that has none is refused: kizz cannot tell whose
-    /// cache it is, and only `kizz cache reset --all` makes it usable again.
+    /// cache it is, and only `kizz cache reset --all` makes it usable again. A
+    /// database without a schema version is refused with
+    /// [`StoreError::SchemaMissing`] when `create` is false, and nothing is written.
     fn check_stamp(
         &self,
         current: &CacheIdentity,
+        create: bool,
     ) -> Result<(), StoreError> {
         let mut txn = self.write()?;
         match txn.get::<SchemaVersion>(&SchemaKey)? {
@@ -758,6 +816,11 @@ impl Store {
                     path: self.path.clone(),
                     found: version,
                     expected: SCHEMA_VERSION,
+                });
+            },
+            None if !create => {
+                return Err(StoreError::SchemaMissing {
+                    path: self.path.clone(),
                 });
             },
             None => {
@@ -1625,8 +1688,8 @@ mod tests {
             let mut txn = store.write().unwrap();
             txn.put(&IdentityKey, &stored).unwrap();
             txn.commit().unwrap();
-            store.check_stamp(&stored).unwrap();
-            let error = store.check_stamp(&current).unwrap_err();
+            store.check_stamp(&stored, true).unwrap();
+            let error = store.check_stamp(&current, true).unwrap_err();
             let message = error.to_string();
             match error {
                 StoreError::IdentityMismatch { path, differences } => {

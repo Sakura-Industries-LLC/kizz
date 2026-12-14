@@ -5,7 +5,10 @@
 //! The merge of cache clones into the canonical database, in temporary caches: keys
 //! of two clones, the same step key in two clones in either order, hits, deletes,
 //! reset and delete markers, merging again and after a stop part way, and clones of
-//! another schema version, identity or generation.
+//! another schema version, identity or generation; and finishing a clone: merged and
+//! deleted, kept after a temporary failure until its third attempt, deleted at once
+//! after a permanent one, never given a new database, and merged again without
+//! change when it was left after its merge.
 //!
 //! The clones are made with the copy method, which runs on every file system.
 
@@ -21,12 +24,15 @@ use std::{
 };
 
 use kizz_store::{
-    BuildId, CacheClone, CacheIdentity, Capture, CloneMethod, ContentHash, DeleteMarker,
-    DeletedKey, Generation, GenerationKey, IdentityKey, JournalEntry, LastWriter, LockDetails,
-    MERGE_BATCH, MachineStateRecord, MergeError, MergeFailure, MergeReport, Mismatch, PathKey,
+    BuildId, CacheClone, CacheIdentity, Capture, CloneMethod, ContentHash, DATABASE_DIR,
+    DeleteMarker, DeletedKey, FinishFailure, FinishOutcome, Generation, GenerationKey, IdentityKey,
+    JournalEntry, LastWriter, LockDetails, MAX_MERGE_ATTEMPTS, MERGE_ATTEMPTS_FILE, MERGE_BATCH,
+    MachineStateRecord, MergeError, MergeFailure, MergeReport, Mismatch, OrphanClone, PathKey,
     ProgramPath, RawValue, RecordedOutput, ResetMarker, RunReason, SCHEMA_VERSION, SchemaKey,
-    SchemaVersion, Stamp, StepExit, StepKey, StepRecord, StepSpecRecord, Store, TaskId, WrittenBy,
-    create_clone_with, database_key, merge, merge::testing::stop_after_entries,
+    SchemaVersion, Stamp, StepExit, StepKey, StepRecord, StepSpecRecord, Store, StoreError, TaskId,
+    WrittenBy, create_clone_with, database_key, finish, merge,
+    merge::testing::{stop_after_entries, stop_before_deletion},
+    orphans,
 };
 
 /// The holder details of the clones.
@@ -550,4 +556,264 @@ fn a_clone_of_another_database_is_refused_and_changes_nothing() {
         canonical.close().unwrap();
         clone.delete().unwrap();
     }
+}
+
+/// The one clone under `<cache>/clones/` that no process holds, locked.
+fn only_orphan(cache: &Path) -> OrphanClone {
+    let mut found = orphans(cache).unwrap();
+    assert_eq!(found.clones.len(), 1, "{found:?}");
+    found.clones.pop().unwrap()
+}
+
+/// A cache in `dir` and a clone of it that wrote the last writer of `/w/1`, with its
+/// store closed.
+fn written_clone(dir: &Path) -> (PathBuf, CacheClone) {
+    let cache = cache(dir, |_| {});
+    let (clone, store) = take_clone(&cache);
+    put_writers(&store, [1], 2, None);
+    store.close().unwrap();
+    (cache, clone)
+}
+
+/// A finish merges the clone's changes into the canonical store, then deletes the
+/// clone.
+#[test]
+fn a_finish_merges_the_clone_and_then_deletes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, clone) = written_clone(dir.path());
+    let clone_dir = clone.dir.clone();
+    let canonical = Store::open(&cache).unwrap();
+    let finished = finish(clone, &canonical);
+    assert!(finished.delete_error.is_none(), "{finished:?}");
+    assert_eq!(finished.dir, clone_dir);
+    assert_eq!(finished.holder, Some(details()));
+    match finished.outcome {
+        FinishOutcome::Merged(report) => assert_eq!(report.applied, 1),
+        other => panic!("expected a merge, got {other:?}"),
+    }
+    assert!(!clone_dir.exists());
+    assert_eq!(get_writer(&canonical, 1).unwrap().1, writer(2));
+    assert_no_journal(&canonical);
+    canonical.close().unwrap();
+}
+
+/// A merge that fails, perhaps only for now, keeps the clone with its journal and
+/// its count; the third failed attempt deletes it and says so. A clone whose count
+/// is already used up is deleted without an attempt.
+#[test]
+fn a_temporary_failure_keeps_the_clone_until_its_third_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, clone) = written_clone(dir.path());
+    let clone_dir = clone.dir.clone();
+    let canonical = Store::open(&cache).unwrap();
+    stop_after_entries(Some(0));
+    let mut outcomes = vec![finish(clone, &canonical)];
+    for _ in 1..MAX_MERGE_ATTEMPTS {
+        let attempts = std::fs::read_to_string(clone_dir.join(MERGE_ATTEMPTS_FILE)).unwrap();
+        assert_eq!(attempts, outcomes.len().to_string());
+        let kept = Store::open_existing_clone(&cache, &clone_dir.join(DATABASE_DIR)).unwrap();
+        assert_eq!(kept.journal().unwrap().len(), 1);
+        kept.close().unwrap();
+        outcomes.push(finish(only_orphan(&cache), &canonical));
+    }
+    stop_after_entries(None);
+    for (n, finished) in outcomes.iter().enumerate() {
+        let attempts = u32::try_from(n).unwrap().saturating_add(1);
+        match &finished.outcome {
+            FinishOutcome::Left {
+                attempts: counted,
+                reason: FinishFailure::Merge(MergeFailure::Stopped { applied: 0 }),
+            } if attempts < MAX_MERGE_ATTEMPTS => assert_eq!(*counted, attempts),
+            FinishOutcome::GaveUp {
+                attempts: counted,
+                reason: Some(FinishFailure::Merge(MergeFailure::Stopped { applied: 0 })),
+            } if attempts == MAX_MERGE_ATTEMPTS => assert_eq!(*counted, attempts),
+            other => panic!("unexpected outcome of attempt {attempts}: {other:?}"),
+        }
+    }
+    assert!(!clone_dir.exists());
+    assert_eq!(get_writer(&canonical, 1), None);
+    canonical.close().unwrap();
+
+    let (clone, store) = take_clone(&cache);
+    put_writers(&store, [1], 2, None);
+    store.close().unwrap();
+    let clone_dir = clone.dir.clone();
+    std::fs::write(
+        clone_dir.join(MERGE_ATTEMPTS_FILE),
+        MAX_MERGE_ATTEMPTS.to_string(),
+    )
+    .unwrap();
+    let canonical = Store::open(&cache).unwrap();
+    let finished = finish(clone, &canonical);
+    assert!(
+        matches!(finished.outcome, FinishOutcome::GaveUp {
+            attempts: MAX_MERGE_ATTEMPTS,
+            reason: None
+        }),
+        "{finished:?}"
+    );
+    assert!(!clone_dir.exists());
+    assert_eq!(get_writer(&canonical, 1), None);
+    canonical.close().unwrap();
+}
+
+/// A clone of another schema version, identity (another one or none) or generation
+/// is deleted at the first attempt with the reason, whether the opening of the clone
+/// or the merge finds it, and the canonical store is unchanged.
+#[test]
+fn a_permanent_failure_deletes_the_clone_at_the_first_attempt() {
+    let other_identity = {
+        let mut identity = CacheIdentity::current();
+        identity.host.push_str(".elsewhere");
+        identity
+    };
+    for change in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(dir.path(), |_| {});
+        let (clone, store) = take_clone(&cache);
+        put_writers(&store, [1], 2, None);
+        let mut txn = store.write().unwrap();
+        match change {
+            0 => {
+                txn.put(&SchemaKey, &SchemaVersion {
+                    version: SCHEMA_VERSION.saturating_add(1),
+                })
+            },
+            1 => txn.put(&IdentityKey, &other_identity),
+            2 => txn.delete::<CacheIdentity>(&IdentityKey),
+            _ => {
+                txn.put(&GenerationKey, &Generation {
+                    stamp: Stamp::now().unwrap(),
+                })
+            },
+        }
+        .unwrap();
+        txn.commit().unwrap();
+        store.close().unwrap();
+        let expected = match change {
+            0 => {
+                Mismatch::SchemaVersion {
+                    clone: Some(SCHEMA_VERSION.saturating_add(1)),
+                    canonical: Some(SCHEMA_VERSION),
+                }
+            },
+            1 | 2 => Mismatch::Identity,
+            _ => Mismatch::Generation,
+        };
+        let clone_dir = clone.dir.clone();
+        let canonical = Store::open(&cache).unwrap();
+        let finished = finish(clone, &canonical);
+        match &finished.outcome {
+            FinishOutcome::Dropped(mismatch) => assert_eq!(mismatch, &expected),
+            other => panic!("expected a permanent failure, got {other:?}"),
+        }
+        assert!(finished.delete_error.is_none(), "{finished:?}");
+        assert!(!clone_dir.exists());
+        assert_eq!(get_writer(&canonical, 1), None);
+        assert_no_journal(&canonical);
+        canonical.close().unwrap();
+    }
+}
+
+/// Opening a clone never creates a database in it: a clone whose database holds no
+/// schema version is a permanent failure, and the database stays without one. A
+/// clone without a database directory cannot be opened at all, which counts as a
+/// temporary failure, so it is deleted at its third attempt.
+#[test]
+fn a_clone_without_a_database_is_never_given_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, clone) = written_clone(dir.path());
+    let database = clone.database_dir();
+    std::fs::remove_dir_all(&database).unwrap();
+    std::fs::create_dir(&database).unwrap();
+    for _ in 0..2 {
+        match Store::open_existing_clone(&cache, &database) {
+            Err(StoreError::SchemaMissing { path }) => assert_eq!(path, database),
+            other => panic!("expected a missing schema version, got {other:?}"),
+        }
+    }
+    let clone_dir = clone.dir.clone();
+    let canonical = Store::open(&cache).unwrap();
+    let finished = finish(clone, &canonical);
+    assert!(
+        matches!(
+            finished.outcome,
+            FinishOutcome::Dropped(Mismatch::SchemaVersion {
+                clone: None,
+                canonical: Some(SCHEMA_VERSION),
+            })
+        ),
+        "{finished:?}"
+    );
+    assert!(!clone_dir.exists());
+    canonical.close().unwrap();
+
+    let (clone, store) = take_clone(&cache);
+    store.close().unwrap();
+    let clone_dir = clone.dir.clone();
+    let database = clone.database_dir();
+    std::fs::remove_dir_all(&database).unwrap();
+    std::fs::write(&database, "damaged").unwrap();
+    let canonical = Store::open(&cache).unwrap();
+    let mut finished = finish(clone, &canonical);
+    for attempts in 1..=MAX_MERGE_ATTEMPTS {
+        match &finished.outcome {
+            FinishOutcome::Left {
+                attempts: counted,
+                reason: FinishFailure::Open(StoreError::DatabaseMissing { .. }),
+            } if attempts < MAX_MERGE_ATTEMPTS => assert_eq!(*counted, attempts),
+            FinishOutcome::GaveUp {
+                attempts: counted,
+                reason: Some(FinishFailure::Open(StoreError::DatabaseMissing { .. })),
+            } if attempts == MAX_MERGE_ATTEMPTS => assert_eq!(*counted, attempts),
+            other => panic!("unexpected outcome of attempt {attempts}: {other:?}"),
+        }
+        if attempts < MAX_MERGE_ATTEMPTS {
+            assert!(database.is_file());
+            finished = finish(only_orphan(&cache), &canonical);
+        }
+    }
+    assert!(!clone_dir.exists());
+    canonical.close().unwrap();
+}
+
+/// A finish stopped between the merge and the deletion leaves a clone that the next
+/// finish merges again, with no change to the canonical store, and then deletes.
+#[test]
+fn a_clone_left_after_its_merge_is_merged_again_without_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, clone) = written_clone(dir.path());
+    let clone_dir = clone.dir.clone();
+    let keys = vec![database_key::<LastWriter>(&writer_key(1))];
+    let canonical = Store::open(&cache).unwrap();
+    stop_before_deletion(true);
+    let stopped = finish(clone, &canonical);
+    stop_before_deletion(false);
+    assert!(
+        matches!(stopped.outcome, FinishOutcome::Left {
+            attempts: 1,
+            reason: FinishFailure::Stopped,
+        }),
+        "{stopped:?}"
+    );
+    assert!(clone_dir.exists());
+    let merged = snapshot(&canonical, &keys);
+    assert_eq!(get_writer(&canonical, 1).unwrap().1, writer(2));
+
+    let again = finish(only_orphan(&cache), &canonical);
+    match again.outcome {
+        FinishOutcome::Merged(report) => {
+            assert_eq!(report, MergeReport {
+                entries: 1,
+                applied: 0,
+                skipped: 1,
+                dropped: 0,
+            });
+        },
+        other => panic!("expected a merge, got {other:?}"),
+    }
+    assert!(!clone_dir.exists());
+    assert_eq!(snapshot(&canonical, &keys), merged);
+    canonical.close().unwrap();
 }

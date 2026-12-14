@@ -7,27 +7,39 @@
 //! are independent, which files the hard-link method shares, and what an interrupted
 //! creation leaves. The reflink test passes with a notice where the file system has
 //! no reflink; the hard-link and copy methods are named explicitly and run
-//! everywhere.
+//! everywhere. Recovery and discarding of orphaned clones, with a live clone beside
+//! them, and the recovery of the clone of a child process killed with `SIGKILL`.
 
 #![allow(
     clippy::disallowed_macros,
     clippy::print_stderr,
+    clippy::print_stdout,
     clippy::unwrap_used,
-    reason = "test code: the helpers that the tests share unwrap and assert, and a test prints a \
-              notice where reflink is missing"
+    reason = "test code: the helpers that the tests share unwrap and assert, a test prints a \
+              notice where reflink is missing, and the helper process reports on standard \
+              output"
 )]
 
 use std::{
     fs,
+    io::{BufRead as _, BufReader},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
 };
 
 use kizz_store::{
     BUILDING_SUFFIX, BuildId, CLONES_DIR, CacheClone, CloneError, CloneMethod, DATABASE_DIR,
-    HOLDER_FILE, LastWriter, LockDetails, PathKey, Store, TaskId, WrittenBy, clone, create_clone,
-    create_clone_with,
+    FinishOutcome, HOLDER_FILE, LastWriter, LockDetails, PathKey, Store, TaskId, WrittenBy, clone,
+    create_clone, create_clone_with, discard_orphans, orphans, recover,
 };
+
+/// The variable that makes [`helper_process`] do its work in a child process.
+const HELPER_VARIABLE: &str = "KIZZ_STORE_CLONE_TEST_HELPER";
+
+/// The prefix of the line that the helper process prints when it has committed.
+const MARK: &str = "kizz-store-clone-helper\t";
 
 /// The methods that run on every file system.
 const PORTABLE: [CloneMethod; 2] = [CloneMethod::HardLink, CloneMethod::Copy];
@@ -323,4 +335,163 @@ fn a_clone_has_the_generation_of_its_source() {
         assert_eq!(copy.generation().unwrap(), generation, "{method:?}");
         copy.close().unwrap();
     }
+}
+
+/// The work of the helper process, run by this test executable when a test starts it
+/// with [`HELPER_VARIABLE`] set; in a normal test run it does nothing. It clones the
+/// cache in `KIZZ_CACHE_DIR`, commits record 40 in its clone, reports the clone's
+/// directory, and waits to be killed.
+#[test]
+fn helper_process() {
+    if std::env::var_os(HELPER_VARIABLE).is_none() {
+        return;
+    }
+    let cache = PathBuf::from(std::env::var_os("KIZZ_CACHE_DIR").unwrap());
+    let clone = create_clone_with(&cache, &details(), CloneMethod::Copy).unwrap();
+    let store = Store::open_clone(&cache, &clone.database_dir()).unwrap();
+    put(&store, 40, 40);
+    println!("{MARK}{}", clone.dir.display());
+    loop {
+        thread::park();
+    }
+}
+
+/// A cache from [`cache_with_records`] in `root` with a live clone, which the
+/// returned [`CacheClone`] holds and which wrote record 31, an orphaned clone, whose
+/// directory is returned and which wrote record 30, and a `.tmp` directory of a
+/// creation that stopped, whose path is returned.
+fn cache_with_clones(root: &Path) -> (PathBuf, CacheClone, PathBuf, PathBuf) {
+    let cache = cache_with_records(root);
+    let live = create_clone_with(&cache, &details(), CloneMethod::Copy).unwrap();
+    let store = Store::open_clone(&cache, &live.database_dir()).unwrap();
+    put(&store, 31, 31);
+    store.close().unwrap();
+    let orphan = create_clone_with(&cache, &details(), CloneMethod::Copy).unwrap();
+    let store = Store::open_clone(&cache, &orphan.database_dir()).unwrap();
+    put(&store, 30, 30);
+    store.close().unwrap();
+    let orphan_dir = orphan.dir.clone();
+    orphan.release();
+    clone::testing::stop_after_files(Some(1));
+    let stopped = create_clone_with(&cache, &details(), CloneMethod::Copy);
+    clone::testing::stop_after_files(None);
+    assert!(
+        matches!(stopped, Err(CloneError::Interrupted { .. })),
+        "the creation was not interrupted: {stopped:?}"
+    );
+    let mut building = orphans(&cache).unwrap().building;
+    assert_eq!(building.len(), 1, "{building:?}");
+    (cache, live, orphan_dir, building.pop().unwrap())
+}
+
+/// Recovery merges and deletes the orphaned clone, deletes the `.tmp` directory
+/// unread, and leaves the live clone alone; a second recovery finds nothing.
+#[test]
+fn recovery_merges_orphans_and_leaves_a_live_clone_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, live, orphan_dir, building) = cache_with_clones(dir.path());
+    let canonical = Store::open(&cache).unwrap();
+    let recovery = recover(&cache, &canonical).unwrap();
+    assert_eq!(recovery.clones.len(), 1, "{recovery:?}");
+    let finished = &recovery.clones[0];
+    assert_eq!(finished.dir, orphan_dir);
+    assert!(
+        matches!(finished.outcome, FinishOutcome::Merged(report) if report.applied == 1),
+        "{finished:?}"
+    );
+    assert_eq!(recovery.building.removed, vec![building.clone()]);
+    assert!(recovery.building.failed.is_empty(), "{recovery:?}");
+    assert!(!orphan_dir.exists());
+    assert!(!building.exists());
+    assert!(live.dir.join(DATABASE_DIR).is_dir());
+    assert_eq!(get(&canonical, 30), Some(30));
+    assert_eq!(get(&canonical, 31), None);
+
+    let again = recover(&cache, &canonical).unwrap();
+    assert!(again.clones.is_empty(), "{again:?}");
+    assert!(again.building.removed.is_empty(), "{again:?}");
+    assert!(live.dir.join(DATABASE_DIR).is_dir());
+    canonical.close().unwrap();
+    live.delete().unwrap();
+}
+
+/// Discarding deletes the orphaned clone and the `.tmp` directory unread, and leaves
+/// the live clone alone.
+#[test]
+fn discarding_deletes_orphans_unread_and_leaves_a_live_clone_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, live, orphan_dir, building) = cache_with_clones(dir.path());
+    let discarded = discard_orphans(&cache).unwrap();
+    assert_eq!(discarded.removed, vec![
+        building.clone(),
+        orphan_dir.clone()
+    ]);
+    assert!(discarded.failed.is_empty(), "{discarded:?}");
+    assert!(!orphan_dir.exists());
+    assert!(!building.exists());
+    assert!(live.dir.join(DATABASE_DIR).is_dir());
+    let canonical = Store::open(&cache).unwrap();
+    assert_eq!(get(&canonical, 30), None);
+    assert_eq!(get(&canonical, 31), None);
+    canonical.close().unwrap();
+    assert!(
+        discard_orphans(&cache).unwrap().removed.is_empty(),
+        "the live clone was discarded"
+    );
+    live.delete().unwrap();
+}
+
+/// The clone of a process killed with `SIGKILL` after its last commit is live while
+/// the process runs; then recovery merges it, and a second recovery finds nothing.
+#[test]
+fn recovery_merges_the_clone_of_a_killed_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache_with_records(dir.path());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "helper_process",
+            "--nocapture",
+            "--test-threads=1",
+            "--quiet",
+        ])
+        .env_clear()
+        .env(HELPER_VARIABLE, "1")
+        .env("KIZZ_CACHE_DIR", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let reported = stdout
+        .lines()
+        .map(Result::unwrap)
+        .find_map(|line| line.strip_prefix(MARK).map(PathBuf::from));
+    let Some(clone_dir) = reported else {
+        child.kill().ok();
+        child.wait().ok();
+        panic!("the helper process reported no clone");
+    };
+    let while_running = orphans(&cache).unwrap();
+    assert!(while_running.clones.is_empty(), "{while_running:?}");
+    // `Child::kill` sends SIGKILL: the clone's store is never closed.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(clone_dir.is_dir());
+
+    let canonical = Store::open(&cache).unwrap();
+    let recovery = recover(&cache, &canonical).unwrap();
+    assert_eq!(recovery.clones.len(), 1, "{recovery:?}");
+    assert_eq!(recovery.clones[0].dir, clone_dir);
+    assert!(
+        matches!(recovery.clones[0].outcome, FinishOutcome::Merged(report) if report.applied == 1),
+        "{recovery:?}"
+    );
+    assert!(!clone_dir.exists());
+    assert_eq!(get(&canonical, 40), Some(40));
+    let again = recover(&cache, &canonical).unwrap();
+    assert!(again.clones.is_empty(), "{again:?}");
+    assert!(again.building.removed.is_empty(), "{again:?}");
+    canonical.close().unwrap();
 }

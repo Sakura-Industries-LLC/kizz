@@ -30,13 +30,41 @@
 //! result does not depend on where an earlier attempt stopped. The canonical
 //! database gets no `journal/` key. Every failure other than a mismatch is
 //! [`MergeError::Temporary`]: the clone is kept for a later attempt.
+//!
+//! [`finish`] ends a clone under `kizz.lock`, for its owner and for a recoverer: it
+//! counts the attempt in the clone's `merge-attempts` file first, opens the clone's
+//! database without ever creating one ([`Store::open_existing_clone`]), merges,
+//! syncs the canonical database to disk, and only then deletes the clone. It
+//! returns a [`FinishOutcome`]:
+//!
+//! * merged, and the clone deleted;
+//! * dropped for a permanent reason, at the first attempt: a [`Mismatch`] of the merge,
+//!   or the same reasons found when the clone is opened (another schema version, another
+//!   identity or none, or no schema version at all, since a clone's database is never
+//!   created by opening it); the clone is deleted;
+//! * left for a later attempt with its reason, when the failure may be temporary: a
+//!   [`MergeError::Temporary`], a sync of the canonical database that fails, or a clone
+//!   that cannot be opened at all (a missing or damaged database);
+//! * given up, and the clone deleted, when such a failure is its [`MAX_MERGE_ATTEMPTS`]th
+//!   attempt, or when a clone's count is already that many.
+//!
+//! [`recover`] finishes every orphan and deletes the `.tmp` directories unread; a
+//! live clone is never touched.
+
+use std::path::{Path, PathBuf};
 
 use crate::{
+    clone::{CloneError, Discarded, HeldClone, discard_building, orphans},
     identity::{CacheIdentity, IdentityKey},
+    lock::LockDetails,
     records::{Family, Generation, GenerationKey, JournalChange, SchemaKey, SchemaVersion},
     stamp::Stamp,
-    store::{Store, StoreError},
+    store::{SCHEMA_VERSION, Store, StoreError},
 };
+
+/// How many attempts to merge a clone are made before a failure that may be
+/// temporary deletes it.
+pub const MAX_MERGE_ATTEMPTS: u32 = 3;
 
 /// The most journal entries that one transaction of a merge applies.
 pub const MERGE_BATCH: usize = 256;
@@ -246,7 +274,237 @@ const fn is_merged_family(family: Family) -> bool {
     )
 }
 
-/// The switch that lets tests stop a merge part way.
+/// Why an attempt to finish a clone failed, perhaps only for now (D17): the clone is
+/// kept for another attempt until it has had [`MAX_MERGE_ATTEMPTS`].
+#[derive(Debug, thiserror::Error)]
+pub enum FinishFailure {
+    /// The clone's database cannot be opened at all: it is missing or damaged.
+    #[error("cannot open the clone's database")]
+    Open(#[source] StoreError),
+    /// The merge failed part way.
+    #[error(transparent)]
+    Merge(MergeFailure),
+    /// The canonical database could not be synced to disk after the merge.
+    #[error("cannot sync the cache database after the merge")]
+    Sync(#[source] StoreError),
+    /// The clone's attempt count could not be written, so the attempt was not made.
+    #[error("cannot count the merge attempt")]
+    Count(#[source] CloneError),
+    /// The test switch stopped the finish after the merge and the sync, before the
+    /// clone was deleted, as if the process had ended there; only builds with
+    /// `debug_assertions` stop on purpose.
+    #[error("stopped on purpose before the clone was deleted")]
+    Stopped,
+}
+
+/// What [`finish`] did with a clone.
+#[derive(Debug)]
+pub enum FinishOutcome {
+    /// The clone was merged; it is deleted.
+    Merged(MergeReport),
+    /// The clone can never be merged (D16); it is deleted at the first attempt.
+    Dropped(Mismatch),
+    /// The attempt failed, perhaps only for now (D17); the clone is kept with its
+    /// count for a later attempt.
+    Left {
+        /// The attempts counted so far, this one included when it was counted.
+        attempts: u32,
+        /// Why the attempt failed.
+        reason: FinishFailure,
+    },
+    /// The clone had its [`MAX_MERGE_ATTEMPTS`]; it is deleted without a merge (D17).
+    GaveUp {
+        /// The attempts counted.
+        attempts: u32,
+        /// Why the last attempt failed; `None` when the count was already used up,
+        /// so no attempt was made.
+        reason: Option<FinishFailure>,
+    },
+}
+
+/// The result of [`finish`] for one clone.
+#[derive(Debug)]
+pub struct Finished {
+    /// The clone's directory.
+    pub dir: PathBuf,
+    /// The details of the run that made the clone, if its `holder` file holds them.
+    pub holder: Option<LockDetails>,
+    /// What happened.
+    pub outcome: FinishOutcome,
+    /// Set when the outcome deletes the clone and the deletion failed: the clone is
+    /// still there, and a later attempt finds it again.
+    pub delete_error: Option<CloneError>,
+}
+
+/// Why one attempt to finish a clone failed.
+enum Failed {
+    /// The clone can never be merged.
+    Permanent(Mismatch),
+    /// The failure may be temporary.
+    Temporary(FinishFailure),
+}
+
+/// The permanent reason of an error that opening a clone's database gave, if it is
+/// one: another schema version, none, or another identity or none. Every other
+/// error, a missing or damaged database included, may be temporary.
+fn open_mismatch(error: &StoreError) -> Option<Mismatch> {
+    match error {
+        StoreError::SchemaMismatch { found, .. } => {
+            Some(Mismatch::SchemaVersion {
+                clone: Some(*found),
+                canonical: Some(SCHEMA_VERSION),
+            })
+        },
+        StoreError::SchemaMissing { .. } => {
+            Some(Mismatch::SchemaVersion {
+                clone: None,
+                canonical: Some(SCHEMA_VERSION),
+            })
+        },
+        StoreError::IdentityMismatch { .. } | StoreError::IdentityMissing { .. } => {
+            Some(Mismatch::Identity)
+        },
+        _ => None,
+    }
+}
+
+/// Opens the clone's database, merges it into `canonical`, closes it, and syncs
+/// `canonical` to disk.
+fn attempt(
+    clone: &HeldClone,
+    canonical: &Store,
+) -> Result<MergeReport, Failed> {
+    let store = Store::open_existing_clone(canonical.cache_dir(), &clone.database_dir()).map_err(
+        |error| {
+            open_mismatch(&error).map_or_else(
+                || Failed::Temporary(FinishFailure::Open(error)),
+                Failed::Permanent,
+            )
+        },
+    )?;
+    let merged = merge(&store, canonical);
+    // The clone is deleted or kept whatever its close reports: every commit of the
+    // merge went to the canonical database.
+    let _closed: Result<(), StoreError> = store.close();
+    let report = merged.map_err(|error| {
+        match error {
+            MergeError::Permanent(mismatch) => Failed::Permanent(mismatch),
+            MergeError::Temporary(failure) => Failed::Temporary(FinishFailure::Merge(failure)),
+        }
+    })?;
+    canonical
+        .sync()
+        .map_err(|error| Failed::Temporary(FinishFailure::Sync(error)))?;
+    Ok(report)
+}
+
+/// Finishes `clone`, the run's own clone or an orphan, into `canonical`, the
+/// canonical database, which the caller holds `kizz.lock` for (D12, D16, D17).
+///
+/// It counts the attempt in the clone's `merge-attempts` file first (Q19): a clone
+/// whose count is already [`MAX_MERGE_ATTEMPTS`] is deleted without a merge. Then it
+/// opens the clone's database, without ever creating one, merges it, syncs the canonical
+/// database to disk, and only then deletes the clone. A permanent failure deletes
+/// the clone at once; a failure that may be temporary keeps it, with its count,
+/// unless this was its last attempt. A clone that is kept is released, so the next
+/// holder of `kizz.lock` finds it as an orphan. The module documentation lists the
+/// outcomes.
+pub fn finish(
+    clone: impl Into<HeldClone>,
+    canonical: &Store,
+) -> Finished {
+    let clone = clone.into();
+    let dir = clone.dir.clone();
+    let holder = clone.holder();
+    let counted = clone.merge_attempts();
+    let finished = |outcome, delete_error| {
+        Finished {
+            dir: dir.clone(),
+            holder: holder.clone(),
+            outcome,
+            delete_error,
+        }
+    };
+    if counted >= MAX_MERGE_ATTEMPTS {
+        let deleted = clone.delete().err();
+        return finished(
+            FinishOutcome::GaveUp {
+                attempts: counted,
+                reason: None,
+            },
+            deleted,
+        );
+    }
+    let attempts = counted.saturating_add(1);
+    if let Err(error) = clone.record_merge_attempts(attempts) {
+        return finished(
+            FinishOutcome::Left {
+                attempts: counted,
+                reason: FinishFailure::Count(error),
+            },
+            None,
+        );
+    }
+    match attempt(&clone, canonical) {
+        Ok(_) if hooks::stop_before_deletion() => {
+            finished(
+                FinishOutcome::Left {
+                    attempts,
+                    reason: FinishFailure::Stopped,
+                },
+                None,
+            )
+        },
+        Ok(report) => finished(FinishOutcome::Merged(report), clone.delete().err()),
+        Err(Failed::Permanent(mismatch)) => {
+            finished(FinishOutcome::Dropped(mismatch), clone.delete().err())
+        },
+        Err(Failed::Temporary(reason)) if attempts >= MAX_MERGE_ATTEMPTS => {
+            finished(
+                FinishOutcome::GaveUp {
+                    attempts,
+                    reason: Some(reason),
+                },
+                clone.delete().err(),
+            )
+        },
+        Err(Failed::Temporary(reason)) => finished(FinishOutcome::Left { attempts, reason }, None),
+    }
+}
+
+/// What [`recover`] did.
+#[derive(Debug, Default)]
+pub struct Recovery {
+    /// One result for each orphaned clone, in the order of their names.
+    pub clones: Vec<Finished>,
+    /// The `.tmp` directories deleted unread, and those that could not be deleted.
+    pub building: Discarded,
+}
+
+/// Recovers the cache in `cache_dir` into `canonical`, its canonical database, which
+/// the caller holds `kizz.lock` for (D1, D19): every clone that no process holds is
+/// finished as [`finish`] does, and every `.tmp` directory is deleted unread. A live
+/// clone is never touched.
+///
+/// # Errors
+///
+/// As for [`orphans`], before any clone is finished.
+pub fn recover(
+    cache_dir: &Path,
+    canonical: &Store,
+) -> Result<Recovery, CloneError> {
+    let found = orphans(cache_dir)?;
+    let building = discard_building(found.building);
+    let clones = found
+        .clones
+        .into_iter()
+        .map(|clone| finish(clone, canonical))
+        .collect();
+    Ok(Recovery { clones, building })
+}
+
+/// The switches that let tests stop a merge part way, or a finish before it deletes
+/// the clone.
 #[cfg(debug_assertions)]
 mod hooks {
     use std::cell::Cell;
@@ -255,12 +513,19 @@ mod hooks {
         /// How many journal entries the next merges on this thread may apply before
         /// they stop.
         pub(super) static STOP_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Whether the next finishes on this thread stop before they delete the clone.
+        pub(super) static STOP_BEFORE_DELETION: Cell<bool> = const { Cell::new(false) };
     }
 
     /// How many journal entries a merge on this thread may apply before it stops,
     /// if a test set it.
     pub(super) fn stop_after() -> Option<usize> {
         STOP_AFTER.with(Cell::get)
+    }
+
+    /// Whether a finish on this thread stops before it deletes the clone.
+    pub(super) fn stop_before_deletion() -> bool {
+        STOP_BEFORE_DELETION.with(Cell::get)
     }
 }
 
@@ -270,6 +535,11 @@ mod hooks {
     /// Never set in a release build.
     pub(super) const fn stop_after() -> Option<usize> {
         None
+    }
+
+    /// Never set in a release build.
+    pub(super) const fn stop_before_deletion() -> bool {
+        false
     }
 }
 
@@ -284,5 +554,13 @@ pub mod testing {
     /// again.
     pub fn stop_after_entries(entries: Option<usize>) {
         super::hooks::STOP_AFTER.with(|cell| cell.set(entries));
+    }
+
+    /// Makes every later finish on the calling thread stop after its merge and the
+    /// sync, before it deletes the clone, as if the process had ended there, with
+    /// [`FinishFailure::Stopped`](super::FinishFailure::Stopped); `false` lets
+    /// finishes delete again.
+    pub fn stop_before_deletion(stop: bool) {
+        super::hooks::STOP_BEFORE_DELETION.with(|cell| cell.set(stop));
     }
 }
