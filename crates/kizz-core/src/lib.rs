@@ -29,6 +29,9 @@
 //! * [`patterns`]: the path patterns of `ignore` and `track`.
 //! * [`network`]: the network policy of a step, `run()`'s `network` argument, with the
 //!   rule type and its parser.
+//! * [`names`]: the shared name cache of one invocation, which looks up the host names of
+//!   the steps' `network` lists once each, through every resolver, with one lookup in
+//!   flight for each name.
 //! * [`observe`](mod@observe): the recorded state of every path a step touched.
 //! * [`outputs`]: capturing and restoring pure step outputs from the output cache.
 //! * [`states`]: the in-memory concurrent cache of file states and hashes of one build,
@@ -91,6 +94,7 @@ pub mod files;
 pub mod key;
 pub mod lookup;
 pub mod mirror;
+pub mod names;
 pub mod network;
 pub mod observe;
 pub mod outputs;
@@ -150,6 +154,7 @@ pub use lookup::{
     NoPathError, PATH_VARIABLE, ProgramLookup, ProgramSearch, check_path, find_program,
     search_program, search_step_program,
 };
+pub use names::{NameCache, NameCacheError, WARM_TIMEOUT};
 pub use network::{
     DEFAULT_PORT, NetworkPolicy, NetworkRule, RuleError, RuleHost, RuleProblem, RuleProtocol,
 };

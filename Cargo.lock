@@ -2043,6 +2043,7 @@ dependencies = [
  "dashmap",
  "globset",
  "kizz-fetch",
+ "kizz-resolve",
  "kizz-store",
  "kizz-threads",
  "kizz-trace",
