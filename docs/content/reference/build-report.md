@@ -134,7 +134,8 @@ The command, its arguments joined with spaces, whole, neither escaped nor cut; f
 
 ### `step.status`
 
-The status of the step, as its step line shows it: `"cached"` for a step that came from the cache; for a fetch, what it changed.
+The status of the step, as its step line shows it: `"cached"` for a step that came from the cache; for a fetch, what it changed;
+`"denied"` for a step whose network call kizz denied, under [`network = False`](@/reference/starlark.md#network).
 
 ### `step.ok`
 
@@ -298,7 +299,8 @@ The exit codes that the command's `expect` accepts, such as `[0]`, or `null` whe
 
 ### `failure.message`
 
-The Starlark error, its lines joined with newlines, as the block's `error:` lines show it.
+The Starlark error, its lines joined with newlines, as the block's `error:` lines show it; for a denied network call,
+the denial and the step's network rules.
 
 ### `failure.missing`
 
@@ -334,6 +336,7 @@ One kind of warning, as its warning line counts it.
 
 The kind, in the order of the warning lines: `"general"` for the warnings that belong to no task, then `"unchecked"`,
 `"connections"`, `"self_inflicted"`, `"incomplete"`, `"changed_outside"`, `"unknown_syscalls"`, `"fetch"` and `"remote_module"`.
+`"connections"` counts only Unix socket connections; a denied IPv4 or IPv6 call is a failure, not a warning.
 
 ### `warning.count`
 

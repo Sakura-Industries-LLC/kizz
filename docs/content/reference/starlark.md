@@ -104,6 +104,9 @@ Each call goes through these stages:
    apart from those that the step's `ignore` patterns match and the run directory's `.kizz.json`,
    which is [never a dependency](@/reference/kizz-json.md#never-a-dependency),
    with the state of each path when the command finished.
+   Unless `untraced = True` or [`network = True`](@/reference/starlark.md#network) is set,
+   it also denies the command every IPv4 and IPv6 network call, which kills the command and stops the build,
+   and then stores no record.
    In a later pass of the same build, kizz returns the earlier result of an `untraced` or `always` step
    or of a step of a `cache=never` task instead, without running the command; `kizz run` runs its task once, with no later pass.
    It also returns a result that was not cached again, while no path that its run touched has changed.
@@ -284,6 +287,7 @@ with `cached` always `False`.
 A command without the mark has `/dev/null`, or the text of `stdin`, as its standard input, never the terminal,
 and is captured as usual.
 `kizz why` shows each of them as untraced because the task is interactive.
+Being untraced, none of them has its network calls checked, by definition, and none needs `network = True`.
 [Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
 and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check and the signals.
 
@@ -324,6 +328,8 @@ Linux permits only one ptrace tracer per process.
   The stored result is marked incomplete, reports say tracing was explicitly disabled, and the file hash cache is cleared.
 * Side effects: those of the command, once per build.
   There is no dependency-based ordering for its effects.
+* Network: an untraced command is not checked at all, by definition, since no tracer sees its calls.
+  It may use the network freely under `network = False`, and needs no `network = True`; its connections are not recorded.
 
 The direct child determines the exit status and leads a private process group,
 except a command marked [`interactive = True`](@/reference/starlark.md#interactive), which has kizz's standard streams,
@@ -341,16 +347,39 @@ Use this explicit exception only when tracing prevents a command from working.
 
 ### `network`
 
-Acknowledge expected network or Unix socket activity, such as a tool downloading dependencies.
+Allow the command's own network access, such as a tool downloading dependencies.
+By default kizz denies it.
 
 * Type and default: a bool, `False` by default.
-* What it does: with `True`, suppresses the warning for observed socket activity,
-  which a build otherwise counts on the line `network or socket connections` among the
-  [warnings](@/reference/command-line.md#warnings).
-* Step key: not part of it.
-* Tracks: socket destinations still appear in observation reports and `kizz why`.
-* Side effects: the command and its caching behave as usual.
+* What it does with `False`: kizz checks every IPv4 and IPv6 network call of the traced command: `connect`, and `sendto`,
+  `sendmsg` and `sendmmsg` with a destination address, DNS lookups included.
+  The first such call is denied: it is skipped and fails with `EACCES`, and kizz kills the command's whole process tree at once.
+  Then the whole build stops: kizz cancels the steps still running, starts no further step, and the build fails,
+  with a failure block that names the step, the command, the program, the address and port, and the step's network rules,
+  as [failures](@/reference/command-line.md#failures) shows.
+  The denied run stores no record, so the next build runs the step again.
+  Loopback addresses count like any other: a command that talks to `127.0.0.1` or `::1`,
+  such as a local daemon over TCP or a lookup of `localhost` through a local resolver, is denied too.
+  Kizz also fails closed: with the same kill and stop, it denies a non-native form of these calls, `int 0x80` or x32,
+  a send to an address of the unspecified family, and any traced call, file calls included,
+  whose destination or whose thread's registers it cannot read;
+  such a denial gives [its reason](@/reference/execute-report.md#denials).
+* What it does with `True`: nothing is checked, any traffic is allowed, and kizz only records the connections,
+  which observation reports and `kizz why` show.
+* Unix sockets are not governed: with `False`, a command that connects to one still runs,
+  and the build warns about it on the line `network or socket connections` among the
+  [warnings](@/reference/command-line.md#warnings); `True` suppresses that warning.
+* Untraced commands: a command with [`untraced = True`](@/reference/starlark.md#untraced),
+  and every command of an [`interactive`](@/reference/starlark.md#interactive) task, is not checked at all, by definition,
+  and needs no `network = True`.
+* Limits: kizz checks the calls that name a destination.
+  A socket that the command receives already connected, inherited or passed over a Unix socket, is not checked,
+  and `bind` and listening are not governed.
+* Step key: not part of it, so changing it never invalidates a cached step, and a cache hit runs nothing and checks nothing.
+* Tracks: with `True`, socket destinations appear in observation reports and `kizz why`.
+* Side effects: with `True`, the command and its caching behave as usual.
   Use `always = True` if it must fetch fresh data on every build.
+  Kizz's own network use, [`fetch()`](@/reference/starlark.md#fetch) and remote modules, is never restricted by it.
 
 ### `ignore`
 

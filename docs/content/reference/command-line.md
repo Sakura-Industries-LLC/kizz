@@ -56,7 +56,7 @@ A write that fails, such as one to a closed pipe, is dropped, and kizz goes on w
 Exit statuses that the commands share:
 
 * 0 on success;
-* 1 when a task fails, for `kizz build` and `kizz run`;
+* 1 when a task fails, for `kizz build` and `kizz run`, also when kizz denied a network call of a command;
 * 2 for a command-line error, a configuration error in a `kizz.md`, a cache that cannot be used, and the planned commands;
 * 130 when Ctrl-C interrupts `kizz build` or `kizz run`.
 
@@ -213,7 +213,8 @@ The option is off by default; [the kizz.md page](@/guide/kizz-md.md) explains ho
 
 Stops kizz's own fetches, of remote modules and of `fetch()`, from asking upstream: no source is checked, `ttl` is ignored,
 and what the fetch store of the cache holds is used.
-It does not block the network access of commands: a command that connects still connects, and kizz records it as usual.
+It neither blocks nor allows the network access of commands,
+which their [`network`](@/reference/starlark.md#network) argument governs as in any build.
 
 * A source in the store is used with no request, so a build works offline only with content that this machine fetched before.
 * A `fetch()` of a source that the store does not hold uses an existing destination file or mirror directory read-only,
@@ -548,6 +549,32 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
+A command whose network call kizz denied, under [`network = False`](@/reference/starlark.md#network),
+has the status `denied` on its step and task lines, and its block ends with the denial, the step's network rules,
+and where the `run()` call is:
+
+```text
+━━ FAIL download  kizz.md:3  step 1 ━━
+command: bash -c exec 3<>/dev/tcp/127.0.0.1/9
+error: run(): network call denied: connect to 127.0.0.1:9 by /usr/bin/bash (process 845362): not allowed
+  the step's network rules: network=False
+   --> kizz.md:5:1
+  <the Starlark stack>
+error: the build stopped at a denied network call: it started nothing new, and the denied run was not recorded
+build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
+```
+
+* The denial names the call, `connect` or a send, the address and port, and the program with its process ID.
+  A denial where kizz failed closed reads `an unknown destination` and may name no program; it gives its reason,
+  `non-native call (…)`, `destination not read (…)` or `unspecified address family`, where an ordinary denial gives `not allowed`,
+  as [the reasons](@/reference/execute-report.md#denials) describe.
+  Kizz killed the command's process tree, so the block has no `exit:` and no output.
+* A denial stops the whole build at once, unlike any other failure: the steps still running are cancelled,
+  no further step or pass starts, and the denied run stores no record, so the next build runs the step again.
+* The line `the build stopped at a denied network call: it started nothing new, and the denied run was not recorded` goes to
+  standard error, in place of the message of an interrupt; with `--json`, the `step` and `task` records have the status `denied`,
+  and the `failure` record's message is the denial.
+
 A build that does not settle stops by one of two rules, and its first line says which.
 The tasks that a pass leaves unsettled are the tasks that do work in the next pass.
 The early stop: when pass K, for K of at least 3, did work in exactly the tasks that worked in pass K-1,
@@ -575,7 +602,7 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | Kind text | Warnings of the kind |
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
-| `network or socket connection(s)` | Each command with network or Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each address or socket on its own line, indented by two spaces. |
+| `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, and `network = True` allows it. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
 | `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. The reason, with the count of files, ends with `:`, then each file is on its own line, indented by two spaces. |
@@ -605,7 +632,8 @@ Kizz then closes the cache, releases and deletes the lock file, and exits with 1
 ### Exit statuses
 
 * 0 when the build succeeds, which a target that selects no task also gives.
-* 1 when a task fails in the pass that ends the build, or when the build does not settle.
+* 1 when a task fails in the pass that ends the build, when kizz denied a network call of a command,
+  or when the build does not settle.
 * 2 without a target, for an invalid target expression, for an invalid `--output`, for a configuration error, for `--parallel`,
   and for a cache that cannot be located, locked, opened or used, such as one that belongs to another machine or user.
   Kizz's own errors, such as a thread that it cannot start, also exit with 2.
@@ -1510,10 +1538,29 @@ its result is not cached, and kizz exits with 130.
 While a command marked interactive runs, Ctrl-C belongs to that command instead,
 as [interactive tasks](@/reference/command-line.md#interactive-tasks) says.
 
+When kizz denies a network call of a command under [`network = False`](@/reference/starlark.md#network),
+the run stops as a build does: kizz kills the command's process tree, starts nothing new, stores no record,
+prints the failure with the denial and the step's network rules at once, and then, on standard error,
+`the run stopped at a denied network call: it started nothing new, and the denied run was not recorded`;
+the summary line is `run failed`, and kizz exits with 1:
+
+```text
+run `bash -c exec 3<>/dev/tcp/127.0.0.1/9` (step 1): never run: there is no record for this step
+error: kizz.md:3 (Download) failed:
+  <the Starlark stack>
+  error: run(): network call denied: connect to 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
+  the step's network rules: network=False
+   --> kizz.md:5:1
+error: the run stopped at a denied network call: it started nothing new, and the denied run was not recorded
+failed: kizz.md:3 (Download)
+  it looked for no path that is missing
+run failed: kizz.md:3 (Download); 1 command ran, 0 cached
+```
+
 ### Exit statuses
 
 * 0 when the task succeeds.
-* 1 when it fails, also when a task marked `interactive=true` fails the terminal check.
+* 1 when it fails, also when kizz denied a network call of a command or a task marked `interactive=true` fails the terminal check.
 * 2 for a command-line or configuration error, an unknown or ambiguous name, a cache that cannot be used,
   `--quiet` or `--output` for a task marked `interactive=true`, and a report that cannot be written after a run that succeeded.
   An overflow of kizz's stack, such as one in a task program that nests values too deeply, also exits with 2.

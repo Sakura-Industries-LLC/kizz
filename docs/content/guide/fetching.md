@@ -11,6 +11,10 @@ The [Starlark reference](@/reference/starlark.md#remote-modules) gives every rul
 and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching a file,
 [of mirroring a tree](@/reference/starlark.md#mirroring-a-tree) and [of vendoring](@/reference/starlark.md#vendoring).
 
+Kizz's own fetches, of remote modules and of `fetch()`, are never restricted by the network policy of commands:
+the [`network`](@/reference/starlark.md#network) argument of `run()` governs only the network access of the command it runs,
+which kizz denies by default.
+
 ## Remote modules
 
 A `load` whose target starts with a scheme and `://` loads a remote module:
@@ -124,8 +128,8 @@ kizz build --offline ci
 ```
 
 * `--offline` is about kizz's own fetches only: remote modules and `fetch()`.
-  It does not block the network access of commands, so a command that downloads something still does,
-  and kizz records its connections as in any build.
+  It neither blocks nor allows the network access of commands, which their `network` argument governs as in any build:
+  denied by default, and allowed and recorded with `network = True`.
 * No source is checked and `ttl` is ignored: a module or a file in the cache is used as it is.
   So offline works only where the content was fetched before, on this machine, into this cache.
 * A file or a mirror that the cache does not hold is used from the project, read-only, and nothing is recorded in the cache.

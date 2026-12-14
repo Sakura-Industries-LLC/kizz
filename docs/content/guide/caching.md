@@ -59,6 +59,7 @@ Each step's record is stored under a *step key*, a hash of everything that is kn
 
 A change to any of these makes a new key, which has no record yet, so the step runs.
 `always`, `stream`, `expect` and `network` are not in the key: they change what kizz does with a step, not what the command does.
+So `network` is not a dependency: changing it never runs a cached step again, and a cache hit runs nothing and checks nothing.
 Task options are not in it either.
 
 Keys use the absolute directory of each task, not the directory where kizz started.
@@ -301,9 +302,14 @@ or anything else that is not a file access.
 It also assumes that a command has no effect outside the files it writes, so a cache hit does not repeat an upload.
 Mark a command that breaks either assumption with `always = True`.
 
-* Kizz detects connections to the network and to Unix sockets, because what comes back is an input it cannot see.
-  It warns loudly about each connection when the command runs, naming the address or socket, and repeats it in the summary.
-  The result is still cached, and `kizz why` lists the step's connections.
+* A traced command's IPv4 and IPv6 network calls are denied by default, because what comes back is an input kizz cannot see.
+  The first one kills the command and stops the build, and the denied run stores nothing, so no result of it is ever cached.
+  A command that needs the network sets [`network = True`](@/reference/starlark.md#network): kizz then checks nothing,
+  records each connection, which `kizz why` lists, and caches the result as usual,
+  so mark it `always = True` too if what comes back changes.
+  An [`untraced`](@/reference/starlark.md#untraced) command is not checked at all.
+* Connections to Unix sockets are not denied: kizz warns about each one, naming the socket,
+  unless the command sets `network = True`; the result is still cached, and `kizz why` lists the step's connections.
 * A system call that the tracer does not know may have a meaning it cannot judge.
   Kizz warns about it by number, and the result is not cached unless `--cache-unknown-syscalls` is given.
 * Devices, FIFOs and sockets are compared by type only, never by what they deliver.
@@ -366,7 +372,8 @@ a fetched file or mirror is used as it is in the project
 (a file with `sha256=` is checked against the hash: a match is used with no warning, a mismatch fails naming both hashes;
 a vendored tree is still checked against its `.kizz.vendor`), and otherwise it is used unverified, with a warning;
 a remote module cannot be loaded.
-`--offline` does not change how commands are cached, and does not stop a command's own network access.
+`--offline` does not change how commands are cached, and neither blocks nor allows a command's own network access,
+which [`network`](@/reference/starlark.md#network) governs.
 [Working offline](@/guide/fetching.md#working-offline) shows the details.
 
 ## Cleaning up the cache
