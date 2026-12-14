@@ -25,6 +25,8 @@
 //!   directory.
 //! * [`content`]: the content files of the fetch store under `<cache>/fetch/`, named by
 //!   their BLAKE3 hash and written through a temporary file.
+//! * [`stamp`]: `UUIDv7` stamps of when a value was written, strictly increasing within
+//!   the process.
 
 pub mod content;
 pub mod explanation;
@@ -35,6 +37,7 @@ pub mod lock;
 pub mod machine;
 pub mod outputs;
 pub mod records;
+pub mod stamp;
 pub mod step;
 pub mod store;
 
@@ -67,6 +70,7 @@ pub use records::{
     ModuleName, PathKey, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, StepKey,
     StepPosition, TaskId, TaskRecord, WrittenBy, database_key, path_prefix,
 };
+pub use stamp::{MAX_COUNTER, MAX_MILLIS, ParseStampError, Stamp, StampError, StampGenerator};
 pub use step::{
     AccessBits, Attribute, Attributes, Capture, Change, ChangedRead, Connection, ContentHash,
     Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, MAX_LISTED_NAMES,
