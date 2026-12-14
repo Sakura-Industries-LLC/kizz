@@ -370,8 +370,8 @@ pub enum CloneError {
     /// No stamp could be taken for the clone's name.
     #[error("cannot name a new clone of the cache database")]
     Stamp(#[from] StampError),
-    /// A file of the clone could not be made, read or written.
-    #[error("cannot clone `{}` into the cache's clones", path.display())]
+    /// A file or directory of the clones could not be made, read, written or deleted.
+    #[error("an I/O operation on `{}` in the cache's clones failed", path.display())]
     Io {
         /// The file or directory.
         path: PathBuf,

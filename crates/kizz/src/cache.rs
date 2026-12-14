@@ -7,8 +7,9 @@
 //! entries for the tasks under a path, or the whole cache with `--all`, after showing
 //! what it will remove and asking for confirmation.
 //!
-//! Every cache command takes the cache lock first, so none runs during a build, and
-//! a waiting command says what it is waiting for, as a waiting build does. The
+//! Every cache command takes `clones.lock` exclusively and then the cache lock, so
+//! none runs while a build or a run is live, and a waiting command says what it is
+//! waiting for, as a waiting build does. The
 //! commands change cache entries only, never project files, with one exception: a
 //! reset with `--remove-mirrors` deletes the recorded files of the mirrors whose
 //! destination records it removes, before it removes any record.
@@ -32,8 +33,8 @@ use std::{
 
 use kizz_core::{MirrorFiles, WorkerPool, all_mirrors, clean as clean_cache, plan_reset};
 use kizz_store::{
-    CacheIdentity, CacheLock, EntryCounts, FETCH_DIR, LockDetails, SCHEMA_VERSION, Store,
-    StoreError, cache_dir_from_env, identity_differences_text,
+    CacheIdentity, CacheLock, ClonesLock, EntryCounts, FETCH_DIR, LockDetails, LockOptions,
+    SCHEMA_VERSION, Store, StoreError, cache_dir_from_env, identity_differences_text,
 };
 
 use crate::{cli::USAGE_ERROR, ui};
@@ -558,16 +559,25 @@ fn kept(
     }
 }
 
-/// Run `work` on the cache directory under the cache lock, saying what it waits for
-/// while another process holds the lock, and release the lock afterwards.
+/// Run `work` on the cache directory under `clones.lock`, taken exclusively, and the
+/// cache lock, in that order, saying what it waits for while other processes hold
+/// them (the live clones' holders, then the holder of the cache lock), and release
+/// both afterwards.
 fn locked(work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let cache: PathBuf = cache_dir_from_env().map_err(|error| error.to_string())?;
+    let clones = ClonesLock::exclusive(&cache, LockOptions::default(), |holders| {
+        for holder in holders {
+            ui::print_waiting(&holder.to_string());
+        }
+    })
+    .map_err(|error| error.to_string())?;
     let lock = CacheLock::acquire(&cache, &LockDetails::current(), |holder| {
         ui::print_waiting(&holder.to_string());
     })
     .map_err(|error| error.to_string())?;
     let result = work(&cache);
     let released = lock.release().map_err(|error| error.to_string());
+    drop(clones);
     result.and(released)
 }
 

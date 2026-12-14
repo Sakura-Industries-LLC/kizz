@@ -19,7 +19,8 @@ This page covers the variables that kizz itself reads, not those that a task giv
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
   together with whether standard output is a terminal.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
-* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
+* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`,
+  `KIZZ_TEST_FAULT` and `KIZZ_TEST_FAIL_MERGE` are for the developers of kizz.
 
 Kizz reads each variable from its own environment, which the command was started with.
 A task's commands see a variable only when the task program puts it into the task environment.
@@ -338,4 +339,14 @@ For developers: when it is set, to any value, kizz reads a page of memory that i
 right after it installs its handler of stack overflows.
 That fault lies outside every stack guard, so the handler hands it on, and kizz dies of `SIGSEGV` without an error of its own.
 The end-to-end test of stack overflows sets it to show that kizz never swallows a real crash.
+Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+
+## `KIZZ_TEST_FAIL_MERGE`
+
+For developers: when it is set, to any value,
+the merge of a build's or a run's own clone into the cache stops before it applies its first journal entry,
+as a failure that may be temporary would.
+The build or the run then prints that its results were not merged into the cache yet, keeps its exit status, and leaves its clone,
+which the next build or run recovers.
+The end-to-end tests of cache clones set it to show that.
 Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.

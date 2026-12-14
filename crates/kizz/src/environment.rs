@@ -23,6 +23,11 @@ pub const FAIL_THREAD_STARTS: &str = "KIZZ_TEST_FAIL_THREAD_STARTS";
 /// read it.
 pub const TEST_FAULT: &str = "KIZZ_TEST_FAULT";
 
+/// The variable that makes the merge of a build's or a run's own clone fail on
+/// purpose, as a temporary failure would; only debug builds, which tests use, read
+/// it.
+pub const FAIL_MERGE: &str = "KIZZ_TEST_FAIL_MERGE";
+
 /// The variable that lets the tracer's tests skip the checks of system calls that
 /// the tracer never saw; only those tests read it, never the `kizz` command.
 pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
@@ -69,7 +74,12 @@ pub const VARIABLES: [&str; 28] = [
 
 /// The variables that only the tests of kizz and its debug builds read, which the
 /// reference documents for developers.
-pub const DEVELOPER_VARIABLES: [&str; 3] = [SKIP_BLOCKED_SYSCALLS, FAIL_THREAD_STARTS, TEST_FAULT];
+pub const DEVELOPER_VARIABLES: [&str; 4] = [
+    SKIP_BLOCKED_SYSCALLS,
+    FAIL_THREAD_STARTS,
+    TEST_FAULT,
+    FAIL_MERGE,
+];
 
 /// Unit tests for the lists of variables.
 #[cfg(test)]

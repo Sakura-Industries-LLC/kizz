@@ -4,13 +4,17 @@
 
 //! The `kizz build` command: build the tasks that a target expression selects in the
 //! current directory and below, with the Linux tracer ("Command line", "Order of
-//! execution", "Failure and interruption", "Lock file").
+//! execution", "Failure and interruption", "Lock file", "Cache clones").
 //!
 //! Without a target, the command lists the available targets and exits with
-//! [`USAGE_ERROR`]. Otherwise it takes the cache lock, saying what it waits for while
-//! another process holds it; opens the store; discovers and selects the tasks; and
-//! runs the build of `kizz_core` with the Linux tracer, which only this binary wires
-//! in. At the end it closes the database, then releases and deletes the lock file.
+//! [`USAGE_ERROR`]. Otherwise it starts a session on a private clone of the cache
+//! database (the `session` module): it takes the cache lock only to recover the clones
+//! that crashed runs left and to clone the database, saying what it waits for while
+//! another process holds it; discovers and selects the tasks; and runs the build of
+//! `kizz_core` with the Linux tracer, which only this binary wires in, against the
+//! clone. At the end it closes the clone's database, takes the cache lock again,
+//! merges the clone into the cache, and releases and deletes the lock file; a merge
+//! that fails prints a notice and leaves the exit status as the build's own.
 //!
 //! Output ("Output of a build", [`kizz_core::progress`]): when a run of a task that
 //! ran ends, its task line, `task  file:line  [pass N]  status  OK|FAIL  time`,
@@ -104,7 +108,7 @@
 //! output. `kizz run` without `--quiet` prints its warnings as they come, on
 //! standard error, and repeats them in a summary.
 //!
-//! Preload file ([`kizz_core::preload`]): under the cache lock, the build reads
+//! Preload file ([`kizz_core::preload`]): against its clone, the build reads
 //! the run directory's `.kizz.json` and uses the list for the current target
 //! expression to order selected tasks whose dependencies are unknown to that
 //! expression's cache. Errors in the file produce warnings.
@@ -119,13 +123,15 @@
 //! cannot be used, and [`INTERRUPTED`] when interrupted. On Ctrl-C (`SIGINT`) the
 //! build starts nothing new, and the tracer interrupts the running command, which
 //! receives `SIGINT` exactly once, and kills whatever of it still runs 2 seconds
-//! later; its result is not cached, however it ends. Kizz then closes the
-//! database, releases and deletes the lock file, and exits with [`INTERRUPTED`].
+//! later; its result is not cached, however it ends. Kizz then closes the clone's
+//! database, merges it into the cache under the lock, which it then releases and
+//! deletes, and exits with [`INTERRUPTED`].
 //!
 //! Threads ("Kizz never panics"): the thread that handles Ctrl-C starts through
 //! `kizz_threads`, which waits and retries while the system cannot start a thread for
 //! the moment; when it still cannot start, kizz prints the error, which names the
-//! thread and the system's error, releases and deletes the lock file, and exits with
+//! thread and the system's error, merges its clone, releases and deletes the lock
+//! file, and exits with
 //! [`USAGE_ERROR`]. Discovery and the build's parallel work run on one
 //! [`WorkerPool`], whose workers start the same way; a pool that cannot start is an
 //! error with the same status. A thread of a command's tracer that cannot start fails
@@ -165,8 +171,8 @@ use kizz_core::{
     task_id, task_label,
 };
 use kizz_store::{
-    CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
-    cache_dir_from_env, system_call_numbers,
+    NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict, cache_dir_from_env,
+    system_call_numbers,
 };
 use kizz_threads::{LockError, StartError};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
@@ -179,7 +185,7 @@ use signal_hook::{
 use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    fetchers,
+    fetchers, session,
     signals::InteractiveSignals,
     ui,
 };
@@ -291,48 +297,47 @@ pub(crate) fn run(
         Ok(cache) => cache,
         Err(error) => return failure(&error.to_string()),
     };
-    let lock = match CacheLock::acquire(&cache, &LockDetails::current(), |holder| {
-        ui::print_waiting(&holder.to_string());
-    }) {
-        Ok(lock) => lock,
-        Err(error) => return failure(&error.to_string()),
+    let session = match session::start(&cache) {
+        Ok(session) => session,
+        Err(message) => return failure(&message),
     };
     // From here on, Ctrl-C cancels the build instead of killing kizz, so kizz can
-    // close the database and delete the lock file. The tracer forwards the
-    // interrupt to the running command, which runs in a process group of its own,
-    // so a terminal's Ctrl-C reaches it only this way; another Ctrl-C sets the same
-    // flag again and sends nothing more.
+    // close the clone's database and merge it into the cache. The tracer forwards
+    // the interrupt to the running command, which runs in a process group of its
+    // own, so a terminal's Ctrl-C reaches it only this way; another Ctrl-C sets the
+    // same flag again and sends nothing more.
     let signals = match interrupt_signals(SIGINT) {
         Ok(signals) => signals,
         Err(error) => {
-            drop(lock);
-            return failure(&format!("cannot handle Ctrl-C: {error}"));
+            ui::print_error(&format!("cannot handle Ctrl-C: {error}"));
+            return ExitCode::from(session.end(USAGE_ERROR));
         },
     };
     let cancel = Cancellation::new();
-    // When the signal thread cannot start, the build never runs: dropping it
-    // releases the lock and deletes its file, and kizz exits with
+    // When the signal thread cannot start, the build never runs: the session still
+    // ends, so its clone is merged and deleted, and kizz exits with
     // [`USAGE_ERROR`], its status for its own errors.
+    let mut pending = Some(session);
     let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(
-            &cache,
-            &cwd,
-            &expression,
-            options,
-            preload,
-            sink.as_ref(),
-            &cancel,
-        );
-        if let Err(error) = lock.release() {
-            ui::print_error(&error.to_string());
-            status = worse(status);
-        }
-        status
+        pending.take().map_or(USAGE_ERROR, |session| {
+            let status = build_selected(
+                session.store(),
+                &cwd,
+                &expression,
+                options,
+                preload,
+                sink.as_ref(),
+                &cancel,
+            );
+            session.end(status)
+        })
     }) {
         Ok(status) => status,
         Err(error) => {
             ui::print_error(&error.to_string());
-            USAGE_ERROR
+            pending
+                .take()
+                .map_or(USAGE_ERROR, |session| session.end(USAGE_ERROR))
         },
     };
     ExitCode::from(status)
@@ -442,33 +447,6 @@ impl Drop for CloseOnDrop {
 /// cache.
 pub(crate) const fn worse(status: u8) -> u8 {
     if status == 0 { USAGE_ERROR } else { status }
-}
-
-/// Open the store in `cache`, build the tasks that `expression` selects under `cwd`,
-/// writing the build's records to `sink`, if any, and close the store; return the
-/// exit status.
-fn with_store(
-    cache: &Path,
-    cwd: &Path,
-    expression: &TargetExpr,
-    options: Options,
-    preload: Preload,
-    sink: Option<&RecordSink>,
-    cancel: &Cancellation,
-) -> u8 {
-    let store = match Store::open(cache) {
-        Ok(store) => store,
-        Err(error) => {
-            ui::print_error(&error.to_string());
-            return USAGE_ERROR;
-        },
-    };
-    let mut status = build_selected(&store, cwd, expression, options, preload, sink, cancel);
-    if let Err(error) = store.close() {
-        ui::print_error(&error.to_string());
-        status = worse(status);
-    }
-    status
 }
 
 /// Discover the tasks under `cwd`, select those of `expression`, and build them with

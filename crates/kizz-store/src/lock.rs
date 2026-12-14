@@ -5,8 +5,11 @@
 //! The cache lock file, `kizz.lock` in the cache directory, and the lock of the
 //! clones, `clones.lock`.
 //!
-//! A build holds an exclusive `flock` on the file for its whole run, through the
-//! locking of [`std::fs::File`], so only one process uses a cache at a time.
+//! A process holds an exclusive `flock` on the file, through the locking of
+//! [`std::fs::File`], while it works on the canonical database: a build or a run only
+//! to recover clones and clone the database, and again to merge back; a cache
+//! command for its whole work. So only one process uses the canonical database at a
+//! time.
 //!
 //! * The holder writes its [`LockDetails`] into the file.
 //! * A waiting process reports the holder's details at once, and again whenever a
@@ -330,7 +333,29 @@ impl ClonesLock {
         cache_dir: &Path,
         options: LockOptions,
     ) -> Result<Self, LockError> {
-        clones_lock(cache_dir, ClonesLockMode::Shared, options, &mut |_| {})
+        Self::shared_with(cache_dir, options, |_| {})
+    }
+
+    /// Takes `clones.lock` shared, as [`ClonesLock::shared`] does.
+    ///
+    /// While an exclusive locker holds it, this waits, and calls `on_wait` with the
+    /// details in `kizz.lock` at once, and again whenever they change: the exclusive
+    /// holder (a cache command) takes `kizz.lock` next and writes its details there.
+    /// Nothing is reported while `kizz.lock` holds no readable details.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ClonesLock::shared`].
+    pub fn shared_with(
+        cache_dir: &Path,
+        options: LockOptions,
+        mut on_wait: impl FnMut(&LockDetails),
+    ) -> Result<Self, LockError> {
+        clones_lock(cache_dir, ClonesLockMode::Shared, options, &mut |holders| {
+            if let Some(holder) = holders.first() {
+                on_wait(holder);
+            }
+        })
     }
 
     /// Takes `clones.lock` of the cache in `cache_dir` exclusively, creating the
@@ -407,12 +432,17 @@ fn clones_lock(
                 });
             },
             Err(TryLockError::WouldBlock) => {
-                if mode == ClonesLockMode::Exclusive {
-                    let holders = crate::clone::live_clone_holders(cache_dir);
-                    if reported.as_ref() != Some(&holders) {
-                        on_wait(&holders);
-                        reported = Some(holders);
-                    }
+                let holders = match mode {
+                    ClonesLockMode::Exclusive => crate::clone::live_clone_holders(cache_dir),
+                    ClonesLockMode::Shared => {
+                        LockDetails::read(&cache_dir.join(LOCK_FILE_NAME))
+                            .into_iter()
+                            .collect()
+                    },
+                };
+                if reported.as_ref() != Some(&holders) {
+                    on_wait(&holders);
+                    reported = Some(holders);
                 }
                 thread::sleep(options.poll_interval);
             },

@@ -606,6 +606,12 @@ pub(crate) fn print_waiting(holder: &str) {
     ));
 }
 
+/// Print a notice about the cache to standard error, in yellow: a clone that a
+/// recovery dropped or left, or a run's results that were not merged into the cache.
+pub(crate) fn print_cache_notice(message: &str) {
+    err(format_args!("{}\n", style(message).for_stderr().yellow()));
+}
+
 /// Print a question to standard error, followed by a space and no line break, so
 /// the answer follows it on the same line; the stream is flushed, so the question
 /// shows before the answer is read.
