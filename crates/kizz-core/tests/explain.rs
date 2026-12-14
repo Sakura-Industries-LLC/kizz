@@ -63,8 +63,8 @@ use kizz_core::{
     observe, parse_tasks, why,
 };
 use kizz_store::{
-    AccessBits, Explanation, Owner, PathState, Reason, SelfInflicted, StepPosition, StepRecord,
-    Store, TaskId, TaskRecord, Verdict, Writer,
+    AccessBits, Explanation, Owner, PathState, Reason, SelfInflicted, Stamp, StepPosition,
+    StepRecord, Store, TaskId, TaskRecord, Verdict, Writer,
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CaptureMode, CapturedOutput,
@@ -72,6 +72,8 @@ use kizz_trace::{
     Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
+
+mod support;
 
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -462,7 +464,7 @@ impl Fixture {
         let store = self.store()?;
         let report = why(&store, self.project.path())?;
         store.close()?;
-        Ok(self.render(verbose).why(&report))
+        Ok(support::untimed_why(&self.render(verbose).why(&report)))
     }
 }
 
@@ -844,15 +846,27 @@ fn stored_changed_inputs_hold_their_access_kinds() -> TestResult {
     Ok(())
 }
 
+/// The metadata line of a step record that ran `runs` times and was never hit, as
+/// [`support::untimed_why`] leaves it.
+fn ran(runs: u64) -> String {
+    let times = if runs == 1 { "time" } else { "times" };
+    format!("ran {runs} {times}, last at TIME taking TIME, TIME in total, TIME on average")
+}
+
 /// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`, ran
-/// `tool read:mode.txt` once because `input` changed.
-fn why_for_one_changed_input(input: &str) -> String {
+/// `tool read:mode.txt` once because `input` changed, with the metadata line
+/// `metadata`.
+fn why_for_one_changed_input(
+    input: &str,
+    metadata: &str,
+) -> String {
     format!(
         "The most recent build ran 1 task under `.`.
 
 kizz.md:3 (Build) [ci]
   step 1: `tool read:mode.txt`
     exit: 0
+    {metadata}
     ran because:
       1 input changed:
         {input}
@@ -894,7 +908,10 @@ fn permission_and_owner_changes_name_their_old_and_new_values() -> TestResult {
         fixture.render(false).one_line(built.verdict(0, 0)?),
         "read `mode.txt`: permissions changed from 0644 to 0600"
     );
-    assert_eq!(fixture.why(false)?, why_for_one_changed_input(input));
+    assert_eq!(
+        fixture.why(false)?,
+        why_for_one_changed_input(input, &ran(2))
+    );
 
     let metadata = fs::metadata(&path)?;
     let current = Owner {
@@ -937,7 +954,10 @@ fn permission_and_owner_changes_name_their_old_and_new_values() -> TestResult {
         fixture.render(false).one_line(built.verdict(0, 0)?),
         format!("read `mode.txt`: owner changed from {other} to {current}")
     );
-    assert_eq!(fixture.why(false)?, why_for_one_changed_input(&input));
+    assert_eq!(
+        fixture.why(false)?,
+        why_for_one_changed_input(&input, &ran(3))
+    );
     assert_eq!(tracer.runs(), 3);
     Ok(())
 }
@@ -1019,7 +1039,8 @@ fn timestamp_changes_and_the_timestamps_option_are_explained() -> TestResult {
         fixture.render(false).one_line(built.verdict(0, 0)?),
         format!("read `mode.txt`: {change}")
     );
-    assert_eq!(fixture.why(false)?, why_for_one_changed_input(&input));
+    let hit = format!("cached; 1 hit, last restored at TIME; {}", ran(2));
+    assert_eq!(fixture.why(false)?, why_for_one_changed_input(&input, &hit));
 
     let plain = fixture.step(&["tool", "read:mode.txt"])?;
     let built = fixture.build(&tracer, &[(&task, &[&plain])])?;
@@ -1037,13 +1058,15 @@ fn timestamp_changes_and_the_timestamps_option_are_explained() -> TestResult {
 kizz.md:3 (Build) [ci]
   step 1: `tool read:mode.txt`
     exit: 0
+    {}
     ran because:
       {option}
     untracked /proc and /sys accesses: none
     connections: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
-"
+",
+            ran(1)
         )
     );
 
@@ -1056,14 +1079,19 @@ kizz.md:3 (Build) [ci]
 }
 
 /// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`, ran
-/// `tool list:listed` once because `input` changed.
-fn why_for_one_changed_listing(input: &str) -> String {
+/// `tool list:listed` once because `input` changed, with the metadata line
+/// `metadata`.
+fn why_for_one_changed_listing(
+    input: &str,
+    metadata: &str,
+) -> String {
     format!(
         "The most recent build ran 1 task under `.`.
 
 kizz.md:3 (Build) [ci]
   step 1: `tool list:listed`
     exit: 0
+    {metadata}
     ran because:
       1 input changed:
         {input}
@@ -1126,7 +1154,10 @@ fn order_and_entries_changes_of_a_listed_directory_are_explained() -> TestResult
         fixture.render(false).one_line(built.verdict(0, 0)?),
         "list `listed`: order of entries changed"
     );
-    assert_eq!(fixture.why(false)?, why_for_one_changed_listing(input));
+    assert_eq!(
+        fixture.why(false)?,
+        why_for_one_changed_listing(input, &ran(2))
+    );
 
     fixture.write("listed/d", "d")?;
     let built = fixture.build(&tracer, &[(&task, &[&list])])?;
@@ -1144,7 +1175,10 @@ fn order_and_entries_changes_of_a_listed_directory_are_explained() -> TestResult
         fixture.render(false).one_line(built.verdict(0, 0)?),
         "list `listed`: entries changed: + `d`"
     );
-    assert_eq!(fixture.why(false)?, why_for_one_changed_listing(input));
+    assert_eq!(
+        fixture.why(false)?,
+        why_for_one_changed_listing(input, &ran(3))
+    );
 
     let built = fixture.build(&tracer, &[(&task, &[&list])])?;
     assert_eq!(built.verdict(0, 0)?, &Verdict::Cached);
@@ -1577,6 +1611,7 @@ fn why_reports_the_most_recent_build_of_each_step() -> TestResult {
 kizz.md:3 (Build) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
     exit: 0
+    cached; 1 hit, last restored at TIME; ran 1 time, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses:
@@ -1587,6 +1622,7 @@ kizz.md:3 (Build) [ci]
     stdout: 0 lines, stderr: 0 lines
   step 2: `tool second`
     exit: 0
+    cached; 1 hit, last restored at TIME; ran 1 time, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses: none
@@ -1654,6 +1690,108 @@ fn why_under(
     Ok(why(store, path)?)
 }
 
+/// The report of `kizz why` for the project of `fixture`, whose one task,
+/// `kizz.md:3 (Build)`, ran `tool` once, with its one step record changed by
+/// `change` first, as text with its times as they are.
+fn why_with_metadata(
+    fixture: &Fixture,
+    change: impl FnOnce(&mut StepRecord),
+) -> TestResult<String> {
+    let store = fixture.store()?;
+    let positions = store
+        .read()?
+        .scan::<StepPosition>(&fixture.task(0, 3, "Build")?.id.key_prefix())?;
+    let key = positions.first().ok_or("no step position")?.1.step;
+    let mut record = store
+        .read()?
+        .get::<StepRecord>(&key)?
+        .ok_or("no step record")?;
+    change(&mut record);
+    let mut txn = store.write()?;
+    txn.put(&key, &record)?;
+    txn.commit()?;
+    let report = why_under(&store, fixture.project.path())?;
+    store.close()?;
+    Ok(fixture.render(false).why(&report))
+}
+
+/// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`, ran
+/// `tool` once, with `metadata` as its step's metadata line.
+fn why_for_metadata(metadata: &str) -> String {
+    format!(
+        "The most recent build ran 1 task under `.`.
+
+kizz.md:3 (Build) [ci]
+  step 1: `tool`
+    exit: 0
+    {metadata}
+    ran because:
+      never run: there is no record for this step
+    untracked /proc and /sys accesses: none
+    connections: none
+    ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
+"
+    )
+}
+
+/// `kizz why` shows each step's metadata on one line after how it ended: for a
+/// record that ran 4 times and was hit 37 times, the hits, the last restore, the
+/// runs, when it last ran and how long it took, the cumulative time and the
+/// average; for one that ran once and was never hit, its run and no hit text; and
+/// a damaged record that counts no run prints without an average and without a
+/// panic.
+#[test]
+fn why_shows_the_step_metadata() -> TestResult {
+    let fixture = Fixture::new()?;
+    let tracer = FakeTracer::default();
+    let task = fixture.task(0, 3, "Build")?;
+    let step = fixture.step(&["tool"])?;
+    fixture.build(&tracer, &[(&task, &[&step])])?;
+
+    let often = why_with_metadata(&fixture, |record| {
+        record.duration_nanos = 14_000_000_000;
+        record.run_finished = Stamp::from_millis(1_800_000_000_000);
+        record.last_hit = Some(Stamp::from_millis(1_800_000_060_500));
+        record.total_runs = 4;
+        record.cumulative_run_time = 56_000;
+        record.total_hits = 37;
+    })?;
+    assert_eq!(
+        often,
+        why_for_metadata(
+            "cached; 37 hits, last restored at 1800000060.500000000; ran 4 times, last at \
+             1800000000.000000000 taking 14.0s, 56.0s in total, 14.0s on average"
+        )
+    );
+
+    let once = why_with_metadata(&fixture, |record| {
+        record.duration_nanos = 2_500_000_000;
+        record.last_hit = None;
+        record.total_runs = 1;
+        record.cumulative_run_time = 2_500;
+        record.total_hits = 0;
+    })?;
+    assert_eq!(
+        once,
+        why_for_metadata(
+            "ran 1 time, last at 1800000000.000000000 taking 2.5s, 2.5s in total, 2.5s on average"
+        )
+    );
+    assert!(!once.contains("hit"), "{once}");
+    assert!(!once.contains("restored"), "{once}");
+
+    let damaged = why_with_metadata(&fixture, |record| {
+        record.total_runs = 0;
+        record.cumulative_run_time = 7_000;
+    })?;
+    assert_eq!(
+        damaged,
+        why_for_metadata("ran 0 times, last at 1800000000.000000000 taking 2.5s, 7.0s in total")
+    );
+    Ok(())
+}
+
 /// The explanation of a run carries every reason in order; an explanation with no
 /// reasons renders as `ran because:` alone.
 #[test]
@@ -1704,15 +1842,19 @@ fn the_self_inflicted_warning_lists_each_input_on_its_own_line() {
 }
 
 /// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`, ran
-/// `tool unknown:1000000 unknown:400` once, with the lines `reasons` and the line of
-/// the two system calls that the tracer does not know.
-fn why_for_unknown_system_calls(reasons: &str) -> String {
+/// `tool unknown:1000000 unknown:400`, with the metadata line `metadata`, the lines
+/// `reasons` and the line of the two system calls that the tracer does not know.
+fn why_for_unknown_system_calls(
+    metadata: &str,
+    reasons: &str,
+) -> String {
     format!(
         "The most recent build ran 1 task under `.`.
 
 kizz.md:3 (Build) [ci]
   step 1: `tool unknown:1000000 unknown:400`
     exit: 0
+    {metadata}
 {reasons}
     untracked /proc and /sys accesses: none
     connections: none
@@ -1751,10 +1893,13 @@ fn unknown_system_calls_are_explained() -> TestResult {
     assert_eq!(fixture.render(false).one_line(built.verdict(0, 0)?), reason);
     assert_eq!(
         fixture.why(false)?,
-        why_for_unknown_system_calls(&format!(
-            "    ran because:\n      {reason}:\n        system call 400\n        system call \
-             1000000"
-        ))
+        why_for_unknown_system_calls(
+            &ran(2),
+            &format!(
+                "    ran because:\n      {reason}:\n        system call 400\n        system \
+                 call 1000000"
+            )
+        )
     );
     assert_eq!(tracer.runs(), 2);
 
@@ -1765,22 +1910,29 @@ fn unknown_system_calls_are_explained() -> TestResult {
     assert_eq!(built.verdict(0, 0)?, &Verdict::Cached);
     assert_eq!(
         fixture.why(false)?,
-        why_for_unknown_system_calls("    cached: no recorded input changed")
+        why_for_unknown_system_calls(
+            &format!("cached; 1 hit, last restored at TIME; {}", ran(3)),
+            "    cached: no recorded input changed"
+        )
     );
     assert_eq!(tracer.runs(), 3);
     Ok(())
 }
 
 /// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`, ran
-/// its connecting command once, with the lines `reasons` and the line of its
-/// connections.
-fn why_for_connections(reasons: &str) -> String {
+/// its connecting command once, with the metadata line `metadata`, the lines
+/// `reasons` and the line of its connections.
+fn why_for_connections(
+    metadata: &str,
+    reasons: &str,
+) -> String {
     format!(
         "The most recent build ran 1 task under `.`.
 
 kizz.md:3 (Build) [ci]
   step 1: `tool abstract:kizz unix:run/s.sock tcp:[::1]:443 tcp:127.0.0.1:80 tcp:127.0.0.1:80`
     exit: 0
+    {metadata}
 {reasons}
     untracked /proc and /sys accesses: none
     connections:
@@ -1819,14 +1971,17 @@ fn connections_are_listed_by_why() -> TestResult {
     );
     assert_eq!(
         fixture.why(false)?,
-        why_for_connections(&format!("    ran because:\n      {reason}"))
+        why_for_connections(&ran(1), &format!("    ran because:\n      {reason}"))
     );
 
     let built = fixture.build(&tracer, &[(&task, &[&step])])?;
     assert_eq!(built.verdict(0, 0)?, &Verdict::Cached);
     assert_eq!(
         fixture.why(false)?,
-        why_for_connections("    cached: no recorded input changed")
+        why_for_connections(
+            &format!("cached; 1 hit, last restored at TIME; {}", ran(1)),
+            "    cached: no recorded input changed"
+        )
     );
     assert_eq!(tracer.runs(), 1);
     Ok(())

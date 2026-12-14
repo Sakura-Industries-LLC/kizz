@@ -625,10 +625,11 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
         let why = project.run("", &["why"])?;
         assert_eq!(why.status, Some(0), "{why:?}");
         assert!(
-            why.stdout.contains(
-                "  step 1: `cat in.txt`\n    exit: 0\n    ran because:\n      its task is marked \
-                 `cache=never`\n"
-            ),
+            support::untimed_why(&why.stdout).contains(&format!(
+                "  step 1: `cat in.txt`\n    exit: 0\n    ran {build} times, last at TIME taking \
+                 TIME, TIME in total, TIME on average\n    ran because:\n      its task is \
+                 marked `cache=never`\n"
+            )),
             "{why:?}"
         );
     }

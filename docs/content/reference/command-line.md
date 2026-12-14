@@ -756,6 +756,12 @@ Prints the help of `kizz why` and exits with 0.
 * For each step: its command, then how it ended, `exit:` with its exit code, `signal:` with the signal that killed it,
   such as `signal: SIGKILL`, or `exit: none` with why it never started.
   The ending and the output come from the stored record, so a cached step shows those of the run that the cache replays.
+* The step metadata, on one line after the ending: when the step was hit, `cached;`, the number of hits and, as `last restored at`,
+  the time of the last hit; then how many times the step ran, when its last run ended and how long it took,
+  and its cumulative and average run time, such as
+  `cached; 37 hits, last restored at 1765707360.500000000; ran 4 times, last at 1765707300.000000000 taking 14.0s, 56.0s in total, 14.0s on average`.
+  The average is the cumulative time divided by the runs; a step that was never hit has no hit text and no restore time.
+  Times are seconds since the Unix epoch with nine decimals, and durations have the form of the build's lines.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
@@ -804,6 +810,7 @@ The most recent build ran 1 task under `.`.
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
     exit: 0
+    ran 2 times, last at 1765707300.512000000 taking 0.0s, 0.0s in total, 0.0s on average
     ran because:
       1 input changed:
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
@@ -825,6 +832,7 @@ The most recent build ran 1 task under `kizz.md:5`.
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
     exit: 0
+    ran 2 times, last at 1765707300.512000000 taking 0.0s, 0.0s in total, 0.0s on average
     ran because:
       1 input changed:
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz

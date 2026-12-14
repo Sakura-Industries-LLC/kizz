@@ -4,12 +4,13 @@
 
 //! The report of `kizz why`: the reasons stored by the most recent build for the
 //! tasks under a path, with how each step's command ended and its stored output,
-//! whole or as line counts, each step's untracked `/proc` and `/sys` accesses, its
-//! connections to the network and to Unix sockets, the system calls it made that
-//! the tracer does not know, the recorded machine state of the parts it names, or
-//! of every part with `--verbose`, and how many accesses it ignored; and each
-//! task's fetches, remote modules included, with how kizz decided each, which its
-//! task record holds.
+//! whole or as line counts, each step's metadata (its last run and its duration,
+//! its last restore, its runs and hits and its cumulative and average run time),
+//! each step's untracked `/proc` and `/sys` accesses, its connections to the
+//! network and to Unix sockets, the system calls it made that the tracer does not
+//! know, the recorded machine state of the parts it names, or of every part with
+//! `--verbose`, and how many accesses it ignored; and each task's fetches, remote
+//! modules included, with how kizz decided each, which its task record holds.
 //!
 //! The tasks under a directory are the task records whose `kizz.md` is under it; a
 //! path that names a file selects the tasks of that file, and `<kizz.md>:<line>`
@@ -28,15 +29,107 @@ use std::{
 use kizz_store::{
     AccessBits, BuildId, Connection, MachinePart, MachineStateRecord, PathState, RecordedOutput,
     StepExit, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord,
-    Verdict, path_prefix,
+    Verdict, path_prefix, time_text,
 };
 
 use crate::{
     discovery::KIZZ_FILE_NAME,
     explain::{RepeatedWarning, RewrittenInput, rewritten_inputs},
+    progress::time,
     render::{Detail, Entry, Render, detail_lines},
     targets::names_equal,
 };
+
+/// The step metadata of a step record, as `kizz why` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepMetadata {
+    /// The duration of the last execution, in nanoseconds.
+    pub duration_nanos: u64,
+    /// When the last execution ended, in Unix milliseconds.
+    pub run_finished_millis: u64,
+    /// When the record was last hit, a restore included, in Unix milliseconds, or
+    /// `None` when it was never hit.
+    pub last_hit_millis: Option<u64>,
+    /// How many times the step executed under its key.
+    pub total_runs: u64,
+    /// The sum of the durations of every execution, in milliseconds.
+    pub cumulative_run_time: u64,
+    /// How many cache hits the record had, restores included.
+    pub total_hits: u64,
+}
+
+impl StepMetadata {
+    /// The metadata that `record` holds.
+    #[must_use]
+    pub fn of(record: &StepRecord) -> Self {
+        Self {
+            duration_nanos: record.duration_nanos,
+            run_finished_millis: record.run_finished.millis(),
+            last_hit_millis: record.last_hit.map(|hit| hit.millis()),
+            total_runs: record.total_runs,
+            cumulative_run_time: record.cumulative_run_time,
+            total_hits: record.total_hits,
+        }
+    }
+
+    /// The average run time in milliseconds, the cumulative time divided by the
+    /// runs, or `None` when the record counts no run (only a damaged one does).
+    #[must_use]
+    pub const fn average_run_time(&self) -> Option<u64> {
+        self.cumulative_run_time.checked_div(self.total_runs)
+    }
+
+    /// The metadata as one line, such as `cached; 37 hits, last restored at T; ran
+    /// 4 times, last at T taking 14.0s, 56.0s in total, 14.0s on average`: the hit
+    /// text only when the record was hit, its restore time only when it has one,
+    /// and the average only when the record counts a run. Times since the epoch are
+    /// seconds with nine decimals and durations are in the form of the build lines.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if self.total_hits > 0 || self.last_hit_millis.is_some() {
+            let hits = counted(self.total_hits, "hit", "hits");
+            parts.push(match self.last_hit_millis {
+                Some(hit) => format!("cached; {hits}, last restored at {}; ", stamp_text(hit)),
+                None => format!("cached; {hits}; "),
+            });
+        }
+        parts.push(format!(
+            "ran {}, last at {} taking {}, {} in total",
+            counted(self.total_runs, "time", "times"),
+            stamp_text(self.run_finished_millis),
+            time(self.duration_nanos),
+            time(millis_nanos(self.cumulative_run_time))
+        ));
+        if let Some(average) = self.average_run_time() {
+            parts.push(format!(", {} on average", time(millis_nanos(average))));
+        }
+        parts.concat()
+    }
+}
+
+/// `count` with the singular `one` or the plural `many`, as `1 hit` or `37 hits`.
+fn counted(
+    count: u64,
+    one: &str,
+    many: &str,
+) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+/// `millis` milliseconds in nanoseconds, saturating.
+const fn millis_nanos(millis: u64) -> u64 {
+    millis.saturating_mul(1_000_000)
+}
+
+/// A time in Unix milliseconds as [`time_text`] shows it.
+fn stamp_text(millis: u64) -> String {
+    time_text(i64::try_from(millis_nanos(millis)).unwrap_or(i64::MAX))
+}
 
 /// One step of a task in the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +171,8 @@ pub struct WhyStep {
     /// it had the terminal, so no output of it is stored; false when the step
     /// record is gone.
     pub interactive: bool,
+    /// The step metadata of the step record, or `None` when it is gone.
+    pub metadata: Option<StepMetadata>,
 }
 
 impl WhyStep {
@@ -472,6 +567,7 @@ fn step(
             output: None,
             rewritten: Vec::new(),
             interactive: false,
+            metadata: None,
         };
     };
     let untracked = record
@@ -480,7 +576,9 @@ fn step(
         .filter(|observation| observation.state == PathState::Untracked)
         .map(|observation| (observation.path.clone(), observation.access))
         .collect();
+    let metadata = Some(StepMetadata::of(&record));
     WhyStep {
+        metadata,
         position,
         key: stored.step,
         verdict: stored.verdict,
@@ -500,9 +598,10 @@ fn step(
 
 impl Render {
     /// The report of `kizz why` as text: each task with its targets, and each step
-    /// with its command, how it ended, its full reasons, its untracked `/proc` and
-    /// `/sys` accesses, on a line of their own its connections, or that it made none,
-    /// and the system calls it made that the tracer does not know, when there are
+    /// with its command, how it ended, its metadata on one line, its full reasons,
+    /// its untracked `/proc` and `/sys` accesses, on a line of their own its
+    /// connections, or that it made none, and the system calls it made that the
+    /// tracer does not know, when there are
     /// any, the recorded machine state of each part it names, or with `--verbose` of
     /// every part, one line for each, how many accesses it ignored, and its stored
     /// output: whole with `--verbose` or for a report of `<kizz.md>:<line>`, and
@@ -554,9 +653,11 @@ impl Render {
                     step.position.saturating_add(1),
                     step.command()
                 ));
-                if let Some(exit) = step.exit {
-                    lines.push(format!("    {}", exit_text(exit)));
-                }
+                lines.extend(step.exit.map(|exit| format!("    {}", exit_text(exit))));
+                lines.extend(
+                    step.metadata
+                        .map(|metadata| format!("    {}", metadata.text())),
+                );
                 lines.extend(
                     self.verdict_detail(&step.verdict, &step.rewritten, None)
                         .into_iter()

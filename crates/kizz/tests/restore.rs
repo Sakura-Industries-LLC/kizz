@@ -385,10 +385,11 @@ run(
     let why = project.kizz(&["why"])?;
     assert_eq!(why.status, Some(0), "stderr: {}", why.stderr);
     assert!(
-        why.stdout.contains("out.txt") && !why.stdout.contains("restored"),
+        why.stdout.contains("out.txt") && !why.stdout.contains("from cache"),
         "expected the changed output as the reason:\n{}",
         why.stdout
     );
+    assert!(why.stdout.contains("    ran because:\n"), "{}", why.stdout);
     Ok(())
 }
 
