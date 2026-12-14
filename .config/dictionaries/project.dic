@@ -261,6 +261,7 @@ ilog
 inotify
 interp
 iovec
+iovlen
 IPPROTO
 isdigit
 isnt
@@ -423,6 +424,7 @@ SETMASK
 setns
 SETOPTIONS
 setpgid
+SETREGS
 setsid
 SETSIGMASK
 setuid
@@ -467,6 +469,7 @@ SIGXCPU
 SIGXFSZ
 sjbox
 sockaddr
+socketcall
 socklen
 Starlark
 startswith
@@ -513,6 +516,7 @@ unlockpt
 unreaped
 unrelease
 unrunnable
+UNSPEC
 untimed
 untrackable
 uploadpack

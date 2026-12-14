@@ -126,6 +126,41 @@
 //! A socket call that connects or sends to a destination adds, when it returns,
 //! the connections that [`decode::Call::connections`] gives to the outcome.
 //!
+//! # Network checks
+//!
+//! The request's [`NetworkAccess`] says which IPv4 and IPv6 network calls the
+//! tree may make. With [`NetworkAccess::AllowAll`] the loop only records
+//! connections, as above, and makes no extra system call. With
+//! [`NetworkAccess::Deny`], at the seccomp stop of a `connect`, `sendto`,
+//! `sendmsg` or `sendmmsg` that names at least one IPv4 or IPv6 destination
+//! ([`decode::Call::destinations`]; for `sendmmsg`, one among its messages is
+//! enough), the loop denies the call: it sets the call number to -1 and the
+//! result to `EACCES`, so the kernel skips the call; it notes the first denial of
+//! the run with the call, the destination, the program and the process, and with
+//! the process tree attributes it to the program; then it sets the [`Escalation`]
+//! flag and kills the tree at once, as after a cancellation's grace period, so the
+//! run's termination is what the kill produced. A Unix socket destination is only
+//! recorded and denies nothing, and `bind` names no destination. A non-native
+//! network call, through the 32-bit `int 0x80` interface or x32, whose
+//! destination the loop does not read, is denied the same way, with no
+//! destination: the denial says that it is unknown and never makes one up.
+//! The check fails closed. A governed call whose destination cannot be read in
+//! full ([`decode::Call::unread_destination`]: an unreadable or short socket
+//! address, message header or `msg_name`, which leaves a message of `sendmmsg`
+//! unchecked) is denied, and so is a tracked or non-native call whose registers
+//! cannot be read, which may be a network call: both with
+//! [`DenialReason::UnreadDestination`] and no destination. A `sendto`,
+//! `sendmsg` or `sendmmsg` to an address of the unspecified family
+//! (`AF_UNSPEC`) long enough for an IP socket
+//! ([`decode::Call::unspecified_family`]), which the kernel sends to as an IPv4
+//! or IPv6 address on some IP sockets, is denied with
+//! [`DenialReason::UnspecifiedFamily`] and no destination, since the loop does
+//! not know the socket's family; `connect` with it disconnects and is allowed.
+//! A null address, and one that the kernel rejects without reading it, name
+//! nothing.
+//! The program of a denial is the one that the process tree attributes the call
+//! to, and without the tree the target of the link `/proc/<pid>/exe`.
+//!
 //! # The process tree
 //!
 //! When the request asks for the process tree, the loop also keeps the
@@ -165,6 +200,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     ffi::OsString,
     io, mem,
+    net::SocketAddr,
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -173,8 +209,8 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Accesses, BeforeWrite, Connection, FirstReads, IncompleteReason, ProcessTree,
-    RunRequest, Termination,
+    AbsolutePath, Accesses, BeforeWrite, Connection, DenialReason, FirstReads, IncompleteReason,
+    NetworkAccess, NetworkDenial, ProcessTree, RunRequest, Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -187,6 +223,10 @@ use crate::{
 /// The signal of a stop at the exit of a system call, with
 /// `PTRACE_O_TRACESYSGOOD`: `SIGTRAP` with the high bit set.
 const SYSTEM_CALL_STOP: c_int = libc::SIGTRAP | 0x80;
+
+/// The name of the call in a denial when the loop could not read the registers
+/// that would say which call it is.
+const UNKNOWN_CALL: &str = "a system call";
 
 /// The live processes of a traced tree, by process ID, which the loop shares with
 /// the cancellation watchdog in [`LiveProcesses`]. It never holds the ID of a
@@ -475,6 +515,8 @@ pub(crate) struct Outcome {
     pub unknown_system_calls: BTreeSet<u32>,
     /// The connections that the tree made, sorted and without repeats.
     pub connections: BTreeSet<Connection>,
+    /// The first network call of the run that the loop denied, if any.
+    pub denial: Option<NetworkDenial>,
     /// The process tree, when the request asked for it.
     pub tree: Option<ProcessTree>,
 }
@@ -553,6 +595,8 @@ struct Tree<'a> {
     /// The bookkeeping of the processes and programs, when the request asked for
     /// the process tree.
     processes: Option<Processes>,
+    /// Which IPv4 and IPv6 network calls the tree may make.
+    network: NetworkAccess,
 }
 
 /// Whether an error means the thread no longer exists, which happens when it was
@@ -661,9 +705,11 @@ impl<'a> Tree<'a> {
                 first_reads: FirstReads::new(),
                 unknown_system_calls: BTreeSet::new(),
                 connections: BTreeSet::new(),
+                denial: None,
                 tree: None,
             },
             processes: None,
+            network: NetworkAccess::AllowAll,
         })
     }
 
@@ -979,19 +1025,40 @@ impl<'a> Tree<'a> {
     /// Decode the tracked system call a thread is entering at a seccomp stop, and
     /// keep it until the call returns; with the process tree, also note the program
     /// that the thread's process runs, and the argument vector of an `exec`.
+    ///
+    /// In [`NetworkAccess::Deny`], a call that names an IPv4 or IPv6 destination
+    /// is denied instead (see [`Tree::deny`]): for `sendmmsg`, one such
+    /// destination among its messages denies the whole call. A Unix socket
+    /// denies nothing. The check fails closed: a call whose destination could
+    /// not be read (see [`decode::Call::unread_destination`]), and a call whose
+    /// registers could not be read, which may be any tracked call, network calls
+    /// included, are denied too, with [`DenialReason::UnreadDestination`]. So is
+    /// a send call to an address of the unspecified family (see
+    /// [`decode::Call::unspecified_family`]), with
+    /// [`DenialReason::UnspecifiedFamily`]. With
+    /// [`NetworkAccess::AllowAll`] the call is only decoded.
     fn system_call_entry(
         &mut self,
         pid: pid_t,
     ) {
-        let registers = match sys::registers(pid) {
-            Ok(registers) => registers,
-            // A thread that vanished makes no call.
-            Err(error) if vanished(&error) => return,
-            Err(error) => {
-                self.unreadable_registers(pid, &error);
-                return;
-            },
-        };
+        let registers =
+            match sys::registers(pid) {
+                Ok(registers) => registers,
+                // A thread that vanished makes no call.
+                Err(error) if vanished(&error) => return,
+                Err(error) => {
+                    self.unreadable_registers(pid, &error);
+                    if matches!(self.network, NetworkAccess::Deny) {
+                        self.deny(pid, None, UNKNOWN_CALL, None, DenialReason::UnreadDestination {
+                        detail: format!(
+                            "could not read the registers of thread {pid} at a tracked system \
+                             call: {error}"
+                        ),
+                    });
+                    }
+                    return;
+                },
+            };
         let thread = sys::Thread(pid);
         let Some((number, call)) = c_long::try_from(registers.orig_rax)
             .ok()
@@ -1001,6 +1068,35 @@ impl<'a> Tree<'a> {
         else {
             return;
         };
+        if matches!(self.network, NetworkAccess::Deny) {
+            if let Some(destination) = call.destinations().next() {
+                self.deny(
+                    pid,
+                    Some(registers),
+                    call.name(),
+                    Some(destination),
+                    DenialReason::NotAllowed,
+                );
+                return;
+            }
+            if let Some(problem) = call.unread_destination() {
+                let reason = DenialReason::UnreadDestination {
+                    detail: problem.to_owned(),
+                };
+                self.deny(pid, Some(registers), call.name(), None, reason);
+                return;
+            }
+            if call.unspecified_family() {
+                self.deny(
+                    pid,
+                    Some(registers),
+                    call.name(),
+                    None,
+                    DenialReason::UnspecifiedFamily,
+                );
+                return;
+            }
+        }
         let (caller, vector) = if self.processes.is_some() {
             (
                 self.current(pid),
@@ -1151,7 +1247,8 @@ impl<'a> Tree<'a> {
             libc::PTRACE_EVENT_SECCOMP if !escalated => self.seccomp_stop(pid, message),
             _ => {},
         }
-        if escalated {
+        // A call that the loop denied at this stop escalated just now.
+        if escalated || self.escalation.is_escalated() {
             return self.kill(pid);
         }
         self.resume(pid, 0)
@@ -1233,13 +1330,18 @@ impl<'a> Tree<'a> {
     /// decoded, and the thread is resumed to its exit. A call that can make the
     /// trace incomplete is judged, and a native call that the tracer does not know
     /// is noted, at its entry only. A non-native call marks the run as incompletely
-    /// traced.
+    /// traced; in [`NetworkAccess::Deny`], one that is a network call, as
+    /// [`non_native_network_call`] tells, is also denied, with
+    /// [`DenialReason::NonNativeCall`] and no destination, since the loop does not
+    /// read its arguments. One whose registers cannot be read may be a network
+    /// call, so in [`NetworkAccess::Deny`] it is denied too, with
+    /// [`DenialReason::UnreadDestination`].
     fn seccomp_stop(
         &mut self,
         pid: pid_t,
         data: c_ulong,
     ) {
-        let interface = match u16::try_from(data) {
+        let (kind, interface) = match u16::try_from(data) {
             Ok(filter::DATA_TRACKED) => {
                 self.system_call_entry(pid);
                 return;
@@ -1252,25 +1354,171 @@ impl<'a> Tree<'a> {
                 self.unknown_entry(pid);
                 return;
             },
-            Ok(filter::DATA_FOREIGN_ARCH) => "the 32-bit `int 0x80` interface",
-            Ok(filter::DATA_X32) => "the x32 interface",
+            Ok(filter::DATA_FOREIGN_ARCH) => {
+                (filter::DATA_FOREIGN_ARCH, "the 32-bit `int 0x80` interface")
+            },
+            Ok(filter::DATA_X32) => (filter::DATA_X32, "the x32 interface"),
             Ok(_) | Err(_) => return,
         };
-        if self.outcome.incomplete.is_some() && self.processes.is_none() {
+        let checks = matches!(self.network, NetworkAccess::Deny);
+        let marks = self.outcome.incomplete.is_none() || self.processes.is_some();
+        if !checks && !marks {
             return;
         }
-        let call = match sys::registers(pid) {
-            Ok(registers) => {
+        let registers = sys::registers(pid);
+        let call = registers.as_ref().map_or_else(
+            |_| "a system call".to_owned(),
+            |registers| {
                 format!(
                     "system call {}",
                     registers.orig_rax & !c_ulong::from(filter::X32_SYSCALL_BIT)
                 )
             },
-            Err(_) => "a system call".to_owned(),
+        );
+        if marks {
+            self.incomplete(self.current(pid), IncompleteReason::NonNativeSystemCall {
+                detail: format!("process {pid} made {call} through {interface}"),
+            });
+        }
+        if !checks {
+            return;
+        }
+        match registers {
+            Ok(registers) => {
+                if let Some(name) = non_native_network_call(kind, registers.orig_rax, registers.rbx)
+                {
+                    self.deny(
+                        pid,
+                        Some(registers),
+                        name,
+                        None,
+                        DenialReason::NonNativeCall {
+                            detail: format!("`{name}` as {call} through {interface}"),
+                        },
+                    );
+                }
+            },
+            // A thread that vanished makes no call.
+            Err(error) if vanished(&error) => {},
+            Err(error) => {
+                self.deny(
+                    pid,
+                    None,
+                    UNKNOWN_CALL,
+                    None,
+                    DenialReason::UnreadDestination {
+                        detail: format!(
+                            "could not read the registers of thread {pid} at a system call through \
+                         {interface}: {error}"
+                        ),
+                    },
+                );
+            },
+        }
+    }
+
+    /// Deny the network call `system_call` to `destination`, or to a destination
+    /// that the loop does not know when it is `None`, that the thread `pid` is
+    /// entering, with the `registers` that the loop read at the call's seccomp
+    /// stop, or `None` when it could not read them: skip the call, so it returns
+    /// `EACCES` without running, note the first denial of the run, and with the
+    /// process tree also attribute it to the program that the thread's process
+    /// runs; then escalate, so the loop kills the thread at once, and every live
+    /// process with it (see [`Tree::kill`]).
+    ///
+    /// The program of the denial is the one that the process tree attributes the
+    /// call to, and otherwise the target of `/proc/<pid>/exe`, or `None` when
+    /// neither is known.
+    fn deny(
+        &mut self,
+        pid: pid_t,
+        registers: Option<libc::user_regs_struct>,
+        system_call: &str,
+        destination: Option<SocketAddr>,
+        reason: DenialReason,
+    ) {
+        // When the registers cannot be read or written, the call still does not
+        // run: the loop does not resume the thread, and the kernel runs no call
+        // for a thread that the `SIGKILL` of the escalation reaches at this stop.
+        if let Some(mut registers) = registers {
+            // A call number of -1 makes the kernel skip the call, which then
+            // returns the value of `rax`.
+            registers.orig_rax = c_ulong::MAX;
+            registers.rax =
+                u64::from_ne_bytes(i64::from(libc::EACCES).wrapping_neg().to_ne_bytes());
+            drop(sys::set_registers(pid, &registers));
+        }
+        let caller = self.current(pid);
+        let attributed = match (self.processes.as_ref(), caller) {
+            (Some(processes), Some(caller)) => processes.path(caller).cloned(),
+            _ => None,
         };
-        self.incomplete(self.current(pid), IncompleteReason::NonNativeSystemCall {
-            detail: format!("process {pid} made {call} through {interface}"),
-        });
+        if self.outcome.denial.is_none() || attributed.is_some() {
+            let process = sys::thread_group(pid).unwrap_or(pid);
+            let denial = NetworkDenial {
+                system_call: system_call.to_owned(),
+                protocol: None,
+                destination,
+                peer: None,
+                program: attributed.or_else(|| sys::executable(pid)),
+                pid: u32::try_from(process).unwrap_or_default(),
+                reason,
+            };
+            if let (Some(processes), Some(caller)) = (self.processes.as_mut(), caller) {
+                processes.deny(caller, denial.clone());
+            }
+            self.outcome.denial.get_or_insert(denial);
+        }
+        self.escalation.escalate();
+    }
+}
+
+/// The name of the network call that a non-native system call is, through the
+/// interface that the filter's return data `kind` names, with the call `number`
+/// and the first argument `first` as the registers hold them; or `None` for any
+/// other call.
+///
+/// The calls are those that the loop checks natively, `connect`, `sendto`,
+/// `sendmsg` and `sendmmsg`: through `socketcall` or directly on the 32-bit
+/// interface, and by their x32 numbers, the 64-bit ones included. A `sendto`
+/// without an address counts too, since the loop does not read the arguments.
+fn non_native_network_call(
+    kind: u16,
+    number: c_ulong,
+    first: c_ulong,
+) -> Option<&'static str> {
+    /// The 32-bit `socketcall`, whose first argument selects the socket call.
+    const SOCKETCALL: c_ulong = 102;
+    let low = number & c_ulong::from(u32::MAX);
+    match kind {
+        filter::DATA_FOREIGN_ARCH => {
+            match low {
+                SOCKETCALL => {
+                    match first & c_ulong::from(u32::MAX) {
+                        3 => Some("connect"),
+                        11 => Some("sendto"),
+                        16 => Some("sendmsg"),
+                        20 => Some("sendmmsg"),
+                        _ => None,
+                    }
+                },
+                362 => Some("connect"),
+                369 => Some("sendto"),
+                370 => Some("sendmsg"),
+                345 => Some("sendmmsg"),
+                _ => None,
+            }
+        },
+        filter::DATA_X32 => {
+            match low & !c_ulong::from(filter::X32_SYSCALL_BIT) {
+                42 => Some("connect"),
+                44 => Some("sendto"),
+                46 | 518 => Some("sendmsg"),
+                307 | 538 => Some("sendmmsg"),
+                _ => None,
+            }
+        },
+        _ => None,
     }
 }
 
@@ -1288,12 +1536,13 @@ const fn arguments(registers: &libc::user_regs_struct) -> decode::Arguments {
 }
 
 /// Follow the tree whose first process is `root` until all of it has exited, and
-/// with `tree`, the request that the first process runs, keep its process tree.
+/// with `tree`, the request that the first process runs, keep its process tree;
+/// check the tree's IPv4 and IPv6 network calls as `network` says.
 ///
 /// `root` must be a resumed tracee, and the only child, of the calling thread.
 /// Until `escalation` is set, the loop follows the tree in full, also during the
 /// grace period after cancellation; once it is set, every thread the loop sees is
-/// killed.
+/// killed. A network call that the loop denies sets it.
 ///
 /// # Errors
 ///
@@ -1306,8 +1555,10 @@ pub(crate) fn follow(
     live: &LiveProcesses,
     escalation: &Escalation,
     tree: Option<&RunRequest>,
+    network: &NetworkAccess,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
+    followed.network = network.clone();
     if let Some(request) = tree {
         followed.keep_processes(request);
     }
@@ -2795,5 +3046,32 @@ mod tests {
                 ),
             ]);
         }
+    }
+
+    /// The non-native network calls are the four checked calls on the 32-bit
+    /// interface, through `socketcall` or directly, and by their x32 numbers;
+    /// other calls, other `socketcall` operations and other interfaces are not.
+    #[test]
+    fn non_native_network_calls_are_told_by_their_numbers() {
+        use super::non_native_network_call as call;
+        let i386 = filter::DATA_FOREIGN_ARCH;
+        let x32 = filter::DATA_X32;
+        let bit = libc::c_ulong::from(filter::X32_SYSCALL_BIT);
+        assert_eq!(call(i386, 102, 3), Some("connect"));
+        assert_eq!(call(i386, 102, 11), Some("sendto"));
+        assert_eq!(call(i386, 102, 16), Some("sendmsg"));
+        assert_eq!(call(i386, 102, 20), Some("sendmmsg"));
+        assert_eq!(call(i386, 102, 1), None);
+        assert_eq!(call(i386, 362, 0), Some("connect"));
+        assert_eq!(call(i386, 369, 0), Some("sendto"));
+        assert_eq!(call(i386, 370, 0), Some("sendmsg"));
+        assert_eq!(call(i386, 345, 0), Some("sendmmsg"));
+        assert_eq!(call(i386, 4, 0), None);
+        assert_eq!(call(x32, bit + 42, 0), Some("connect"));
+        assert_eq!(call(x32, bit + 44, 0), Some("sendto"));
+        assert_eq!(call(x32, bit + 518, 0), Some("sendmsg"));
+        assert_eq!(call(x32, bit + 538, 0), Some("sendmmsg"));
+        assert_eq!(call(x32, bit + 39, 0), None);
+        assert_eq!(call(filter::DATA_TRACKED, 42, 0), None);
     }
 }

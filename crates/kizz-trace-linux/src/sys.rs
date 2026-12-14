@@ -31,7 +31,8 @@ use std::{
 };
 
 use kizz_trace::{
-    Disk, ExtendedAttributes, FileMetadata, FileSystem, Kernel, MachineState, Memory, ResourceLimit,
+    AbsolutePath, Disk, ExtendedAttributes, FileMetadata, FileSystem, Kernel, MachineState, Memory,
+    ResourceLimit,
 };
 use libc::{c_int, c_long, c_uint, c_ulong, c_void, pid_t};
 
@@ -313,6 +314,31 @@ pub(crate) fn registers(pid: pid_t) -> io::Result<libc::user_regs_struct> {
         )?;
     }
     Ok(registers)
+}
+
+/// Write the general-purpose registers of a tracee in a `ptrace` stop, such as
+/// the ones that [`registers`] read, with changes.
+pub(crate) fn set_registers(
+    pid: pid_t,
+    registers: &libc::user_regs_struct,
+) -> io::Result<()> {
+    // SAFETY: `PTRACE_SETREGS` reads one `user_regs_struct` from the pointer, which
+    // points to one for the duration of the call, and writes nothing through it.
+    unsafe {
+        ptrace_pointer(
+            libc::PTRACE_SETREGS,
+            pid,
+            ptr::from_ref(registers).cast_mut().cast::<c_void>(),
+        )
+    }
+}
+
+/// The program that the process of the thread `tid` runs, the target of the link
+/// `/proc/<tid>/exe`, or `None` when it cannot be read or is not an absolute path.
+pub(crate) fn executable(tid: pid_t) -> Option<AbsolutePath> {
+    fs::read_link(format!("/proc/{tid}/exe"))
+        .ok()
+        .and_then(|path| AbsolutePath::new(path).ok())
 }
 
 /// Send `signal` to the process that contains the thread `pid`.

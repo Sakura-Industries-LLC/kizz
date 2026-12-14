@@ -9,9 +9,9 @@
 //! stop of a thread that it did not follow yet, each successful `exec`, by the
 //! leader or by another thread that takes over the leader's ID, and each exit. It
 //! asks it which program a thread's process runs when a call starts, and attributes
-//! to that program what the call touched, its connections, the unknown system calls
-//! and the reasons that the trace is incomplete. Nothing here makes a system call,
-//! so unit tests replay events without real processes.
+//! to that program what the call touched, its connections, the unknown system calls,
+//! the reasons that the trace is incomplete and a denied network call. Nothing here
+//! makes a system call, so unit tests replay events without real processes.
 //!
 //! The rules:
 //!
@@ -39,8 +39,8 @@
 use std::{collections::BTreeMap, ffi::OsString};
 
 use kizz_trace::{
-    AbsolutePath, Connection, IncompleteReason, Observations, Process, ProcessTree, Program,
-    RunRequest, Termination,
+    AbsolutePath, Connection, IncompleteReason, NetworkDenial, Observations, Process, ProcessTree,
+    Program, RunRequest, Termination,
 };
 use libc::pid_t;
 
@@ -337,6 +337,32 @@ impl Processes {
     ) {
         if let Some(program) = self.program(id) {
             program.unknown_system_calls.insert(number);
+        }
+    }
+
+    /// The path of the program `id`.
+    pub(crate) fn path(
+        &self,
+        id: ProgramId,
+    ) -> Option<&AbsolutePath> {
+        self.records
+            .get(id.process)?
+            .programs
+            .get(id.program)
+            .map(|entry| &entry.program.path)
+    }
+
+    /// Attribute the denied network call `denial` to the program `id`, unless the
+    /// program already has a denial, which stays.
+    pub(crate) fn deny(
+        &mut self,
+        id: ProgramId,
+        denial: NetworkDenial,
+    ) {
+        if let Some(program) = self.program(id)
+            && program.denial.is_none()
+        {
+            program.denial = Some(denial);
         }
     }
 
@@ -758,6 +784,34 @@ mod tests {
         let details: Vec<String> = program.incomplete.iter().map(ToString::to_string).collect();
         assert_eq!(details, ["first", "second"]);
         assert_eq!(tree.unknown_system_calls(), [400, 1_000_000].into());
+    }
+
+    /// A denial lands on the program that made the call, which names its path, and
+    /// a later one does not replace it.
+    #[test]
+    fn a_denial_lands_on_its_program() {
+        let mut processes = started();
+        processes.created(100, 101, Creation::Fork);
+        let curl = processes
+            .exec(101, 101, Some(path("/usr/bin/curl")), Vec::new())
+            .unwrap();
+        assert_eq!(processes.path(curl), Some(&path("/usr/bin/curl")));
+        let denial = |port: u16| {
+            NetworkDenial {
+                system_call: "connect".to_owned(),
+                protocol: None,
+                destination: Some(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+                peer: None,
+                program: Some(path("/usr/bin/curl")),
+                pid: 101,
+                reason: kizz_trace::DenialReason::NotAllowed,
+            }
+        };
+        processes.deny(curl, denial(1));
+        processes.deny(curl, denial(2));
+        let tree = processes.into_tree();
+        assert_eq!(tree.process(2).unwrap().programs[0].denial, Some(denial(1)));
+        assert_eq!(tree.processes[0].programs[0].denial, None);
     }
 
     /// A failed start's tree has the command's process without a status, listing

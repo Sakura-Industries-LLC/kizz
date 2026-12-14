@@ -1254,10 +1254,25 @@ pub enum DenialReason {
         /// What the call was, such as the interface and its number.
         detail: String,
     },
+    /// The tracer could not read the destination of a call that may be a
+    /// governed one, such as a socket address in memory that it could not read,
+    /// or the registers of a thread at a system call: the call is denied because
+    /// it may name a destination that is not allowed.
+    UnreadDestination {
+        /// What could not be read, and why.
+        detail: String,
+    },
+    /// A send call named a socket address of the unspecified family
+    /// (`AF_UNSPEC`), long enough for an IP socket, which the kernel sends to as
+    /// an IPv4 address on an IPv4 UDP or raw socket and as an IPv6 address on an
+    /// IPv6 raw socket: the tracer does not know the socket's family, so it
+    /// denies the call with no destination rather than make one up.
+    UnspecifiedFamily,
 }
 
 impl fmt::Display for DenialReason {
-    /// `not allowed`, or `non-native call` and its detail.
+    /// `not allowed`, `non-native call` and its detail, `destination not read`
+    /// and its detail, or `unspecified address family`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -1265,6 +1280,8 @@ impl fmt::Display for DenialReason {
         match self {
             Self::NotAllowed => write!(f, "not allowed"),
             Self::NonNativeCall { detail } => write!(f, "non-native call ({detail})"),
+            Self::UnreadDestination { detail } => write!(f, "destination not read ({detail})"),
+            Self::UnspecifiedFamily => write!(f, "unspecified address family"),
         }
     }
 }
@@ -1277,8 +1294,10 @@ pub struct NetworkDenial {
     pub system_call: String,
     /// The protocol of the socket, or `None` when the tracer did not learn it.
     pub protocol: Option<Protocol>,
-    /// The destination of the call.
-    pub destination: SocketAddr,
+    /// The destination of the call, or `None` when the tracer does not know it:
+    /// for a non-native call, whose arguments it does not read, and for a
+    /// destination that it could not read. It never makes one up.
+    pub destination: Option<SocketAddr>,
     /// The peer that the socket reached instead of the approved destination, or
     /// `None` when there is no such mismatch.
     pub peer: Option<SocketAddr>,
@@ -1293,16 +1312,20 @@ pub struct NetworkDenial {
 impl fmt::Display for NetworkDenial {
     /// One line, such as `connect to TCP 192.0.2.1:443 by /usr/bin/curl (process
     /// 42): not allowed`; the protocol, the peer and the program appear only when
-    /// known.
+    /// known, and a destination that the tracer does not know reads `an unknown
+    /// destination`, as in `connect to an unknown destination (process 42):
+    /// non-native call (…)`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
         write!(f, "{} to ", self.system_call)?;
-        if let Some(protocol) = self.protocol {
-            write!(f, "{protocol} ")?;
+        match (self.protocol, self.destination) {
+            (Some(protocol), Some(destination)) => write!(f, "{protocol} {destination}")?,
+            (None, Some(destination)) => write!(f, "{destination}")?,
+            (Some(protocol), None) => write!(f, "an unknown {protocol} destination")?,
+            (None, None) => write!(f, "an unknown destination")?,
         }
-        write!(f, "{}", self.destination)?;
         if let Some(peer) = self.peer {
             write!(f, " (reached {peer})")?;
         }
@@ -2714,7 +2737,7 @@ mod tests {
         let denial = NetworkDenial {
             system_call: "connect".to_owned(),
             protocol: None,
-            destination: "192.0.2.1:443".parse().unwrap(),
+            destination: Some("192.0.2.1:443".parse().unwrap()),
             peer: None,
             program: Some(path("/bin/tool")),
             pid: 42,
@@ -2779,13 +2802,14 @@ mod tests {
     }
 
     /// A denial displays on one line, with the protocol only when it is known,
-    /// for IPv4 and IPv6 destinations.
+    /// for IPv4 and IPv6 destinations, and says when the destination is unknown,
+    /// never showing a made-up one.
     #[test]
     fn a_denial_displays_on_one_line() {
         let mut denial = NetworkDenial {
             system_call: "connect".to_owned(),
             protocol: Some(Protocol::Tcp),
-            destination: "192.0.2.1:443".parse().unwrap(),
+            destination: Some("192.0.2.1:443".parse().unwrap()),
             peer: None,
             program: Some(path("/usr/bin/curl")),
             pid: 42,
@@ -2801,7 +2825,7 @@ mod tests {
             "connect to 192.0.2.1:443 by /usr/bin/curl (process 42): not allowed"
         );
         denial.system_call = "sendto".to_owned();
-        denial.destination = "[2001:db8::1]:53".parse().unwrap();
+        denial.destination = Some("[2001:db8::1]:53".parse().unwrap());
         denial.protocol = Some(Protocol::Udp);
         denial.program = None;
         denial.reason = DenialReason::NonNativeCall {
@@ -2817,6 +2841,31 @@ mod tests {
             denial.to_string(),
             "sendto to [2001:db8::1]:53 (reached [2001:db8::2]:53) (process 42): non-native call \
              (int 0x80)"
+        );
+        denial.system_call = "connect".to_owned();
+        denial.peer = None;
+        denial.destination = None;
+        assert_eq!(
+            denial.to_string(),
+            "connect to an unknown destination (process 42): non-native call (int 0x80)"
+        );
+        denial.protocol = Some(Protocol::Tcp);
+        denial.program = Some(path("/usr/bin/curl"));
+        denial.reason = DenialReason::UnreadDestination {
+            detail: "could not read memory at 0x1000".to_owned(),
+        };
+        assert_eq!(
+            denial.to_string(),
+            "connect to an unknown TCP destination by /usr/bin/curl (process 42): destination \
+             not read (could not read memory at 0x1000)"
+        );
+        denial.system_call = "sendto".to_owned();
+        denial.protocol = None;
+        denial.reason = DenialReason::UnspecifiedFamily;
+        assert_eq!(
+            denial.to_string(),
+            "sendto to an unknown destination by /usr/bin/curl (process 42): unspecified address \
+             family"
         );
     }
 
