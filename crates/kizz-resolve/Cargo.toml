@@ -1,0 +1,16 @@
+[package]
+name = "kizz-resolve"
+version = "0.0.1"
+description = "The kizz name lookup interface: host names, the resolver contract, DNS server specs, the resolv.conf nameserver parser and a fake resolver."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
+thiserror = "2.0.21"

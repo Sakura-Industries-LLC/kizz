@@ -1645,6 +1645,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kizz-resolve"
+version = "0.0.1"
+dependencies = [
+ "kizz-threads",
+ "thiserror",
+]
+
+[[package]]
 name = "kizz-store"
 version = "0.0.8"
 dependencies = [

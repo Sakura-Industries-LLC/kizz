@@ -22,6 +22,7 @@ cmark
 cmdline
 codegen
 compdef
+Condvar
 containerenv
 cowextsize
 cpus
