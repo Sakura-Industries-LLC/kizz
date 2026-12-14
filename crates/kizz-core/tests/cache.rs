@@ -32,15 +32,15 @@ use std::{
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, SystemTime},
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, PrintSink, ProgramHash, StepConnections, StepExecutor, StepOutcome,
-    StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool, observe::listing, parse_tasks,
-    step_key,
+    Engine, NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepConnections, StepExecutor,
+    StepOutcome, StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool, observe::listing,
+    parse_tasks, step_key,
 };
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, Connection as StoredConnection, ContentHash,
@@ -48,9 +48,10 @@ use kizz_store::{
     PathState, PathType, RunReason, StepExit, StepKey, StepRecord, Store, Times,
 };
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Connection,
-    EchoSink, ExtendedAttributes, FirstReads, IncompleteReason, OutputStream, ProcessTree,
-    RunRequest, RunResult, Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, Cancellation,
+    CaptureMode, CapturedOutput, Connection, EchoSink, ExtendedAttributes, FirstReads,
+    IncompleteReason, NetworkAccess, OutputStream, ProcessTree, RunRequest, RunResult, Termination,
+    TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -2435,6 +2436,47 @@ fn network_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
     let hit = fixture.build(&tracer, &[&denied])?;
     assert!(hit.cached(0)?);
     assert_eq!(hit.connections, Vec::new());
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
+}
+
+/// A list of rules is in no step key either: a step that ran with one list, whose
+/// request carried that list's addresses, is a cache hit with another list. The hit
+/// looks no name up, so the changed step neither runs nor fails, although this
+/// engine has no resolver that could resolve its name.
+#[test]
+fn a_changed_list_of_rules_leaves_the_step_cached() -> TestResult {
+    let fixture = Fixture::new()?;
+    let outcome = fixture.write_old("outcome", "ok")?;
+    let tracer = outcome_tracer(outcome);
+    let plain = fixture.step(&["tool"])?;
+    let listed = StepSpec {
+        network: NetworkPolicy::Rules(vec![NetworkRule::parse("TCP:10.0.0.1:22")?]),
+        ..plain.clone()
+    };
+    let changed = StepSpec {
+        network: NetworkPolicy::Rules(vec![NetworkRule::parse("a.example")?]),
+        ..plain
+    };
+    assert_eq!(
+        step_key(PROGRAM, &listed, 0)?,
+        step_key(PROGRAM, &changed, 0)?
+    );
+    let ran = fixture.build(&tracer, &[&listed])?;
+    assert!(!ran.cached(0)?);
+    let requests = tracer.requests();
+    let request = requests.first().ok_or("no request")?;
+    assert_eq!(
+        request.network,
+        NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry {
+            address: "10.0.0.1".parse()?,
+            port: 22,
+            protocol: AllowedProtocol::Tcp,
+        }])))
+    );
+    let hit = fixture.build(&tracer, &[&changed])?;
+    assert!(hit.cached(0)?);
+    hit.outcome(0)?;
     assert_eq!(tracer.runs(), 1);
     Ok(())
 }

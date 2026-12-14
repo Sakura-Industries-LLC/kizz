@@ -89,6 +89,22 @@ pub enum NameCacheError {
     FlightTimedOut(HostName),
 }
 
+/// The resolvers of an invocation, which the engine asks for the first time a step
+/// needs a name looked up, so an invocation without names starts no resolver.
+pub trait NameLookups: Sync {
+    /// The resolvers, in the order of their messages. A resolver that could not
+    /// start is given as one that answers every name with its failure, so the others
+    /// still serve.
+    fn lookups(&self) -> Vec<Arc<dyn NameLookup>>;
+}
+
+/// A fixed set of resolvers, as tests give them.
+impl NameLookups for Vec<Arc<dyn NameLookup>> {
+    fn lookups(&self) -> Vec<Arc<dyn NameLookup>> {
+        self.clone()
+    }
+}
+
 /// The shared name cache of one invocation.
 pub struct NameCache {
     /// The resolvers, in the order of their messages.
@@ -168,6 +184,15 @@ impl NameCache {
             .into_iter()
             .filter(|name| matches!(state.entries.get(name), Some(Entry::Unresolved(_))))
             .collect())
+    }
+
+    /// The names of the resolvers, in order, as messages name them.
+    #[must_use]
+    pub fn resolver_names(&self) -> Vec<&str> {
+        self.resolvers
+            .iter()
+            .map(|resolver| resolver.name())
+            .collect()
     }
 
     /// The addresses of `name`, when a resolver resolved it; `None` when it is

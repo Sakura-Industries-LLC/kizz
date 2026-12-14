@@ -338,7 +338,8 @@ fn run_named(
     .with_echo_every_step(!options.quiet)
     .with_command_name("kizz run")
     .with_report(destination.is_some())
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
+    .with_name_lookups(&*options.build.engine.resolvers);
     let render = Render {
         base: cwd.to_path_buf(),
         home,
@@ -351,7 +352,7 @@ fn run_named(
     };
     let output = Output::new(
         render.clone(),
-        options.build,
+        options.build.clone(),
         &engine,
         store,
         warnings,
@@ -720,6 +721,9 @@ mod tests {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
                     offline: false,
+                    resolvers: std::sync::Arc::new(Vec::<
+                        std::sync::Arc<dyn kizz_resolve::NameLookup>,
+                    >::new()),
                 },
             },
         }

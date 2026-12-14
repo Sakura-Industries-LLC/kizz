@@ -10,16 +10,25 @@
 //! resolver beside it; no server replaces another. The set starts nothing when it is
 //! made: the resolvers of `kizz_dns`, each with its own thread, start together the
 //! first time the engine asks for them, so a build that looks up no name starts no
-//! resolver thread and reads no resolver configuration. The servers serve kizz's own
-//! lookups only and are never added to the allow-list of any command.
+//! resolver thread and reads no resolver configuration. A resolver that cannot start
+//! stays in the set as one that answers every name with its failure, so the others
+//! still serve: a name is unresolved only when no resolver gives an address for it.
+//! The servers serve kizz's own lookups only and are never added to the allow-list of
+//! any command.
+//!
+//! `kizz build` and `kizz run` make their set once, right after parsing, and pass it
+//! to the engine of the command through its options
+//! ([`crate::build::EngineOptions`]).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     sync::{Arc, OnceLock},
 };
 
-use kizz_dns::{DnsError, DnsLookup};
-use kizz_resolve::{DnsServer, NameLookup};
+use kizz_core::NameLookups;
+use kizz_dns::{DnsError, DnsLookup, SYSTEM_RESOLVER};
+use kizz_resolve::{DnsServer, HostName, LookupError, NameLookup};
 
 /// One resolver of the set, before it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,8 +39,46 @@ pub(crate) enum Member<'set> {
     Server(&'set DnsServer),
 }
 
-/// The started resolvers, or the error of the first one that could not start.
-type Started = Result<Vec<Arc<dyn NameLookup>>, DnsError>;
+impl Member<'_> {
+    /// The name of the resolver in messages, as `kizz_dns` names it.
+    fn name(self) -> String {
+        match self {
+            Self::System => SYSTEM_RESOLVER.to_owned(),
+            Self::Server(server) => server.to_string(),
+        }
+    }
+}
+
+/// A resolver that could not start: it answers every name with the failure.
+#[derive(Debug)]
+struct FailedStart {
+    /// The name of the resolver in messages.
+    name: String,
+    /// Why it could not start.
+    reason: String,
+}
+
+impl NameLookup for FailedStart {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn lookup(
+        &self,
+        names: &[HostName],
+    ) -> Vec<Result<BTreeSet<IpAddr>, LookupError>> {
+        names
+            .iter()
+            .map(|name| {
+                Err(LookupError::ServerFailure {
+                    resolver: self.name.clone(),
+                    name: name.clone(),
+                    reason: format!("the resolver could not start: {}", self.reason),
+                })
+            })
+            .collect()
+    }
+}
 
 /// The set of resolvers of one `kizz build` or `kizz run`, started on first use.
 pub(crate) struct Resolvers {
@@ -41,7 +88,7 @@ pub(crate) struct Resolvers {
     /// extra server trusts.
     environment: BTreeMap<String, String>,
     /// The resolvers once started.
-    started: OnceLock<Started>,
+    started: OnceLock<Vec<Arc<dyn NameLookup>>>,
 }
 
 impl Resolvers {
@@ -66,28 +113,45 @@ impl Resolvers {
             .collect()
     }
 
-    /// The started resolvers, which the first call starts and later calls share.
-    ///
-    /// # Errors
-    ///
-    /// The [`DnsError`] of the first resolver that could not start.
-    pub(crate) fn lookups(&self) -> Result<&[Arc<dyn NameLookup>], &DnsError> {
-        self.started
-            .get_or_init(|| {
-                self.members()
-                    .into_iter()
-                    .map(|member| -> Result<Arc<dyn NameLookup>, DnsError> {
-                        Ok(match member {
-                            Member::System => Arc::new(DnsLookup::system()?),
-                            Member::Server(server) => {
-                                Arc::new(DnsLookup::server(server, &self.environment)?)
-                            },
+    /// The started resolvers, in the order of [`Resolvers::members`], which the first
+    /// call starts and later calls share. A resolver that cannot start is a
+    /// [`FailedStart`] one that fails every name with its error, so it never keeps the
+    /// others from serving.
+    fn started_lookups(&self) -> &[Arc<dyn NameLookup>] {
+        self.lookups_with(|member| {
+            Ok(match member {
+                Member::System => {
+                    Arc::new(DnsLookup::system().map_err(|error| error_text(&error))?)
+                },
+                Member::Server(server) => {
+                    Arc::new(
+                        DnsLookup::server(server, &self.environment)
+                            .map_err(|error| error_text(&error))?,
+                    )
+                },
+            })
+        })
+    }
+
+    /// [`Resolvers::started_lookups`], each member started by `start`, which gives
+    /// the resolver or why it could not start.
+    fn lookups_with(
+        &self,
+        start: impl Fn(Member<'_>) -> Result<Arc<dyn NameLookup>, String>,
+    ) -> &[Arc<dyn NameLookup>] {
+        self.started.get_or_init(|| {
+            self.members()
+                .into_iter()
+                .map(|member| {
+                    start(member).unwrap_or_else(|reason| -> Arc<dyn NameLookup> {
+                        Arc::new(FailedStart {
+                            name: member.name(),
+                            reason,
                         })
                     })
-                    .collect()
-            })
-            .as_ref()
-            .map(Vec::as_slice)
+                })
+                .collect()
+        })
     }
 
     /// Whether the resolvers have started.
@@ -95,6 +159,17 @@ impl Resolvers {
     fn has_started(&self) -> bool {
         self.started.get().is_some()
     }
+}
+
+impl NameLookups for Resolvers {
+    fn lookups(&self) -> Vec<Arc<dyn NameLookup>> {
+        self.started_lookups().to_vec()
+    }
+}
+
+/// The message of the start failure `error`.
+fn error_text(error: &DnsError) -> String {
+    error.to_string()
 }
 
 impl std::fmt::Debug for Resolvers {
@@ -118,9 +193,14 @@ impl std::fmt::Debug for Resolvers {
     reason = "test code: the tests assert and unwrap"
 )]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        net::IpAddr,
+        sync::Arc,
+    };
 
-    use kizz_resolve::DnsServer;
+    use kizz_core::NameLookups;
+    use kizz_resolve::{DnsServer, HostName, LookupError, fake::FakeLookup};
 
     use super::{Member, Resolvers};
 
@@ -151,5 +231,43 @@ mod tests {
             Member::Server(&second)
         ]);
         assert!(!resolvers.has_started());
+    }
+
+    /// A resolver that cannot start stays in the set, by its name, and fails every
+    /// name with its reason, while the others still answer; the set starts once and
+    /// is shared by later calls.
+    #[test]
+    fn a_resolver_that_cannot_start_leaves_the_others() {
+        let extra = server("8.8.8.8");
+        let resolvers = Resolvers::new(vec![extra.clone()], BTreeMap::new());
+        let name = HostName::new("a.example").unwrap();
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        let started = resolvers.lookups_with(|member| {
+            match member {
+                Member::System => Err("no thread".to_owned()),
+                Member::Server(_) => {
+                    Ok(Arc::new(
+                        FakeLookup::new("8.8.8.8:53").answer(&name, [address]),
+                    ))
+                },
+            }
+        });
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[0].name(), "system resolver");
+        assert_eq!(started[0].lookup(std::slice::from_ref(&name)), [Err(
+            LookupError::ServerFailure {
+                resolver: "system resolver".to_owned(),
+                name: name.clone(),
+                reason: "the resolver could not start: no thread".to_owned(),
+            }
+        )]);
+        assert_eq!(started[1].lookup(std::slice::from_ref(&name)), [Ok(
+            BTreeSet::from([address])
+        )]);
+        assert!(resolvers.has_started());
+        let shared = NameLookups::lookups(&resolvers);
+        assert_eq!(shared.len(), 2);
+        assert!(Arc::ptr_eq(&shared[1], &started[1]));
+        assert_eq!(Member::Server(&extra).name(), extra.to_string());
     }
 }

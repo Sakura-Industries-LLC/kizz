@@ -47,12 +47,14 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
+    sync::Arc,
     time::Duration,
 };
 
 use kizz_trace::{
-    AbsolutePath, Cancellation, CaptureMode, Connection, DenialReason, NetworkAccess,
-    NetworkDenial, RunRequest, RunResult, StdioEcho, Termination, TraceError, Tracer,
+    AbsolutePath, AllowEntry, AllowList, AllowedProtocol, Cancellation, CaptureMode, Connection,
+    DenialReason, NetworkAccess, NetworkDenial, RunRequest, RunResult, StdioEcho, Termination,
+    TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -521,6 +523,30 @@ fn a_tcp_connect_over_ipv4_is_denied() {
             .starts_with(&format!("connect to {address} by ")),
         "{denial}"
     );
+    assert!(accepted_nothing(&listener).unwrap());
+}
+
+/// Until the tracer checks protocols and ports, an allow-list is as strict as
+/// `Deny`: a TCP `connect` to a listener that the list names is still denied.
+#[test]
+fn an_allow_list_still_denies_every_connect() {
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let list = AllowList::new([AllowEntry {
+        address: address.ip(),
+        port: address.port(),
+        protocol: AllowedProtocol::Any,
+    }]);
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Allow(Arc::new(list)),
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "connect", address).unwrap();
     assert!(accepted_nothing(&listener).unwrap());
 }
 

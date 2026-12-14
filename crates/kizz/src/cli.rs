@@ -15,10 +15,12 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     str::FromStr,
+    sync::Arc,
 };
 
 use bpaf::{Args, Bpaf, ParseFailure, Parser};
-use kizz_resolve::{DnsServer, DnsServerError};
+use kizz_core::NameLookups;
+use kizz_resolve::{DnsServer, DnsServerError, NameLookup};
 
 #[cfg(debug_assertions)]
 use crate::environment::TEST_FAULT;
@@ -64,8 +66,12 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Run the selected command and return the process exit status.
-    pub fn exec(self) -> ExitCode {
+    /// Run the selected command and return the process exit status; `resolvers` is
+    /// the set of resolvers of the engine of `kizz build` and `kizz run`.
+    pub fn exec(
+        self,
+        resolvers: Arc<dyn NameLookups + Send>,
+    ) -> ExitCode {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
         let records_only = matches!(self.command, Command::Build { json: true, .. });
@@ -85,7 +91,7 @@ impl Cli {
         }
 
         match self.command {
-            command @ Command::Build { .. } => build(command, self.verbose),
+            command @ Command::Build { .. } => build(command, self.verbose, resolvers),
             Command::Why { target, cached } => {
                 crate::why::run(
                     target.as_deref().map(std::path::Path::new),
@@ -154,6 +160,7 @@ impl Cli {
                             cache_unknown_syscalls,
                             fail_unchecked,
                             offline,
+                            resolvers,
                         },
                     },
                 })
@@ -253,6 +260,7 @@ fn emit_completions(shell: complete::Shell) -> ExitCode {
 fn build(
     command: Command,
     verbose: bool,
+    resolvers: Arc<dyn NameLookups + Send>,
 ) -> ExitCode {
     match command {
         Command::Build {
@@ -284,6 +292,7 @@ fn build(
                         cache_unknown_syscalls,
                         fail_unchecked,
                         offline,
+                        resolvers,
                     },
                 },
                 &crate::build::Records { json, output },
@@ -363,17 +372,18 @@ pub fn run() -> ExitCode {
     match cli().run_inner(Args::current_args()) {
         Ok(parsed) => {
             // The extra DNS servers are checked before anything runs; the set of
-            // resolvers lives as long as the command, and starts nothing until the
-            // engine asks for it.
-            let _resolvers = match command_resolvers(&parsed.command) {
-                Ok(resolvers) => resolvers,
+            // resolvers goes to the command's engine, and starts nothing until the
+            // engine asks for it. A command without a set gets an empty one.
+            let resolvers: Arc<dyn NameLookups + Send> = match command_resolvers(&parsed.command) {
+                Ok(Some(resolvers)) => Arc::new(resolvers),
+                Ok(None) => Arc::new(Vec::<Arc<dyn NameLookup>>::new()),
                 Err(message) => {
                     parsed.color.apply();
                     ui::print_error(&message);
                     return ExitCode::from(USAGE_ERROR);
                 },
             };
-            parsed.exec()
+            parsed.exec(resolvers)
         },
         Err(failure) => {
             let status = parse_failure_status(&failure);

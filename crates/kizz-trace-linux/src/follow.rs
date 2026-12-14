@@ -130,8 +130,10 @@
 //!
 //! The request's [`NetworkAccess`] says which IPv4 and IPv6 network calls the
 //! tree may make. With [`NetworkAccess::AllowAll`] the loop only records
-//! connections, as above, and makes no extra system call. With
-//! [`NetworkAccess::Deny`], at the seccomp stop of a `connect`, `sendto`,
+//! connections, as above, and makes no extra system call. Until the loop checks
+//! protocols and ports, [`NetworkAccess::Allow`] is handled exactly as
+//! [`NetworkAccess::Deny`]. With [`NetworkAccess::Deny`], at the seccomp stop of a
+//! `connect`, `sendto`,
 //! `sendmsg` or `sendmmsg` that names at least one IPv4 or IPv6 destination
 //! ([`decode::Call::destinations`]; for `sendmmsg`, one among its messages is
 //! enough), the loop denies the call: it sets the call number to -1 and the
@@ -1558,7 +1560,12 @@ pub(crate) fn follow(
     network: &NetworkAccess,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
-    followed.network = network.clone();
+    // Until the tracer checks protocols and ports, an allow-list is as strict as no
+    // network access at all: every governed call is denied.
+    followed.network = match network {
+        NetworkAccess::Allow(_) => NetworkAccess::Deny,
+        other => other.clone(),
+    };
     if let Some(request) = tree {
         followed.keep_processes(request);
     }

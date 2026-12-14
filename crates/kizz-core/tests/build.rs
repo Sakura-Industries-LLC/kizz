@@ -26,7 +26,8 @@
 //! * `interrupt` requests cancellation, as Ctrl-C does, and a signal kills the command;
 //! * `tracer-fail` makes the run fail with a tracer failure, `TRACER_FAILED`;
 //! * `connect` connects to `127.0.0.1:9`: as the Linux tracer does, a request with
-//!   [`NetworkAccess::Deny`] gets the denial of the call and a command killed by
+//!   [`NetworkAccess::Deny`], or until the tracer checks allow-lists with
+//!   [`NetworkAccess::Allow`], gets the denial of the call and a command killed by
 //!   `SIGKILL`, and one with [`NetworkAccess::AllowAll`] records the connection;
 //! * `connect-interrupted` does the same after it requests cancellation, as an interrupt
 //!   at the same moment would, and `connect-if:PATH` does the same as `connect` only when
@@ -182,7 +183,7 @@ fn script(
                     cancel.cancel();
                 }
                 let destination = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
-                if request.network == NetworkAccess::Deny {
+                if request.network != NetworkAccess::AllowAll {
                     denial = Some(NetworkDenial {
                         system_call: "connect".to_owned(),
                         protocol: None,
@@ -3068,14 +3069,15 @@ fn a_denial_wins_over_a_simultaneous_interrupt() -> TestResult {
 
 /// Until the tracer enforces allow-lists, a step with a list of rules is as strict
 /// as `network=False`: its command's IP call is denied, even to a listed
-/// destination, the build stops, and the denial names the rules in full.
+/// destination, the build stops, and the denial names the rules in full. The
+/// rules name addresses only, since this engine has no resolver.
 #[test]
 fn a_step_with_rules_is_denied_like_network_false() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("", &[
         (
             "Net",
-            "run(\"tool\", \"connect\", network = [\"tcp:127.0.0.1:9\", \"dogs.com\"])",
+            "run(\"tool\", \"connect\", network = [\"tcp:127.0.0.1:9\", \"UDP:127.0.0.2:53\"])",
         ),
         ("Later", "run(\"tool\", \"write:later.txt=1\")"),
     ])?;
@@ -3085,7 +3087,7 @@ fn a_step_with_rules_is_denied_like_network_false() -> TestResult {
     assert_eq!(denial.command, "tool connect");
     assert_eq!(
         denial.rules,
-        "network=[\"TCP:127.0.0.1:9\", \"ANY:dogs.com:443\"]"
+        "network=[\"TCP:127.0.0.1:9\", \"UDP:127.0.0.2:53\"]"
     );
     assert_eq!(tracer.runs(), lines(&["tool connect"]));
     assert!(!fixture.path("later.txt").exists());

@@ -150,16 +150,18 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
-    FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
-    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
-    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning, WorkerPool,
-    build_scoped, cache_knowledge, detail_lines, identities, load, order_to_write, preload,
+    FileReason, Found, LoadError, LoadNotice, NameLookups, PRELOAD_FILE_NAME, Pass, PrintSink,
+    ProgramWrite, Project, Render, RunReport, StepConnections, StepDecision, StepError,
+    StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls,
+    Unsettled, Warning, WorkerPool, build_scoped, cache_knowledge, detail_lines, identities, load,
+    order_to_write, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label,
@@ -185,7 +187,7 @@ use crate::{
 };
 
 /// What `kizz build` prints beyond the lines of the tasks that ran.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Options {
     /// Print the full reason for every command, cached ones included.
     pub explain: bool,
@@ -198,7 +200,7 @@ pub(crate) struct Options {
 
 /// The `kizz build` options that change what the engine does: none is in any
 /// step key or record.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct EngineOptions {
     /// Cache the results of commands that made system calls that the tracer does
     /// not know, `--cache-unknown-syscalls`.
@@ -209,6 +211,24 @@ pub(crate) struct EngineOptions {
     /// Never check upstream for kizz's own fetches, and use what the fetch store
     /// holds, `--offline`.
     pub offline: bool,
+    /// The resolvers of the engine's name lookups, from `--dns-server` and
+    /// `KIZZ_DNS_SERVERS` ([`crate::resolvers`]); none starts until the engine
+    /// asks for them.
+    pub resolvers: Arc<dyn NameLookups + Send>,
+}
+
+impl std::fmt::Debug for EngineOptions {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        formatter
+            .debug_struct("EngineOptions")
+            .field("cache_unknown_syscalls", &self.cache_unknown_syscalls)
+            .field("fail_unchecked", &self.fail_unchecked)
+            .field("offline", &self.offline)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where `kizz build` writes its records ("Machine format",
@@ -516,6 +536,8 @@ fn build_selected(
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     let tracer = LinuxTracer::new();
+    // The options move into the output below, while the engine borrows the set.
+    let resolvers = Arc::clone(&options.engine.resolvers);
     let engine = Engine::new(
         &tracer,
         store,
@@ -529,7 +551,8 @@ fn build_selected(
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
+    .with_name_lookups(&*resolvers);
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),
@@ -2214,7 +2237,7 @@ mod tests {
         collections::BTreeSet,
         panic::{self, AssertUnwindSafe},
         path::PathBuf,
-        sync::mpsc,
+        sync::{Arc, mpsc},
         thread,
         time::{Duration, Instant},
     };
@@ -2225,6 +2248,7 @@ mod tests {
         progress::{self, BuildCounts},
         task_id,
     };
+    use kizz_resolve::NameLookup;
     use kizz_store::{Explanation, Reason, Store, Verdict};
     use kizz_threads::{
         LOCK_PATIENCE,
@@ -2519,6 +2543,7 @@ mod tests {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
                     offline: false,
+                    resolvers: Arc::new(Vec::<Arc<dyn NameLookup>>::new()),
                 },
             },
             engine,

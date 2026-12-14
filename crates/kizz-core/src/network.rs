@@ -24,7 +24,13 @@
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
 };
+
+use kizz_resolve::HostName;
+use kizz_trace::{AllowEntry, AllowList, AllowedProtocol};
+
+use crate::names::NameCache;
 
 /// The port of a rule that names none.
 pub const DEFAULT_PORT: u16 = 443;
@@ -61,6 +67,42 @@ impl NetworkPolicy {
             },
         }
     }
+
+    /// The allow-list of this step alone, from the shared name `cache`: an IP rule
+    /// gives its address, and a name rule every address that the cache holds for the
+    /// name, none when it holds none; each entry has its rule's protocol and port.
+    /// `network=False` and `network=True` give the empty list. The cache grants
+    /// nothing by itself: only the names of this step's rules are read.
+    #[must_use]
+    pub fn activate(
+        &self,
+        cache: &NameCache,
+    ) -> Arc<AllowList> {
+        let Self::Rules(rules) = self else {
+            return Arc::new(AllowList::default());
+        };
+        let entries = rules.iter().flat_map(|rule| {
+            let addresses: Vec<IpAddr> = match &rule.host {
+                RuleHost::Ip(address) => vec![*address],
+                RuleHost::Name(name) => {
+                    HostName::new(name)
+                        .ok()
+                        .and_then(|name| cache.addresses(&name))
+                        .map_or_default(|addresses| addresses.into_iter().collect())
+                },
+            };
+            let protocol = rule.protocol.allowed();
+            let port = rule.port;
+            addresses.into_iter().map(move |address| {
+                AllowEntry {
+                    address,
+                    port,
+                    protocol,
+                }
+            })
+        });
+        Arc::new(AllowList::new(entries))
+    }
 }
 
 /// The protocol of a rule.
@@ -93,6 +135,16 @@ impl RuleProtocol {
         [Self::Tcp, Self::Udp, Self::Any]
             .into_iter()
             .find(|protocol| text.eq_ignore_ascii_case(&protocol.to_string()))
+    }
+
+    /// The protocols that an allow-list entry of this rule allows.
+    #[must_use]
+    pub const fn allowed(self) -> AllowedProtocol {
+        match self {
+            Self::Tcp => AllowedProtocol::Tcp,
+            Self::Udp => AllowedProtocol::Udp,
+            Self::Any => AllowedProtocol::Any,
+        }
     }
 }
 

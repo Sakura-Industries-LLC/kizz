@@ -1,0 +1,403 @@
+// Copyright (c) 2026 Sakura Industries LLC.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tests of the allow-lists of steps with a list of network rules: the engine
+//! looks the names of a step's rules up in the shared name cache only when the
+//! step's cache check missed, fails a step whose name no resolver resolved before
+//! its command starts, and gives each command only its own rules' addresses.
+//!
+//! Each test writes a `kizz.md` into a temporary project directory, opens the store
+//! in a temporary cache directory, and builds the tasks of target `ci` with one
+//! [`Engine`] whose resolvers are fakes ([`FakeLookup`]). The fake tracer runs
+//! nothing: it keeps the argument vector and the network access of each request
+//! and reports a command that exited with status 0 and touched only its program.
+
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "test code: the tests assert and lock"
+)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt::Write as _,
+    fs, io,
+    net::IpAddr,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use kizz_core::{
+    BuildOutcome, BuildReport, Engine, NameLookups, NoEvents, PrintSink, TargetExpr, TaskInfo,
+    WorkerPool, build, load,
+};
+use kizz_resolve::{HostName, NameLookup, fake::FakeLookup};
+use kizz_store::Store;
+use kizz_trace::{
+    AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, Cancellation, CapturedOutput,
+    EchoSink, ExtendedAttributes, FirstReads, MachineState, NetworkAccess, RunRequest, RunResult,
+    Termination, TraceError, Tracer,
+};
+use tempfile::TempDir;
+
+/// The result of a test or a test helper.
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// A tracer that runs nothing and keeps each request's arguments and network
+/// access.
+#[derive(Default)]
+struct FakeTracer {
+    /// The argument vector of every run, joined with spaces, with its access.
+    runs: Mutex<Vec<(String, NetworkAccess)>>,
+}
+
+impl FakeTracer {
+    /// Every run so far.
+    fn runs(&self) -> Vec<(String, NetworkAccess)> {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The network access of the run whose arguments are `command`.
+    fn access(
+        &self,
+        command: &str,
+    ) -> TestResult<NetworkAccess> {
+        self.runs()
+            .into_iter()
+            .find(|(run, _)| run == command)
+            .map(|(_, access)| access)
+            .ok_or_else(|| format!("`{command}` did not run").into())
+    }
+}
+
+impl Tracer for FakeTracer {
+    fn run(
+        &self,
+        request: &RunRequest,
+        _echo: &dyn EchoSink,
+        _cancel: &Cancellation,
+    ) -> Result<RunResult, TraceError> {
+        let command: Vec<String> = request
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((command.join(" "), request.network.clone()));
+        let mut accesses = Accesses::new();
+        let mut first_reads = FirstReads::new();
+        first_reads.note_at(&request.program, &accesses);
+        accesses.record(request.program.clone(), AccessKind::Exec);
+        Ok(RunResult {
+            termination: Termination::Exited(0),
+            output: CapturedOutput::empty(request.capture),
+            tree: None,
+            accesses,
+            incomplete: None,
+            first_reads,
+            unknown_system_calls: BTreeSet::new(),
+            connections: BTreeSet::new(),
+            denial: None,
+        })
+    }
+
+    fn extended_attributes(
+        &self,
+        _path: &Path,
+        _follow: bool,
+    ) -> io::Result<ExtendedAttributes> {
+        Ok(ExtendedAttributes::new())
+    }
+
+    fn machine_state(
+        &self,
+        _cwd: &Path,
+    ) -> MachineState {
+        MachineState::default()
+    }
+}
+
+/// Echoes nothing.
+struct NoEcho;
+
+impl EchoSink for NoEcho {
+    fn echo(
+        &self,
+        _stream: kizz_trace::OutputStream,
+        _bytes: &[u8],
+    ) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Prints nothing.
+struct NoPrint;
+
+impl PrintSink for NoPrint {
+    fn print_line(
+        &self,
+        _line: &str,
+    ) {
+    }
+}
+
+/// A project with an executable `bin/tool` and a cache, each in a temporary
+/// directory.
+struct Fixture {
+    /// The project directory.
+    project: TempDir,
+    /// The cache directory.
+    cache: TempDir,
+}
+
+impl Fixture {
+    /// A new fixture.
+    fn new() -> TestResult<Self> {
+        let fixture = Self {
+            project: tempfile::tempdir()?,
+            cache: tempfile::tempdir()?,
+        };
+        let tool = fixture.path("bin/tool");
+        fs::create_dir_all(fixture.path("bin"))?;
+        fs::write(&tool, "#!/bin/sh\n")?;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
+        Ok(fixture)
+    }
+
+    /// The absolute path of `relative` in the project.
+    fn path(
+        &self,
+        relative: &str,
+    ) -> PathBuf {
+        self.project.path().join(relative)
+    }
+
+    /// Write the project's `kizz.md` with one task of target `ci` for each heading
+    /// and program of `tasks`; each program inherits `PATH` first.
+    fn kizz(
+        &self,
+        tasks: &[(&str, &str)],
+    ) -> TestResult {
+        let mut markdown = String::from("# Tasks\n");
+        for (index, (heading, program)) in tasks.iter().enumerate() {
+            let fence = format!("```starlark task-{index} tags=[ci]");
+            let block = [fence.as_str(), "env.inherit(\"PATH\")", program, "```"].join("\n");
+            write!(markdown, "\n## {heading}\n\n{block}\n")?;
+        }
+        fs::write(self.path("kizz.md"), markdown)?;
+        Ok(())
+    }
+
+    /// One build of the tasks of target `ci` with `tracer` and the resolvers
+    /// `lookups`.
+    fn build(
+        &self,
+        tracer: &FakeTracer,
+        lookups: &dyn NameLookups,
+    ) -> TestResult<BuildReport> {
+        let pool = WorkerPool::new()?;
+        let project = load(self.project.path(), &pool)?;
+        let target: TargetExpr = "ci".parse()?;
+        let mut tasks = Vec::new();
+        for selected in target.select(&project.tasks) {
+            tasks.push(TaskInfo::new(selected.task, &selected.selected)?);
+        }
+        let caller: BTreeMap<String, String> = [(
+            "PATH".to_owned(),
+            self.path("bin").to_string_lossy().into_owned(),
+        )]
+        .into();
+        let store = Store::open(self.cache.path())?;
+        let engine = Engine::new(tracer, &store, &NoEcho, Cancellation::new(), None, &pool)
+            .with_name_lookups(lookups);
+        let report = build(&engine, &tasks, &[], None, &caller, &NoPrint, &NoEvents)?;
+        drop(engine);
+        store.close()?;
+        Ok(report)
+    }
+}
+
+/// The host name `text`.
+fn name(text: &str) -> TestResult<HostName> {
+    Ok(HostName::new(text)?)
+}
+
+/// The address `text`.
+fn ip(text: &str) -> TestResult<IpAddr> {
+    Ok(text.parse()?)
+}
+
+/// The entry for `protocol`, `address` and `port`.
+fn entry(
+    protocol: AllowedProtocol,
+    address: &str,
+    port: u16,
+) -> TestResult<AllowEntry> {
+    Ok(AllowEntry {
+        address: ip(address)?,
+        port,
+        protocol,
+    })
+}
+
+/// The network access of an allow-list of `entries`.
+fn allow(entries: Vec<AllowEntry>) -> NetworkAccess {
+    NetworkAccess::Allow(Arc::new(AllowList::new(entries)))
+}
+
+/// A resolver that knows `a.example` and `b.example`, each with an IPv4 and an
+/// IPv6 address.
+fn resolver() -> TestResult<Arc<FakeLookup>> {
+    Ok(Arc::new(
+        FakeLookup::new("fake")
+            .answer(&name("a.example")?, [ip("192.0.2.1")?, ip("2001:db8::1")?])
+            .answer(&name("b.example")?, [ip("192.0.2.2")?, ip("2001:db8::2")?]),
+    ))
+}
+
+/// A step with a list that misses the cache gets exactly the addresses of its
+/// names on the rule's port, for the rule's protocol, and the addresses of its IP
+/// rules; a second step gets only its own addresses, although the cache then
+/// knows both names; each name is looked up once.
+#[test]
+fn each_step_gets_only_its_own_addresses() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        (
+            "First",
+            "run(\"tool\", \"one\", network = [\"a.example\", \"TCP:10.0.0.1:22\"])",
+        ),
+        (
+            "Second",
+            "run(\"tool\", \"two\", network = [\"UDP:b.example:53\"])",
+        ),
+        (
+            "Third",
+            "run(\"tool\", \"three\", network = [\"a.example\", \"b.example\"])",
+        ),
+    ])?;
+    let fake = resolver()?;
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![fake.clone()];
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(
+        tracer.access("tool one")?,
+        allow(vec![
+            entry(AllowedProtocol::Any, "192.0.2.1", 443)?,
+            entry(AllowedProtocol::Any, "2001:db8::1", 443)?,
+            entry(AllowedProtocol::Tcp, "10.0.0.1", 22)?,
+        ])
+    );
+    assert_eq!(
+        tracer.access("tool two")?,
+        allow(vec![
+            entry(AllowedProtocol::Udp, "192.0.2.2", 53)?,
+            entry(AllowedProtocol::Udp, "2001:db8::2", 53)?,
+        ])
+    );
+    assert_eq!(
+        tracer.access("tool three")?,
+        allow(vec![
+            entry(AllowedProtocol::Any, "192.0.2.1", 443)?,
+            entry(AllowedProtocol::Any, "2001:db8::1", 443)?,
+            entry(AllowedProtocol::Any, "192.0.2.2", 443)?,
+            entry(AllowedProtocol::Any, "2001:db8::2", 443)?,
+        ])
+    );
+    let asked: Vec<HostName> = fake.calls().into_iter().flatten().collect();
+    assert_eq!(asked, [name("a.example")?, name("b.example")?]);
+    Ok(())
+}
+
+/// A step whose name no resolver resolved fails before its command starts, with a
+/// message that names the name and the resolvers asked; one resolver that fails
+/// beside one that answers leaves the name resolved.
+#[test]
+fn an_unresolved_name_fails_the_step_before_it_runs() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        (
+            "Missing",
+            "run(\"tool\", \"missing\", network = [\"a.example\", \"nowhere.example\"])",
+        ),
+        (
+            "Found",
+            "run(\"tool\", \"found\", network = [\"a.example\"])",
+        ),
+    ])?;
+    let broken: Arc<dyn NameLookup> = Arc::new(FakeLookup::new("broken").fail(
+        kizz_resolve::fake::FakeFailure::ServerFailure("refused".to_owned()),
+    ));
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![broken, resolver()?];
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer, &lookups)?;
+    assert!(
+        matches!(report.outcome, BuildOutcome::Failed { .. }),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        tracer.runs().iter().all(|(run, _)| run != "tool missing"),
+        "{:?}",
+        tracer.runs()
+    );
+    assert_eq!(
+        tracer.access("tool found")?,
+        allow(vec![
+            entry(AllowedProtocol::Any, "192.0.2.1", 443)?,
+            entry(AllowedProtocol::Any, "2001:db8::1", 443)?,
+        ])
+    );
+    let failed = report
+        .passes
+        .iter()
+        .flat_map(|pass| &pass.tasks)
+        .find(|task| task.task.heading.as_deref() == Some("Missing"))
+        .ok_or("the task did not run")?;
+    let message = failed
+        .result
+        .as_ref()
+        .err()
+        .ok_or("the task did not fail")?
+        .to_string();
+    assert!(
+        message.contains("`nowhere.example`")
+            && !message.contains("`a.example`")
+            && message.contains("broken: the lookup of nowhere.example failed: refused")
+            && message.contains("fake: nowhere.example has no address")
+            && message.contains("(asked: broken, fake)"),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// A cache hit looks nothing up: the second build of a step with a list runs
+/// nothing and asks no resolver.
+#[test]
+fn a_cache_hit_looks_nothing_up() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[("Net", "run(\"tool\", \"net\", network = [\"a.example\"])")])?;
+    let tracer = FakeTracer::default();
+    let first = resolver()?;
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![first.clone()];
+    fixture.build(&tracer, &lookups)?;
+    assert_eq!(first.calls().len(), 1);
+    let runs = tracer.runs().len();
+
+    let second = resolver()?;
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![second.clone()];
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(tracer.runs().len(), runs);
+    assert!(second.calls().is_empty(), "{:?}", second.calls());
+    Ok(())
+}

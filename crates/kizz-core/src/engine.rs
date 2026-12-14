@@ -180,6 +180,7 @@ use std::{
 };
 
 use kizz_fetch::Registry;
+use kizz_resolve::{HostName, NameLookup};
 use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
@@ -209,6 +210,7 @@ use crate::{
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
+    names::{NameCache, NameLookups},
     network::NetworkPolicy,
     observe::{changed_after_read, is_device, is_device_state, observe},
     outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
@@ -454,7 +456,15 @@ pub struct Engine<'a> {
     /// Answers whether an interactive task can have the terminal: kizz's own
     /// standard input unless [`Engine::with_terminal_check`] sets another.
     terminal: &'a dyn TerminalCheck,
+    /// The resolvers of the invocation, asked for the first time a step with a
+    /// list of rules runs: none unless [`Engine::with_name_lookups`] gives them.
+    name_lookups: &'a dyn NameLookups,
+    /// The shared name cache of the invocation, made on first use.
+    names: OnceLock<NameCache>,
 }
+
+/// The resolvers of an engine that was given none.
+static NO_NAME_LOOKUPS: Vec<Arc<dyn NameLookup>> = Vec::new();
 
 /// Why an interactive task cannot have the terminal: the precondition that failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -611,7 +621,51 @@ impl<'a> Engine<'a> {
             live_output: LiveOutput::Nothing,
             report: ReportKeeping::Nothing,
             terminal: &StandardInput,
+            name_lookups: &NO_NAME_LOOKUPS,
+            names: OnceLock::new(),
         }
+    }
+
+    /// The engine, whose shared name cache asks the resolvers of `lookups` for the
+    /// host names of the steps' network rules. They are asked for only when a
+    /// step with a list of rules is about to run. Without it, no resolver is
+    /// asked and every name of a rule is unresolved.
+    #[must_use]
+    pub fn with_name_lookups(
+        mut self,
+        lookups: &'a dyn NameLookups,
+    ) -> Self {
+        self.name_lookups = lookups;
+        self
+    }
+
+    /// The shared name cache, which the first call makes with the resolvers.
+    fn name_cache(&self) -> &NameCache {
+        self.names
+            .get_or_init(|| NameCache::new(self.name_lookups.lookups()))
+    }
+
+    /// The network access of the command of `step`, which is about to run traced.
+    /// For a list of rules, the step's names are warmed in the shared cache first,
+    /// and the step fails when one of them is unresolved; the allow-list then holds
+    /// this step's rules alone.
+    fn network_access(
+        &self,
+        step: &StepSpec,
+    ) -> Result<NetworkAccess, StepError> {
+        let rules = match &step.network {
+            NetworkPolicy::Deny => return Ok(NetworkAccess::Deny),
+            NetworkPolicy::AllowAll => return Ok(NetworkAccess::AllowAll),
+            NetworkPolicy::Rules(rules) => rules,
+        };
+        let cache = self.name_cache();
+        let unresolved = cache
+            .warm(rules.iter().map(|rule| &rule.host))
+            .map_err(StepError::new)?;
+        if !unresolved.is_empty() {
+            return Err(StepError::new(unresolved_message(cache, &unresolved)));
+        }
+        Ok(NetworkAccess::Allow(step.network.activate(cache)))
     }
 
     /// The engine, which asks `terminal` whether an interactive task can have the
@@ -1538,16 +1592,17 @@ fn kept_output(
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
 /// which a build never asks for and `kizz run --output` does. An interactive step
-/// keeps the terminal, with no `stdin` and no echo. A step without `network`
-/// asks for [`NetworkAccess::Deny`], and one with `network=True` for
-/// [`NetworkAccess::AllowAll`]; a command run untraced is never checked. Until
-/// the tracer enforces allow-lists, a step with a list of rules asks for
-/// [`NetworkAccess::Deny`] too, as strict as `network=False`.
+/// keeps the terminal, with no `stdin` and no echo. The request asks for the
+/// network access `network`: [`NetworkAccess::Deny`] for a step without
+/// `network`, [`NetworkAccess::AllowAll`] for one with `network=True`, and the
+/// step's own [`NetworkAccess::Allow`] list for one with rules
+/// ([`Engine::network_access`]); a command run untraced is never checked.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
     live_output: LiveOutput,
     tree: bool,
+    network: NetworkAccess,
 ) -> RunRequest {
     RunRequest {
         program,
@@ -1567,10 +1622,7 @@ fn run_request(
         echo: live_output.echoes() && !step.interactive,
         tree,
         terminal: step.interactive,
-        network: match step.network {
-            NetworkPolicy::AllowAll => NetworkAccess::AllowAll,
-            NetworkPolicy::Deny | NetworkPolicy::Rules(_) => NetworkAccess::Deny,
-        },
+        network,
     }
 }
 
@@ -1579,6 +1631,41 @@ fn run_request(
 /// for one with rules.
 fn network_rules(step: &StepSpec) -> String {
     step.network.rules_text()
+}
+
+/// The failure of a step whose network rules name the hosts `unresolved`, which
+/// no resolver of `cache` resolved: each name with the reason each resolver gave,
+/// and the resolvers asked.
+fn unresolved_message(
+    cache: &NameCache,
+    unresolved: &[HostName],
+) -> String {
+    let resolvers = cache.resolver_names();
+    let asked = if resolvers.is_empty() {
+        "no resolver".to_owned()
+    } else {
+        resolvers.join(", ")
+    };
+    let names: Vec<String> = unresolved
+        .iter()
+        .map(|name| {
+            let reasons: Vec<String> = cache
+                .failures(name)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            if reasons.is_empty() {
+                format!("`{name}`")
+            } else {
+                format!("`{name}` ({})", reasons.join("; "))
+            }
+        })
+        .collect();
+    format!(
+        "the command did not start: no resolver gave an address for the host name(s) of its \
+         network rules {} (asked: {asked})",
+        names.join(", ")
+    )
 }
 
 /// The arguments of `step`, starting with its program as given.
@@ -2583,13 +2670,16 @@ impl TaskSteps<'_> {
 
     /// Run `step` with the found program `program`; `checked` holds the locations
     /// the lookup checked, `lookup` the same locations with their outcomes when the
-    /// engine writes a report, and `machine` the machine state the command starts
-    /// with. When the engine writes a report, the request asks for the process
-    /// tree, and the step's command is kept with its outcome, tree and lookup. A
-    /// tracer failure is kept for the rest of the build under the step key.
+    /// engine writes a report, `machine` the machine state the command starts
+    /// with, and `network` the network access of its request. When the engine
+    /// writes a report, the request asks for the process tree, and the step's
+    /// command is kept with its outcome, tree and lookup. A tracer failure is kept
+    /// for the rest of the build under the step key.
     #[allow(
         clippy::too_many_lines,
-        reason = "one arm for each way a run ends, each short and kept together"
+        clippy::too_many_arguments,
+        reason = "one arm for each way a run ends, each short and kept together; the \
+                  arguments are what the lookup and the checks before the run found"
     )]
     fn run(
         &self,
@@ -2599,9 +2689,16 @@ impl TaskSteps<'_> {
         checked: Accesses,
         lookup: Observations,
         machine: MachineStateRecord,
+        network: NetworkAccess,
     ) -> Result<StepOutcome, StepError> {
         let tree = self.engine.reports();
-        let request = run_request(step, program.clone(), self.engine.live_output, tree);
+        let request = run_request(
+            step,
+            program.clone(),
+            self.engine.live_output,
+            tree,
+            network,
+        );
         let ran_at = SystemTime::now();
         let started = Instant::now();
         let result = self.run_command(step, &request);
@@ -3051,9 +3148,10 @@ impl TaskSteps<'_> {
     /// keeps whether or not the step names any part of it; the build compares the
     /// state of this step key no more in this build, which `marks` notes. Only then
     /// is the step noted as ran ([`TaskSteps::note_ran`]); a failure before that
-    /// point, of the lookup or of the lock of the compared machine states, is
-    /// [`Attempt::NotStarted`]. The lookup cannot fail for a missing `PATH`, which
-    /// [`TaskSteps::execute`] checked before the cache check.
+    /// point, of the lookup, of the host names of its network rules
+    /// ([`TaskSteps::request_network`]) or of the lock of the compared machine
+    /// states, is [`Attempt::NotStarted`]. The lookup cannot fail for a missing
+    /// `PATH`, which [`TaskSteps::execute`] checked before the cache check.
     ///
     /// When the engine writes a report, each checked location's outcome is named
     /// through the tracer's error-name query, and a step whose program kizz does not
@@ -3088,6 +3186,14 @@ impl TaskSteps<'_> {
             Observations::new()
         };
         let lookup = search.into_lookup();
+        let network = if matches!(lookup, ProgramLookup::Found { .. }) {
+            match self.request_network(step) {
+                Ok(network) => network,
+                Err(error) => return Attempt::NotStarted(error),
+            }
+        } else {
+            NetworkAccess::Deny
+        };
         match step_lock(
             &self.engine.machine_compared,
             MACHINE_COMPARED,
@@ -3106,7 +3212,9 @@ impl TaskSteps<'_> {
         }
         let exit = match lookup {
             ProgramLookup::Found { program, checked } => {
-                return Attempt::Ran(self.run(step, pending, program, checked, observed, machine));
+                return Attempt::Ran(
+                    self.run(step, pending, program, checked, observed, machine, network),
+                );
             },
             ProgramLookup::NotFound { .. } => StepExit::ProgramNotFound,
             ProgramLookup::NotExecutable { .. } => StepExit::ProgramNotExecutable,
@@ -3141,6 +3249,23 @@ impl TaskSteps<'_> {
             machine,
         });
         Attempt::Ran(stored.and(Err(StepError::new(message))))
+    }
+
+    /// The network access of the request of `step`, whose program was found. A
+    /// command run untraced is never checked, so its names are not looked up. A
+    /// traced one gets [`Engine::network_access`], which fails the step when a name
+    /// of its rules is unresolved, before its command starts.
+    fn request_network(
+        &self,
+        step: &StepSpec,
+    ) -> Result<NetworkAccess, StepError> {
+        if step.untraced || self.interactive {
+            return Ok(match step.network {
+                NetworkPolicy::AllowAll => NetworkAccess::AllowAll,
+                NetworkPolicy::Deny | NetworkPolicy::Rules(_) => NetworkAccess::Deny,
+            });
+        }
+        self.engine.network_access(step)
     }
 }
 

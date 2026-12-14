@@ -103,7 +103,7 @@ use std::{
     ffi::OsString,
     fmt, fs,
     io::{self, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ops::{BitOr, BitOrAssign},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
@@ -1229,9 +1229,10 @@ impl fmt::Display for Protocol {
 /// It governs only `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an
 /// address, to an IPv4 or IPv6 destination; Unix sockets are only recorded, in
 /// every mode. The engine asks for [`NetworkAccess::Deny`] for a step without
-/// `network`, and for [`NetworkAccess::AllowAll`] for a step with
-/// `network=True`; a step with a list of rules will get an allow-list of its own.
-/// A command run without a trace, an `untraced` one, is never checked.
+/// `network`, for [`NetworkAccess::AllowAll`] for a step with `network=True`, and
+/// for [`NetworkAccess::Allow`] with the step's own [`AllowList`] for a step with
+/// a list of rules. A command run without a trace, an `untraced` one, is never
+/// checked.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NetworkAccess {
     /// Every governed call is denied: the tracer skips it, kills the command's
@@ -1241,6 +1242,168 @@ pub enum NetworkAccess {
     /// Every call is allowed and only recorded in [`RunResult::connections`], with
     /// no check: the tracer's behavior without a network policy.
     AllowAll,
+    /// Only the calls that the allow-list allows ([`AllowList::allows`]); any
+    /// other governed call is denied as with [`NetworkAccess::Deny`].
+    Allow(Arc<AllowList>),
+}
+
+/// The protocols that an [`AllowEntry`] allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AllowedProtocol {
+    /// TCP only, MPTCP included.
+    Tcp,
+    /// UDP only.
+    Udp,
+    /// Every protocol.
+    Any,
+}
+
+impl AllowedProtocol {
+    /// Whether a socket of `protocol`, or of a protocol that the tracer did not
+    /// learn (`None`), is allowed: `Tcp` allows TCP (and MPTCP, which
+    /// [`Protocol::Tcp`] includes), `Udp` allows UDP, `Any` allows every protocol,
+    /// and any other protocol or an unknown one is allowed by `Any` only.
+    #[must_use]
+    pub const fn allows(
+        self,
+        protocol: Option<Protocol>,
+    ) -> bool {
+        matches!(
+            (self, protocol),
+            (Self::Any, _) | (Self::Tcp, Some(Protocol::Tcp)) | (Self::Udp, Some(Protocol::Udp))
+        )
+    }
+}
+
+impl fmt::Display for AllowedProtocol {
+    /// `TCP`, `UDP` or `ANY`, as a rule writes it.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Any => "ANY",
+        })
+    }
+}
+
+/// One destination of an [`AllowList`]: an address and a port, for the protocols
+/// of a rule. Entries sort by address, then port, then protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllowEntry {
+    /// The address. An IPv4-mapped IPv6 address is kept as the IPv4 address.
+    pub address: IpAddr,
+    /// The port.
+    pub port: u16,
+    /// The protocols allowed.
+    pub protocol: AllowedProtocol,
+}
+
+impl fmt::Display for AllowEntry {
+    /// `PROTO:ADDRESS:PORT`, with an IPv6 address in brackets, such as
+    /// `TCP:[2001:db8::1]:22`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}",
+            self.protocol,
+            SocketAddr::new(self.address, self.port)
+        )
+    }
+}
+
+/// The kind of a governed network call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallKind {
+    /// A `connect`.
+    Connect,
+    /// A `sendto`, `sendmsg` or `sendmmsg` with an address.
+    Send,
+}
+
+/// The destinations that one command may reach: the addresses of its own rules,
+/// each with its rule's protocol and port. It is built for one run and grants
+/// nothing beyond its entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct AllowList {
+    /// The entries, sorted and without repeats.
+    entries: BTreeSet<AllowEntry>,
+}
+
+impl AllowList {
+    /// The list of `entries`; an IPv4-mapped IPv6 address becomes its IPv4
+    /// address.
+    #[must_use]
+    pub fn new(entries: impl IntoIterator<Item = AllowEntry>) -> Self {
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|entry| {
+                    AllowEntry {
+                        address: entry.address.to_canonical(),
+                        ..entry
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// The entries, sorted.
+    pub fn entries(&self) -> impl Iterator<Item = &AllowEntry> {
+        self.entries.iter()
+    }
+
+    /// Whether the list has no entry, so it allows nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether a call of kind `call` on a socket of `protocol` (`None` when the
+    /// tracer did not learn it) may reach `destination`: some entry has the
+    /// destination's address and port and allows the protocol
+    /// ([`AllowedProtocol::allows`]). An IPv4-mapped IPv6 destination matches as
+    /// its IPv4 address, and the scope of an IPv6 destination is ignored. A connect
+    /// and a send are matched alike.
+    #[must_use]
+    pub fn allows(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> bool {
+        let (CallKind::Connect | CallKind::Send) = call;
+        let address = destination.ip().to_canonical();
+        let port = destination.port();
+        self.entries.iter().any(|entry| {
+            entry.address == address && entry.port == port && entry.protocol.allows(protocol)
+        })
+    }
+}
+
+impl fmt::Display for AllowList {
+    /// The entries, separated by `, `, such as `ANY:192.0.2.1:443,
+    /// TCP:10.0.0.1:22`, or `nothing` for an empty list.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        if self.entries.is_empty() {
+            return f.write_str("nothing");
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{entry}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Why the tracer denied a network call.
@@ -2050,11 +2213,12 @@ mod tests {
     };
 
     use super::{
-        AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
-        CapturedOutput, Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata,
-        FirstReads, IncompleteReason, MachineState, NetworkAccess, NetworkDenial, NotAbsoluteError,
-        Observations, Outcome, Process, ProcessTree, Program, Protocol, RunRequest, RunResult,
-        Signal, Termination, TraceError, Tracer, unnamed_error,
+        AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowedProtocol,
+        BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput, Connection, DenialReason,
+        EchoSink, ExtendedAttributes, FileMetadata, FirstReads, IncompleteReason, MachineState,
+        NetworkAccess, NetworkDenial, NotAbsoluteError, Observations, Outcome, Process,
+        ProcessTree, Program, Protocol, RunRequest, RunResult, Signal, Termination, TraceError,
+        Tracer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -2799,6 +2963,138 @@ mod tests {
         assert_eq!(Protocol::Tcp.to_string(), "TCP");
         assert_eq!(Protocol::Udp.to_string(), "UDP");
         assert_eq!(Protocol::Other(132).to_string(), "protocol 132");
+    }
+
+    /// The entry for `protocol`, `address` and `port`.
+    fn entry(
+        protocol: AllowedProtocol,
+        address: &str,
+        port: u16,
+    ) -> AllowEntry {
+        AllowEntry {
+            protocol,
+            address: address.parse().unwrap(),
+            port,
+        }
+    }
+
+    /// Whether `list` allows a connect on `protocol` to `destination`.
+    fn connects(
+        list: &AllowList,
+        protocol: Option<Protocol>,
+        destination: &str,
+    ) -> bool {
+        list.allows(CallKind::Connect, protocol, destination.parse().unwrap())
+    }
+
+    /// A `Tcp` entry allows TCP (MPTCP included) and no other protocol, a `Udp`
+    /// entry UDP only, and an `Any` entry every protocol, also one the tracer did not
+    /// learn; another protocol or an unknown one matches `Any` only.
+    #[test]
+    fn the_allow_list_matches_the_protocol() {
+        let list = AllowList::new([
+            entry(AllowedProtocol::Tcp, "10.0.0.1", 22),
+            entry(AllowedProtocol::Udp, "10.0.0.2", 53),
+            entry(AllowedProtocol::Any, "10.0.0.3", 443),
+        ]);
+        assert!(connects(&list, Some(Protocol::Tcp), "10.0.0.1:22"));
+        assert!(connects(
+            &list,
+            Some(Protocol::from_number(262)),
+            "10.0.0.1:22"
+        ));
+        assert!(!connects(&list, Some(Protocol::Udp), "10.0.0.1:22"));
+        assert!(!connects(&list, Some(Protocol::Other(132)), "10.0.0.1:22"));
+        assert!(!connects(&list, None, "10.0.0.1:22"));
+        assert!(connects(&list, Some(Protocol::Udp), "10.0.0.2:53"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "10.0.0.2:53"));
+        assert!(!connects(&list, None, "10.0.0.2:53"));
+        for protocol in [
+            Some(Protocol::Tcp),
+            Some(Protocol::Udp),
+            Some(Protocol::Other(132)),
+            None,
+        ] {
+            assert!(connects(&list, protocol, "10.0.0.3:443"), "{protocol:?}");
+            assert!(
+                list.allows(CallKind::Send, protocol, "10.0.0.3:443".parse().unwrap()),
+                "{protocol:?}"
+            );
+        }
+    }
+
+    /// The port and the address must both match an entry.
+    #[test]
+    fn the_allow_list_matches_the_port_and_the_address() {
+        let list = AllowList::new([entry(AllowedProtocol::Any, "10.0.0.1", 443)]);
+        assert!(connects(&list, Some(Protocol::Tcp), "10.0.0.1:443"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "10.0.0.1:80"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "10.0.0.2:443"));
+        assert!(!list.allows(
+            CallKind::Send,
+            Some(Protocol::Udp),
+            "10.0.0.1:444".parse().unwrap()
+        ));
+    }
+
+    /// An IPv4-mapped IPv6 destination matches an IPv4 entry, and a mapped entry
+    /// is kept as IPv4; IPv6 entries match IPv6 destinations whatever their scope.
+    #[test]
+    fn the_allow_list_matches_mapped_and_ipv6_destinations() {
+        let list = AllowList::new([
+            entry(AllowedProtocol::Tcp, "192.0.2.1", 443),
+            entry(AllowedProtocol::Udp, "::ffff:192.0.2.2", 53),
+            entry(AllowedProtocol::Any, "fe80::1", 22),
+            entry(AllowedProtocol::Tcp, "2001:db8::1", 22),
+        ]);
+        assert!(connects(
+            &list,
+            Some(Protocol::Tcp),
+            "[::ffff:192.0.2.1]:443"
+        ));
+        assert!(!connects(
+            &list,
+            Some(Protocol::Udp),
+            "[::ffff:192.0.2.1]:443"
+        ));
+        assert!(connects(&list, Some(Protocol::Udp), "192.0.2.2:53"));
+        assert!(connects(
+            &list,
+            Some(Protocol::Udp),
+            "[::ffff:192.0.2.2]:53"
+        ));
+        assert!(connects(&list, Some(Protocol::Tcp), "[2001:db8::1]:22"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "[2001:db8::2]:22"));
+        let scoped = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            22,
+            0,
+            2,
+        ));
+        assert!(list.allows(CallKind::Connect, Some(Protocol::Tcp), scoped));
+        assert!(connects(&list, None, "[fe80::1]:22"));
+        assert!(
+            list.entries()
+                .any(|entry| entry.address.is_ipv4() && entry.port == 53)
+        );
+        assert_eq!(
+            list.to_string(),
+            "TCP:192.0.2.1:443, UDP:192.0.2.2:53, TCP:[2001:db8::1]:22, ANY:[fe80::1]:22"
+        );
+    }
+
+    /// The empty list allows nothing.
+    #[test]
+    fn the_empty_allow_list_allows_nothing() {
+        let list = AllowList::default();
+        assert!(list.is_empty());
+        assert!(!connects(&list, Some(Protocol::Tcp), "127.0.0.1:443"));
+        assert!(!connects(&list, None, "[::1]:443"));
+        assert_eq!(list.to_string(), "nothing");
+        assert_ne!(
+            NetworkAccess::Allow(std::sync::Arc::new(list)),
+            NetworkAccess::Deny
+        );
     }
 
     /// A denial displays on one line, with the protocol only when it is known,
