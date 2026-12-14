@@ -45,6 +45,10 @@
 //!   [`MirrorFiles`]: what `kizz cache reset --remove-mirrors` deletes of it, the one
 //!   case where a cache command changes project files. [`MirrorFiles::remove`] deletes
 //!   them, and the caller does so before it removes the records.
+//!
+//! Both leave markers for a clone's merge, in the transaction that removes the entries:
+//! a delete marker for every key they delete, and for a path reset, the reset marker of
+//! its directory (see [`Txn::delete_marked`]). Neither counts nor prints them.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -54,8 +58,8 @@ use std::{
 
 use kizz_store::{
     ContentHash, DestinationRecord, EntryCounts, LastWriter, LearnedOrder, OutputKind, PathKey,
-    PathState, PositionKey, SourceRecord, StepKey, StepPosition, StepRecord, Store, StoreError,
-    TaskId, TaskRecord, Txn, path_prefix,
+    PathState, PositionKey, ResetMarker, SourceRecord, StepKey, StepPosition, StepRecord, Store,
+    StoreError, TaskId, TaskRecord, Txn, path_prefix,
 };
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 
@@ -228,7 +232,8 @@ impl ResetPlan {
     }
 
     /// Removes the entries and takes the tasks under the directory out of the
-    /// owners of the shared step records, all in one transaction.
+    /// owners of the shared step records, all in one transaction, which also writes
+    /// a delete marker for every removed key and the reset marker of the directory.
     ///
     /// # Errors
     ///
@@ -240,6 +245,9 @@ impl ResetPlan {
     ) -> Result<(), StoreError> {
         let mut txn = store.write()?;
         self.removal.delete(&mut txn)?;
+        if !store.is_clone() {
+            txn.put(&PathKey(self.dir.clone()), &ResetMarker)?;
+        }
         txn.commit()?;
         if !self.removal.steps.is_empty() {
             let read_txn = store.read()?;
@@ -754,14 +762,14 @@ impl Removal {
         }
     }
 
-    /// Deletes every entry and takes the owners out of the kept step records, in
-    /// `txn`.
+    /// Deletes every entry, each with its delete marker, and takes the owners out of
+    /// the kept step records, in `txn`.
     fn delete(
         &self,
         txn: &mut Txn<'_>,
     ) -> Result<(), StoreError> {
         for key in &self.steps {
-            txn.delete::<StepRecord>(key)?;
+            txn.delete_marked::<StepRecord>(key)?;
         }
         for (key, owners) in &self.disowned {
             if let Some(mut record) = txn.get::<StepRecord>(key)? {
@@ -770,19 +778,19 @@ impl Removal {
             }
         }
         for key in &self.positions {
-            txn.delete::<StepPosition>(key)?;
+            txn.delete_marked::<StepPosition>(key)?;
         }
         for id in &self.tasks {
-            txn.delete::<TaskRecord>(id)?;
+            txn.delete_marked::<TaskRecord>(id)?;
         }
         for id in &self.orders {
-            txn.delete::<LearnedOrder>(id)?;
+            txn.delete_marked::<LearnedOrder>(id)?;
         }
         for key in &self.writers {
-            txn.delete::<LastWriter>(key)?;
+            txn.delete_marked::<LastWriter>(key)?;
         }
         for key in &self.destinations {
-            txn.delete::<DestinationRecord>(key)?;
+            txn.delete_marked::<DestinationRecord>(key)?;
         }
         Ok(())
     }

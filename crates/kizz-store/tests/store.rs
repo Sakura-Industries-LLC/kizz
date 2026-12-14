@@ -34,13 +34,13 @@ use std::{
 
 use kizz_store::{
     AccessBits, Attribute, Attributes, BuildId, CacheIdentity, Capture, ContentHash, DATABASE_DIR,
-    DestinationRecord, EntryCounts, FileMeta, IdentityDifference, IdentityKey, IdentityPart,
-    Inventory, JournalChange, JournalEntry, KernelRecord, LastWriter, LearnedOrder,
-    MachineStateRecord, MemoryRecord, Observation, Owner, PathKey, PathState, PositionKey,
-    ProgramPath, Record, RecordedOutput, RunReason, SCHEMA_VERSION, SchemaKey, SchemaVersion,
-    SourceContent, SourceKey, SourceRecord, Stamp, StepExit, StepKey, StepPosition, StepRecord,
-    StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Times, Validator, Verdict, WrittenBy,
-    database_key, path_prefix,
+    DeleteMarker, DeletedKey, DestinationRecord, EntryCounts, Family, FileMeta, IdentityDifference,
+    IdentityKey, IdentityPart, Inventory, JournalChange, JournalEntry, KernelRecord, LastWriter,
+    LearnedOrder, MachineStateRecord, MemoryRecord, Observation, Owner, PathKey, PathState,
+    PositionKey, ProgramPath, Record, RecordedOutput, ResetMarker, RunReason, SCHEMA_VERSION,
+    SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord, Stamp, StepExit, StepKey,
+    StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Times,
+    Validator, Verdict, WrittenBy, database_key, path_prefix,
 };
 
 /// The variable that selects the helper mode of this test executable.
@@ -1559,4 +1559,215 @@ fn a_process_with_another_umask_stamps_it_and_is_refused_here() {
         },
         other => panic!("expected an identity mismatch, got {other:?}"),
     }
+}
+
+/// The stamp of the delete marker of the full database key `key`, if there is one.
+fn delete_marker(
+    store: &Store,
+    key: &[u8],
+) -> Result<Option<Stamp>, StoreError> {
+    Ok(store
+        .read()?
+        .get_stamped::<DeleteMarker>(&DeletedKey(key.to_vec()))?
+        .map(|(stamp, DeleteMarker)| stamp))
+}
+
+/// Writes the reset marker of `dir` and returns its stamp.
+fn put_reset_marker(
+    store: &Store,
+    dir: &str,
+) -> Result<Option<Stamp>, StoreError> {
+    let key = PathKey(PathBuf::from(dir));
+    let mut txn = store.write()?;
+    txn.put(&key, &ResetMarker)?;
+    txn.commit()?;
+    Ok(store
+        .read()?
+        .get_stamped::<ResetMarker>(&key)?
+        .map(|(stamp, ResetMarker)| stamp))
+}
+
+/// On the canonical store, a marked delete leaves a delete marker with a stamp later
+/// than the removed value's, in the same transaction, and a later put of the key
+/// removes it; a plain delete leaves none. The markers count as no entries.
+#[test]
+fn a_marked_delete_leaves_a_marker_that_a_later_put_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let id = task("/w/a", 0);
+    let key = database_key::<TaskRecord>(&id);
+    let mut txn = store.write().unwrap();
+    txn.put(&id, &task_record(1)).unwrap();
+    txn.put(&task("/w/b", 0), &task_record(2)).unwrap();
+    txn.commit().unwrap();
+    let (written, _) = store
+        .read()
+        .unwrap()
+        .get_stamped::<TaskRecord>(&id)
+        .unwrap()
+        .unwrap();
+
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.delete::<TaskRecord>(&task("/w/b", 0)).unwrap();
+    drop(txn);
+    assert_eq!(delete_marker(&store, &key).unwrap(), None);
+
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.delete::<TaskRecord>(&task("/w/b", 0)).unwrap();
+    txn.commit().unwrap();
+    let marked = delete_marker(&store, &key).unwrap().unwrap();
+    assert!(marked > written);
+    assert_eq!(store.marker_for(&key, None).unwrap(), Some(marked));
+    assert_eq!(
+        delete_marker(&store, &database_key::<TaskRecord>(&task("/w/b", 0))).unwrap(),
+        None
+    );
+
+    let mut txn = store.write().unwrap();
+    txn.put(&id, &task_record(3)).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(delete_marker(&store, &key).unwrap(), None);
+    assert_eq!(store.marker_for(&key, None).unwrap(), None);
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.commit().unwrap();
+    store.close().unwrap();
+    assert_eq!(
+        Store::inventory(dir.path()).unwrap().entries,
+        EntryCounts::default()
+    );
+}
+
+/// A clone writes no delete marker: its journal records the delete.
+#[test]
+fn a_clone_writes_no_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let id = task("/w/a", 0);
+    let mut txn = clone.write().unwrap();
+    txn.put(&id, &task_record(1)).unwrap();
+    txn.commit().unwrap();
+    let mut txn = clone.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        delete_marker(&clone, &database_key::<TaskRecord>(&id)).unwrap(),
+        None
+    );
+    assert_eq!(changes(clone.journal().unwrap()), vec![(
+        database_key::<TaskRecord>(&id),
+        JournalChange::Deleted
+    )]);
+    clone.close().unwrap();
+}
+
+/// After a reset marker of `/a/b`, `marker_for` gives its stamp for the keys of every
+/// family keyed by paths that a path reset of `/a/b` removes, and nothing for
+/// `/a/bc`, for `/a`, or for a last writer of `/a/b` itself.
+#[test]
+fn reset_markers_cover_the_keys_under_their_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let reset = put_reset_marker(&store, "/a/b").unwrap().unwrap();
+    let position = |dir: &str| {
+        database_key::<StepPosition>(&PositionKey {
+            task: task(dir, 0),
+            position: 1,
+        })
+    };
+    let path = |path: &str| PathKey(PathBuf::from(path));
+    let covered = [
+        position("/a/b"),
+        position("/a/b/c"),
+        database_key::<TaskRecord>(&task("/a/b", 0)),
+        database_key::<LearnedOrder>(&task("/a/b/c", 2)),
+        database_key::<LastWriter>(&path("/a/b/out")),
+        database_key::<DestinationRecord>(&path("/a/b")),
+        database_key::<DestinationRecord>(&path("/a/b/docs")),
+    ];
+    for key in &covered {
+        assert_eq!(store.marker_for(key, None).unwrap(), Some(reset), "{key:?}");
+    }
+    let uncovered = [
+        position("/a/bc"),
+        position("/a"),
+        database_key::<TaskRecord>(&task("/a/bc", 0)),
+        database_key::<TaskRecord>(&task("/a", 0)),
+        database_key::<LearnedOrder>(&task("/a/bc", 0)),
+        database_key::<LastWriter>(&path("/a/b")),
+        database_key::<LastWriter>(&path("/a/bc/out")),
+        database_key::<LastWriter>(&path("/a/out")),
+        database_key::<DestinationRecord>(&path("/a/bc")),
+        database_key::<DestinationRecord>(&path("/a")),
+        database_key::<SourceRecord>(&SourceKey("https://h/a/b".to_owned())),
+    ];
+    for key in &uncovered {
+        assert_eq!(store.marker_for(key, None).unwrap(), None, "{key:?}");
+    }
+    store.close().unwrap();
+}
+
+/// A reset marker covers a step record through the owners of the value given: when
+/// it has an owner and every owner is under the directory. Without a value, only
+/// the step record's delete marker applies. The newest marker wins, and pruning
+/// removes every marker of both families.
+#[test]
+fn reset_markers_cover_step_records_through_their_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let reset = put_reset_marker(&store, "/a/b").unwrap().unwrap();
+    let step = StepKey([9; 32]);
+    let step_key = database_key::<StepRecord>(&step);
+    let value = |owners: BTreeSet<TaskId>| {
+        let mut record = step_record(9);
+        record.owners = owners;
+        let mut txn = store.write().unwrap();
+        txn.put(&step, &record).unwrap();
+        txn.commit().unwrap();
+        store
+            .read()
+            .unwrap()
+            .get_raw(&step_key)
+            .unwrap()
+            .unwrap()
+            .record
+    };
+    let inside = value([task("/a/b", 0), task("/a/b/c", 1)].into());
+    let shared = value([task("/a/b", 0), task("/a/bc", 0)].into());
+    let unowned = value(BTreeSet::new());
+    let marker = |record: Option<&Vec<u8>>| {
+        store
+            .marker_for(&step_key, record.map(Vec::as_slice))
+            .unwrap()
+    };
+    assert_eq!(marker(Some(&inside)), Some(reset));
+    assert_eq!(marker(Some(&shared)), None);
+    assert_eq!(marker(Some(&unowned)), None);
+    assert_eq!(marker(None), None);
+
+    // A later reset of `/a` covers `/a/b` too, and the newest stamp wins: a delete
+    // marker older than it does not.
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<StepRecord>(&step).unwrap();
+    txn.commit().unwrap();
+    let deleted = delete_marker(&store, &step_key).unwrap().unwrap();
+    assert_eq!(marker(None), Some(deleted));
+    let later = put_reset_marker(&store, "/a").unwrap().unwrap();
+    assert!(later > deleted);
+    assert_eq!(marker(Some(&inside)), Some(later));
+    assert_eq!(marker(Some(&unowned)), Some(deleted));
+
+    assert_eq!(store.prune_markers().unwrap(), 3);
+    assert_eq!(marker(Some(&inside)), None);
+    assert_eq!(marker(None), None);
+    let txn = store.read().unwrap();
+    assert_eq!(txn.scan::<ResetMarker>(&[]).unwrap().len(), 0);
+    assert_eq!(txn.scan::<DeleteMarker>(&[]).unwrap().len(), 0);
+    drop(txn);
+    assert_eq!(store.prune_markers().unwrap(), 0);
+    assert_eq!(Family::of_key(b"reset//a"), Some(Family::Reset));
+    store.close().unwrap();
 }

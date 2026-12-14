@@ -57,6 +57,14 @@
 //! the identity and the generation, are stored bare; the generation, a stamp
 //! written in the transaction that creates the database, tells a database from the
 //! one that `kizz cache reset --all` replaced.
+//!
+//! The canonical database also keeps markers, which a clone's merge reads as stamps
+//! of the canonical side: [`Txn::delete_marked`] deletes a key and leaves a delete
+//! marker, `deleted/<database key>`, with the stamp of the removal, and a path reset
+//! writes a reset marker, `reset/<absolute directory>`. A write of a key on the
+//! canonical database removes its delete marker in the same transaction.
+//! [`Store::marker_for`] gives the newest marker that applies to a key, and
+//! [`Store::prune_markers`] removes them all.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,10 +83,12 @@ use crate::{
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
     outputs::OUTPUTS_DIR,
     records::{
-        Family, Generation, GenerationKey, JournalChange, JournalEntry, JournalKey, PositionKey,
-        Record, RecordKey, SchemaKey, SchemaVersion, TaskId, database_key,
+        DeleteMarker, DeletedKey, Family, Generation, GenerationKey, JournalChange, JournalEntry,
+        JournalKey, PathKey, PositionKey, Record, RecordKey, ResetMarker, SchemaKey, SchemaVersion,
+        TaskId, database_key, path_prefix,
     },
     stamp::{Stamp, StampError},
+    step::StepRecord,
 };
 
 /// The name of the database directory in the cache directory.
@@ -509,6 +519,43 @@ impl Store {
             .map(|generation| generation.stamp))
     }
 
+    /// The newest stamp of the markers that apply to the full database key `key` on
+    /// this store, in a read transaction; see [`Txn::marker_for`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`Txn::marker_for`].
+    pub fn marker_for(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+    ) -> Result<Option<Stamp>, StoreError> {
+        self.read()?.marker_for(key, record)
+    }
+
+    /// Removes every delete marker and every reset marker, in one transaction, and
+    /// returns how many it removed. Its caller decides when no older value can
+    /// arrive any more: when no clone exists.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Conflict`] and [`StoreError::Database`] as for [`Txn::commit`];
+    /// then nothing is removed.
+    pub fn prune_markers(&self) -> Result<usize, StoreError> {
+        let mut txn = self.write()?;
+        let mut removed = 0_usize;
+        for family in [Family::Deleted, Family::Reset] {
+            for rest in txn.raw_keys(family)? {
+                let mut key = family.prefix().to_vec();
+                key.extend_from_slice(&rest);
+                txn.inner.delete(&key)?;
+                removed = removed.saturating_add(1);
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
+    }
+
     /// Counts the entries of the database in the `db` directory of `cache_dir`,
     /// whatever its schema version, by their keys alone, and reads its schema version
     /// and its identity when it can, without decoding another record or changing
@@ -922,7 +969,9 @@ impl Txn<'_> {
         self.put_value(key, record, Some(stamp))
     }
 
-    /// Writes `record` at `key`, in an envelope with `stamp` when there is one.
+    /// Writes `record` at `key`, in an envelope with `stamp` when there is one. On a
+    /// store that does not journal, the canonical database, the write also removes
+    /// the key's delete marker, if there is one, in the same transaction.
     fn put_value<R: Record>(
         &mut self,
         key: &R::Key,
@@ -932,6 +981,12 @@ impl Txn<'_> {
         let bytes = encode_value(record, stamp)?;
         let key = database_key::<R>(key);
         self.inner.set(&key, bytes)?;
+        if !self.store.journaling && is_marked_family(R::FAMILY) {
+            let marker = database_key::<DeleteMarker>(&DeletedKey(key.clone()));
+            if self.inner.get(&marker)?.is_some() {
+                self.inner.delete(&marker)?;
+            }
+        }
         self.note(key, JournalChange::Written, stamp)
     }
 
@@ -950,6 +1005,112 @@ impl Txn<'_> {
         let key = database_key::<R>(key);
         self.inner.delete(&key)?;
         self.note(key, JournalChange::Deleted, None)
+    }
+
+    /// Deletes the record of type `R` at `key`, as [`Txn::delete`] does, and on a
+    /// store that does not journal, the canonical database, writes the key's delete
+    /// marker, `deleted/<database key>`, with a new stamp, in the same transaction,
+    /// as `kizz cache clean` and a path reset do for every key they remove. A clone
+    /// writes no marker: its journal records the delete, and the merge writes the
+    /// marker of a delete it applies.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stamp`] when no stamp can be taken, [`StoreError::Encode`] when
+    /// the marker cannot be encoded, and [`StoreError::Database`] when the
+    /// transaction is read-only.
+    pub fn delete_marked<R: Record>(
+        &mut self,
+        key: &R::Key,
+    ) -> Result<(), StoreError> {
+        let database_key = database_key::<R>(key);
+        self.delete::<R>(key)?;
+        if !self.store.journaling {
+            self.put_value(
+                &DeletedKey(database_key),
+                &DeleteMarker,
+                Some(Stamp::now()?),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The newest stamp of the markers that apply to the full database key `key`, or
+    /// `None` when none does: the key's own delete marker, and for a key of a family
+    /// keyed by absolute paths, the reset markers of the directories that a path
+    /// reset of theirs would remove the key for, as `kizz_core::cleanup::plan_reset`
+    /// selects them:
+    ///
+    /// * a step position, a task record or learned order, when the task's `kizz.md` is in
+    ///   the directory or under it, compared by path components;
+    /// * a last writer, when its path is under the directory, the directory itself
+    ///   excluded;
+    /// * a destination record, when its directory is the directory or under it;
+    /// * a step record, through its owners, when it has an owner and every owner is a
+    ///   task under the directory, read from `record`, the bytes of the step record whose
+    ///   key it is, such as a clone's value; without `record`, only its delete marker
+    ///   applies.
+    ///
+    /// No reset marker applies to the other families. `record` is read only for a
+    /// step record.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, [`StoreError::MalformedKey`] when
+    /// a reset marker's key cannot be decoded, and [`StoreError::Decode`] when a
+    /// marker or `record` cannot be decoded.
+    pub fn marker_for(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+    ) -> Result<Option<Stamp>, StoreError> {
+        let mut newest = self
+            .get_stamped::<DeleteMarker>(&DeletedKey(key.to_vec()))?
+            .map(|(stamp, DeleteMarker)| stamp);
+        let Some(family) = Family::of_key(key) else {
+            return Ok(newest);
+        };
+        let rest = key.get(family.prefix().len()..).unwrap_or_default();
+        let covered: Box<dyn Fn(&Path) -> bool + '_> = match family {
+            Family::Position => {
+                let Some(position) = PositionKey::decode_key(rest) else {
+                    return Ok(newest);
+                };
+                Box::new(move |dir| position.task.file.starts_with(dir))
+            },
+            Family::Task | Family::Order => {
+                let Some(task) = TaskId::decode_key(rest) else {
+                    return Ok(newest);
+                };
+                Box::new(move |dir| task.file.starts_with(dir))
+            },
+            Family::Writer => Box::new(move |dir| rest.starts_with(&path_prefix(dir))),
+            Family::Destination => {
+                let Some(PathKey(path)) = PathKey::decode_key(rest) else {
+                    return Ok(newest);
+                };
+                Box::new(move |dir| path.starts_with(dir))
+            },
+            Family::Step => {
+                let Some(record) = record else {
+                    return Ok(newest);
+                };
+                let owners = decode::<StepRecord>(record)?.owners;
+                if owners.is_empty() {
+                    return Ok(newest);
+                }
+                Box::new(move |dir| owners.iter().all(|owner| owner.file.starts_with(dir)))
+            },
+            Family::Meta | Family::Source | Family::Journal | Family::Deleted | Family::Reset => {
+                return Ok(newest);
+            },
+        };
+        for (PathKey(dir), stamp, ResetMarker) in self.scan_stamped::<ResetMarker>(&[])? {
+            if covered(&dir) && newest.is_none_or(|newest| stamp > newest) {
+                newest = Some(stamp);
+            }
+        }
+        Ok(newest)
     }
 
     /// Notes `change` as the last change of the full database key `key`, with
@@ -1222,6 +1383,15 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Whether a key of `family` can have a delete marker: the families that
+/// `kizz cache clean`, a path reset and a merge remove keys of.
+const fn is_marked_family(family: Family) -> bool {
+    !matches!(
+        family,
+        Family::Meta | Family::Journal | Family::Deleted | Family::Reset
+    )
 }
 
 /// Unit tests for the parts of the store that need no database.

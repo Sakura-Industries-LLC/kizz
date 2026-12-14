@@ -21,6 +21,8 @@
 //! | fetched sources | `source/` | the canonical URL, as a [`SourceKey`](crate::fetched::SourceKey) | [`SourceRecord`](crate::fetched::SourceRecord) |
 //! | mirror destinations | `destination/` | the absolute destination directory, as a [`PathKey`] | [`DestinationRecord`](crate::fetched::DestinationRecord) |
 //! | journal, only in a clone | `journal/` | the full database key of the changed entry, as a [`JournalKey`] | [`JournalEntry`] |
+//! | delete markers | `deleted/` | the full database key of the removed entry, as a [`DeletedKey`] | [`DeleteMarker`] |
+//! | reset markers | `reset/` | the absolute directory of a path reset, as a [`PathKey`] | [`ResetMarker`] |
 //!
 //! A [`TaskId`] is the bytes of the absolute path of the task's `kizz.md`, a zero
 //! byte, which no path contains, and the task's index in the file as four big-endian
@@ -82,11 +84,17 @@ pub enum Family {
     /// its last change was a write or a delete. Only a store opened with
     /// [`Store::open_clone`](crate::Store::open_clone) writes it.
     Journal,
+    /// Delete markers: for each key that `kizz cache clean`, a path reset or a merged
+    /// delete removed from the canonical database, the stamp of the removal.
+    Deleted,
+    /// Reset markers: for each directory that a path reset wiped, the stamp of the
+    /// reset.
+    Reset,
 }
 
 impl Family {
     /// Every family.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Meta,
         Self::Step,
         Self::Position,
@@ -96,6 +104,8 @@ impl Family {
         Self::Source,
         Self::Destination,
         Self::Journal,
+        Self::Deleted,
+        Self::Reset,
     ];
 
     /// The prefix of every key of this family. No prefix is a prefix of another.
@@ -111,6 +121,8 @@ impl Family {
             Self::Source => b"source/",
             Self::Destination => b"destination/",
             Self::Journal => b"journal/",
+            Self::Deleted => b"deleted/",
+            Self::Reset => b"reset/",
         }
     }
 
@@ -127,6 +139,8 @@ impl Family {
             Self::Source => "source record",
             Self::Destination => "destination record",
             Self::Journal => "journal entry",
+            Self::Deleted => "delete marker",
+            Self::Reset => "reset marker",
         }
     }
 
@@ -473,6 +487,100 @@ impl Record for JournalEntry {
     type Key = JournalKey;
 
     const FAMILY: Family = Family::Journal;
+}
+
+/// The key of a delete marker: the full database key, family prefix included, of the
+/// entry that was removed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeletedKey(pub Vec<u8>);
+
+impl RecordKey for DeletedKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(&self.0);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.to_vec()))
+    }
+}
+
+/// Encodes a marker, which holds nothing but its envelope's stamp, as an empty
+/// array.
+fn encode_empty<W: encode::Write>(e: &mut Encoder<W>) -> Result<(), encode::Error<W::Error>> {
+    e.array(0)?.ok()
+}
+
+/// Decodes a marker, an empty array.
+fn decode_empty(d: &mut Decoder<'_>) -> Result<(), decode::Error> {
+    if d.array()? == Some(0) {
+        Ok(())
+    } else {
+        Err(decode::Error::message("a marker is an empty array"))
+    }
+}
+
+/// A delete marker: the key it is stored at was removed from the canonical database
+/// by `kizz cache clean`, a path reset or a merged delete, at the stamp of its
+/// envelope. A later write of the key removes it in the same transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DeleteMarker;
+
+impl<C> Encode<C> for DeleteMarker {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        encode_empty(e)
+    }
+}
+
+impl<'b, C> Decode<'b, C> for DeleteMarker {
+    fn decode(
+        d: &mut Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, decode::Error> {
+        decode_empty(d).map(|()| Self)
+    }
+}
+
+impl Record for DeleteMarker {
+    type Key = DeletedKey;
+
+    const FAMILY: Family = Family::Deleted;
+}
+
+/// A reset marker: a path reset wiped the tasks and paths under the directory it is
+/// stored at, at the stamp of its envelope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ResetMarker;
+
+impl<C> Encode<C> for ResetMarker {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        encode_empty(e)
+    }
+}
+
+impl<'b, C> Decode<'b, C> for ResetMarker {
+    fn decode(
+        d: &mut Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, decode::Error> {
+        decode_empty(d).map(|()| Self)
+    }
+}
+
+impl Record for ResetMarker {
+    type Key = PathKey;
+
+    const FAMILY: Family = Family::Reset;
 }
 
 /// The step key a task used last time at one step position, with what that build
@@ -851,7 +959,9 @@ mod tests {
                 | Family::Order
                 | Family::Source
                 | Family::Destination
-                | Family::Journal => family,
+                | Family::Journal
+                | Family::Deleted
+                | Family::Reset => family,
             }
         };
         let every = [
@@ -864,6 +974,8 @@ mod tests {
             Family::Source,
             Family::Destination,
             Family::Journal,
+            Family::Deleted,
+            Family::Reset,
         ];
         for family in every {
             let count = Family::ALL
@@ -903,6 +1015,29 @@ mod tests {
         journal.extend_from_slice(&written);
         assert_eq!(database_key::<JournalEntry>(&key), journal);
         assert_eq!(JournalKey::decode_key(&written), Some(key));
+    }
+
+    #[test]
+    fn marker_keys_and_records() {
+        let removed = database_key::<TaskRecord>(&task("a", 0));
+        let mut deleted = b"deleted/".to_vec();
+        deleted.extend_from_slice(&removed);
+        assert_eq!(
+            database_key::<DeleteMarker>(&DeletedKey(removed.clone())),
+            deleted
+        );
+        assert_eq!(
+            DeletedKey::decode_key(&removed),
+            Some(DeletedKey(removed.clone()))
+        );
+        assert_eq!(Family::of_key(&deleted), Some(Family::Deleted));
+        assert_eq!(
+            database_key::<ResetMarker>(&PathKey(PathBuf::from("/a/b"))),
+            b"reset//a/b"
+        );
+        assert_eq!(encode_stably(&DeleteMarker), [0x80]);
+        assert_eq!(encode_stably(&ResetMarker), [0x80]);
+        assert!(minicbor::decode::<ResetMarker>(&[0x81, 0x01]).is_err());
     }
 
     #[test]
