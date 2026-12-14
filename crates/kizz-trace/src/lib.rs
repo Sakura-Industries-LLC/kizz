@@ -1365,11 +1365,7 @@ impl AllowList {
     }
 
     /// Whether a call of kind `call` on a socket of `protocol` (`None` when the
-    /// tracer did not learn it) may reach `destination`: some entry has the
-    /// destination's address and port and allows the protocol
-    /// ([`AllowedProtocol::allows`]). An IPv4-mapped IPv6 destination matches as
-    /// its IPv4 address, and the scope of an IPv6 destination is ignored. A connect
-    /// and a send are matched alike.
+    /// tracer did not learn it) may reach `destination`; see [`Self::matches`].
     #[must_use]
     pub fn allows(
         &self,
@@ -1377,13 +1373,58 @@ impl AllowList {
         protocol: Option<Protocol>,
         destination: SocketAddr,
     ) -> bool {
-        let (CallKind::Connect | CallKind::Send) = call;
+        self.matches(call, protocol, destination).is_some()
+    }
+
+    /// How a call of kind `call` on a socket of `protocol` (`None` when the
+    /// tracer did not learn it) to `destination` matches the list, or `None`
+    /// when it may not reach it.
+    ///
+    /// [`AllowMatch::Exact`]: some entry has the destination's address and port
+    /// and allows the protocol ([`AllowedProtocol::allows`]). An IPv4-mapped
+    /// IPv6 destination matches as its IPv4 address, and the scope of an IPv6
+    /// destination is ignored.
+    ///
+    /// [`AllowMatch::Probe`]: a UDP `connect` that no entry matches exactly is
+    /// matched more loosely, for the probe that glibc's `getaddrinfo` makes to
+    /// sort the addresses it found: it is allowed when some entry, of any
+    /// protocol, has the destination's address, and the port is either a port
+    /// that some entry allows for that address or 0. Port 0 is allowed for a UDP
+    /// `connect` only; a send, and a connect of any other protocol, needs an
+    /// exact match. A socket connected only as a probe must send nothing: the
+    /// tracer shuts it down for writing before the `connect` runs.
+    #[must_use]
+    pub fn matches(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> Option<AllowMatch> {
         let address = destination.ip().to_canonical();
         let port = destination.port();
-        self.entries.iter().any(|entry| {
+        if self.entries.iter().any(|entry| {
             entry.address == address && entry.port == port && entry.protocol.allows(protocol)
-        })
+        }) {
+            return Some(AllowMatch::Exact);
+        }
+        let probe = call == CallKind::Connect && protocol == Some(Protocol::Udp);
+        (probe
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.address == address && (port == 0 || entry.port == port)))
+        .then_some(AllowMatch::Probe)
     }
+}
+
+/// How an allowed call matched an [`AllowList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AllowMatch {
+    /// An entry has the destination's address and port and allows the protocol.
+    Exact,
+    /// A UDP `connect` allowed only as glibc's `getaddrinfo` probe; its socket
+    /// must not send.
+    Probe,
 }
 
 impl fmt::Display for AllowList {
@@ -2242,12 +2283,12 @@ mod tests {
     };
 
     use super::{
-        AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowedProtocol,
-        BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput, Connection, DenialReason,
-        EchoSink, ExtendedAttributes, FileMetadata, FirstReads, IncompleteReason, MachineState,
-        NetworkAccess, NetworkDenial, NotAbsoluteError, Observations, Outcome, Process,
-        ProcessTree, Program, Protocol, RunRequest, RunResult, Signal, Termination, TraceError,
-        Tracer, same_peer, unnamed_error,
+        AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowMatch,
+        AllowedProtocol, BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput,
+        Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
+        IncompleteReason, MachineState, NetworkAccess, NetworkDenial, NotAbsoluteError,
+        Observations, Outcome, Process, ProcessTree, Program, Protocol, RunRequest, RunResult,
+        Signal, Termination, TraceError, Tracer, same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -3016,6 +3057,15 @@ mod tests {
         list.allows(CallKind::Connect, protocol, destination.parse().unwrap())
     }
 
+    /// Whether `list` allows a send on `protocol` to `destination`.
+    fn sends(
+        list: &AllowList,
+        protocol: Option<Protocol>,
+        destination: &str,
+    ) -> bool {
+        list.allows(CallKind::Send, protocol, destination.parse().unwrap())
+    }
+
     /// A `Tcp` entry allows TCP (MPTCP included) and no other protocol, a `Udp`
     /// entry UDP only, and an `Any` entry every protocol, also one the tracer did not
     /// learn; another protocol or an unknown one matches `Any` only.
@@ -3032,7 +3082,7 @@ mod tests {
             Some(Protocol::from_number(262)),
             "10.0.0.1:22"
         ));
-        assert!(!connects(&list, Some(Protocol::Udp), "10.0.0.1:22"));
+        assert!(!sends(&list, Some(Protocol::Udp), "10.0.0.1:22"));
         assert!(!connects(&list, Some(Protocol::Other(132)), "10.0.0.1:22"));
         assert!(!connects(&list, None, "10.0.0.1:22"));
         assert!(connects(&list, Some(Protocol::Udp), "10.0.0.2:53"));
@@ -3081,11 +3131,7 @@ mod tests {
             Some(Protocol::Tcp),
             "[::ffff:192.0.2.1]:443"
         ));
-        assert!(!connects(
-            &list,
-            Some(Protocol::Udp),
-            "[::ffff:192.0.2.1]:443"
-        ));
+        assert!(!sends(&list, Some(Protocol::Udp), "[::ffff:192.0.2.1]:443"));
         assert!(connects(&list, Some(Protocol::Udp), "192.0.2.2:53"));
         assert!(connects(
             &list,
@@ -3110,6 +3156,54 @@ mod tests {
             list.to_string(),
             "TCP:192.0.2.1:443, UDP:192.0.2.2:53, TCP:[2001:db8::1]:22, ANY:[fe80::1]:22"
         );
+    }
+
+    /// A UDP `connect` sends nothing: it is allowed when an entry of any protocol
+    /// has the address and the port is a port of any entry for that address, or
+    /// 0 (glibc's `getaddrinfo` probe). Sends, and other connects, match exactly.
+    #[test]
+    fn a_udp_connect_is_matched_as_the_getaddrinfo_probe() {
+        let list = AllowList::new([
+            entry(AllowedProtocol::Tcp, "127.0.0.1", 8080),
+            entry(AllowedProtocol::Udp, "127.0.0.1", 9090),
+            entry(AllowedProtocol::Tcp, "::1", 22),
+        ]);
+        let udp = Some(Protocol::Udp);
+        let tcp = Some(Protocol::Tcp);
+        // The address allowed by another protocol's rule, at its own port.
+        assert!(connects(&list, udp, "127.0.0.1:8080"));
+        // The port of another rule for the same address.
+        assert!(connects(&list, udp, "127.0.0.1:9090"));
+        assert!(connects(&list, udp, "[::ffff:127.0.0.1]:8080"));
+        // Port 0.
+        assert!(connects(&list, udp, "127.0.0.1:0"));
+        assert!(connects(&list, udp, "[::1]:0"));
+        assert!(connects(&list, udp, "[::1]:22"));
+        // A port no rule names.
+        assert!(!connects(&list, udp, "127.0.0.1:7070"));
+        assert!(!connects(&list, udp, "[::1]:23"));
+        // An address no rule names, with port 0 or a named port.
+        assert!(!connects(&list, udp, "127.0.0.2:0"));
+        assert!(!connects(&list, udp, "127.0.0.2:8080"));
+        // A TCP connect to port 0, or to the UDP rule's port.
+        assert!(!connects(&list, tcp, "127.0.0.1:0"));
+        assert!(!connects(&list, tcp, "127.0.0.1:9090"));
+        assert!(connects(&list, tcp, "127.0.0.1:8080"));
+        // Another or an unknown protocol gets no probe allowance.
+        assert!(!connects(&list, None, "127.0.0.1:0"));
+        assert!(!connects(&list, Some(Protocol::Other(132)), "127.0.0.1:0"));
+        // Sends stay under the exact match.
+        assert!(!sends(&list, udp, "127.0.0.1:8080"));
+        assert!(!sends(&list, udp, "127.0.0.1:0"));
+        assert!(sends(&list, udp, "127.0.0.1:9090"));
+        // Only an exact match lets the socket send afterwards.
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let connect = |protocol, text| list.matches(CallKind::Connect, protocol, at(text));
+        assert_eq!(connect(udp, "127.0.0.1:9090"), Some(AllowMatch::Exact));
+        assert_eq!(connect(udp, "127.0.0.1:8080"), Some(AllowMatch::Probe));
+        assert_eq!(connect(udp, "127.0.0.1:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect(tcp, "127.0.0.1:8080"), Some(AllowMatch::Exact));
+        assert_eq!(connect(udp, "127.0.0.1:7070"), None);
     }
 
     /// The peer of an allowed `connect` matches its destination only with the same

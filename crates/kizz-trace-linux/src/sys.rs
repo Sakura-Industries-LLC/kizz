@@ -665,6 +665,24 @@ pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
     Ok(protocol)
 }
 
+/// Stop the socket `socket` from sending, with `shutdown(SHUT_WR)`, so that
+/// every later send on it, also through another descriptor of the same socket,
+/// fails with `EPIPE`.
+///
+/// A UDP socket that is not connected yet answers `ENOTCONN` but is shut down
+/// for writing all the same, so that error counts as success.
+///
+/// # Errors
+///
+/// Any other error of `shutdown`, after which the socket may still send.
+pub(crate) fn stop_sending(socket: &OwnedFd) -> io::Result<()> {
+    // SAFETY: `shutdown` takes a descriptor, which `socket` owns, and a flag.
+    match check(unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_WR) }) {
+        Err(error) if error.raw_os_error() != Some(libc::ENOTCONN) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// The peer of the socket `socket`, as `getpeername` gives it: `Some` for an
 /// IPv4 or IPv6 peer, and `None` for a peer of another family.
 ///

@@ -1,4 +1,5 @@
 ACCMODE
+addrinfo
 addrs
 allocative
 alpn
@@ -202,6 +203,7 @@ flowinfo
 fopen
 fpath
 fprog
+freeaddrinfo
 fremovexattr
 frsize
 fsconfig
@@ -320,6 +322,7 @@ netlink
 newfstatat
 NEWNET
 NEWNS
+NEWUSER
 NEWUTS
 nfds
 nlink
@@ -335,6 +338,7 @@ nosort
 NOSYSTEM
 NOTIF
 nsec
+nsswitch
 NSYNC
 nxdomain
 objectname

@@ -231,8 +231,9 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Accesses, BeforeWrite, CallKind, Connection, DenialReason, FirstReads,
-    IncompleteReason, NetworkAccess, NetworkDenial, ProcessTree, Protocol, RunRequest, Termination,
+    AbsolutePath, Accesses, AllowMatch, BeforeWrite, CallKind, Connection, DenialReason,
+    FirstReads, IncompleteReason, NetworkAccess, NetworkDenial, ProcessTree, Protocol, RunRequest,
+    Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -1323,19 +1324,33 @@ impl<'a> Tree<'a> {
         } else {
             CallKind::Send
         };
-        let refused = call
-            .destinations()
-            .find(|destination| !list.allows(kind, Some(protocol), *destination));
-        if let Some(destination) = refused {
-            let reason = DenialReason::NotAllowed;
-            self.deny(
-                pid,
-                Some(registers),
-                name,
-                Some(protocol),
-                Some(destination),
-                reason,
-            );
+        let mut probe = false;
+        for destination in call.destinations() {
+            match list.matches(kind, Some(protocol), destination) {
+                Some(AllowMatch::Exact) => {},
+                Some(AllowMatch::Probe) => probe = true,
+                None => {
+                    let reason = DenialReason::NotAllowed;
+                    self.deny(
+                        pid,
+                        Some(registers),
+                        name,
+                        Some(protocol),
+                        Some(destination),
+                        reason,
+                    );
+                    return Err(Denied);
+                },
+            }
+        }
+        // A UDP `connect` allowed only as glibc's probe must leave a socket that
+        // sends nothing, since later sends on a connected socket are not
+        // stopped. Shutting it down for writing before the call runs leaves no
+        // window for another thread; if that fails, the call is denied.
+        if probe && let Err(error) = sys::stop_sending(&socket) {
+            let detail = format!("could not stop descriptor {fd} from sending: {error}");
+            let reason = DenialReason::UninspectableSocket { detail };
+            self.deny(pid, Some(registers), name, Some(protocol), first, reason);
             return Err(Denied);
         }
         Ok(Some((socket, protocol)))
