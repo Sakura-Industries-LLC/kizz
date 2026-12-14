@@ -196,7 +196,7 @@ fn script(
                     termination = Termination::Signaled(9);
                     break;
                 }
-                connections.insert(Connection::Ip(destination));
+                connections.insert(Connection::Ip(destination, None));
             },
             "unix" => {
                 let socket =

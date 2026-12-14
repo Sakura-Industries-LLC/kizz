@@ -1472,16 +1472,18 @@ fn machine_record(state: &MachineState) -> MachineStateRecord {
     }
 }
 
-/// The connection `connection` that the tracer reported, as a record keeps it.
+/// The connection `connection` that the tracer reported, as a record keeps it:
+/// an IPv4 or IPv6 connection by its address and port, without the protocol,
+/// which is live data only and is never stored.
 fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
     match connection {
-        kizz_trace::Connection::Ip(SocketAddr::V4(address)) => {
+        kizz_trace::Connection::Ip(SocketAddr::V4(address), _) => {
             Connection::Ipv4 {
                 address: address.ip().octets(),
                 port: address.port(),
             }
         },
-        kizz_trace::Connection::Ip(SocketAddr::V6(address)) => {
+        kizz_trace::Connection::Ip(SocketAddr::V6(address), _) => {
             Connection::Ipv6 {
                 address: address.ip().octets(),
                 port: address.port(),
@@ -1500,7 +1502,8 @@ fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
 }
 
 /// The connections `connections` that the tracer reported, as a record keeps them:
-/// sorted and without repeats.
+/// sorted and without repeats, so that two that differ only in their protocol
+/// are stored as one.
 fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Connection> {
     connections
         .iter()
@@ -3435,7 +3438,7 @@ mod tests {
 
     use kizz_threads::LOCK_PATIENCE;
 
-    use super::{WARNINGS, lock, step_lock};
+    use super::{WARNINGS, lock, step_lock, stored_connections};
 
     /// The short patience of the tests, in place of the engine's default,
     /// [`LOCK_PATIENCE`], so a lock that stays held fails at once.
@@ -3468,5 +3471,22 @@ mod tests {
             "the test waited {:?}",
             started.elapsed()
         );
+    }
+
+    /// The protocol of a live connection is not stored: two connections that
+    /// differ only in their protocol, or in whether it is known, store as one
+    /// record of the address and port.
+    #[test]
+    fn stored_connections_drop_the_protocol() {
+        let address = "127.0.0.1:80".parse().unwrap();
+        let live = std::collections::BTreeSet::from([
+            kizz_trace::Connection::Ip(address, None),
+            kizz_trace::Connection::Ip(address, Some(kizz_trace::Protocol::Tcp)),
+            kizz_trace::Connection::Ip(address, Some(kizz_trace::Protocol::Udp)),
+        ]);
+        assert_eq!(stored_connections(&live), [kizz_store::Connection::Ipv4 {
+            address: [127, 0, 0, 1],
+            port: 80,
+        }]);
     }
 }

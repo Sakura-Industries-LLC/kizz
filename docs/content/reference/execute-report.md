@@ -165,7 +165,12 @@ in the order they started:
   its number and `not started`.
 * Under it, each program: `program`, its path, `inherited` when the process runs it because its creator ran it, and its arguments.
 * Under each program, its paths grouped by access kind: a line with the kind, then each path with its outcomes,
-  and last a `connections:` group with each connection: `ip` and the address, `unix` and the path, or `abstract` and the name.
+  and last a `connections:` group with each connection: `ip`, the protocol when kizz knows it, and the address,
+  such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path; or `abstract` and the name.
+  Kizz knows the protocol of a connection only when it inspected the socket to check the call,
+  so `kizz execute` and a step with `network=True`, whose calls kizz does not check, do not show it.
+  The protocol is live data: the record of a step never keeps it,
+  and two connections that differ only in their protocol are one connection to `kizz why`.
   A group with nothing in it is left out.
 
 The task program of `kizz run` follows the commands: `task program:` and the task, with its paths grouped by access kind.
@@ -365,7 +370,7 @@ every other character below U+0020 as `\u00` and two lowercase hexadecimal digit
 
 `format` is `kizz-execute`, and `version` is 1.
 A new field may appear without a new version, but a field that changes its meaning or disappears raises the version.
-The `denial` of a command and its members, for example, came without a new version.
+The `denial` of a command and its members, for example, came without a new version, and so did a connection's `protocol`.
 So a program that reads a report should check `format` and `version`, and ignore fields that it does not know.
 
 ### Fields that some objects lack
@@ -374,7 +379,7 @@ Every field below is always present in the mode that holds it, `null` when it ha
 
 * an outcome has `code`, `signal` or `error`, as its `kind` says;
 * a process's `exit` has `code` or `signal`, as its `kind` says;
-* a connection has `address`, `path` or `name`, as its `kind` says.
+* a connection has `address` and `protocol`, `path` or `name`, as its `kind` says.
 
 An observation's `access` object holds only the access kinds that its path had.
 Some fields are in hierarchical reports only, and some in compact reports only, as each entry below says.
@@ -1132,6 +1137,7 @@ An array of outcome strings, when the path's extended attributes were read or li
 ### `commands[].processes[].programs[].connections`
 
 An array of the connections that the program made to the network or to Unix sockets, sorted, each once; hierarchical reports only.
+An IP connection appears once for each protocol that it was made with, and once more when kizz did not learn the protocol.
 Kizz cannot see what came back over a connection.
 
 ### `commands[].processes[].programs[].connections[].kind`
@@ -1142,6 +1148,15 @@ or `abstract` for a Unix socket in the abstract namespace; hierarchical reports 
 ### `commands[].processes[].programs[].connections[].address`
 
 A string, the address and port, such as `127.0.0.1:80` or `[::1]:443`, only when `kind` is `ip`; hierarchical reports only.
+
+### `commands[].processes[].programs[].connections[].protocol`
+
+A string, the protocol of the socket, only when `kind` is `ip`: `tcp`, `udp`,
+or `protocol` and the kernel's number of another protocol, such as `protocol 132`, as for `commands[].denial.protocol`;
+or `null` when kizz did not learn it.
+Kizz learns it only when it inspects the socket to check the call,
+so it is `null` for `kizz execute` and for a step with `network=True`; hierarchical reports only.
+The protocol is live data and is never stored.
 
 ### `commands[].processes[].programs[].connections[].path`
 
@@ -1312,6 +1327,11 @@ A string, `ip`, `unix` or `abstract`, as for a program's connections; compact re
 ### `connections[].address`
 
 A string, the address and port, only when `kind` is `ip`; compact reports only.
+
+### `connections[].protocol`
+
+A string, the protocol of the socket, or `null` when kizz did not learn it, only when `kind` is `ip`,
+as for a program's connections; compact reports only.
 
 ### `connections[].path`
 

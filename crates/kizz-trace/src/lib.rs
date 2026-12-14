@@ -1145,13 +1145,16 @@ impl fmt::Display for IncompleteReason {
 /// A connection that a process of the run made to a service outside the trace,
 /// whose answer is an input that the tracer cannot see.
 ///
-/// Connections are ordered by their kind, then by address or path, so a set of
-/// them is sorted and without repeats.
+/// Connections are ordered by their kind, then by address or path, then by
+/// protocol, so a set of them is sorted and without repeats.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Connection {
-    /// An IPv4 or IPv6 address and port. An IPv6 address keeps its scope, and its
-    /// flow information is zero, because it does not name a destination.
-    Ip(SocketAddr),
+    /// An IPv4 or IPv6 address and port, and the protocol of the socket when the
+    /// tracer learned it, which it does only when it checks the call against an
+    /// allow-list ([`NetworkAccess::Allow`]). An IPv6 address keeps its scope,
+    /// and its flow information is zero, because it does not name a destination.
+    /// The protocol is live data: it is reported, never stored.
+    Ip(SocketAddr, Option<Protocol>),
     /// A Unix socket by its path, absolute and normalized like every recorded
     /// path.
     UnixPath(AbsolutePath),
@@ -1169,7 +1172,7 @@ impl fmt::Display for Connection {
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
         match self {
-            Self::Ip(address) => write!(f, "{address}"),
+            Self::Ip(address, _) => write!(f, "{address}"),
             Self::UnixPath(path) => write!(f, "Unix socket {path}"),
             Self::UnixAbstract(name) => {
                 write!(f, "abstract Unix socket @{}", name.escape_ascii())
@@ -2659,21 +2662,27 @@ mod tests {
         assert!(result.is_complete());
     }
 
-    /// Connections read as an address and port, or as a Unix socket by path or
-    /// abstract name with its unprintable bytes escaped, and sort by kind, then by
-    /// address, path or name, without repeats.
+    /// Connections read as an address and port, whatever their protocol, or as a
+    /// Unix socket by path or abstract name with its unprintable bytes escaped,
+    /// and sort by kind, then by address, path or name, then by protocol, without
+    /// repeats.
     #[test]
     fn connections_display_and_sort() {
-        let v4 = Connection::Ip("127.0.0.1:80".parse().unwrap());
-        let v6 = Connection::Ip(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            443,
-            0,
-            2,
-        )));
+        let v4 = Connection::Ip("127.0.0.1:80".parse().unwrap(), None);
+        let v4_tcp = Connection::Ip("127.0.0.1:80".parse().unwrap(), Some(Protocol::Tcp));
+        let v6 = Connection::Ip(
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                443,
+                0,
+                2,
+            )),
+            Some(Protocol::Udp),
+        );
         let unix = Connection::UnixPath(path("/run/kizz.sock"));
         let abstract_name = Connection::UnixAbstract(b"kizz\0x".to_vec());
         assert_eq!(v4.to_string(), "127.0.0.1:80");
+        assert_eq!(v4_tcp.to_string(), "127.0.0.1:80");
         assert_eq!(v6.to_string(), "[fe80::1%2]:443");
         assert_eq!(unix.to_string(), "Unix socket /run/kizz.sock");
         assert_eq!(
@@ -2684,11 +2693,13 @@ mod tests {
             abstract_name.clone(),
             unix.clone(),
             v6.clone(),
+            v4_tcp.clone(),
             v4.clone(),
             v4.clone(),
         ]);
         assert_eq!(set.into_iter().collect::<Vec<_>>(), [
             v4,
+            v4_tcp,
             v6,
             unix,
             abstract_name
@@ -2965,7 +2976,7 @@ mod tests {
             detail: "the tracer lost a process".to_owned(),
         };
         let connections = BTreeSet::from([
-            Connection::Ip("127.0.0.1:80".parse().unwrap()),
+            Connection::Ip("127.0.0.1:80".parse().unwrap(), None),
             Connection::UnixAbstract(b"kizz".to_vec()),
         ]);
         let denial = NetworkDenial {

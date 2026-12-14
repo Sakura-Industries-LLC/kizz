@@ -162,9 +162,9 @@ impl JsonField {
 ///
 /// An object holds only some of its fields when its kind says so: an outcome has
 /// `code`, `signal` or `error`, a process's `exit` has `code` or `signal`, and a
-/// connection has `address`, `path` or `name`. Every other field is always
-/// present, `null` when it has no value; so is a command's `denial`, whose
-/// object always holds all of its fields.
+/// connection has `address` and `protocol`, `path` or `name`. Every other field
+/// is always present, `null` when it has no value; so is a command's `denial`,
+/// whose object always holds all of its fields.
 pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("format"),
     JsonField::both("version"),
@@ -251,6 +251,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::hierarchical("commands[].processes[].programs[].connections"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].kind"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].address"),
+    JsonField::hierarchical("commands[].processes[].programs[].connections[].protocol"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].path"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].name"),
     JsonField::both("task_program"),
@@ -288,6 +289,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::compact("connections"),
     JsonField::compact("connections[].kind"),
     JsonField::compact("connections[].address"),
+    JsonField::compact("connections[].protocol"),
     JsonField::compact("connections[].path"),
     JsonField::compact("connections[].name"),
 ];
@@ -1240,12 +1242,14 @@ fn outcome_list<'a>(outcomes: impl Iterator<Item = &'a Outcome>) -> String {
     outcomes.join(", ")
 }
 
-/// A connection as text shows it: `ip ADDRESS`, `unix PATH` or `abstract NAME`,
-/// with the path and the name as [`lossy`] makes them, escaped as [`escape_text`]
-/// escapes them.
+/// A connection as text shows it: `ip`, the protocol when it is known, and the
+/// address, such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix PATH`; or
+/// `abstract NAME`, with the path and the name as [`lossy`] makes them, escaped
+/// as [`escape_text`] escapes them.
 fn connection_text(connection: &Connection) -> String {
     match connection {
-        Connection::Ip(address) => format!("ip {address}"),
+        Connection::Ip(address, Some(protocol)) => format!("ip {protocol} {address}"),
+        Connection::Ip(address, None) => format!("ip {address}"),
         Connection::UnixPath(path) => format!("unix {}", text_path(path.as_path())),
         Connection::UnixAbstract(name) => {
             format!("abstract {}", escape_text(&String::from_utf8_lossy(name)))
@@ -1765,30 +1769,41 @@ fn json_observations(observations: &Observations) -> Json {
 }
 
 /// The JSON of `connections`: each with its `kind`, `ip`, `unix` or `abstract`,
-/// and its `address`, `path` or `name`.
+/// and its `address` and `protocol`, `null` when it is unknown, its `path` or its
+/// `name`.
 fn json_connections(connections: &BTreeSet<Connection>) -> Json {
     Json::Array(
         connections
             .iter()
             .map(|connection| {
-                let (kind, member) = match connection {
-                    Connection::Ip(address) => {
-                        ("ip", ("address", Json::String(address.to_string())))
+                let (kind, members) = match connection {
+                    Connection::Ip(address, protocol) => {
+                        ("ip", vec![
+                            ("address", Json::String(address.to_string())),
+                            (
+                                "protocol",
+                                protocol.map_or(Json::Null, |protocol| {
+                                    Json::String(protocol_name(protocol))
+                                }),
+                            ),
+                        ])
                     },
                     Connection::UnixPath(path) => {
-                        ("unix", ("path", Json::String(lossy_path(path.as_path()))))
+                        ("unix", vec![(
+                            "path",
+                            Json::String(lossy_path(path.as_path())),
+                        )])
                     },
                     Connection::UnixAbstract(name) => {
-                        (
-                            "abstract",
-                            (
-                                "name",
-                                Json::String(String::from_utf8_lossy(name).into_owned()),
-                            ),
-                        )
+                        ("abstract", vec![(
+                            "name",
+                            Json::String(String::from_utf8_lossy(name).into_owned()),
+                        )])
                     },
                 };
-                Json::Object(vec![("kind", Json::text(kind)), member])
+                let mut object = vec![("kind", Json::text(kind))];
+                object.extend(members);
+                Json::Object(object)
             })
             .collect(),
     )

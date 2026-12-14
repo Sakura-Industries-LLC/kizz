@@ -1085,7 +1085,8 @@ fn skipped_uninspectable(
 }
 
 /// Check that `result` is a run that ended normally, with no denial, and that
-/// recorded the connection to `destination`; or return `false` when
+/// recorded the connection to `destination` with the protocol of its socket,
+/// which a run with a list learns; or return `false` when
 /// [`skipped_uninspectable`] skips `test`.
 fn assert_allowed(
     test: &str,
@@ -1098,16 +1099,19 @@ fn assert_allowed(
     assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
     assert_eq!(result.denial, None);
     assert!(
-        result.connections.contains(&Connection::Ip(destination)),
+        result.connections.iter().any(|connection| {
+            matches!(connection, Connection::Ip(address, Some(_)) if *address == destination)
+        }),
         "{result:?}"
     );
     Ok(true)
 }
 
 /// The checks of a list that holds only `TCP:<ip>:<port>`: a TCP `connect` to
-/// that port reaches the listener, and the command goes on; a UDP `sendto` to the
-/// same port is denied as UDP and delivers nothing; a TCP `connect` to another
-/// port of `ip` is denied as TCP and reaches nothing.
+/// that port reaches the listener, the command goes on, and the connection
+/// carries TCP; a UDP `sendto` to the same port is denied as UDP and delivers
+/// nothing; a TCP `connect` to another port of `ip` is denied as TCP and reaches
+/// nothing.
 fn check_a_tcp_rule(
     test: &str,
     ip: IpAddr,
@@ -1126,6 +1130,12 @@ fn check_a_tcp_rule(
         return Ok(());
     }
     assert!(!accepted_nothing(&listener)?);
+    assert!(
+        result
+            .connections
+            .contains(&Connection::Ip(address, Some(Protocol::Tcp))),
+        "{result:?}"
+    );
 
     let request = helper("udp_sendto", &workspace.root, &target, network.clone())?;
     let result = run(&request)?;
@@ -1610,7 +1620,7 @@ fn a_tcp_connect_under_allow_all_succeeds_and_is_recorded() {
     assert_eq!(result.denial, None);
     assert_eq!(
         result.connections,
-        [Connection::Ip(address)].into_iter().collect()
+        [Connection::Ip(address, None)].into_iter().collect()
     );
     assert!(!accepted_nothing(&listener).unwrap());
 }
@@ -2275,7 +2285,9 @@ fn an_exact_udp_rule_lets_a_connected_socket_send() {
 /// under `TCP:` rules for both addresses and the port. The UDP probe with which
 /// glibc sorts the two addresses goes to the port of the service, and to port 0
 /// without a service. (glibc makes no probe for a numeric address, which has
-/// only one address to sort.)
+/// only one address to sort.) Each connection carries the protocol of its
+/// socket, so the UDP probe and the TCP connect to the same address and port are
+/// two connections.
 #[test]
 fn getaddrinfo_runs_under_tcp_rules() {
     let test = "getaddrinfo_runs_under_tcp_rules";
@@ -2325,16 +2337,34 @@ fn getaddrinfo_runs_under_tcp_rules() {
             return;
         }
         let expected = match service {
-            Some(_) => vec![address.to_string(), second.to_string()],
+            Some(_) => {
+                vec![
+                    format!("TCP {address}"),
+                    format!("UDP {address}"),
+                    format!("UDP {second}"),
+                ]
+            },
             None => {
                 vec![
-                    "127.0.0.1:0".to_owned(),
-                    address.to_string(),
-                    "127.0.0.2:0".to_owned(),
+                    "UDP 127.0.0.1:0".to_owned(),
+                    format!("TCP {address}"),
+                    "UDP 127.0.0.2:0".to_owned(),
                 ]
             },
         };
-        assert_eq!(connections(&result), expected, "service {service:?}");
+        let made: Vec<String> = result
+            .connections
+            .iter()
+            .map(|connection| {
+                match connection {
+                    Connection::Ip(destination, Some(protocol)) => {
+                        format!("{protocol} {destination}")
+                    },
+                    other => format!("unknown protocol {other}"),
+                }
+            })
+            .collect();
+        assert_eq!(made, expected, "service {service:?}");
         assert!(!accepted_nothing(&listener).unwrap());
         listener.set_nonblocking(false).unwrap();
     }

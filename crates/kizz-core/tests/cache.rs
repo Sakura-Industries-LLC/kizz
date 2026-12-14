@@ -1720,21 +1720,24 @@ fn an_incomplete_run_with_unknown_system_calls_keeps_its_reason() -> TestResult 
 }
 
 /// The connections that the outcome tracer's `connect` runs make in the task
-/// directory `dir`: the IPv4 address 127.0.0.1 on port 8080, twice, the IPv6
-/// address `::1` on port 443, the Unix socket `run/s.sock` in `dir`, and the
-/// abstract Unix socket `kizz` followed by a zero byte.
+/// directory `dir`: the IPv4 address 127.0.0.1 on port 8080, twice, once with an
+/// unknown protocol and once over TCP, which a record keeps as one, since it
+/// never stores the protocol; the IPv6 address `::1` on port 443, the Unix
+/// socket `run/s.sock` in `dir`, and the abstract Unix socket `kizz` followed by
+/// a zero byte.
 fn connections_made(dir: &AbsolutePath) -> BTreeSet<Connection> {
     [
-        Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080))),
+        Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080)), None),
         Connection::UnixAbstract(b"kizz\0".to_vec()),
         Connection::UnixPath(dir.join("run/s.sock")),
-        Connection::Ip(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            443,
-            0,
-            0,
-        ))),
-        Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080))),
+        Connection::Ip(
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0)),
+            None,
+        ),
+        Connection::Ip(
+            SocketAddr::from(([127, 0, 0, 1], 8080)),
+            Some(kizz_trace::Protocol::Tcp),
+        ),
     ]
     .into_iter()
     .collect()

@@ -171,7 +171,7 @@ fn ordered<T>(
 
 /// The compiler of the full fixture's second process: failed probes with two error
 /// names, an outcome `unknown`, a listed directory, an extended attribute, an IP
-/// and a Unix connection, and an unknown system call.
+/// connection over TCP and a Unix connection, and an unknown system call.
 fn compiler(reversed: bool) -> TestResult<Program> {
     let mut compiler = program(
         b"/usr/bin/cc",
@@ -190,7 +190,7 @@ fn compiler(reversed: bool) -> TestResult<Program> {
     )?;
     compiler.connections = ordered(
         vec![
-            Connection::Ip("127.0.0.1:80".parse()?),
+            Connection::Ip("127.0.0.1:80".parse()?, Some(Protocol::Tcp)),
             Connection::UnixPath(absolute(b"/run/cc.sock")?),
         ],
         reversed,
@@ -749,7 +749,7 @@ command 1: sh build.sh 'two words' '' 'caf�'
         xattr:
           /work/main.c: ENODATA
         connections:
-          ip 127.0.0.1:80
+          ip TCP 127.0.0.1:80
           unix /run/cc.sock
       program /usr/bin/ld: ld -o 'hello world'
         read:
@@ -898,7 +898,7 @@ exec:
 xattr:
   /work/main.c: ENODATA
 connections:
-  ip 127.0.0.1:80
+  ip TCP 127.0.0.1:80
   unix /run/cc.sock
   abstract cc-lock
 ";
@@ -1154,7 +1154,8 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
               "connections": [
                 {
                   "kind": "ip",
-                  "address": "127.0.0.1:80"
+                  "address": "127.0.0.1:80",
+                  "protocol": "tcp"
                 },
                 {
                   "kind": "unix",
@@ -1796,7 +1797,8 @@ const FULL_COMPACT_JSON: &str = r#"{
   "connections": [
     {
       "kind": "ip",
-      "address": "127.0.0.1:80"
+      "address": "127.0.0.1:80",
+      "protocol": "tcp"
     },
     {
       "kind": "unix",
@@ -2860,15 +2862,26 @@ fn add_observations(
     Ok(())
 }
 
-/// A JSON connection as text shows it: its kind, then its address, path or name,
-/// escaped as [`escaped`] escapes it.
+/// A JSON connection as text shows it: its kind, then the protocol of an IP
+/// connection when it is known, as text names it (`TCP` for `tcp`, `UDP` for
+/// `udp`), then its address, path or name, escaped as [`escaped`] escapes it.
 fn connection_line(connection: &Value) -> TestResult<String> {
     let kind = string(member(connection, "kind")?)?;
     let target = ["address", "path", "name"]
         .into_iter()
         .find_map(|key| connection.get(key))
         .ok_or("a connection has no address, path or name")?;
-    Ok(format!("{kind} {}", escaped(string(target)?)))
+    let protocol = match connection.get("protocol") {
+        None | Some(Value::Null) => String::new(),
+        Some(protocol) => {
+            match string(protocol)? {
+                "tcp" => "TCP ".to_owned(),
+                "udp" => "UDP ".to_owned(),
+                other => format!("{other} "),
+            }
+        },
+    };
+    Ok(format!("{kind} {protocol}{}", escaped(string(target)?)))
 }
 
 /// Every program of every process of every command of the hierarchical JSON

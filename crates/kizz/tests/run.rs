@@ -23,7 +23,7 @@ use std::{
     collections::BTreeSet,
     error::Error,
     fs,
-    io::{self, BufRead as _, BufReader, Lines},
+    io::{self, BufRead as _, BufReader, Lines, Write as _},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
@@ -1096,6 +1096,120 @@ fn run_output_of_a_denied_command_holds_the_denial() -> TestResult {
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
         "the listener accepted a connection"
+    );
+    Ok(())
+}
+
+/// The connections of the JSON report `report`: in a hierarchical report those of
+/// every program of every process of every command, in a compact one its
+/// top-level `connections`.
+fn report_connections(report: &Value) -> Vec<&Value> {
+    if at(report, "/mode") == "compact" {
+        return elements(report, "/connections").collect();
+    }
+    elements(report, "/commands")
+        .flat_map(|command| elements(command, "/processes"))
+        .flat_map(|process| elements(process, "/programs"))
+        .flat_map(|program| elements(program, "/connections"))
+        .collect()
+}
+
+/// Whether a run that failed with `report`, the JSON observation report, failed
+/// only because the tracer could not inspect the socket, as when a seccomp filter
+/// installed before kizz's own refuses `pidfd_getfd`, and
+/// `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS` is `1`, which then skips the test with a
+/// notice.
+fn skipped_uninspectable(report: &Value) -> TestResult<bool> {
+    let skip =
+        std::env::var_os("KIZZ_TEST_SKIP_BLOCKED_SYSCALLS").is_some_and(|value| value == "1");
+    let uninspectable = elements(report, "/commands")
+        .any(|command| at(command, "/denial/reason") == "uninspectable_socket");
+    if skip && uninspectable {
+        writeln!(
+            io::stderr(),
+            "NOTICE: the tracer could not inspect the socket, as when a seccomp filter \
+             installed before kizz's own refuses `pidfd_getfd`, so \
+             KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1 skipped the test"
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// `kizz run --output --json` of a task whose list allows its TCP connect to a
+/// loopback listener shows the allowed connection with the protocol `tcp`, in
+/// both modes, since the tracer learned the protocol when it checked the call;
+/// `kizz execute --json` of the same command, which allows every call unchecked,
+/// shows the connection with a `null` protocol. The protocol is live data only:
+/// the report has it, the stored record never does.
+#[test]
+fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let port = address.port();
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    // Each mode runs in a fresh project and cache, so its step runs instead of
+    // coming from the cache, where a report has no connection.
+    let connecting = || -> TestResult<Project> {
+        let project = Project::new()?;
+        project.task(
+            "kizz.md",
+            "Connect",
+            "connect runnable",
+            &format!("run(\"bash\", \"-c\", \"{script}\", network = [\"TCP:127.0.0.1:{port}\"])"),
+        )?;
+        Ok(project)
+    };
+    for (flags, name) in [
+        (&["--json"][..], "hierarchical.json"),
+        (&["--json", "--compact"][..], "compact.json"),
+    ] {
+        let project = connecting()?;
+        let output = format!("--output={name}");
+        let args: Vec<&str> = ["run"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain([output.as_str(), "connect"])
+            .collect();
+        let run = project.run("", &args)?;
+        let report: Value = serde_json::from_str(&fs::read_to_string(project.root.join(name))?)?;
+        if run.status != Some(0) && skipped_uninspectable(&report)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(0), "{name}: {run:?}");
+        let connections = report_connections(&report);
+        let expected = serde_json::json!({
+            "kind": "ip",
+            "address": address.to_string(),
+            "protocol": "tcp",
+        });
+        assert!(
+            connections.contains(&&expected),
+            "{name}: {expected} in {report}"
+        );
+    }
+    let project = Project::new()?;
+    let run = project.run("", &[
+        "execute",
+        "--json",
+        "--compact",
+        "--output=execute.json",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(project.root.join("execute.json"))?)?;
+    let expected = serde_json::json!({
+        "kind": "ip",
+        "address": address.to_string(),
+        "protocol": null,
+    });
+    assert!(
+        report_connections(&report).contains(&&expected),
+        "{expected} in {report}"
     );
     Ok(())
 }

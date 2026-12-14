@@ -156,6 +156,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
                 connections.insert(Connection::Ip(
                     rest.parse::<SocketAddr>()
                         .map_err(|error| tracer_failure(&error))?,
+                    None,
                 ));
             },
             "unix" => {

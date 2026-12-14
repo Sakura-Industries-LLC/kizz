@@ -573,6 +573,11 @@ struct Pending {
     /// that the loop allowed and the socket's protocol: when the call returns,
     /// the socket's peer must be that destination (see [`Tree::check_peer`]).
     approved: Option<(SocketAddr, Protocol)>,
+    /// In [`NetworkAccess::Allow`], the protocol of the socket of an allowed
+    /// network call, which its IPv4 and IPv6 connections carry (see
+    /// [`Tree::finish`]); `None` in the other modes, which do not inspect the
+    /// socket of an allowed call.
+    protocol: Option<Protocol>,
 }
 
 /// What the loop knows about one traced thread.
@@ -847,6 +852,7 @@ impl<'a> Tree<'a> {
             caller,
             before_writes,
             socket,
+            protocol,
             ..
         } = pending;
         // The copy of the socket of an allowed network call lives until the
@@ -868,7 +874,18 @@ impl<'a> Tree<'a> {
                 self.outcome.first_reads.note_before_write_at(&path);
             }
         }
-        let connections = call.connections(result);
+        // In `Allow`, the IPv4 and IPv6 connections carry the protocol of the
+        // socket that the loop learned at the entry.
+        let connections: Vec<_> = call
+            .connections(result)
+            .into_iter()
+            .map(|connection| {
+                match connection {
+                    Connection::Ip(address, None) => Connection::Ip(address, protocol),
+                    other => other,
+                }
+            })
+            .collect();
         if let (Some(processes), Some(caller)) = (self.processes.as_mut(), caller) {
             processes.connect(caller, connections.iter().cloned());
         }
@@ -1183,15 +1200,15 @@ impl<'a> Tree<'a> {
         };
         // Only a `connect` gives its socket a peer, which must be the one
         // destination that the loop allowed.
-        let (socket, approved) = match inspected {
+        let (socket, approved, protocol) = match inspected {
             Some((socket, protocol)) => {
                 let approved = (call.name() == "connect")
                     .then(|| call.destinations().next())
                     .flatten()
                     .map(|destination| (destination, protocol));
-                (Some(socket), approved)
+                (Some(socket), approved, Some(protocol))
             },
-            None => (None, None),
+            None => (None, None, None),
         };
         let (caller, vector) = if self.processes.is_some() {
             (
@@ -1214,6 +1231,7 @@ impl<'a> Tree<'a> {
             before_writes,
             socket,
             approved,
+            protocol,
         };
         let earlier = self
             .tracees

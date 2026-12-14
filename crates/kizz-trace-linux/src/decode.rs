@@ -1068,7 +1068,7 @@ impl Call {
             .is_some_and(|errno| NOT_FOUND.into_iter().any(|code| i64::from(code) == errno));
         self.connections
             .iter()
-            .filter(|connection| matches!(connection, Connection::Ip(_)) || !not_found)
+            .filter(|connection| matches!(connection, Connection::Ip(..)) || !not_found)
             .cloned()
             .collect()
     }
@@ -1087,7 +1087,7 @@ impl Call {
     pub(crate) fn destinations(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.connections.iter().filter_map(|connection| {
             match connection {
-                Connection::Ip(destination) => Some(*destination),
+                Connection::Ip(destination, _) => Some(*destination),
                 Connection::UnixPath(_) | Connection::UnixAbstract(_) => None,
             }
         })
@@ -2216,7 +2216,7 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         }
         let connection = match socket_name(bytes) {
             None => return,
-            Some(SocketName::Ip(destination)) => Connection::Ip(destination),
+            Some(SocketName::Ip(destination)) => Connection::Ip(destination, None),
             Some(SocketName::Abstract(name)) => Connection::UnixAbstract(name),
             Some(SocketName::Path(path)) => {
                 let Some(resolved) = self.socket_path(&path, kinds) else {
