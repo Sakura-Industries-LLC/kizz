@@ -156,7 +156,8 @@ pub use lookup::{
 };
 pub use names::{NameCache, NameCacheError, NameLookups, WARM_TIMEOUT};
 pub use network::{
-    DEFAULT_PORT, NetworkPolicy, NetworkRule, RuleError, RuleHost, RuleProblem, RuleProtocol,
+    DEFAULT_PORT, DNS_PORT, NetworkPolicy, NetworkRule, RuleError, RuleHost, RuleProblem,
+    RuleProtocol, SystemNameservers,
 };
 pub use observe::{
     HashCounter, Observed, access_bits, changed_after_read, is_kernel_path, kernel_links, observe,

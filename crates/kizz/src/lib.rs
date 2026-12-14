@@ -25,3 +25,5 @@ mod run;
 mod signals;
 mod ui;
 mod why;
+
+pub use resolvers::ResolverSet;

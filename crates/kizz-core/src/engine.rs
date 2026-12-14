@@ -170,7 +170,7 @@ use std::{
     fmt,
     io::{self, IsTerminal as _},
     mem,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -211,7 +211,7 @@ use crate::{
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
     names::{NameCache, NameLookups},
-    network::NetworkPolicy,
+    network::{NetworkPolicy, SystemNameservers},
     observe::{changed_after_read, is_device, is_device_state, observe},
     outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
     patterns::PathPatterns,
@@ -461,10 +461,19 @@ pub struct Engine<'a> {
     name_lookups: &'a dyn NameLookups,
     /// The shared name cache of the invocation, made on first use.
     names: OnceLock<NameCache>,
+    /// The nameservers of the system's `resolv.conf`, asked for the first time a
+    /// step with a list of rules runs: none unless
+    /// [`Engine::with_system_nameservers`] gives them.
+    system_nameservers: &'a dyn SystemNameservers,
+    /// The nameservers once asked for.
+    nameservers: OnceLock<Vec<IpAddr>>,
 }
 
 /// The resolvers of an engine that was given none.
 static NO_NAME_LOOKUPS: Vec<Arc<dyn NameLookup>> = Vec::new();
+
+/// The nameservers of an engine that was given none.
+static NO_NAMESERVERS: Vec<IpAddr> = Vec::new();
 
 /// Why an interactive task cannot have the terminal: the precondition that failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -623,6 +632,8 @@ impl<'a> Engine<'a> {
             terminal: &StandardInput,
             name_lookups: &NO_NAME_LOOKUPS,
             names: OnceLock::new(),
+            system_nameservers: &NO_NAMESERVERS,
+            nameservers: OnceLock::new(),
         }
     }
 
@@ -645,10 +656,29 @@ impl<'a> Engine<'a> {
             .get_or_init(|| NameCache::new(self.name_lookups.lookups()))
     }
 
+    /// The engine, which allows UDP and TCP port 53 of the nameservers that
+    /// `nameservers` gives to every step with a list of rules. They are asked for
+    /// once, when the first such step is about to run. Without it, no nameserver is
+    /// allowed.
+    #[must_use]
+    pub fn with_system_nameservers(
+        mut self,
+        nameservers: &'a dyn SystemNameservers,
+    ) -> Self {
+        self.system_nameservers = nameservers;
+        self
+    }
+
+    /// The nameservers of the system, which the first call asks for.
+    fn system_nameservers(&self) -> &[IpAddr] {
+        self.nameservers
+            .get_or_init(|| self.system_nameservers.nameservers())
+    }
+
     /// The network access of the command of `step`, which is about to run traced.
     /// For a list of rules, the step's names are warmed in the shared cache first,
     /// and the step fails when one of them is unresolved; the allow-list then holds
-    /// this step's rules alone.
+    /// this step's rules alone and port 53 of the system's nameservers.
     fn network_access(
         &self,
         step: &StepSpec,
@@ -665,7 +695,9 @@ impl<'a> Engine<'a> {
         if !unresolved.is_empty() {
             return Err(StepError::new(unresolved_message(cache, &unresolved)));
         }
-        Ok(NetworkAccess::Allow(step.network.activate(cache)))
+        Ok(NetworkAccess::Allow(
+            step.network.activate(cache, self.system_nameservers()),
+        ))
     }
 
     /// The engine, which asks `terminal` whether an interactive task can have the

@@ -27,12 +27,15 @@ use std::{
     net::IpAddr,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use kizz_core::{
-    BuildOutcome, BuildReport, Engine, NameLookups, NoEvents, PrintSink, TargetExpr, TaskInfo,
-    WorkerPool, build, load,
+    BuildOutcome, BuildReport, Engine, NameLookups, NoEvents, PrintSink, SystemNameservers,
+    TargetExpr, TaskInfo, WorkerPool, build, load,
 };
 use kizz_resolve::{HostName, NameLookup, fake::FakeLookup};
 use kizz_store::Store;
@@ -197,11 +200,22 @@ impl Fixture {
     }
 
     /// One build of the tasks of target `ci` with `tracer` and the resolvers
-    /// `lookups`.
+    /// `lookups`, without system nameservers.
     fn build(
         &self,
         tracer: &FakeTracer,
         lookups: &dyn NameLookups,
+    ) -> TestResult<BuildReport> {
+        self.build_with_nameservers(tracer, lookups, &Vec::<IpAddr>::new())
+    }
+
+    /// One build of the tasks of target `ci` with `tracer`, the resolvers `lookups`
+    /// and the system nameservers `nameservers`.
+    fn build_with_nameservers(
+        &self,
+        tracer: &FakeTracer,
+        lookups: &dyn NameLookups,
+        nameservers: &dyn SystemNameservers,
     ) -> TestResult<BuildReport> {
         let pool = WorkerPool::new()?;
         let project = load(self.project.path(), &pool)?;
@@ -217,7 +231,8 @@ impl Fixture {
         .into();
         let store = Store::open(self.cache.path())?;
         let engine = Engine::new(tracer, &store, &NoEcho, Cancellation::new(), None, &pool)
-            .with_name_lookups(lookups);
+            .with_name_lookups(lookups)
+            .with_system_nameservers(nameservers);
         let report = build(&engine, &tasks, &[], None, &caller, &NoPrint, &NoEvents)?;
         drop(engine);
         store.close()?;
@@ -315,6 +330,79 @@ fn each_step_gets_only_its_own_addresses() -> TestResult {
     );
     let asked: Vec<HostName> = fake.calls().into_iter().flatten().collect();
     assert_eq!(asked, [name("a.example")?, name("b.example")?]);
+    Ok(())
+}
+
+/// System nameservers that count how often they are asked for.
+struct CountedNameservers {
+    /// The nameservers.
+    servers: Vec<IpAddr>,
+    /// How often they were asked for.
+    asked: AtomicUsize,
+}
+
+impl SystemNameservers for CountedNameservers {
+    fn nameservers(&self) -> Vec<IpAddr> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.servers.clone()
+    }
+}
+
+/// Every list of rules, the empty one too, gets UDP and TCP port 53 of each system
+/// nameserver, IPv4 and IPv6, after its own rules and nothing else; `network=False`
+/// and `network=True` get no allowance; the nameservers are asked for once.
+#[test]
+fn every_list_gets_port_53_of_the_system_nameservers() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        ("Empty", "run(\"tool\", \"empty\", network = [])"),
+        (
+            "Other",
+            "run(\"tool\", \"other\", network = [\"UDP:10.0.0.9:53\"])",
+        ),
+        ("Denied", "run(\"tool\", \"denied\", network = False)"),
+        ("Open", "run(\"tool\", \"open\", network = True)"),
+    ])?;
+    let nameservers = CountedNameservers {
+        servers: vec![ip("127.0.0.1")?, ip("::1")?],
+        asked: AtomicUsize::new(0),
+    };
+    let lookups: Vec<Arc<dyn NameLookup>> = Vec::new();
+    let tracer = FakeTracer::default();
+    let report = fixture.build_with_nameservers(&tracer, &lookups, &nameservers)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    let dns = |extra: Vec<AllowEntry>| -> TestResult<NetworkAccess> {
+        let mut entries = extra;
+        entries.extend([
+            entry(AllowedProtocol::Udp, "127.0.0.1", 53)?,
+            entry(AllowedProtocol::Tcp, "127.0.0.1", 53)?,
+            entry(AllowedProtocol::Udp, "::1", 53)?,
+            entry(AllowedProtocol::Tcp, "::1", 53)?,
+        ]);
+        Ok(allow(entries))
+    };
+    assert_eq!(tracer.access("tool empty")?, dns(Vec::new())?);
+    assert_eq!(
+        tracer.access("tool other")?,
+        dns(vec![entry(AllowedProtocol::Udp, "10.0.0.9", 53)?])?
+    );
+    assert_eq!(tracer.access("tool denied")?, NetworkAccess::Deny);
+    assert_eq!(tracer.access("tool open")?, NetworkAccess::AllowAll);
+    assert_eq!(nameservers.asked.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// Without system nameservers, a list of rules gets only its own rules: no other
+/// DNS server is allowed unless a rule names it.
+#[test]
+fn no_nameserver_gives_no_allowance() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[("Empty", "run(\"tool\", \"empty\", network = [])")])?;
+    let lookups: Vec<Arc<dyn NameLookup>> = Vec::new();
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(tracer.access("tool empty")?, allow(Vec::new()));
     Ok(())
 }
 

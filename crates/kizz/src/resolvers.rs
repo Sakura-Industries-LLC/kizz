@@ -16,6 +16,11 @@
 //! The servers serve kizz's own lookups only and are never added to the allow-list of
 //! any command.
 //!
+//! The set also gives the engine the nameservers of `/etc/resolv.conf`, which every
+//! list of rules allows on UDP and TCP port 53: the file is read once, the first time
+//! the engine asks, and a file that is missing, unreadable or names no server gives
+//! none.
+//!
 //! `kizz build` and `kizz run` make their set once, right after parsing, and pass it
 //! to the engine of the command through its options
 //! ([`crate::build::EngineOptions`]).
@@ -23,12 +28,38 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
+    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
-use kizz_core::NameLookups;
+use kizz_core::{NameLookups, SystemNameservers};
 use kizz_dns::{DnsError, DnsLookup, SYSTEM_RESOLVER};
-use kizz_resolve::{DnsServer, HostName, LookupError, NameLookup};
+use kizz_resolve::{DnsServer, HostName, LookupError, NameLookup, nameservers};
+
+/// The resolver configuration of the system, whose nameservers the allow-lists get.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// What the engine of `kizz build` and `kizz run` gets from the binary: the
+/// resolvers of kizz's own lookups and the nameservers that the allow-lists get.
+pub trait ResolverSet: NameLookups + SystemNameservers + Send {}
+
+impl<T: NameLookups + SystemNameservers + Send> ResolverSet for T {}
+
+/// The set of a command that looks no name up: no resolver and no nameserver.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NoResolvers;
+
+impl NameLookups for NoResolvers {
+    fn lookups(&self) -> Vec<Arc<dyn NameLookup>> {
+        Vec::new()
+    }
+}
+
+impl SystemNameservers for NoResolvers {
+    fn nameservers(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+}
 
 /// One resolver of the set, before it starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +120,11 @@ pub(crate) struct Resolvers {
     environment: BTreeMap<String, String>,
     /// The resolvers once started.
     started: OnceLock<Vec<Arc<dyn NameLookup>>>,
+    /// The resolver configuration whose nameservers the allow-lists get:
+    /// [`RESOLV_CONF`], or another file in the unit tests.
+    resolv_conf: PathBuf,
+    /// The nameservers of `resolv_conf` once read.
+    nameservers: OnceLock<Vec<IpAddr>>,
 }
 
 impl Resolvers {
@@ -102,6 +138,21 @@ impl Resolvers {
             servers,
             environment,
             started: OnceLock::new(),
+            nameservers: OnceLock::new(),
+            resolv_conf: PathBuf::from(RESOLV_CONF),
+        }
+    }
+
+    /// The set, whose nameservers come from the file `resolv_conf` instead of
+    /// [`RESOLV_CONF`].
+    #[cfg(test)]
+    fn with_resolv_conf(
+        self,
+        resolv_conf: PathBuf,
+    ) -> Self {
+        Self {
+            resolv_conf,
+            ..self
         }
     }
 
@@ -167,6 +218,16 @@ impl NameLookups for Resolvers {
     }
 }
 
+impl SystemNameservers for Resolvers {
+    fn nameservers(&self) -> Vec<IpAddr> {
+        self.nameservers
+            .get_or_init(|| {
+                std::fs::read_to_string(&self.resolv_conf).map_or_default(|text| nameservers(&text))
+            })
+            .clone()
+    }
+}
+
 /// The message of the start failure `error`.
 fn error_text(error: &DnsError) -> String {
     error.to_string()
@@ -195,11 +256,12 @@ impl std::fmt::Debug for Resolvers {
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
+        fs,
         net::IpAddr,
         sync::Arc,
     };
 
-    use kizz_core::NameLookups;
+    use kizz_core::{NameLookups, SystemNameservers};
     use kizz_resolve::{DnsServer, HostName, LookupError, fake::FakeLookup};
 
     use super::{Member, Resolvers};
@@ -269,5 +331,34 @@ mod tests {
         assert_eq!(shared.len(), 2);
         assert!(Arc::ptr_eq(&shared[1], &started[1]));
         assert_eq!(Member::Server(&extra).name(), extra.to_string());
+    }
+
+    /// The nameservers are those of the resolver configuration alone, never an
+    /// extra server; the file is read once, so a later change is not seen.
+    #[test]
+    fn the_nameservers_of_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resolv.conf");
+        fs::write(&file, "nameserver 127.0.0.1\nnameserver ::1\n").unwrap();
+        let resolvers = Resolvers::new(vec![server("127.0.0.3")], BTreeMap::new())
+            .with_resolv_conf(file.clone());
+        let expected: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+        assert_eq!(resolvers.nameservers(), expected);
+        fs::write(&file, "nameserver 127.0.0.2\n").unwrap();
+        assert_eq!(resolvers.nameservers(), expected);
+        assert!(!resolvers.has_started());
+    }
+
+    /// A missing file, or one that names no server, gives no nameserver.
+    #[test]
+    fn no_file_or_no_server_gives_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Resolvers::new(vec![server("127.0.0.3")], BTreeMap::new())
+            .with_resolv_conf(dir.path().join("missing"));
+        assert_eq!(missing.nameservers(), Vec::<IpAddr>::new());
+        let file = dir.path().join("resolv.conf");
+        fs::write(&file, "search example\noptions ndots:1\n").unwrap();
+        let empty = Resolvers::new(Vec::new(), BTreeMap::new()).with_resolv_conf(file);
+        assert_eq!(empty.nameservers(), Vec::<IpAddr>::new());
     }
 }

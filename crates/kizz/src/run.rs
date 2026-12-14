@@ -339,7 +339,8 @@ fn run_named(
     .with_command_name("kizz run")
     .with_report(destination.is_some())
     .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
-    .with_name_lookups(&*options.build.engine.resolvers);
+    .with_name_lookups(&*options.build.engine.resolvers)
+    .with_system_nameservers(&*options.build.engine.resolvers);
     let render = Render {
         base: cwd.to_path_buf(),
         home,
@@ -721,9 +722,7 @@ mod tests {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
                     offline: false,
-                    resolvers: std::sync::Arc::new(Vec::<
-                        std::sync::Arc<dyn kizz_resolve::NameLookup>,
-                    >::new()),
+                    resolvers: std::sync::Arc::new(crate::resolvers::NoResolvers),
                 },
             },
         }

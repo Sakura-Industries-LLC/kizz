@@ -157,11 +157,10 @@ use std::{
 
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
-    FileReason, Found, LoadError, LoadNotice, NameLookups, PRELOAD_FILE_NAME, Pass, PrintSink,
-    ProgramWrite, Project, Render, RunReport, StepConnections, StepDecision, StepError,
-    StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls,
-    Unsettled, Warning, WorkerPool, build_scoped, cache_knowledge, detail_lines, identities, load,
-    order_to_write, preload,
+    FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
+    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
+    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning, WorkerPool,
+    build_scoped, cache_knowledge, detail_lines, identities, load, order_to_write, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label,
@@ -182,6 +181,7 @@ use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
     fetchers,
+    resolvers::ResolverSet,
     signals::InteractiveSignals,
     ui,
 };
@@ -213,8 +213,9 @@ pub(crate) struct EngineOptions {
     pub offline: bool,
     /// The resolvers of the engine's name lookups, from `--dns-server` and
     /// `KIZZ_DNS_SERVERS` ([`crate::resolvers`]); none starts until the engine
-    /// asks for them.
-    pub resolvers: Arc<dyn NameLookups + Send>,
+    /// asks for them. The set also gives the nameservers of `/etc/resolv.conf`,
+    /// whose port 53 every list of rules allows.
+    pub resolvers: Arc<dyn ResolverSet>,
 }
 
 impl std::fmt::Debug for EngineOptions {
@@ -552,7 +553,8 @@ fn build_selected(
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
     .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
-    .with_name_lookups(&*resolvers);
+    .with_name_lookups(&*resolvers)
+    .with_system_nameservers(&*resolvers);
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),
@@ -2248,7 +2250,6 @@ mod tests {
         progress::{self, BuildCounts},
         task_id,
     };
-    use kizz_resolve::NameLookup;
     use kizz_store::{Explanation, Reason, Store, Verdict};
     use kizz_threads::{
         LOCK_PATIENCE,
@@ -2543,7 +2544,7 @@ mod tests {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
                     offline: false,
-                    resolvers: Arc::new(Vec::<Arc<dyn NameLookup>>::new()),
+                    resolvers: Arc::new(crate::resolvers::NoResolvers),
                 },
             },
             engine,

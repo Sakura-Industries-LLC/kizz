@@ -19,12 +19,17 @@ use std::{
 };
 
 use bpaf::{Args, Bpaf, ParseFailure, Parser};
-use kizz_core::NameLookups;
-use kizz_resolve::{DnsServer, DnsServerError, NameLookup};
+use kizz_resolve::{DnsServer, DnsServerError};
 
 #[cfg(debug_assertions)]
 use crate::environment::TEST_FAULT;
-use crate::{complete, environment::DNS_SERVERS, help, resolvers::Resolvers, ui};
+use crate::{
+    complete,
+    environment::DNS_SERVERS,
+    help,
+    resolvers::{NoResolvers, ResolverSet, Resolvers},
+    ui,
+};
 
 /// The exit status for usage and configuration errors, and for scaffolded commands.
 pub const USAGE_ERROR: u8 = 2;
@@ -70,7 +75,7 @@ impl Cli {
     /// the set of resolvers of the engine of `kizz build` and `kizz run`.
     pub fn exec(
         self,
-        resolvers: Arc<dyn NameLookups + Send>,
+        resolvers: Arc<dyn ResolverSet>,
     ) -> ExitCode {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
@@ -260,7 +265,7 @@ fn emit_completions(shell: complete::Shell) -> ExitCode {
 fn build(
     command: Command,
     verbose: bool,
-    resolvers: Arc<dyn NameLookups + Send>,
+    resolvers: Arc<dyn ResolverSet>,
 ) -> ExitCode {
     match command {
         Command::Build {
@@ -374,9 +379,9 @@ pub fn run() -> ExitCode {
             // The extra DNS servers are checked before anything runs; the set of
             // resolvers goes to the command's engine, and starts nothing until the
             // engine asks for it. A command without a set gets an empty one.
-            let resolvers: Arc<dyn NameLookups + Send> = match command_resolvers(&parsed.command) {
+            let resolvers: Arc<dyn ResolverSet> = match command_resolvers(&parsed.command) {
                 Ok(Some(resolvers)) => Arc::new(resolvers),
-                Ok(None) => Arc::new(Vec::<Arc<dyn NameLookup>>::new()),
+                Ok(None) => Arc::new(NoResolvers),
                 Err(message) => {
                     parsed.color.apply();
                     ui::print_error(&message);
