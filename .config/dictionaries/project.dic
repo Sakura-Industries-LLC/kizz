@@ -1,6 +1,7 @@
 ACCMODE
 addrs
 allocative
+alpn
 amazonaws
 apos
 arrayref
@@ -312,6 +313,7 @@ msgqueue
 mtimes
 munmap
 namelen
+ndots
 nenv
 netlink
 newfstatat
@@ -333,6 +335,7 @@ NOSYSTEM
 NOTIF
 nsec
 NSYNC
+nxdomain
 objectname
 objecttype
 ONSTACK
@@ -371,7 +374,9 @@ QCMD
 quic
 quot
 quotactl
+rcgen
 rchunks
+rdata
 RDONLY
 RDWR
 readlink

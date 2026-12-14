@@ -1,0 +1,39 @@
+[package]
+name = "kizz-dns"
+version = "0.0.1"
+description = "The kizz name lookup through DNS: the system resolver and extra servers over UDP, TCP, TLS and HTTPS, with hickory-resolver."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Opens `DnsLookup::system_with` and `DnsLookup::server_with`, through which the
+# crate's own tests give a `resolv.conf` text and a port, trusted certificates and
+# the timeout. The `kizz` binary never enables it.
+testing = []
+
+[dependencies]
+# No default features: the system configuration and tokio, and TLS and HTTPS
+# through rustls with aws-lc-rs only, so neither ring nor webpki-roots is built.
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["https-aws-lc-rs", "system-config", "tls-aws-lc-rs", "tokio"] }
+kizz-resolve = { path = "../kizz-resolve", version = "0.0.1" }
+kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+kizz-dns = { path = ".", features = ["testing"] }
+# The crate's tests start DNS servers on loopback, with a test certificate for the
+# TLS and HTTPS ones.
+bytes = "1.12.1"
+h2 = "0.4.21"
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
+http = "1.5.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }

@@ -2,6 +2,7 @@
 members = [
     "crates/kizz",
     "crates/kizz-core",
+    "crates/kizz-dns",
     "crates/kizz-fetch",
     "crates/kizz-fetch-net",
     "crates/kizz-resolve",
