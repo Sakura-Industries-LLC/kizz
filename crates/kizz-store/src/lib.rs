@@ -31,6 +31,8 @@
 //! * [`clone`]: clones of the database under `<cache>/clones/`, made by reflink, hard
 //!   link or copy, which a build or a run uses as its private database and holds locked;
 //!   [`orphans`] finds the clones that no process holds.
+//! * [`merge`](mod@merge): the merge of a clone's journal into the canonical database,
+//!   where the newest stamp of each key wins.
 
 pub mod clone;
 pub mod content;
@@ -40,6 +42,7 @@ pub mod identity;
 pub mod location;
 pub mod lock;
 pub mod machine;
+pub mod merge;
 pub mod outputs;
 pub mod records;
 pub mod stamp;
@@ -76,6 +79,7 @@ pub use machine::{
     DiskRecord, FileSystemRecord, KernelRecord, LimitRecord, MachineChange, MachinePart,
     MachineStateRecord, MemoryRecord, machine_changes, machine_changes_text,
 };
+pub use merge::{MERGE_BATCH, MergeError, MergeFailure, MergeReport, Mismatch, merge};
 pub use outputs::{OUTPUTS_DIR, OutputFiles};
 pub use records::{
     DeleteMarker, DeletedKey, Family, FetchDecision, FetchExplanation, FetchKind, Generation,

@@ -1113,6 +1113,69 @@ impl Txn<'_> {
         Ok(newest)
     }
 
+    /// Writes `value`, a stamp and the bytes of a record as [`Txn::get_raw`] gives
+    /// them, at the full database key `key`, replacing any value there, and removes
+    /// the key's delete marker, if there is one, in the same transaction: a winning
+    /// write of a merge, which keeps the clone's stamp. It writes no journal entry.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a key of a family that the merge never writes:
+    /// `meta/`, the journal, the markers, or no family; [`StoreError::Encode`] when
+    /// the envelope cannot be encoded, and [`StoreError::Database`] when the
+    /// transaction is read-only.
+    pub(crate) fn put_raw(
+        &mut self,
+        key: &[u8],
+        value: &RawValue,
+    ) -> Result<(), StoreError> {
+        let family = merged_family(key)?;
+        let mut encoder = Encoder::new(Vec::new());
+        encoder
+            .array(2)
+            .and_then(|encoder| encoder.encode(value.stamp))
+            .map_err(|error| {
+                StoreError::Encode {
+                    family,
+                    message: error.to_string(),
+                }
+            })?;
+        let mut bytes = encoder.into_writer();
+        bytes.extend_from_slice(&value.record);
+        self.inner.set(key, bytes)?;
+        let marker = database_key::<DeleteMarker>(&DeletedKey(key.to_vec()));
+        if self.inner.get(&marker)?.is_some() {
+            self.inner.delete(&marker)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the value at the full database key `key`, if there is one, and
+    /// writes the key's delete marker with `stamp` in the same transaction: a
+    /// winning delete of a merge, which keeps the stamp of the clone's delete. It
+    /// writes no journal entry.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a key of a family that the merge never
+    /// deletes, as for [`Txn::put_raw`]; [`StoreError::Encode`] when the marker
+    /// cannot be encoded, and [`StoreError::Database`] when the transaction is
+    /// read-only.
+    pub(crate) fn delete_raw(
+        &mut self,
+        key: &[u8],
+        stamp: Stamp,
+    ) -> Result<(), StoreError> {
+        merged_family(key)?;
+        self.inner.delete(key)?;
+        let marker = encode_value(&DeleteMarker, Some(stamp))?;
+        self.inner.set(
+            database_key::<DeleteMarker>(&DeletedKey(key.to_vec())),
+            marker,
+        )?;
+        Ok(())
+    }
+
     /// Notes `change` as the last change of the full database key `key`, with
     /// `stamp`, or a new stamp when there is none, for the journal of a store that
     /// journals.
@@ -1392,6 +1455,14 @@ const fn is_marked_family(family: Family) -> bool {
         family,
         Family::Meta | Family::Journal | Family::Deleted | Family::Reset
     )
+}
+
+/// The family of the full database key `key` when a merge writes or deletes keys of
+/// it: every family that can have a delete marker.
+fn merged_family(key: &[u8]) -> Result<Family, StoreError> {
+    Family::of_key(key)
+        .filter(|family| is_marked_family(*family))
+        .ok_or_else(|| StoreError::NotStamped { key: key.to_vec() })
 }
 
 /// Unit tests for the parts of the store that need no database.
