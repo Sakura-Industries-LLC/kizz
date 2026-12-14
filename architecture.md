@@ -447,6 +447,7 @@ A status is the short status kind alone, or the kind with one count in parenthes
 | `untraced` | The command runs untraced. |
 | `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that something other than the command changed while it ran, after the command read them, or of the system calls that the tracer does not know. |
 | `failed before` | The task fails again from the cache without running a command. |
+| `denied` | The tracer denied a network call of the command, which its `network` argument does not allow: the build stopped, and the run stored no record. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
 * The count is present whenever the reason has a list, with the singular for one, such as `env changed (1 variable)`,

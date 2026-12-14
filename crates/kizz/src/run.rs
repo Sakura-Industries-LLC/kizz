@@ -532,6 +532,12 @@ fn finish(
     for step in report.unchecked() {
         output.warn(output.unchecked(&step));
     }
+    if report.denial.is_some() {
+        ui::print_error(
+            "the run stopped at a denied network call: it started nothing new, and the denied \
+             run was not recorded",
+        );
+    }
     let (verdict, status) = if report.interrupted {
         ui::print_error(
             "the run was interrupted: it started nothing new, the running command was \
@@ -773,6 +779,7 @@ mod tests {
             previous_duration_nanos: None,
             rewritten: Vec::new(),
             interactive: false,
+            denied: false,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

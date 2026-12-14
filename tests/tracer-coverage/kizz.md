@@ -19,9 +19,11 @@ run("cc", "-std=gnu11", "-Wall", "-Wextra", "-pthread", "-o", "coverage", "cover
 
 The program runs with an empty environment, and its name has a `/`, so kizz looks nothing up.
 Its result is cached, and every access it makes is recorded.
+It connects and sends to loopback addresses, which only `network=True` allows,
+so its connections are recorded and warn about nothing.
 
 ```starlark test tags=[coverage-test]
-run("./coverage", capture="merged", expect=[0])
+run("./coverage", capture="merged", expect=[0], network=True)
 ```
 
 ## Rewrite what the program read

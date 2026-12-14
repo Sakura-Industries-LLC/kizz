@@ -34,10 +34,11 @@
 //! The expectation file also lists the connections that the run must record, on
 //! lines of their own: the portable core and the Linux section connect and send to
 //! Unix sockets under their output directories and, through UDP sockets, to
-//! loopback addresses on fixed ports, one for each call. The end-to-end test
-//! compares the record's connections with those for its platform exactly, and the
-//! build, run with `--verbose`, must print the line of their kind once, with the whole
-//! warning under it. Each call that connects has a connection line of its own, made
+//! loopback addresses on fixed ports, one for each call. The step sets
+//! `network = True`, which allows those IP calls, records them, and warns about
+//! none. The end-to-end test compares the record's connections with those for its
+//! platform exactly, and the build, run with `--verbose`, must print no warning
+//! of their kind. Each call that connects has a connection line of its own, made
 //! through `syscall()`.
 //!
 //! Another end-to-end test builds `coverage-changes` in its own copy, after
@@ -2056,19 +2057,19 @@ fn the_tracer_records_every_access_of_the_coverage_program() -> TestResult {
     if run.status != Some(0) {
         problems.push("kizz build coverage-test failed".to_owned());
     }
-    problems.extend(warning_problems(
-        &run,
-        &[
-            "`./coverage`",
-            "made socket calls to ",
-            "\n    127.0.0.1:47011",
-            "\n    127.0.0.1:47012",
-            "\n    Unix socket `out/core/stream.sock`",
-            "kizz cannot see what came back, and its result is still cached",
-            "set `network = True` if this is expected",
-        ],
-        "network or socket connection",
-    ));
+    // The step sets `network = True`, so its connections, IP and Unix socket alike,
+    // are recorded and warn about nothing.
+    let warned = run
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("warning: ") && line.contains("network or socket"))
+        .count();
+    if warned != 0 {
+        problems.push(format!(
+            "kizz build coverage-test printed {warned} connection warnings, where none is \
+             expected"
+        ));
+    }
     runs.push(run);
 
     let task = TaskId {

@@ -477,6 +477,7 @@ statfs
 statvfs
 statx
 stdinput
+strncpy
 stylesheet
 subsec
 subshell
@@ -511,6 +512,7 @@ TSTP
 uapi
 uncacheable
 uninit
+unistd
 unlinkat
 unlockpt
 unreaped

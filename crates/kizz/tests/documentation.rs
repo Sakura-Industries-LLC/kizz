@@ -3174,7 +3174,7 @@ fn the_reference_lists_the_statuses_of_the_spec() -> io::Result<()> {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../architecture.md"))?;
     let reference = read_page(COMMAND_LINE)?;
     let expected = status_rows(&spec);
-    assert_eq!(expected.len(), 12, "{expected:?}");
+    assert_eq!(expected.len(), 13, "{expected:?}");
     assert_eq!(status_rows(&reference), expected);
     Ok(())
 }

@@ -1527,7 +1527,7 @@ impl Output<'_> {
                 .all(|fetch| fetch.changed_files() == 0);
         let task_status = progress::task_status(&self.render, result);
         for decision in steps {
-            let carries = !bare || self.render.status(&decision.verdict) != task_status;
+            let carries = !bare || progress::decision_status(&self.render, decision) != task_status;
             ui::print_progress(
                 &progress::step_line_with(&self.render, decision, result.failed_step, carries),
                 self.screen,
@@ -1955,6 +1955,13 @@ impl Output<'_> {
         let status = match &report.outcome {
             BuildOutcome::Succeeded => 0,
             BuildOutcome::Failed { .. } | BuildOutcome::NotSettled { .. } => TASK_FAILED,
+            BuildOutcome::Denied { .. } => {
+                ui::print_error(&format!(
+                    "the {noun} stopped at a denied network call: it started nothing new, \
+                     and the denied run was not recorded"
+                ));
+                TASK_FAILED
+            },
             BuildOutcome::Interrupted => {
                 ui::print_error(&format!(
                     "the {noun} was interrupted: it started nothing new, the running command \
@@ -2017,7 +2024,11 @@ impl Output<'_> {
     ) -> u8 {
         let result = &report.result;
         self.task_finished(1, result);
-        let outcome = if report.interrupted {
+        let outcome = if let Some(denial) = &report.denial {
+            BuildOutcome::Denied {
+                denial: Box::new(denial.clone()),
+            }
+        } else if report.interrupted {
             BuildOutcome::Interrupted
         } else if let Err(failure) = &result.result {
             BuildOutcome::Failed {
@@ -2360,6 +2371,7 @@ mod tests {
                         previous_duration_nanos: None,
                         rewritten: Vec::new(),
                         interactive: false,
+                        denied: false,
                     }
                 })
                 .collect(),

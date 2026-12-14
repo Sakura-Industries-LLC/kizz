@@ -1760,10 +1760,26 @@ fn connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
     ]
 }
 
+/// The Unix socket connections of [`connections_recorded`], the only ones that
+/// warn: an IPv4 or IPv6 connection of a step without `network=True` is denied
+/// by a real tracer, and this fake one, which ignores the policy, only shows that
+/// the engine never warns about one.
+fn unix_connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
+    connections_recorded(fixture)
+        .into_iter()
+        .filter(|connection| {
+            matches!(
+                connection,
+                StoredConnection::UnixPath { .. } | StoredConnection::UnixAbstract { .. }
+            )
+        })
+        .collect()
+}
+
 /// A run that made connections is cached: its record lists each connection once,
-/// sorted, and has no marker, and the engine keeps the run for the warning as
-/// cached. The next build finds the record a cache hit and keeps nothing for a
-/// warning, so a cache hit does not warn.
+/// sorted, and has no marker, and the engine keeps the run's Unix socket
+/// connections for the warning as cached. The next build finds the record a cache
+/// hit and keeps nothing for a warning, so a cache hit does not warn.
 #[test]
 fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1778,7 +1794,7 @@ fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult 
     assert_eq!(first.unknown, Vec::new());
     assert_eq!(first.connections, [StepConnections {
         key,
-        connections: connections_recorded(&fixture),
+        connections: unix_connections_recorded(&fixture),
         cached: true,
     }]);
     let record = fixture.record(&step)?.ok_or("no record")?;
@@ -1795,8 +1811,9 @@ fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult 
 }
 
 /// A run that made connections and is also incompletely traced keeps that reason,
-/// and its marker still lists the connections; the engine keeps the run for the
-/// warning as not cached, and the next build runs it again and warns again.
+/// and its marker still lists the connections; the engine keeps the run's Unix
+/// socket connections for the warning as not cached, and the next build runs it
+/// again and warns again.
 #[test]
 fn an_incomplete_run_with_connections_keeps_its_reason() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1814,7 +1831,7 @@ fn an_incomplete_run_with_connections_keeps_its_reason() -> TestResult {
             built.connections,
             [StepConnections {
                 key,
-                connections: connections_recorded(&fixture),
+                connections: unix_connections_recorded(&fixture),
                 cached: false,
             }],
             "{build}"
@@ -2390,6 +2407,35 @@ fn stamped(step: &StepSpec) -> StepSpec {
         timestamps: true,
         ..step.clone()
     }
+}
+
+/// The store's schema version stays 29, and `network` is in no step key: the
+/// same step with `network=True` and without it has one key, so the record of a
+/// run with `network=True` is a cache hit for the step without it, which then
+/// runs nothing and is neither checked nor denied.
+#[test]
+fn network_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
+    assert_eq!(kizz_store::SCHEMA_VERSION, 29);
+    let fixture = Fixture::new()?;
+    let outcome = fixture.write_old("outcome", "connect")?;
+    let tracer = outcome_tracer(outcome);
+    let denied = fixture.step(&["tool"])?;
+    let allowed = StepSpec {
+        network: true,
+        ..denied.clone()
+    };
+    assert_eq!(
+        step_key(PROGRAM, &denied, 0)?,
+        step_key(PROGRAM, &allowed, 0)?
+    );
+    let first = fixture.build(&tracer, &[&allowed])?;
+    assert!(!first.cached(0)?);
+    assert_eq!(first.connections, Vec::new());
+    let hit = fixture.build(&tracer, &[&denied])?;
+    assert!(hit.cached(0)?);
+    assert_eq!(hit.connections, Vec::new());
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
 }
 
 /// With `timestamps = True`, a read file whose modification time changes while its

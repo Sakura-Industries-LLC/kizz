@@ -173,7 +173,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -185,14 +185,14 @@ use kizz_store::{
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
     MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
     PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, StepExit,
-    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn,
-    Verdict, WrittenBy, machine_changes,
+    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskLabel,
+    TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    FirstReads, MachineState, NetworkAccess, Observations, ProcessTree, RunRequest, RunResult,
-    Termination, TraceError, Tracer,
+    FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree, RunRequest,
+    RunResult, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
@@ -347,6 +347,40 @@ pub struct StepConnections {
     pub cached: bool,
 }
 
+/// A network call of a step's command that the tracer denied, as the engine keeps
+/// it for the build: the build stops after it ("Network policy of commands").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepDenial {
+    /// The step key.
+    pub key: StepKey,
+    /// The task of the step, when the run has one.
+    pub task: Option<TaskLabel>,
+    /// The position of the step in its task's run, counting from zero.
+    pub position: u32,
+    /// The command: the argument vector joined with spaces.
+    pub command: String,
+    /// The step's network rules, as the denial names them, such as
+    /// `network=False`.
+    pub rules: String,
+    /// The denied call, as the tracer reported it.
+    pub denial: NetworkDenial,
+}
+
+impl fmt::Display for StepDenial {
+    /// Two lines: `network call denied: ` and the denied call, then `the step's
+    /// network rules: ` and the rules.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(
+            f,
+            "network call denied: {}\nthe step's network rules: {}",
+            self.denial, self.rules
+        )
+    }
+}
+
 /// What every task of a build shares to run, check, and record its steps.
 pub struct Engine<'a> {
     /// Runs and traces the commands.
@@ -384,6 +418,9 @@ pub struct Engine<'a> {
     unknown_calls: Mutex<Vec<UnknownCalls>>,
     /// The runs of the build that made connections, in the order they ended.
     connections: Mutex<Vec<StepConnections>>,
+    /// The first network call of the build that the tracer denied, which
+    /// cancelled the build.
+    denial: OnceLock<StepDenial>,
     /// Whether a task run that leaves a step unchecked fails when its program
     /// ends, as `kizz build --fail-unchecked` asks.
     fail_unchecked: bool,
@@ -475,6 +512,7 @@ impl fmt::Debug for Engine<'_> {
             )
             .field("unknown_calls", &self.unknown_calls)
             .field("connections", &self.connections)
+            .field("denial", &self.denial)
             .field("fail_unchecked", &self.fail_unchecked)
             .field("command_name", &self.command_name)
             .field("machine_compared", &self.machine_compared)
@@ -563,6 +601,7 @@ impl<'a> Engine<'a> {
             cache_unknown_system_calls: false,
             unknown_calls: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
+            denial: OnceLock::new(),
             fail_unchecked: false,
             command_name: "kizz build",
             machine_compared: Mutex::new(HashSet::new()),
@@ -857,6 +896,26 @@ impl<'a> Engine<'a> {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// The first network call of the build that the tracer denied, which
+    /// cancelled the build, or `None` when the tracer denied none.
+    #[must_use]
+    pub fn denial(&self) -> Option<&StepDenial> {
+        self.denial.get()
+    }
+
+    /// Keep `denial`, unless the build already keeps an earlier one, and request
+    /// the cancellation of the build: no further step starts, and running ones
+    /// stop.
+    fn deny(
+        &self,
+        denial: StepDenial,
+    ) {
+        // The first denial wins; a later one in the same build is only its
+        // step's failure.
+        let _first = self.denial.set(denial);
+        self.cancel.cancel();
     }
 
     /// The store that holds the build's records.
@@ -1478,7 +1537,9 @@ fn kept_output(
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
 /// which a build never asks for and `kizz run --output` does. An interactive step
-/// keeps the terminal, with no `stdin` and no echo.
+/// keeps the terminal, with no `stdin` and no echo. A step without `network`
+/// asks for [`NetworkAccess::Deny`], and one with `network=True` for
+/// [`NetworkAccess::AllowAll`]; a command run untraced is never checked.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
@@ -1503,7 +1564,21 @@ fn run_request(
         echo: live_output.echoes() && !step.interactive,
         tree,
         terminal: step.interactive,
-        network: NetworkAccess::AllowAll,
+        network: if step.network {
+            NetworkAccess::AllowAll
+        } else {
+            NetworkAccess::Deny
+        },
+    }
+}
+
+/// The network rules of `step`, as a denial names them: `network=False` for a
+/// step without `network`, and `network=True` for one with it.
+const fn network_rules(step: &StepSpec) -> &'static str {
+    if step.network {
+        "network=True"
+    } else {
+        "network=False"
     }
 }
 
@@ -2278,6 +2353,7 @@ impl TaskSteps<'_> {
             previous_duration_nanos: previous,
             rewritten: Vec::new(),
             interactive: step.interactive,
+            denied: false,
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2342,6 +2418,7 @@ impl TaskSteps<'_> {
             previous_duration_nanos: pending.previous_duration_nanos,
             rewritten: Vec::new(),
             interactive: step.interactive,
+            denied: false,
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2511,6 +2588,10 @@ impl TaskSteps<'_> {
     /// with. When the engine writes a report, the request asks for the process
     /// tree, and the step's command is kept with its outcome, tree and lookup. A
     /// tracer failure is kept for the rest of the build under the step key.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm for each way a run ends, each short and kept together"
+    )]
     fn run(
         &self,
         step: &StepSpec,
@@ -2538,6 +2619,15 @@ impl TaskSteps<'_> {
         );
         let mut accesses = self.recorded_lookup(checked);
         match result {
+            Ok(RunResult {
+                denial: Some(denial),
+                accesses: touched,
+                ..
+            }) => {
+                accesses.merge(touched);
+                self.engine.states.forget_written(&accesses);
+                Err(self.denied(step, pending, denial))
+            },
             Ok(result) => {
                 let why = self.not_cached_reason(&result);
                 accesses.merge(result.accesses);
@@ -2616,6 +2706,38 @@ impl TaskSteps<'_> {
             },
             Err(error) => self.tracer_failed(pending.key, &error),
         }
+    }
+
+    /// The failure of the step `step` of `pending`, whose command's network call
+    /// `denial` the tracer denied. The run stores no record and leaves an older
+    /// record of its key as it is; the step's decision is marked denied, and the
+    /// engine keeps the denial and cancels the build.
+    fn denied(
+        &self,
+        step: &StepSpec,
+        pending: &Pending,
+        denial: NetworkDenial,
+    ) -> StepError {
+        let kept = StepDenial {
+            key: pending.key,
+            task: self.identity.as_ref().map(TaskIdentity::label),
+            position: pending.position,
+            command: step.command(),
+            rules: network_rules(step).to_owned(),
+            denial,
+        };
+        let failure = StepError::new(&kept);
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == pending.position)
+            {
+                decision.denied = true;
+            }
+        });
+        self.engine.deny(kept);
+        failure
     }
 
     /// The result of the run of the step `key` that the tracer failed with
@@ -2765,7 +2887,20 @@ impl TaskSteps<'_> {
                 cached: why.is_none(),
             });
         }
-        if !step.network && !record.connections.is_empty() {
+        // Only Unix socket connections warn: an IPv4 or IPv6 connection of a step
+        // without `network=True` is denied, so it never reaches a record here.
+        let unix: Vec<Connection> = record
+            .connections
+            .iter()
+            .filter(|connection| {
+                !matches!(
+                    connection,
+                    Connection::Ipv4 { .. } | Connection::Ipv6 { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        if !step.network && !unix.is_empty() {
             step_lock(
                 &self.engine.connections,
                 CONNECTIONS,
@@ -2773,7 +2908,7 @@ impl TaskSteps<'_> {
             )?
             .push(StepConnections {
                 key: pending.key,
-                connections: record.connections.clone(),
+                connections: unix,
                 cached: why.is_none(),
             });
         }

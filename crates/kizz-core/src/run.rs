@@ -39,7 +39,7 @@ use thiserror::Error;
 
 use crate::{
     build::{TaskResult, UncheckedStep, run_task_once},
-    engine::{Engine, StepEvents},
+    engine::{Engine, StepDenial, StepEvents},
     render::Render,
     report::{CommandInput, Report, TaskProgramInput},
     runtime::{PrintSink, TaskInfo},
@@ -225,26 +225,30 @@ impl RunObservations {
 pub struct RunReport {
     /// The one run of the task.
     pub result: TaskResult,
-    /// Whether cancellation was requested, so the run started nothing new.
+    /// Whether cancellation was requested, so the run started nothing new, and
+    /// no network call was denied, which is a failure instead.
     pub interrupted: bool,
+    /// The network call of a step's command that the tracer denied, which
+    /// cancelled the run and failed it; `None` when the tracer denied none.
+    pub denial: Option<StepDenial>,
     /// What the run observed for its observation report, when the engine writes
     /// one, and otherwise `None`.
     pub observed: Option<RunObservations>,
 }
 
 impl RunReport {
-    /// Whether the run succeeded: it was not interrupted, and the task did not
-    /// fail.
+    /// Whether the run succeeded: it was not interrupted, no network call was
+    /// denied, and the task did not fail.
     #[must_use]
     pub const fn succeeded(&self) -> bool {
-        !self.interrupted && self.result.result.is_ok()
+        !self.interrupted && self.denial.is_none() && self.result.result.is_ok()
     }
 
     /// The steps that the run left unchecked, which warn once the run ends; none
     /// when it was interrupted, as for a build.
     #[must_use]
     pub fn unchecked(&self) -> Vec<UncheckedStep> {
-        if self.interrupted {
+        if self.interrupted || self.denial.is_some() {
             Vec::new()
         } else {
             self.result.unchecked.clone()
@@ -328,9 +332,11 @@ pub fn run(
     events: &dyn StepEvents,
 ) -> Result<RunReport, StoreError> {
     let (result, observed) = run_task_once(engine, task, caller, print, events)?;
+    let denial = engine.denial().cloned();
     Ok(RunReport {
         result,
-        interrupted: engine.is_cancelled(),
+        interrupted: engine.is_cancelled() && denial.is_none(),
+        denial,
         observed,
     })
 }

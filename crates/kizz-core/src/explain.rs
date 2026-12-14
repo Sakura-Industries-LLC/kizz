@@ -154,6 +154,9 @@ pub struct StepDecision {
     /// that it has the terminal while it runs; `kizz run` handles signals for it as
     /// `kizz execute` does.
     pub interactive: bool,
+    /// Whether the tracer denied a network call of the command in its run of this
+    /// decision, so the step's status is `denied` and the run stored no record.
+    pub denied: bool,
 }
 
 /// A file that a run rewrote itself after it first read it, with the access kinds

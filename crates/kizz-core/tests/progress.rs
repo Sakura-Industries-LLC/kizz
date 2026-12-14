@@ -94,6 +94,7 @@ fn step(
         previous_duration_nanos: last,
         rewritten: Vec::new(),
         interactive: false,
+        denied: false,
     }
 }
 

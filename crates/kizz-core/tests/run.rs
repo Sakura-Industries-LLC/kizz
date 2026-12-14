@@ -18,6 +18,8 @@
 //! * `write:PATH=TEXT` writes `TEXT` to a file of the task directory;
 //! * `exit:N` makes the command exit with status `N`;
 //! * `unknown` reports a system call that the tracer does not know;
+//! * `connect` connects to `127.0.0.1:9`, which a request with [`NetworkAccess::Deny`]
+//!   gets denied, as the Linux tracer does, with the command killed by `SIGKILL`;
 //!
 //! and any other argument does nothing. Every echoed chunk and every step event
 //! goes into one log, in the order they happen.
@@ -46,8 +48,9 @@ use kizz_core::{
 };
 use kizz_store::{Explanation, Reason, RunReason, StepRecord, Store, Verdict};
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, EchoSink, ExtendedAttributes,
-    FirstReads, MachineState, OutputStream, RunRequest, RunResult, Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, DenialReason, EchoSink,
+    ExtendedAttributes, FirstReads, MachineState, NetworkAccess, NetworkDenial, OutputStream,
+    RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -200,6 +203,7 @@ impl Tracer for FakeTracer {
         let mut stdout = Vec::new();
         let mut termination = Termination::Exited(0);
         let mut unknown = BTreeSet::new();
+        let mut denial = None;
         for arg in args.iter().skip(1) {
             let (op, rest) = arg.split_once(':').unwrap_or((arg, ""));
             match op {
@@ -224,6 +228,19 @@ impl Tracer for FakeTracer {
                 "unknown" => {
                     unknown.insert(999);
                 },
+                "connect" if request.network == NetworkAccess::Deny => {
+                    denial = Some(NetworkDenial {
+                        system_call: "connect".to_owned(),
+                        protocol: None,
+                        destination: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9))),
+                        peer: None,
+                        program: Some(request.program.clone()),
+                        pid: 42,
+                        reason: DenialReason::NotAllowed,
+                    });
+                    termination = Termination::Signaled(9);
+                    break;
+                },
                 _ => {},
             }
         }
@@ -239,7 +256,7 @@ impl Tracer for FakeTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: unknown,
             connections: BTreeSet::new(),
-            denial: None,
+            denial,
         })
     }
 
@@ -694,6 +711,56 @@ fn unchecked_exits_warn_and_fail_unchecked_fails_the_task() -> TestResult {
     };
     assert_eq!(interrupted.unchecked(), Vec::new());
     assert!(!interrupted.succeeded());
+    Ok(())
+}
+
+/// A run whose step's network call is denied fails, is not interrupted, carries
+/// the denial with the step's command and rules, starts no later step, and stores
+/// no record of the denied step; the next run runs it again.
+#[test]
+fn a_denied_network_call_fails_the_run_and_stores_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("kizz.md", &[(
+        "net runnable",
+        "run(\"tool\", \"connect\")\nrun(\"tool\", \"write:never.txt=1\")",
+    )])?;
+    for attempt in 1..=2 {
+        let report = fixture.run("net", Options::default())?;
+        assert!(!report.succeeded(), "{attempt}");
+        assert!(!report.interrupted, "{attempt}");
+        let denial = report.denial.as_ref().ok_or("no denial")?;
+        assert_eq!(denial.command, "tool connect");
+        assert_eq!(denial.rules, "network=False");
+        assert_eq!(denial.position, 0);
+        assert_eq!(
+            denial.denial.destination,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9)))
+        );
+        let message = report
+            .result
+            .result
+            .as_ref()
+            .err()
+            .ok_or("the run did not fail")?
+            .to_string();
+        assert!(
+            message.contains("network call denied: connect to 127.0.0.1:9")
+                && message.contains("the step's network rules: network=False"),
+            "{message}"
+        );
+        assert!(
+            report
+                .result
+                .decisions
+                .first()
+                .is_some_and(|decision| decision.denied),
+            "{attempt}"
+        );
+        assert_eq!(report.unchecked(), Vec::new());
+        assert_eq!(fixture.tracer.take(), ["tool connect"], "{attempt}");
+        assert!(!fixture.path("never.txt").exists());
+        assert_eq!(fixture.records()?, Vec::new(), "{attempt}");
+    }
     Ok(())
 }
 

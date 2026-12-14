@@ -521,7 +521,10 @@ fn step_records(
             ("step", step.clone()),
             ("kind", Field::Text("command".to_owned())),
             ("command", Field::Text(decision.command.clone())),
-            ("status", Field::Text(render.status(&decision.verdict))),
+            (
+                "status",
+                Field::Text(progress::decision_status(render, decision)),
+            ),
             (
                 "ok",
                 Field::Bool(result.failed_step != Some(decision.position)),

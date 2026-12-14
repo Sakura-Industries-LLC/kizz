@@ -203,7 +203,7 @@ pub fn step_line_with(
         command_text(&decision.command),
     ];
     if status {
-        fields.push(render.status(&decision.verdict));
+        fields.push(decision_status(render, decision));
     }
     fields.push(ok_text(failed_step == Some(decision.position)).to_owned());
     fields.extend(step_time_field(
@@ -284,6 +284,21 @@ pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u6
         .collect()
 }
 
+/// The status of the step `decision` ("Statuses"): `denied` when the tracer
+/// denied a network call of its command, and otherwise the status of its verdict
+/// ([`Render::status`]).
+#[must_use]
+pub fn decision_status(
+    render: &Render,
+    decision: &StepDecision,
+) -> String {
+    if decision.denied {
+        "denied".to_owned()
+    } else {
+        render.status(&decision.verdict)
+    }
+}
+
 /// The status of a run of a task ("Statuses"): the status of its first step that
 /// ran, so `changed (2 read, 1 probe)`, which counts the step's changed inputs by
 /// access kind, for a step that ran because inputs changed; for a run that ran no
@@ -299,14 +314,14 @@ pub fn task_status(
     result: &TaskResult,
 ) -> String {
     if let Some(decision) = result.decisions.iter().find(|decision| step_ran(decision)) {
-        return render.status(&decision.verdict);
+        return decision_status(render, decision);
     }
     if let Some(decision) = result
         .decisions
         .iter()
         .find(|decision| step_restored(decision))
     {
-        return render.status(&decision.verdict);
+        return decision_status(render, decision);
     }
     if result.program_changed {
         return "program changed".to_owned();
@@ -430,7 +445,7 @@ pub fn bare_step(
     let [only] = shown.as_slice() else {
         return None;
     };
-    (render.status(&only.verdict) == task_status(render, result)).then_some(only.position)
+    (decision_status(render, only) == task_status(render, result)).then_some(only.position)
 }
 
 /// The lines of the run `result` of a task in pass `pass`, which ran, each with
@@ -668,7 +683,7 @@ impl BuildCounts {
 pub const fn verdict(outcome: &BuildOutcome) -> &'static str {
     match outcome {
         BuildOutcome::Succeeded => "build succeeded",
-        BuildOutcome::Failed { .. } => "build failed",
+        BuildOutcome::Failed { .. } | BuildOutcome::Denied { .. } => "build failed",
         BuildOutcome::NotSettled { .. } => "build did not settle",
         BuildOutcome::Interrupted => "build interrupted",
     }
