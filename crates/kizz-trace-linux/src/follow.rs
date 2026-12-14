@@ -146,7 +146,14 @@
 //! `sendmmsg`, one refused message denies the whole call, and a socket that
 //! cannot be inspected is a denial too, with
 //! [`DenialReason::UninspectableSocket`]. An allowed call keeps the copy of its
-//! socket until it returns, and closes it then. To deny a call, the loop sets the
+//! socket until it returns, and closes it then. When an allowed `connect`
+//! returns 0 or `EINPROGRESS`, the loop reads the socket's peer with
+//! `getpeername` on that copy: a peer other than the destination that it allowed,
+//! as when another thread rewrote the address after the check, is denied with
+//! [`DenialReason::PeerMismatch`] and both addresses, and the tree is killed;
+//! `ENOTCONN`, which a TCP connection still in progress answers, and a failed
+//! `connect` prove nothing, so the check at the entry stands. A UDP send is
+//! checked at its entry only. To deny a call, the loop sets the
 //! call number to -1 and the result to `EACCES`, so the kernel skips the call; it
 //! notes the first denial of the run with the call, the protocol, the
 //! destination, the program and the process, and with the process tree
@@ -561,6 +568,10 @@ struct Pending {
     /// call, made at its entry, which lives until the call returns and is closed
     /// then.
     socket: Option<OwnedFd>,
+    /// For an allowed `connect` in [`NetworkAccess::Allow`], the destination
+    /// that the loop allowed and the socket's protocol: when the call returns,
+    /// the socket's peer must be that destination (see [`Tree::check_peer`]).
+    approved: Option<(SocketAddr, Protocol)>,
 }
 
 /// What the loop knows about one traced thread.
@@ -1053,9 +1064,62 @@ impl<'a> Tree<'a> {
                 .map(|registers| i64::from_ne_bytes(registers.rax.to_ne_bytes()));
             // A descriptor the call returned names the object it actually opened.
             pending.call.opened(result, &sys::Thread(pid));
+            self.check_peer(pid, &pending, result);
             self.finish(pid, pending, result);
         }
+        // A `connect` whose peer was not the allowed destination escalated just
+        // now.
+        if self.escalation.is_escalated() {
+            return self.kill(pid);
+        }
         unless_vanished(sys::resume(pid, 0))
+    }
+
+    /// Check the peer of an allowed `connect` that the thread `pid` made, in
+    /// [`NetworkAccess::Allow`], which returned `result`: when it returned 0 or
+    /// `EINPROGRESS`, `getpeername` on the copy of its socket, made at the
+    /// entry, must give the destination that the loop allowed
+    /// ([`kizz_trace::same_peer`]). A peer that differs is denied as
+    /// [`DenialReason::PeerMismatch`], with both addresses (see
+    /// [`Tree::report`]); a peer that cannot be read, other than with
+    /// `ENOTCONN`, or that is not an IPv4 or IPv6 address, is denied as
+    /// [`DenialReason::UninspectableSocket`], since the socket may have reached
+    /// another destination.
+    ///
+    /// `ENOTCONN`, which a TCP socket whose connection is still in progress
+    /// answers, proves no mismatch, nor does a `connect` that failed otherwise
+    /// or whose result is unknown: the check at the entry stands.
+    fn check_peer(
+        &mut self,
+        pid: pid_t,
+        pending: &Pending,
+        result: Option<i64>,
+    ) {
+        let (Some(socket), Some((approved, protocol))) = (&pending.socket, pending.approved) else {
+            return;
+        };
+        let in_progress = i64::from(libc::EINPROGRESS).wrapping_neg();
+        if result != Some(0) && result != Some(in_progress) {
+            return;
+        }
+        let (peer, reason) = match sys::peer_address(socket) {
+            Ok(Some(peer)) if kizz_trace::same_peer(approved, peer) => return,
+            Ok(Some(peer)) => (Some(peer), DenialReason::PeerMismatch),
+            Ok(None) => {
+                let detail = "the peer of the socket after `connect` is not an IPv4 or IPv6 \
+                              address"
+                    .to_owned();
+                (None, DenialReason::UninspectableSocket { detail })
+            },
+            Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => return,
+            Err(error) => {
+                let detail =
+                    format!("could not read the peer of the socket after `connect`: {error}");
+                (None, DenialReason::UninspectableSocket { detail })
+            },
+        };
+        let name = pending.call.name();
+        self.report(pid, name, Some(protocol), Some(approved), peer, reason);
     }
 
     /// Decode the tracked system call a thread is entering at a seccomp stop, and
@@ -1113,8 +1177,20 @@ impl<'a> Tree<'a> {
         else {
             return;
         };
-        let Ok(socket) = self.check_network(pid, registers, &call) else {
+        let Ok(inspected) = self.check_network(pid, registers, &call) else {
             return;
+        };
+        // Only a `connect` gives its socket a peer, which must be the one
+        // destination that the loop allowed.
+        let (socket, approved) = match inspected {
+            Some((socket, protocol)) => {
+                let approved = (call.name() == "connect")
+                    .then(|| call.destinations().next())
+                    .flatten()
+                    .map(|destination| (destination, protocol));
+                (Some(socket), approved)
+            },
+            None => (None, None),
         };
         let (caller, vector) = if self.processes.is_some() {
             (
@@ -1136,6 +1212,7 @@ impl<'a> Tree<'a> {
             arguments: vector,
             before_writes,
             socket,
+            approved,
         };
         let earlier = self
             .tracees
@@ -1157,9 +1234,9 @@ impl<'a> Tree<'a> {
     /// Check the network call `call` that the thread `pid` is entering, with the
     /// `registers` that the loop read at its seccomp stop, as the request's
     /// network access says, and deny it (see [`Tree::deny`]) when it is not
-    /// allowed: return `Err` for a denied call, and otherwise the copy of the
-    /// call's socket, in [`NetworkAccess::Allow`], which lives until the call
-    /// returns.
+    /// allowed: return `Err` for a denied call, and otherwise, in
+    /// [`NetworkAccess::Allow`], the copy of the call's socket, which lives
+    /// until the call returns, with the socket's protocol.
     ///
     /// A call that names no IPv4 or IPv6 destination, and whose destination and
     /// family are known, is not governed and makes no extra system call; nor
@@ -1182,7 +1259,7 @@ impl<'a> Tree<'a> {
         pid: pid_t,
         registers: libc::user_regs_struct,
         call: &decode::Call,
-    ) -> Result<Option<OwnedFd>, Denied> {
+    ) -> Result<Option<(OwnedFd, Protocol)>, Denied> {
         let first = call.destinations().next();
         let unread = call.unread_destination();
         let unspecified = call.unspecified_family();
@@ -1261,7 +1338,7 @@ impl<'a> Tree<'a> {
             );
             return Err(Denied);
         }
-        Ok(Some(socket))
+        Ok(Some((socket, protocol)))
     }
 
     /// Inspect the socket `fd` of the thread `pid`: copy it into this process
@@ -1636,6 +1713,29 @@ impl<'a> Tree<'a> {
                 u64::from_ne_bytes(i64::from(libc::EACCES).wrapping_neg().to_ne_bytes());
             drop(sys::set_registers(pid, &registers));
         }
+        self.report(pid, system_call, protocol, destination, None, reason);
+    }
+
+    /// Note the denial of the network call `system_call` that the thread `pid`
+    /// made, on a socket of `protocol` to `destination`, each `None` when the
+    /// loop does not know it, and that reached `peer` instead, when it did:
+    /// note it as the first denial of the run, and with the process tree also
+    /// attribute it to the program that the thread's process runs; then
+    /// escalate, so the loop kills the thread at once, and every live process
+    /// with it (see [`Tree::kill`]).
+    ///
+    /// The program of the denial is the one that the process tree attributes the
+    /// call to, and otherwise the target of `/proc/<pid>/exe`, or `None` when
+    /// neither is known.
+    fn report(
+        &mut self,
+        pid: pid_t,
+        system_call: &str,
+        protocol: Option<Protocol>,
+        destination: Option<SocketAddr>,
+        peer: Option<SocketAddr>,
+        reason: DenialReason,
+    ) {
         let caller = self.current(pid);
         let attributed = match (self.processes.as_ref(), caller) {
             (Some(processes), Some(caller)) => processes.path(caller).cloned(),
@@ -1647,7 +1747,7 @@ impl<'a> Tree<'a> {
                 system_call: system_call.to_owned(),
                 protocol,
                 destination,
-                peer: None,
+                peer,
                 program: attributed.or_else(|| sys::executable(pid)),
                 pid: u32::try_from(process).unwrap_or_default(),
                 reason,

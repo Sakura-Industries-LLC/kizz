@@ -665,6 +665,55 @@ pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
     Ok(protocol)
 }
 
+/// The peer of the socket `socket`, as `getpeername` gives it: `Some` for an
+/// IPv4 or IPv6 peer, and `None` for a peer of another family.
+///
+/// # Errors
+///
+/// The error of `getpeername`, such as `ENOTCONN` for a socket that has no peer
+/// yet, which a TCP socket whose connection is still in progress answers.
+pub(crate) fn peer_address(socket: &OwnedFd) -> io::Result<Option<std::net::SocketAddr>> {
+    // SAFETY: `sockaddr_storage` is plain data, for which all zero bytes are a
+    // valid value.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut length = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: `storage` is writable memory of `length` bytes, which bounds what
+    // `getpeername` writes, and `length` is writable too.
+    check(unsafe {
+        libc::getpeername(
+            socket.as_raw_fd(),
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut length,
+        )
+    })?;
+    let size = |value: usize| libc::socklen_t::try_from(value).unwrap_or(libc::socklen_t::MAX);
+    match c_int::from(storage.ss_family) {
+        libc::AF_INET if length >= size(mem::size_of::<libc::sockaddr_in>()) => {
+            // SAFETY: the kernel wrote a `struct sockaddr_in` of the family
+            // `AF_INET`, and `sockaddr_storage` is aligned for it.
+            let name = unsafe { &*(&raw const storage).cast::<libc::sockaddr_in>() };
+            let address = std::net::Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr));
+            Ok(Some(std::net::SocketAddr::from((
+                address,
+                u16::from_be(name.sin_port),
+            ))))
+        },
+        libc::AF_INET6 if length >= size(mem::size_of::<libc::sockaddr_in6>()) => {
+            // SAFETY: the kernel wrote a `struct sockaddr_in6` of the family
+            // `AF_INET6`, and `sockaddr_storage` is aligned for it.
+            let name = unsafe { &*(&raw const storage).cast::<libc::sockaddr_in6>() };
+            Ok(Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                name.sin6_addr.s6_addr.into(),
+                u16::from_be(name.sin6_port),
+                name.sin6_flowinfo,
+                name.sin6_scope_id,
+            ))))
+        },
+        _ => Ok(None),
+    }
+}
+
 /// Wait for the process of `handle`, a process descriptor of a child of this
 /// process, to exit, and collect it, unless a wait already collected it.
 ///

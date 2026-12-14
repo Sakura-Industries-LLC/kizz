@@ -595,6 +595,7 @@ fn denial_reason(reason: &DenialReason) -> (&'static str, Option<&str>) {
         DenialReason::UninspectableSocket { detail } => {
             ("uninspectable_socket", Some(detail.as_str()))
         },
+        DenialReason::PeerMismatch => ("peer_mismatch", None),
     }
 }
 

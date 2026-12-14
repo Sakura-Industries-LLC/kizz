@@ -107,6 +107,9 @@ The reason has one of these kinds, which JSON names in the first form and text i
   which kizz cannot tell apart from an IPv4 or an IPv6 address.
 * `uninspectable_socket`, `socket not inspected`: kizz could not inspect the socket of the call to learn its protocol,
   with what it could not do as its detail.
+* `peer_mismatch`, `peer not the allowed destination`: after an allowed `connect` returned,
+  the socket's peer was not the destination that kizz allowed, as when another thread changed the address after kizz checked it;
+  the denial names both the destination and the peer.
 
 The denial is what the run reported; kizz neither stores it nor reads it back, and a cached command never holds one.
 `kizz execute` checks no network call, so its reports hold no denial.
@@ -924,7 +927,8 @@ A number: the process that made the call, as `commands[].processes[].id` gives i
 
 ### `commands[].denial.reason`
 
-A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family` or `uninspectable_socket`; both modes.
+A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family`, `uninspectable_socket` or `peer_mismatch`;
+both modes.
 [Denials](#denials) explains each.
 
 ### `commands[].denial.detail`

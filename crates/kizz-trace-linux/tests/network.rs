@@ -52,7 +52,10 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
 
@@ -290,6 +293,13 @@ fn helper_process() {
         "udp_sendto_mapped" => helper_udp_sendto_mapped().unwrap(),
         "udp_sendmmsg_pair" => helper_udp_sendmmsg_pair().unwrap(),
         "unshared_sendto" => helper_unshared_sendto().unwrap(),
+        "tcp_connect_nonblocking" => helper_tcp_connect_nonblocking(0).unwrap(),
+        "tcp_connect_nonblocking_refused" => {
+            helper_tcp_connect_nonblocking(libc::ECONNREFUSED).unwrap();
+        },
+        "tcp_connect_refused" => helper_tcp_connect_refused().unwrap(),
+        "udp_connect" => helper_udp_connect().unwrap(),
+        "racing_connect" => helper_racing_connect().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -312,6 +322,147 @@ fn write_pid() -> Outcome<()> {
 fn helper_tcp_connect() -> Outcome<()> {
     write_pid()?;
     TcpStream::connect(target()?)?;
+    Ok(())
+}
+
+/// Connect over TCP to the target from a non-blocking socket: the `connect`
+/// returns 0 or `EINPROGRESS`, and once the socket is writable, its pending
+/// error must be `expected`, 0 for a connection that succeeded.
+fn helper_tcp_connect_nonblocking(expected: libc::c_int) -> Outcome<()> {
+    let (name, length) = sockaddr_of(target()?)?;
+    let family = libc::c_int::from(name.ss_family);
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    // SAFETY: `name` is a valid socket address of `length` bytes.
+    let ret = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            (&raw const name).cast::<libc::sockaddr>(),
+            length,
+        )
+    };
+    if ret != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error.into());
+        }
+    }
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid `pollfd`.
+    if unsafe { libc::poll(&raw mut poll, 1, 10_000) } != 1 {
+        return Err("the socket did not become writable".into());
+    }
+    let mut error: libc::c_int = 0;
+    let mut size = libc::socklen_t::try_from(mem::size_of::<libc::c_int>())?;
+    // SAFETY: `error` is writable memory of `size` bytes, and `size` is
+    // writable too.
+    let ret = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut error).cast(),
+            &raw mut size,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if error != expected {
+        return Err(format!("the connection ended with error {error}, not {expected}").into());
+    }
+    Ok(())
+}
+
+/// Connect over TCP to the target, which must refuse the connection.
+fn helper_tcp_connect_refused() -> Outcome<()> {
+    match TcpStream::connect(target()?) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err("the connection was not refused".into()),
+    }
+}
+
+/// Connect a UDP socket on the loopback address of the target's family to the
+/// target, and send the datagram `kizz` on it without an address.
+fn helper_udp_connect() -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    socket.connect(target)?;
+    socket.send(b"kizz")?;
+    Ok(())
+}
+
+/// A `struct sockaddr_in` whose port one thread rewrites while the kernel reads
+/// it for another thread's `connect`.
+#[repr(C)]
+struct RacingName {
+    /// `AF_INET`.
+    family: libc::sa_family_t,
+    /// The port, in network byte order.
+    port: AtomicU16,
+    /// The IPv4 address, in network byte order.
+    address: libc::in_addr,
+    /// The padding of a `struct sockaddr_in`.
+    zero: [u8; 8],
+}
+
+/// Connect over TCP, again and again, to an IPv4 address whose port another
+/// thread flips without pause between the target's and that of
+/// [`SECOND_TARGET_VARIABLE`], so that the tracer may read one port at the
+/// entry of a `connect` and the kernel the other one after it. Each connection
+/// is closed at once; the helper stops after a bounded number of them.
+fn helper_racing_connect() -> Outcome<()> {
+    let allowed = target()?;
+    let other: SocketAddr = std::env::var(SECOND_TARGET_VARIABLE)?.parse()?;
+    let plain = sockaddr_in(allowed)?;
+    let name = Arc::new(RacingName {
+        family: plain.sin_family,
+        port: AtomicU16::new(plain.sin_port),
+        address: plain.sin_addr,
+        zero: plain.sin_zero,
+    });
+    let length = sockaddr_in_length()?;
+    let (first, second) = (allowed.port().to_be(), other.port().to_be());
+    let flipped = Arc::clone(&name);
+    // The thread holds its own reference, so the address outlives it; the
+    // process ends while it still runs.
+    std::thread::spawn(move || {
+        loop {
+            flipped.port.store(second, Ordering::Relaxed);
+            flipped.port.store(first, Ordering::Relaxed);
+        }
+    });
+    for _ in 0..16 {
+        // SAFETY: `socket` takes plain integers and touches no memory.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        // SAFETY: `name` is a `struct sockaddr_in` of `length` bytes, which
+        // `name` keeps alive during the call; the kernel only reads it.
+        let ret = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                Arc::as_ptr(&name).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
     Ok(())
 }
 
@@ -1517,4 +1668,251 @@ fn a_connect_with_the_unspecified_family_is_not_denied() {
     let result = run(&request).unwrap();
     assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
     assert_eq!(result.denial, None);
+}
+
+/// The checks of the allowed connects on `ip` under `ANY:<ip>:<port>`: a
+/// blocking TCP `connect`, a non-blocking one and a UDP `connect` all pass the
+/// check of the socket's peer after the call, and the command goes on.
+fn check_allowed_connects_pass_the_peer_check(
+    test: &str,
+    ip: IpAddr,
+) -> Outcome<()> {
+    let Some((listener, receiver)) = listener_and_receiver(ip) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let address = listener.local_addr()?;
+    let network = allow(AllowedProtocol::Any, address);
+    let target = address.to_string();
+    for mode in ["tcp_connect", "tcp_connect_nonblocking"] {
+        let request = helper(mode, &workspace.root, &target, network.clone())?;
+        let result = run(&request)?;
+        if !assert_allowed(test, &result, address)? {
+            return Ok(());
+        }
+        assert!(!accepted_nothing(&listener)?, "{mode}");
+        listener.set_nonblocking(true)?;
+        while listener.accept().is_ok() {}
+        listener.set_nonblocking(false)?;
+    }
+    let request = helper("udp_connect", &workspace.root, &target, network)?;
+    let result = run(&request)?;
+    if !assert_allowed(test, &result, address)? {
+        return Ok(());
+    }
+    assert!(received_kizz(&receiver));
+    Ok(())
+}
+
+/// Over IPv4, an allowed blocking TCP `connect`, a non-blocking one and a UDP
+/// `connect` pass the check of the peer.
+#[test]
+fn allowed_connects_pass_the_peer_check() {
+    check_allowed_connects_pass_the_peer_check(
+        "allowed_connects_pass_the_peer_check",
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .unwrap();
+}
+
+/// The same over IPv6.
+#[test]
+fn allowed_connects_pass_the_peer_check_over_ipv6() {
+    check_allowed_connects_pass_the_peer_check(
+        "allowed_connects_pass_the_peer_check_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// A refused TCP `connect` to an allowed address, blocking or not, is no
+/// denial: the blocking one fails with `ECONNREFUSED`, and the socket of the
+/// non-blocking one has no peer after its `EINPROGRESS`, which proves nothing.
+#[test]
+fn a_refused_connect_to_an_allowed_address_is_no_denial() {
+    let workspace = Workspace::new().unwrap();
+    let address = {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        listener.local_addr().unwrap()
+    };
+    let network = allow(AllowedProtocol::Tcp, address);
+    for mode in ["tcp_connect_refused", "tcp_connect_nonblocking_refused"] {
+        let request = helper(mode, &workspace.root, &address.to_string(), network.clone()).unwrap();
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(
+            "a_refused_connect_to_an_allowed_address_is_no_denial",
+            &result,
+        )
+        .unwrap()
+        {
+            return;
+        }
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(result.denial, None, "{mode}");
+    }
+}
+
+/// The check of a `connect` that reaches another peer than the destination
+/// that the tracer allowed: the allow-list names the unspecified address of
+/// `loopback`'s family on the port of a listener on `loopback`, and the helper
+/// connects to that unspecified address, which the kernel connects to the
+/// loopback address instead. The `connect` succeeds, so the check after it sees
+/// the loopback peer, denies it with both addresses, and kills the command.
+fn check_a_connect_to_the_unspecified_address_reaches_another_peer(
+    test: &str,
+    loopback: IpAddr,
+    unspecified: IpAddr,
+) -> Outcome<()> {
+    let Ok(listener) = TcpListener::bind(SocketAddr::new(loopback, 0)) else {
+        write_notice(&format!(
+            "NOTICE: {test}: cannot listen on {loopback}, skipped"
+        ))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let peer = listener.local_addr()?;
+    let destination = SocketAddr::new(unspecified, peer.port());
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &destination.to_string(),
+        allow(AllowedProtocol::Tcp, destination),
+    )?;
+    let result = run(&request)?;
+    if skipped_uninspectable(test, &result)? {
+        return Ok(());
+    }
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.clone().ok_or("the run names no denial")?;
+    assert_eq!(denial.system_call, "connect");
+    assert_eq!(denial.reason, DenialReason::PeerMismatch, "{denial:?}");
+    assert_eq!(denial.destination, Some(destination));
+    assert_eq!(denial.peer, Some(peer));
+    assert_eq!(denial.protocol, Some(Protocol::Tcp));
+    assert_eq!(denial.program, Some(this_executable()?));
+    let shown = denial.to_string();
+    assert!(
+        shown.starts_with(&format!(
+            "connect to TCP {destination} (reached {peer}) by "
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("peer not the allowed destination"),
+        "{shown}"
+    );
+    Ok(())
+}
+
+/// Over IPv4: an allowed `connect` to 0.0.0.0 reaches 127.0.0.1 and is denied.
+#[test]
+fn a_connect_to_the_unspecified_address_reaches_another_peer() {
+    check_a_connect_to_the_unspecified_address_reaches_another_peer(
+        "a_connect_to_the_unspecified_address_reaches_another_peer",
+        IpAddr::from([127, 0, 0, 1]),
+        IpAddr::from([0, 0, 0, 0]),
+    )
+    .unwrap();
+}
+
+/// Over IPv6: an allowed `connect` to `::` reaches `::1` and is denied.
+#[test]
+fn a_connect_to_the_unspecified_address_reaches_another_peer_over_ipv6() {
+    check_a_connect_to_the_unspecified_address_reaches_another_peer(
+        "a_connect_to_the_unspecified_address_reaches_another_peer_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        IpAddr::from(Ipv6Addr::UNSPECIFIED),
+    )
+    .unwrap();
+}
+
+/// How many runs of the racing helper the test of a raced peer makes before it
+/// gives up with a notice.
+const RACE_RUNS: usize = 20;
+
+/// A `connect` whose socket reaches another peer than the destination that the
+/// tracer allowed, because another thread rewrote the port between the tracer's
+/// read at the entry and the kernel's, is denied with both addresses, and kills
+/// the command. A run in which the tracer read the other port at the entry ends
+/// in an ordinary denial of that port, and one in which no `connect` raced ends
+/// normally; both are tried again. Whether the race happens depends on the
+/// machine's CPUs and load, not on the tracer, so when no run hits it, the test
+/// writes a notice and passes; the deterministic tests above cover the denial.
+#[test]
+fn a_connect_that_reaches_another_peer_is_denied() {
+    let test = "a_connect_that_reaches_another_peer_is_denied";
+    let workspace = Workspace::new().unwrap();
+    let allowed = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let other = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let allowed_address = allowed.local_addr().unwrap();
+    let other_address = other.local_addr().unwrap();
+    for listener in [&allowed, &other] {
+        listener.set_nonblocking(true).unwrap();
+    }
+    let mut request = helper(
+        "racing_connect",
+        &workspace.root,
+        &allowed_address.to_string(),
+        allow(AllowedProtocol::Tcp, allowed_address),
+    )
+    .unwrap();
+    request.env.insert(
+        OsString::from(SECOND_TARGET_VARIABLE),
+        OsString::from(other_address.to_string()),
+    );
+    for _ in 0..RACE_RUNS {
+        let result = run(&request).unwrap();
+        for listener in [&allowed, &other] {
+            while listener.accept().is_ok() {}
+        }
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        let Some(denial) = result.denial.clone() else {
+            assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+            continue;
+        };
+        assert_eq!(
+            result.termination,
+            Termination::Signaled(libc::SIGKILL),
+            "{result:?}"
+        );
+        assert_eq!(denial.system_call, "connect");
+        if denial.reason == DenialReason::NotAllowed {
+            assert_eq!(denial.destination, Some(other_address));
+            assert_eq!(denial.peer, None);
+            continue;
+        }
+        assert_eq!(denial.reason, DenialReason::PeerMismatch, "{denial:?}");
+        assert_eq!(denial.destination, Some(allowed_address));
+        assert_eq!(denial.peer, Some(other_address));
+        assert_eq!(denial.protocol, Some(Protocol::Tcp));
+        assert_eq!(denial.program, Some(this_executable().unwrap()));
+        assert!(
+            denial.to_string().starts_with(&format!(
+                "connect to TCP {allowed_address} (reached {other_address}) by "
+            )),
+            "{denial}"
+        );
+        assert!(
+            denial
+                .to_string()
+                .ends_with("peer not the allowed destination"),
+            "{denial}"
+        );
+        return;
+    }
+    write_notice(&format!(
+        "NOTICE: {test}: no run of {RACE_RUNS} hit the race, skipped"
+    ))
+    .unwrap();
 }

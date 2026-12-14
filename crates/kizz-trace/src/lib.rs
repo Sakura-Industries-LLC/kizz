@@ -1406,6 +1406,19 @@ impl fmt::Display for AllowList {
     }
 }
 
+/// Whether `peer`, the peer that a socket reached after an allowed `connect`,
+/// is `approved`, the destination that the tracer allowed: the same address and
+/// port. An IPv4-mapped IPv6 address compares as its IPv4 address, and the scope
+/// and flow information of an IPv6 address are ignored, as
+/// [`AllowList::allows`] ignores them.
+#[must_use]
+pub fn same_peer(
+    approved: SocketAddr,
+    peer: SocketAddr,
+) -> bool {
+    approved.ip().to_canonical() == peer.ip().to_canonical() && approved.port() == peer.port()
+}
+
 /// Why the tracer denied a network call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DenialReason {
@@ -1439,12 +1452,17 @@ pub enum DenialReason {
         /// What could not be done, and why.
         detail: String,
     },
+    /// After an allowed `connect` returned, the socket's peer was not the
+    /// destination that the tracer allowed, as when another thread rewrote the
+    /// address between the tracer's check and the kernel's read of it. The
+    /// denial names both: the destination, and the peer that the socket reached.
+    PeerMismatch,
 }
 
 impl fmt::Display for DenialReason {
     /// `not allowed`, `non-native call` and its detail, `destination not read`
-    /// and its detail, `unspecified address family`, or `socket not inspected`
-    /// and its detail.
+    /// and its detail, `unspecified address family`, `socket not inspected` and
+    /// its detail, or `peer not the allowed destination`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -1455,6 +1473,7 @@ impl fmt::Display for DenialReason {
             Self::UnreadDestination { detail } => write!(f, "destination not read ({detail})"),
             Self::UnspecifiedFamily => write!(f, "unspecified address family"),
             Self::UninspectableSocket { detail } => write!(f, "socket not inspected ({detail})"),
+            Self::PeerMismatch => write!(f, "peer not the allowed destination"),
         }
     }
 }
@@ -2228,7 +2247,7 @@ mod tests {
         EchoSink, ExtendedAttributes, FileMetadata, FirstReads, IncompleteReason, MachineState,
         NetworkAccess, NetworkDenial, NotAbsoluteError, Observations, Outcome, Process,
         ProcessTree, Program, Protocol, RunRequest, RunResult, Signal, Termination, TraceError,
-        Tracer, unnamed_error,
+        Tracer, same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -3090,6 +3109,47 @@ mod tests {
         assert_eq!(
             list.to_string(),
             "TCP:192.0.2.1:443, UDP:192.0.2.2:53, TCP:[2001:db8::1]:22, ANY:[fe80::1]:22"
+        );
+    }
+
+    /// The peer of an allowed `connect` matches its destination only with the same
+    /// address and port; a mapped address compares as IPv4, and the scope of an
+    /// IPv6 address is ignored.
+    #[test]
+    fn a_peer_matches_its_destination_by_address_and_port() {
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        assert!(same_peer(at("127.0.0.1:443"), at("127.0.0.1:443")));
+        assert!(!same_peer(at("127.0.0.1:443"), at("127.0.0.1:444")));
+        assert!(!same_peer(at("127.0.0.1:443"), at("127.0.0.2:443")));
+        assert!(same_peer(at("127.0.0.1:443"), at("[::ffff:127.0.0.1]:443")));
+        assert!(same_peer(at("[::ffff:127.0.0.1]:443"), at("127.0.0.1:443")));
+        assert!(!same_peer(at("[::ffff:127.0.0.1]:443"), at("127.0.0.1:80")));
+        assert!(!same_peer(at("[::1]:22"), at("127.0.0.1:22")));
+        let scoped = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            22,
+            0,
+            2,
+        ));
+        assert!(same_peer(at("[fe80::1]:22"), scoped));
+    }
+
+    /// A peer mismatch shows the destination, the peer and its reason.
+    #[test]
+    fn a_peer_mismatch_shows_both_addresses() {
+        let denial = NetworkDenial {
+            system_call: "connect".to_owned(),
+            protocol: Some(Protocol::Tcp),
+            destination: Some("127.0.0.1:443".parse().unwrap()),
+            peer: Some("127.0.0.1:444".parse().unwrap()),
+            program: None,
+            pid: 42,
+            reason: DenialReason::PeerMismatch,
+        };
+        assert_eq!(
+            denial.to_string(),
+            "connect to TCP 127.0.0.1:443 (reached 127.0.0.1:444) (process 42): peer not the \
+             allowed destination"
         );
     }
 

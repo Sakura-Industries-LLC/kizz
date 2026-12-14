@@ -592,6 +592,8 @@ build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
   A denial where kizz failed closed reads `an unknown destination` and may name no program; it gives its reason,
   `non-native call (…)`, `destination not read (…)`, `unspecified address family` or `socket not inspected (…)`,
   where an ordinary denial gives `not allowed`, as [the reasons](@/reference/execute-report.md#denials) describe.
+  A `connect` whose socket reached another peer than the allowed destination names both,
+  as `connect to TCP 192.0.2.1:443 (reached 192.0.2.9:443)`, with the reason `peer not the allowed destination`.
   Kizz killed the command's process tree, so the block has no `exit:` and no output.
 * A denial stops the whole build at once, unlike any other failure: the steps still running are cancelled,
   no further step or pass starts, and the denied run stores no record, so the next build runs the step again.
