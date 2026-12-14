@@ -34,8 +34,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, ProgramHash, ProgramParts, Render, StepDecision, StepExecutor as _, StepSpec,
-    TaskIdentity, TaskSteps, WorkerPool, why,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, Render, StepDecision, StepExecutor as _,
+    StepSpec, TaskIdentity, TaskSteps, WorkerPool, why,
 };
 use kizz_store::{
     DiskRecord, Explanation, FileSystemRecord, KernelRecord, LimitRecord, MachineChange,
@@ -291,7 +291,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,

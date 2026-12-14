@@ -34,9 +34,9 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NoPathError, PathPatterns, PrintSink, ProgramHash, StepDecision, StepError, StepEvents,
-    StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, WorkerPool, find_program,
-    parse_tasks, step_key,
+    Engine, NetworkPolicy, NoPathError, PathPatterns, PrintSink, ProgramHash, StepDecision,
+    StepError, StepEvents, StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, WorkerPool,
+    find_program, parse_tasks, step_key,
 };
 use kizz_store::{
     AccessBits, Capture, ContentHash, EntryKind, FileMeta, Listing, MAX_LISTED_NAMES, Observation,
@@ -310,7 +310,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,

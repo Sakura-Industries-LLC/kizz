@@ -38,8 +38,9 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, PrintSink, ProgramHash, StepConnections, StepExecutor, StepOutcome, StepSpec, TaskInfo,
-    TaskProgram, UnknownCalls, WorkerPool, observe::listing, parse_tasks, step_key,
+    Engine, NetworkPolicy, PrintSink, ProgramHash, StepConnections, StepExecutor, StepOutcome,
+    StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool, observe::listing, parse_tasks,
+    step_key,
 };
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, Connection as StoredConnection, ContentHash,
@@ -403,7 +404,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -2421,7 +2422,7 @@ fn network_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
     let tracer = outcome_tracer(outcome);
     let denied = fixture.step(&["tool"])?;
     let allowed = StepSpec {
-        network: true,
+        network: NetworkPolicy::AllowAll,
         ..denied.clone()
     };
     assert_eq!(

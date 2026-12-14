@@ -1,0 +1,564 @@
+// Copyright (c) 2026 Sakura Industries LLC.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The network policy of a step: the `network` argument of `run()`.
+//!
+//! `network=False`, the default, is [`NetworkPolicy::Deny`]; `network=True` is
+//! [`NetworkPolicy::AllowAll`]; a list of rules is [`NetworkPolicy::Rules`]. A rule
+//! is written `[PROTO:]HOST[:PORT]` ("Network policy of commands" in
+//! `architecture.md`):
+//!
+//! * PROTO is `TCP`, `UDP` or `ANY`, in any case, and defaults to `ANY`;
+//! * HOST is an IPv4 address, an IPv6 address, or a host name; an IPv6 address with a
+//!   port is written in brackets, `[2001:db8::1]:22`, and a bare IPv6 address takes no
+//!   port;
+//! * PORT is 1 to 65535 and defaults to 443.
+//!
+//! A host name is lower-cased and kept without a trailing dot. A wildcard, such as
+//! `*.example.com`, is not a host name. [`NetworkRule::parse`] rejects every
+//! invalid rule with a [`RuleError`] that names the rule and the problem.
+//!
+//! The policy is never part of a step's key and is never stored.
+
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
+/// The port of a rule that names none.
+pub const DEFAULT_PORT: u16 = 443;
+
+/// The longest host name, without a trailing dot, in characters.
+const MAX_NAME_LENGTH: usize = 253;
+
+/// The longest label of a host name, in characters.
+const MAX_LABEL_LENGTH: usize = 63;
+
+/// Which network calls the command of a step may make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkPolicy {
+    /// `network=False`: no IPv4 or IPv6 network call.
+    Deny,
+    /// `network=True`: any network call, only recorded.
+    AllowAll,
+    /// `network=[...]`: only the destinations of the rules, in the order written.
+    Rules(Vec<NetworkRule>),
+}
+
+impl NetworkPolicy {
+    /// The policy as a denial names it: `network=False`, `network=True`, or
+    /// `network=[...]` with each rule in its full form, such as
+    /// `network=["TCP:example.com:443"]`.
+    #[must_use]
+    pub fn rules_text(&self) -> String {
+        match self {
+            Self::Deny => "network=False".to_owned(),
+            Self::AllowAll => "network=True".to_owned(),
+            Self::Rules(rules) => {
+                let rules: Vec<String> = rules.iter().map(|rule| format!("\"{rule}\"")).collect();
+                format!("network=[{}]", rules.join(", "))
+            },
+        }
+    }
+}
+
+/// The protocol of a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleProtocol {
+    /// TCP only, MPTCP included.
+    Tcp,
+    /// UDP only.
+    Udp,
+    /// Any protocol.
+    Any,
+}
+
+impl fmt::Display for RuleProtocol {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Any => "ANY",
+        })
+    }
+}
+
+impl RuleProtocol {
+    /// The protocol that `text` names, in any case, if any.
+    fn from_name(text: &str) -> Option<Self> {
+        [Self::Tcp, Self::Udp, Self::Any]
+            .into_iter()
+            .find(|protocol| text.eq_ignore_ascii_case(&protocol.to_string()))
+    }
+}
+
+/// The host of a rule.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleHost {
+    /// An IPv4 or IPv6 address.
+    Ip(IpAddr),
+    /// A host name, lower-cased and without a trailing dot.
+    Name(String),
+}
+
+impl fmt::Display for RuleHost {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::Ip(IpAddr::V4(address)) => write!(f, "{address}"),
+            Self::Ip(IpAddr::V6(address)) => write!(f, "[{address}]"),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+/// One rule of a `network` list: a protocol, a host and a port.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NetworkRule {
+    /// The protocol.
+    pub protocol: RuleProtocol,
+    /// The host.
+    pub host: RuleHost,
+    /// The port, 1 to 65535.
+    pub port: u16,
+}
+
+/// The rule in its full form, `PROTO:HOST:PORT`, with an IPv6 address in brackets.
+impl fmt::Display for NetworkRule {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.protocol, self.host, self.port)
+    }
+}
+
+/// What is wrong with a rule.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuleProblem {
+    /// The rule is the empty string.
+    #[error("the rule is empty")]
+    Empty,
+    /// The rule names no host.
+    #[error("the rule names no host")]
+    MissingHost,
+    /// The rule starts with a protocol that is not `TCP`, `UDP` or `ANY`.
+    #[error("unknown protocol \"{0}\"; the protocols are TCP, UDP and ANY")]
+    UnknownProtocol(String),
+    /// The host is a wildcard domain.
+    #[error("the host \"{0}\" is a wildcard, which a rule cannot name")]
+    Wildcard(String),
+    /// The host is neither an IP address nor a valid host name.
+    #[error("the host \"{0}\" is not an IP address or a valid host name")]
+    InvalidHost(String),
+    /// The text in brackets is not an IPv6 address.
+    #[error("\"{0}\" in brackets is not an IPv6 address")]
+    InvalidIpv6(String),
+    /// An IPv6 address with a port but without brackets.
+    #[error("an IPv6 address with a port needs brackets, such as \"[{address}]:{port}\"")]
+    UnbracketedIpv6 {
+        /// The address.
+        address: Ipv6Addr,
+        /// The port.
+        port: String,
+    },
+    /// The port is 0.
+    #[error("the port is 0; a port is 1 to 65535")]
+    PortZero,
+    /// The port is not a number from 1 to 65535.
+    #[error("the port \"{0}\" is not a number from 1 to 65535")]
+    InvalidPort(String),
+    /// Text follows the closing bracket of an IPv6 address.
+    #[error("unexpected text \"{0}\" after the IPv6 address")]
+    TrailingText(String),
+}
+
+/// An invalid rule of a `network` list.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("network rule \"{rule}\": {problem}")]
+pub struct RuleError {
+    /// The rule, as written.
+    pub rule: String,
+    /// What is wrong with it.
+    pub problem: RuleProblem,
+}
+
+impl NetworkRule {
+    /// Parse `rule`, written `[PROTO:]HOST[:PORT]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RuleError`] that names `rule` and its problem when it is empty,
+    /// names an unknown protocol, a wildcard or otherwise invalid host, an IPv6
+    /// address with a port but without brackets, port 0 or a port out of range, or
+    /// has text after the brackets of an IPv6 address.
+    pub fn parse(rule: &str) -> Result<Self, RuleError> {
+        Self::parse_problem(rule).map_err(|problem| {
+            RuleError {
+                rule: rule.to_owned(),
+                problem,
+            }
+        })
+    }
+
+    /// Parse `rule`, failing with its problem.
+    fn parse_problem(rule: &str) -> Result<Self, RuleProblem> {
+        if rule.is_empty() {
+            return Err(RuleProblem::Empty);
+        }
+        if let Some((prefix, rest)) = rule.split_once(':')
+            && let Some(protocol) = RuleProtocol::from_name(prefix)
+        {
+            let (host, port) = parse_destination(rest)?;
+            return Ok(Self {
+                protocol,
+                host,
+                port,
+            });
+        }
+        match parse_destination(rule) {
+            Ok((host, port)) => {
+                Ok(Self {
+                    protocol: RuleProtocol::Any,
+                    host,
+                    port,
+                })
+            },
+            Err(problem) => {
+                // `HTTP:example.com` reads as an unknown protocol, not as a bad port.
+                if let Some((prefix, rest)) = rule.split_once(':')
+                    && !prefix.is_empty()
+                    && prefix.chars().all(|c| c.is_ascii_alphabetic())
+                    && parse_destination(rest).is_ok()
+                {
+                    return Err(RuleProblem::UnknownProtocol(prefix.to_owned()));
+                }
+                Err(problem)
+            },
+        }
+    }
+}
+
+/// Parse `HOST[:PORT]`.
+fn parse_destination(text: &str) -> Result<(RuleHost, u16), RuleProblem> {
+    if let Some(inner) = text.strip_prefix('[') {
+        let Some((address, after)) = inner.split_once(']') else {
+            return Err(RuleProblem::InvalidIpv6(inner.to_owned()));
+        };
+        let address: Ipv6Addr = address
+            .parse()
+            .map_err(|_| RuleProblem::InvalidIpv6(address.to_owned()))?;
+        let port = if after.is_empty() {
+            DEFAULT_PORT
+        } else if let Some(port) = after.strip_prefix(':') {
+            parse_port(port)?
+        } else {
+            return Err(RuleProblem::TrailingText(after.to_owned()));
+        };
+        return Ok((RuleHost::Ip(IpAddr::V6(address)), port));
+    }
+    if text.matches(':').count() >= 2 {
+        if let Ok(address) = text.parse::<Ipv6Addr>() {
+            return Ok((RuleHost::Ip(IpAddr::V6(address)), DEFAULT_PORT));
+        }
+        if let Some((address, port)) = text.rsplit_once(':')
+            && let Ok(address) = address.parse::<Ipv6Addr>()
+        {
+            return Err(RuleProblem::UnbracketedIpv6 {
+                address,
+                port: port.to_owned(),
+            });
+        }
+        return Err(RuleProblem::InvalidHost(text.to_owned()));
+    }
+    let (host, port) = match text.split_once(':') {
+        Some((host, port)) => (host, parse_port(port)?),
+        None => (text, DEFAULT_PORT),
+    };
+    Ok((parse_host(host)?, port))
+}
+
+/// Parse a port, 1 to 65535.
+fn parse_port(text: &str) -> Result<u16, RuleProblem> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(RuleProblem::InvalidPort(text.to_owned()));
+    }
+    match text.parse::<u16>() {
+        Ok(0) => Err(RuleProblem::PortZero),
+        Ok(port) => Ok(port),
+        Err(_) => Err(RuleProblem::InvalidPort(text.to_owned())),
+    }
+}
+
+/// Parse a host that is not in brackets: an IPv4 address or a host name.
+fn parse_host(text: &str) -> Result<RuleHost, RuleProblem> {
+    if text.is_empty() {
+        return Err(RuleProblem::MissingHost);
+    }
+    if let Ok(address) = text.parse::<Ipv4Addr>() {
+        return Ok(RuleHost::Ip(IpAddr::V4(address)));
+    }
+    if text.contains('*') {
+        return Err(RuleProblem::Wildcard(text.to_owned()));
+    }
+    let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
+    if is_host_name(&name) {
+        Ok(RuleHost::Name(name))
+    } else {
+        Err(RuleProblem::InvalidHost(text.to_owned()))
+    }
+}
+
+/// Whether `name`, lower-cased and without a trailing dot, is a valid host name:
+/// at most 253 characters of labels of 1 to 63 letters, digits and hyphens, none
+/// starting or ending with a hyphen, the last not all digits, so that a malformed
+/// address such as `9.9.9.9.9` is no name.
+fn is_host_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_LENGTH {
+        return false;
+    }
+    let valid_labels = name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= MAX_LABEL_LENGTH
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    });
+    valid_labels
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "test code: the tests assert and build long names"
+)]
+mod tests {
+    use super::*;
+
+    /// The rule that `text` parses to.
+    fn parsed(text: &str) -> Result<NetworkRule, RuleError> {
+        NetworkRule::parse(text)
+    }
+
+    /// A rule of `protocol`, `host` and `port`.
+    fn rule(
+        protocol: RuleProtocol,
+        host: RuleHost,
+        port: u16,
+    ) -> NetworkRule {
+        NetworkRule {
+            protocol,
+            host,
+            port,
+        }
+    }
+
+    /// The host of the name `name`.
+    fn name(name: &str) -> RuleHost {
+        RuleHost::Name(name.to_owned())
+    }
+
+    /// The host of the address `address`.
+    fn ip(address: &str) -> Result<RuleHost, std::net::AddrParseError> {
+        Ok(RuleHost::Ip(address.parse()?))
+    }
+
+    /// Every example of the design parses to the stated rule.
+    #[test]
+    fn the_design_examples_parse() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            parsed("1.2.3.4")?,
+            rule(RuleProtocol::Any, ip("1.2.3.4")?, 443)
+        );
+        assert_eq!(
+            parsed("dogs.com")?,
+            rule(RuleProtocol::Any, name("dogs.com"), 443)
+        );
+        assert_eq!(
+            parsed("UDP:1.1.2.3:1234")?,
+            rule(RuleProtocol::Udp, ip("1.1.2.3")?, 1234)
+        );
+        assert_eq!(
+            parsed("TCP:[2001:db8::1]:22")?,
+            rule(RuleProtocol::Tcp, ip("2001:db8::1")?, 22)
+        );
+        assert_eq!(
+            parsed("2001:db8::1")?,
+            rule(RuleProtocol::Any, ip("2001:db8::1")?, 443)
+        );
+        assert_eq!(
+            parsed("UDP:8.8.8.8:53")?,
+            rule(RuleProtocol::Udp, ip("8.8.8.8")?, 53)
+        );
+        assert_eq!(
+            parsed("TCP:9.9.9.9:853")?,
+            rule(RuleProtocol::Tcp, ip("9.9.9.9")?, 853)
+        );
+        Ok(())
+    }
+
+    /// The protocol is case-insensitive, the port defaults to 443, IPv6 works in
+    /// brackets with and without a port and bare, and names are lower-cased and
+    /// lose a trailing dot.
+    #[test]
+    fn protocols_ports_addresses_and_names() -> Result<(), Box<dyn std::error::Error>> {
+        for (text, protocol) in [
+            ("tcp:a.example", RuleProtocol::Tcp),
+            ("Udp:a.example", RuleProtocol::Udp),
+            ("aNy:a.example", RuleProtocol::Any),
+            ("a.example", RuleProtocol::Any),
+        ] {
+            assert_eq!(
+                parsed(text)?,
+                rule(protocol, name("a.example"), 443),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parsed("Example.COM.:8080")?,
+            rule(RuleProtocol::Any, name("example.com"), 8080)
+        );
+        assert_eq!(
+            parsed("localhost")?,
+            rule(RuleProtocol::Any, name("localhost"), 443)
+        );
+        assert_eq!(
+            parsed("localhost:65535")?,
+            rule(RuleProtocol::Any, name("localhost"), 65535)
+        );
+        assert_eq!(parsed("[::1]")?, rule(RuleProtocol::Any, ip("::1")?, 443));
+        assert_eq!(
+            parsed("udp:[::1]:1")?,
+            rule(RuleProtocol::Udp, ip("::1")?, 1)
+        );
+        assert_eq!(parsed("::1")?, rule(RuleProtocol::Any, ip("::1")?, 443));
+        assert_eq!(
+            parsed("TCP:127.0.0.1:22")?,
+            rule(RuleProtocol::Tcp, ip("127.0.0.1")?, 22)
+        );
+        assert_eq!(
+            parsed("my-host.example")?,
+            rule(RuleProtocol::Any, name("my-host.example"), 443)
+        );
+        Ok(())
+    }
+
+    /// A rule shows in its full form, with an IPv6 address in brackets.
+    #[test]
+    fn a_rule_shows_in_full() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(parsed("dogs.com")?.to_string(), "ANY:dogs.com:443");
+        assert_eq!(parsed("2001:db8::1")?.to_string(), "ANY:[2001:db8::1]:443");
+        assert_eq!(parsed("udp:1.1.2.3:1234")?.to_string(), "UDP:1.1.2.3:1234");
+        let policy = NetworkPolicy::Rules(vec![parsed("dogs.com")?, parsed("tcp:[::1]:22")?]);
+        assert_eq!(
+            policy.rules_text(),
+            "network=[\"ANY:dogs.com:443\", \"TCP:[::1]:22\"]"
+        );
+        assert_eq!(NetworkPolicy::Rules(vec![]).rules_text(), "network=[]");
+        assert_eq!(NetworkPolicy::Deny.rules_text(), "network=False");
+        assert_eq!(NetworkPolicy::AllowAll.rules_text(), "network=True");
+        Ok(())
+    }
+
+    /// Each invalid form fails with its problem, and the error names the rule.
+    #[test]
+    fn invalid_rules_fail() -> Result<(), Box<dyn std::error::Error>> {
+        let v6: Ipv6Addr = "2001:db8::".parse()?;
+        for (text, problem) in [
+            ("", RuleProblem::Empty),
+            ("tcp:", RuleProblem::MissingHost),
+            (":443", RuleProblem::MissingHost),
+            (
+                "HTTP:1.2.3.4:5",
+                RuleProblem::UnknownProtocol("HTTP".to_owned()),
+            ),
+            (
+                "icmp:example.com",
+                RuleProblem::UnknownProtocol("icmp".to_owned()),
+            ),
+            (
+                "*.example.com",
+                RuleProblem::Wildcard("*.example.com".to_owned()),
+            ),
+            ("tcp:*:22", RuleProblem::Wildcard("*".to_owned())),
+            (
+                "my_host.com",
+                RuleProblem::InvalidHost("my_host.com".to_owned()),
+            ),
+            (
+                "-a.example",
+                RuleProblem::InvalidHost("-a.example".to_owned()),
+            ),
+            (
+                "a..example",
+                RuleProblem::InvalidHost("a..example".to_owned()),
+            ),
+            (
+                "9.9.9.9.9",
+                RuleProblem::InvalidHost("9.9.9.9.9".to_owned()),
+            ),
+            ("a b", RuleProblem::InvalidHost("a b".to_owned())),
+            (
+                &format!("{}.example", "a".repeat(64)),
+                RuleProblem::InvalidHost(format!("{}.example", "a".repeat(64))),
+            ),
+            ("1:2:3", RuleProblem::InvalidHost("1:2:3".to_owned())),
+            ("2001:db8:::22", RuleProblem::UnbracketedIpv6 {
+                address: v6,
+                port: "22".to_owned(),
+            }),
+            (
+                "[2001:db8::1",
+                RuleProblem::InvalidIpv6("2001:db8::1".to_owned()),
+            ),
+            (
+                "[1.2.3.4]:22",
+                RuleProblem::InvalidIpv6("1.2.3.4".to_owned()),
+            ),
+            ("[::1]x", RuleProblem::TrailingText("x".to_owned())),
+            ("[::1]:22x", RuleProblem::InvalidPort("22x".to_owned())),
+            ("1.2.3.4:0", RuleProblem::PortZero),
+            (
+                "1.2.3.4:65536",
+                RuleProblem::InvalidPort("65536".to_owned()),
+            ),
+            ("1.2.3.4:", RuleProblem::InvalidPort(String::new())),
+            ("1.2.3.4:-1", RuleProblem::InvalidPort("-1".to_owned())),
+            (
+                "udp:1.2.3.4:53:1",
+                RuleProblem::InvalidHost("1.2.3.4:53:1".to_owned()),
+            ),
+        ] {
+            assert_eq!(
+                parsed(text),
+                Err(RuleError {
+                    rule: text.to_owned(),
+                    problem,
+                }),
+                "{text}"
+            );
+        }
+        let message = parsed("*.dogs.com").err().map(|error| error.to_string());
+        assert_eq!(
+            message.as_deref(),
+            Some(
+                "network rule \"*.dogs.com\": the host \"*.dogs.com\" is a wildcard, which a rule \
+                 cannot name"
+            )
+        );
+        Ok(())
+    }
+}

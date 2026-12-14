@@ -35,8 +35,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity, TaskSteps,
-    WorkerPool, plan_reset,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity,
+    TaskSteps, WorkerPool, plan_reset,
 };
 use kizz_store::{
     EntryCounts, LearnedOrder, StepKey, StepPosition, StepRecord, Store, TaskId, TaskRecord,
@@ -253,7 +253,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,

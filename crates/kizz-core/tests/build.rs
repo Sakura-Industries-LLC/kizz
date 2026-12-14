@@ -3066,6 +3066,33 @@ fn a_denial_wins_over_a_simultaneous_interrupt() -> TestResult {
     Ok(())
 }
 
+/// Until the tracer enforces allow-lists, a step with a list of rules is as strict
+/// as `network=False`: its command's IP call is denied, even to a listed
+/// destination, the build stops, and the denial names the rules in full.
+#[test]
+fn a_step_with_rules_is_denied_like_network_false() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        (
+            "Net",
+            "run(\"tool\", \"connect\", network = [\"tcp:127.0.0.1:9\", \"dogs.com\"])",
+        ),
+        ("Later", "run(\"tool\", \"write:later.txt=1\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer)?.report;
+    let denial = denial_of(&report.outcome)?;
+    assert_eq!(denial.command, "tool connect");
+    assert_eq!(
+        denial.rules,
+        "network=[\"TCP:127.0.0.1:9\", \"ANY:dogs.com:443\"]"
+    );
+    assert_eq!(tracer.runs(), lines(&["tool connect"]));
+    assert!(!fixture.path("later.txt").exists());
+    assert_eq!(step_records(&fixture)?, Vec::new());
+    Ok(())
+}
+
 /// Build the tasks of target `ci` of `fixture` once with `tracer`, and return the
 /// report with the runs that the engine kept for the connection warning.
 fn build_connections(

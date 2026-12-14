@@ -49,7 +49,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, ProgramHash, Render, StepDecision, StepExecutor as _, StepSpec, WorkerPool, step_key,
+    Engine, NetworkPolicy, ProgramHash, Render, StepDecision, StepExecutor as _, StepSpec,
+    WorkerPool, step_key,
 };
 use kizz_store::{
     Change, ChangedRead, NotCachedReason, RunReason, StepKey, StepRecord, Store, Verdict,
@@ -277,7 +278,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: ignore.iter().map(|&pattern| pattern.to_owned()).collect(),
             track: Vec::new(),
             timestamps: false,

@@ -27,8 +27,8 @@ use std::{
 };
 
 use kizz_core::{
-    PrintSink, ProgramHash, StepError, StepExecutor, StepOutcome, StepSpec, TaskFailure, TaskInfo,
-    TaskProgram, TaskRun, UncheckedExit, parse_tasks,
+    NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepError, StepExecutor, StepOutcome,
+    StepSpec, TaskFailure, TaskInfo, TaskProgram, TaskRun, UncheckedExit, parse_tasks,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, Termination};
 use tempfile::TempDir;
@@ -376,7 +376,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
@@ -393,7 +393,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             always: true,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec!["*.log".to_owned(), "tmp/**".to_owned()],
             track: vec!["/proc/cpuinfo".to_owned()],
             timestamps: true,
@@ -410,7 +410,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
@@ -492,6 +492,91 @@ fn an_unknown_machine_part_fails_the_task() -> TestResult {
         let executor = FakeExecutor::new();
         let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
         assert!(message.contains(expected), "{expected:?} in {message}");
+        assert_eq!(executor.steps(), []);
+    }
+    Ok(())
+}
+
+/// `network` takes a boolean, or a list or tuple of rules, an empty one included;
+/// no argument is `network=False`.
+#[test]
+fn network_takes_a_boolean_or_a_list_of_rules() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"p\")\nrun(\"p\", network = False)\nrun(\"p\", network = True)\nrun(\"p\", network \
+         = [])\nrun(\"p\", network = [\"1.2.3.4\", \"dogs.com\", \"UDP:1.1.2.3:1234\", \
+         \"TCP:[2001:db8::1]:22\"])\nrun(\"p\", network = (\"udp:8.8.8.8:53\",))\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let rule = |text: &str| NetworkRule::parse(text);
+    let steps = executor.steps();
+    // The policy is in no step key: every step has the key of the first.
+    let program = hash(fixture.block("run(\"p\")\n"))?;
+    let first = steps.first().ok_or("no step")?;
+    let key = kizz_core::step_key(program, first, 0)?;
+    for step in &steps {
+        assert_eq!(kizz_core::step_key(program, step, 0)?, key);
+    }
+    let policies: Vec<NetworkPolicy> = steps.into_iter().map(|step| step.network).collect();
+    assert_eq!(policies, [
+        NetworkPolicy::Deny,
+        NetworkPolicy::Deny,
+        NetworkPolicy::AllowAll,
+        NetworkPolicy::Rules(vec![]),
+        NetworkPolicy::Rules(vec![
+            rule("ANY:1.2.3.4:443")?,
+            rule("ANY:dogs.com:443")?,
+            rule("UDP:1.1.2.3:1234")?,
+            rule("TCP:[2001:db8::1]:22")?,
+        ]),
+        NetworkPolicy::Rules(vec![rule("UDP:8.8.8.8:53")?]),
+    ]);
+    Ok(())
+}
+
+/// A `network` value of another type, an element that is not a string, and an
+/// invalid rule, a wildcard included, fail the task at evaluation with the file,
+/// the line and the rule, before any step runs.
+#[test]
+fn an_invalid_network_value_fails_the_task_with_its_location() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "x = 1\nrun(\"p\", network = \"dogs.com\")\n",
+            "run(): network must be True, False, or a list or tuple of rules, not string",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = None)\n",
+            "run(): network must be True, False, or a list or tuple of rules, not NoneType",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"dogs.com\", 443])\n",
+            "run(): network rule 2 is of type int, not a string",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"*.dogs.com\"])\n",
+            "run(): network rule \"*.dogs.com\": the host \"*.dogs.com\" is a wildcard",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = (\"http:1.2.3.4:5\",))\n",
+            "run(): network rule \"http:1.2.3.4:5\": unknown protocol \"http\"",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"2001:db8:::22\"])\n",
+            "an IPv6 address with a port needs brackets",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"1.2.3.4:0\"])\n",
+            "run(): network rule \"1.2.3.4:0\": the port is 0",
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+        // The call is on the second line of the block, line 5 of `kizz.md`.
+        assert!(message.contains("kizz.md:5"), "the location in {message}");
         assert_eq!(executor.steps(), []);
     }
     Ok(())

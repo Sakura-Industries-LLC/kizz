@@ -27,6 +27,8 @@
 //! * [`lookup`]: program lookup through the `PATH` of a task environment or of the caller
 //!   of `kizz execute`.
 //! * [`patterns`]: the path patterns of `ignore` and `track`.
+//! * [`network`]: the network policy of a step, `run()`'s `network` argument, with the
+//!   rule type and its parser.
 //! * [`observe`](mod@observe): the recorded state of every path a step touched.
 //! * [`outputs`]: capturing and restoring pure step outputs from the output cache.
 //! * [`states`]: the in-memory concurrent cache of file states and hashes of one build,
@@ -89,6 +91,7 @@ pub mod files;
 pub mod key;
 pub mod lookup;
 pub mod mirror;
+pub mod network;
 pub mod observe;
 pub mod outputs;
 pub mod patterns;
@@ -146,6 +149,9 @@ pub use key::{KeyError, Occurrences, STEP_KEY_CONTEXT, step_key};
 pub use lookup::{
     NoPathError, PATH_VARIABLE, ProgramLookup, ProgramSearch, check_path, find_program,
     search_program, search_step_program,
+};
+pub use network::{
+    DEFAULT_PORT, NetworkPolicy, NetworkRule, RuleError, RuleHost, RuleProblem, RuleProtocol,
 };
 pub use observe::{
     HashCounter, Observed, access_bits, changed_after_read, is_kernel_path, kernel_links, observe,

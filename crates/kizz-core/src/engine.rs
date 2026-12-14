@@ -209,6 +209,7 @@ use crate::{
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
+    network::NetworkPolicy,
     observe::{changed_after_read, is_device, is_device_state, observe},
     outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
     patterns::PathPatterns,
@@ -1539,7 +1540,9 @@ fn kept_output(
 /// which a build never asks for and `kizz run --output` does. An interactive step
 /// keeps the terminal, with no `stdin` and no echo. A step without `network`
 /// asks for [`NetworkAccess::Deny`], and one with `network=True` for
-/// [`NetworkAccess::AllowAll`]; a command run untraced is never checked.
+/// [`NetworkAccess::AllowAll`]; a command run untraced is never checked. Until
+/// the tracer enforces allow-lists, a step with a list of rules asks for
+/// [`NetworkAccess::Deny`] too, as strict as `network=False`.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
@@ -1564,22 +1567,18 @@ fn run_request(
         echo: live_output.echoes() && !step.interactive,
         tree,
         terminal: step.interactive,
-        network: if step.network {
-            NetworkAccess::AllowAll
-        } else {
-            NetworkAccess::Deny
+        network: match step.network {
+            NetworkPolicy::AllowAll => NetworkAccess::AllowAll,
+            NetworkPolicy::Deny | NetworkPolicy::Rules(_) => NetworkAccess::Deny,
         },
     }
 }
 
 /// The network rules of `step`, as a denial names them: `network=False` for a
-/// step without `network`, and `network=True` for one with it.
-const fn network_rules(step: &StepSpec) -> &'static str {
-    if step.network {
-        "network=True"
-    } else {
-        "network=False"
-    }
+/// step without `network`, `network=True` for one with it, and the list in full
+/// for one with rules.
+fn network_rules(step: &StepSpec) -> String {
+    step.network.rules_text()
 }
 
 /// The arguments of `step`, starting with its program as given.
@@ -2723,7 +2722,7 @@ impl TaskSteps<'_> {
             task: self.identity.as_ref().map(TaskIdentity::label),
             position: pending.position,
             command: step.command(),
-            rules: network_rules(step).to_owned(),
+            rules: network_rules(step),
             denial,
         };
         let failure = StepError::new(&kept);
@@ -2900,7 +2899,7 @@ impl TaskSteps<'_> {
             })
             .cloned()
             .collect();
-        if !step.network && !unix.is_empty() {
+        if !matches!(step.network, NetworkPolicy::AllowAll) && !unix.is_empty() {
             step_lock(
                 &self.engine.connections,
                 CONNECTIONS,

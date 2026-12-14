@@ -39,8 +39,9 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NoEvents, NoTerminal, PrintSink, ProgramHash, RunReport, StepExecutor as _, StepSpec,
-    TaskFailure, TaskInfo, TerminalCheck, WorkerPool, build, load, run, select_by_name,
+    Engine, NetworkPolicy, NoEvents, NoTerminal, PrintSink, ProgramHash, RunReport,
+    StepExecutor as _, StepSpec, TaskFailure, TaskInfo, TerminalCheck, WorkerPool, build, load,
+    run, select_by_name,
 };
 use kizz_store::{
     Explanation, Reason, RecordedOutput, RunReason, StepKey, StepRecord, Store, Verdict,
@@ -795,7 +796,7 @@ fn the_engine_refuses_an_interactive_step_outside_an_interactive_task() -> TestR
         always: false,
         untraced: true,
         interactive: true,
-        network: false,
+        network: NetworkPolicy::Deny,
         ignore: Vec::new(),
         track: Vec::new(),
         timestamps: false,
