@@ -222,11 +222,13 @@ getegid
 getenv
 geteuid
 GETEVENTMSG
+getfd
 GETFL
 GETFMT
 getgroups
 getguardsize
 gethostname
+getpeername
 getpgid
 getpgrp
 getpid
@@ -301,6 +303,7 @@ MMSG
 mmsghdr
 monospace
 mprotect
+MPTCP
 msghdr
 msgqueue
 mtimes
@@ -380,6 +383,7 @@ removexattrat
 renameat
 replacen
 repositoryformatversion
+resolv
 RESTARTBLOCK
 retarget
 retargeted

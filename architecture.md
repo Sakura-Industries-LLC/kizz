@@ -2,7 +2,8 @@
 
 License: AGPL-3.0-only.
 Status: working plan for the first version, revised on 2026-10-23 from the original outline,
-and amended on 2026-11-25 with [network assets](#network-assets).
+amended on 2026-11-25 with [network assets](#network-assets),
+and amended on 2026-12-13 with the [network policy of commands](#network-policy-of-commands).
 
 This plan turns the original outline into a design for the first version of kizz.
 It records every decision made so far and fills in the remaining design.
@@ -60,12 +61,12 @@ These decisions came out of the review of the original outline.
 | Other Markdown | Only `kizz.md` files are read. Every other Markdown file is documentation. |
 | Dependency management | No dependency resolution. Remote modules and fetched files are explicit network inputs that a task program declares by URL, and kizz fetches exactly what is named, without resolving versions or transitive dependencies. The other inputs users manage are environment variables, which cannot be handled automatically. |
 | Task program in the key | The task's Starlark source is part of every step key, because it decides which commands run and in what order. Editing it re-runs the task's commands. |
-| No sandbox | Task programs do I/O and run any command. Paths such as `../../../../common-file.txt` are allowed and are never treated as security violations. Users who want isolation run kizz in a container. |
+| No sandbox | Task programs do I/O and run any command. Paths such as `../../../../common-file.txt` are allowed and are never treated as security violations. Users who want isolation run kizz in a container. The one restriction, decided on 2026-12-13, is the [network policy of commands](#network-policy-of-commands): the IPv4 and IPv6 network access of a traced command is denied unless its `network` argument allows it. |
 | Missing files | A lookup that finds nothing (`ENOENT`) is a dependency, both so builds stay correct and so unexpected configuration-file lookups are visible. |
 | Directory listings | Directory listings are dependencies, including the order in which the file system returns the entries. |
 | Explanations | Kizz says exactly why it ran each command and which things changed. |
 | Hermeticity | Not a goal. The goal is fast, cacheable, reliable builds without hand-written dependency lists, which nobody can maintain accurately. |
-| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Kizz warns unless the step sets `network = True`, and the result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
+| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Since the decision of 2026-12-13, the IPv4 and IPv6 network access of a traced command is governed by its `network` argument, as [Network policy of commands](#network-policy-of-commands) says: by default it is denied, the build stops and the denial is reported; `network = True` allows any traffic and only records it; a list allows only the listed destinations. Kizz warns about Unix socket connections unless the step sets `network = True`, and that result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
 | Tool awareness | None. Tool caches are tracked at file level like any other files. A tool that makes itself uncacheable is uncacheable, and kizz reports exactly why, for example that something else changed a file while the command ran, or that the build changes a command's input on every build. Users may ignore a file, glob, or regular expression, or a set of them. Users drive exceptions, not dependencies. Kizz adds exactly one exception of its own: the run directory's `.kizz.json`, which is [never a dependency](#never-a-dependency) and is not configurable. |
 | Inputs | Anything read during the build is an input. To exclude a file, stop the tool from reading it, or add an exception. Kizz itself stays oblivious. |
 | Change detection | Different size: changed. Same size and same metadata: unchanged. Same size but different metadata: maybe changed, so compare hashes. A different type, permission bits or owner is always a change, whatever the content. A command run with `timestamps = True` also counts a different timestamp as a change. |
@@ -101,7 +102,7 @@ The open questions of earlier drafts were answered as follows:
 | Self-written inputs | Self-modification is not a problem: a command may read a file and write it. If the file's content (its hash) changed, kizz records the new state and the step runs again in another pass; if the bytes are the same, nothing changed and no pass follows. Content decides, never an open for writing or a touched timestamp. A file that something other than the command changed while it ran is a race, and the result stays uncacheable. |
 | Default order | Parent directories before subdirectories; the learned order overrides it. |
 | Pass limit | A build stops when no task is unsettled, and fails early when two consecutive passes leave the same tasks unsettled. `kizz build --max-passes=N`, N at least 1, bounds the passes; the default is 10 when the order of the selected tasks is learned, and otherwise the larger of 10 and one more than the number of selected tasks. The failure says which rule stopped the build and names the tasks and paths. |
-| Failures | No fail-fast, and no `--keep-going`: a build tries every task. Kizz cannot tell whether a failed task failed because something it looked for was missing (`ENOENT`) or for another reason, so when a path a failed task looked for appears, the task runs again, because that path is no longer missing. When a pass runs nothing and failures remain, the build stops and fails. This first version of the rule will be refined later. |
+| Failures | No fail-fast, and no `--keep-going`: a build tries every task. The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the build at once, as [Network policy of commands](#network-policy-of-commands) says. Kizz cannot tell whether a failed task failed because something it looked for was missing (`ENOENT`) or for another reason, so when a path a failed task looked for appears, the task runs again, because that path is no longer missing. When a pass runs nothing and failures remain, the build stops and fails. This first version of the rule will be refined later. |
 | Cached commands in output | Counted in the summary, and listed only with `--verbose`. |
 | Remote cache | Not wanted: a shared remote cache is more trouble than it is worth. |
 | `.kizz.json` | A project file that preloads kizz with what it would otherwise discover or infer, starting with the learned build order. The cache cannot be committed, so a CI run without one would lose the learned order and rediscover it over extra passes. The file is a hint and not configuration: an invalid file is ignored with a warning, and nothing in it can break or bound a build. Kizz reads and writes it only in the directory where kizz runs, because the directory a build starts in changes the discovered order, and that file is never a dependency of any step or task. See [Preload file](#preload-file). |
@@ -184,6 +185,24 @@ and ALL run's within it are not tracked or cached."
 | `kizz list` | Every task with a name ends its line with `; runnable, interactive` or `; runnable, not interactive`. |
 | Cost | The step key's context version and the store's schema version rise once, so every command runs once more after the upgrade, and a cache of an older kizz is refused. |
 
+The network policy of commands was decided on 2026-12-13,
+and [Network policy of commands](#network-policy-of-commands) describes it.
+The user agreed the design with the orchestrator on that day and then answered its open items:
+the option and the variable that name DNS servers add to each other,
+kizz's own commands get `network = True` only where they need the network and later allow-lists,
+and the UDP probe of `getaddrinfo` may use port 0.
+
+| Topic | Decision |
+| --- | --- |
+| Scope | Only commands that a task program starts with `run()` are checked; kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted. Only IPv4 and IPv6 are governed, and Unix sockets keep their record and their warning. An untraced command is not checked, by definition, and needs no `network = True`. There is no backward compatibility: no environment variable and no warn mode, and `network = False` now blocks. |
+| Three modes | `network = False`, the default, denies every IPv4 and IPv6 network call, DNS included: the call is skipped, the command's process tree is killed at once, the whole build is cancelled and the denial is reported. A list of rules allows only the listed destinations, protocol and port aware, plus UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`; anything else is denied the same way. `network = True` keeps the earlier behavior exactly: no checks, any traffic, and connections only recorded and shown by `kizz why`. |
+| Rule syntax | `[PROTO:]HOST[:PORT]`, with `TCP`, `UDP` or `ANY` in any case, by default `ANY`, and port 443 by default. IPv6 needs brackets with a port. An invalid rule, a wildcard domain included, is a Starlark error with its location. A TCP rule blocks UDP to its address and the reverse; MPTCP counts as TCP, other protocols match only `ANY`, and an IPv4-mapped IPv6 address matches as IPv4. DNS servers other than those of `/etc/resolv.conf` need rules of their own. A UDP `connect`, which sends nothing, is allowed when any rule allows its address for any protocol and its port is a port that a rule allows for that address, or 0. |
+| Name cache and activation | One in-memory name cache per invocation, shared by all steps, looks each name up once, and concurrent requests share the lookup in flight; it grants nothing. Only a step whose cache check missed warms its names, and an unresolved name fails that step before its command starts. The step's allow-list holds only its own rules' addresses, with their protocols and ports, and travels in its run request. A cache hit runs nothing: no lookup and no check. |
+| DNS servers | hickory-dns, on a tokio runtime on its own thread, with the system configuration, and DoT and DoH through `aws-lc-rs`, as the fetchers use it. The interface crate is `kizz-resolve`, and `kizz-dns` holds the hickory implementation, on which only the binary depends. The system resolver is always used. `--dns-server` on `kizz build` and `kizz run`, and `KIZZ_DNS_SERVERS`, add servers: the two are additive, kizz uses the union of both, and neither replaces the other. These servers serve kizz's own lookups only and are never allowed to a command. |
+| Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination. A non-native socket call is a denial. `AllowAll` takes the earlier path unchanged. |
+| Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. |
+| No database change | The policy is never in the step key, never stored, and in neither the step specification record nor the step record. The schema version stays 29, connection records stay address and port, and changing a step's list or the DNS servers never invalidates a cached step. |
+
 ## Purpose and principles
 
 Kizz is a build engine for Linux.
@@ -193,7 +212,9 @@ Nobody declares dependencies; kizz observes them.
 
 * Builds are fast, cacheable and reliable without hand-written dependency lists.
 * Builds are not hermetic.
-  Kizz does not sandbox or constrain anything; containers are the answer when isolation is wanted.
+  Kizz does not sandbox or constrain anything, apart from the network access of traced commands,
+  which the [network policy of commands](#network-policy-of-commands) governs since 2026-12-13;
+  containers are the answer when isolation is wanted.
 * Anything read during the build is an input.
   Kizz is oblivious to why something was read.
 * Kizz has no knowledge of tools.
@@ -206,6 +227,8 @@ Nobody declares dependencies; kizz observes them.
 * Behavior kizz cannot observe (time, randomness, network, anything that is not a file access) is assumed absent.
   The user marks the commands that break that assumption.
   Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception.
+  A command's own IPv4 and IPv6 network access is not left to that assumption:
+  it is denied unless the command's `network` argument allows it, as [Network policy of commands](#network-policy-of-commands) says.
 
 ## Scope
 
@@ -263,13 +286,17 @@ Version 1 implements these commands:
   A task that matches several selected targets runs once.
   Without a target, `kizz build` exits with an error that lists the available targets.
   A build tries every task, even after a failure, and `--explain` prints the full reason for every command, cached ones included.
+  A denied network call of a command is the one failure that stops a build at once,
+  as [Network policy of commands](#network-policy-of-commands) says.
   `--sequential`, the default, runs one task at a time; `--parallel` exits with an error until parallel execution exists.
   `--fail-unchecked` fails a task whose command exited with a non-zero code that the task never checked
   (see [Exit codes and failure](#exit-codes-and-failure)).
   `--cache-unknown-syscalls` caches the results of commands that made a system call that the tracer does not know,
   which are not cached by default; kizz warns about them either way (see [The Linux tracer](#the-linux-tracer)).
   `--offline` stops kizz's own fetches from checking upstream: remote modules and `fetch()` use what the cache holds.
-  It never blocks the network access of commands (see [Working offline](#working-offline)).
+  It never blocks the network access of commands, and never allows it either (see [Working offline](#working-offline)).
+  `--dns-server SPEC` adds a DNS server for kizz's own lookups of the names in `network` lists; it is repeatable,
+  takes a comma list, and adds to `KIZZ_DNS_SERVERS` and the system resolver (see [DNS servers](#dns-servers)).
   `--json` writes the [machine format](#machine-format) to standard output in place of the text.
   `--output=<file>` writes the same records to `<file>`, while standard output keeps the text.
   `--no-preload` does not read the [preload file](#preload-file) `.kizz.json`, and `--no-save-preload` does not write it.
@@ -297,8 +324,8 @@ Version 1 implements these commands:
   For an [interactive task](#interactive-tasks), the commands marked `interactive=True` get the terminal,
   and `--quiet` and `--output` are usage errors.
   `--quiet` prints in the format of a build instead, with no live output.
-  `--no-cache` runs every command, and `--explain`, `--fail-unchecked`,
-  `--cache-unknown-syscalls` and `--offline` work as for `kizz build`.
+  `--no-cache` runs every command, and `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`,
+  `--offline` and `--dns-server` work as for `kizz build`.
   It has neither `--no-preload` nor `--no-save-preload`: it neither reads nor writes `.kizz.json`.
   It has no `--max-passes`, because it runs its task once.
   See [Running one task with kizz run](#running-one-task-with-kizz-run).
@@ -309,6 +336,7 @@ Every command styles its output with `console`, and [Output of a build](#output-
 `kizz execute` never prints the banner, writes nothing to standard output, and writes only its fatal errors to standard error.
 
 Exit status: 0 on success, 1 when a task fails, 2 for usage or configuration errors, and 130 when interrupted.
+A build or run that a denied network call stopped exits with 1, never with 130, even when an interrupt came at the same time.
 `kizz execute` exits with its program's status instead, as [Observing any command](#observing-any-command-with-kizz-execute) says.
 
 ### Output of a build
@@ -501,6 +529,9 @@ error: <the Starlark message and stack>
   Under either it names the tasks that did work in the last pass, and the paths that keep changing with their readers and writers,
   and the files that task programs changed.
   The final line `build did not settle: …`, the exit status and the outcome of the `build` record do not change with the rule.
+* A denied network call is the failure of its task, and the build stops after it.
+  The block shows the step's location and command, the program that made the call, the protocol when known, the address and port,
+  and the step's `network` rules.
 
 #### Warnings
 
@@ -511,7 +542,7 @@ warning: <N> <kind text>[; first: <file:line>]; details: kizz why <file:line>
 ```
 
 * unchecked non-zero exits, `(--fail-unchecked fails them)`;
-* network or socket connections;
+* network or socket connections, which since 2026-12-13 counts only Unix socket connections of steps without `network = True`;
 * self-inflicted reruns;
 * commands traced incompletely;
 * files changed by something else during a run;
@@ -536,6 +567,7 @@ build succeeded: T tasks, F failed, R ran, C cached[; intermediate failures: N] 
 ```
 
 * The verdict is `build succeeded`, `build failed`, `build did not settle` or `build interrupted`.
+  A build that a denied network call stopped ends `build failed`, also when an interrupt came at the same time.
 * T is the number of selected tasks, F those failing when the build ends, R those that ran in any pass, and C those fully cached;
   every count is of tasks.
 * `F failed` is always present, `0 failed` included, so the line has one shape; one task reads `1 task`.
@@ -609,6 +641,8 @@ The fields of each type, each list held in one constant in the code that the doc
   `missing_count`, `print`, `output`, `output_lines`.
 * `warning`: `kind`, `count`, `first_file`, `first_line`, `messages`.
 * `summary`: `verdict`, `tasks`, `failed`, `ran`, `cached`, `intermediate_failures`, `seconds`, `status` (the exit status).
+* A step whose network call was denied has the status `denied` in its `step` and `task` records,
+  and its `failure` record's `message` is the denial.
 
 A `task` record is written for every selected task, fully cached ones included, whatever `--verbose` says.
 A new field or record type may appear without a new `version`, so the `input` record keeps `build.version` at 1.
@@ -701,7 +735,7 @@ result = run(
     interactive=False,  # give this command the terminal; only in a task marked interactive=true
     always=False,  # run on every build, even when cached
     untraced=False,  # disable dependency tracing; run once per build
-    network=False,  # acknowledge expected socket activity
+    network=False,  # False: deny IP network calls; True: allow any; or a list of allowed destinations
     ignore=[],  # user exceptions: paths not recorded as dependencies of this step
     track=[],  # /proc and /sys files whose content counts as an input of this step
     timestamps=False,  # also compare the timestamps of what the step read, ran, listed or checked
@@ -737,6 +771,11 @@ result = run(
 * With `timestamps = True`, a new timestamp of a file or directory that the step used runs it again,
   even when the content is the same, for tools such as `tar` and `zip` that store timestamps.
   See [Cache check](#cache-check).
+* `network` is the step's [network policy](#network-policy-of-commands), decided on 2026-12-13.
+  `False`, the default, denies every IPv4 and IPv6 network call: kizz skips the call, kills the command and stops the build.
+  `True` allows any traffic and only records it, as before the decision.
+  A list of rules `[PROTO:]HOST[:PORT]` allows only those destinations.
+  `network` is not part of the step key, and an untraced command is never checked, whatever it says.
 
 ### Interactive commands
 
@@ -754,6 +793,8 @@ result = run(
   `untraced = True` and `always = True` on a `run()` of an interactive task are no error and change nothing.
   `network`, `ignore` and `track` mean what they mean for any untraced command,
   and so do `--cache-unknown-syscalls` and `--offline`; `--no-cache` changes nothing for these commands.
+  Being untraced, such a command's network access is never checked,
+  as [Network policy of commands](#network-policy-of-commands) says.
 * `stdin=` together with `interactive = True` is an error that fails the task.
 * The command gets kizz's standard input, output and error, and kizz captures nothing of it.
   When kizz's standard output or standard error is redirected, the command inherits what kizz has.
@@ -770,7 +811,7 @@ result = run(
   `rc`, `signal` and `expect` work as for any command, and `cached` is always `False`.
 * `stream`, `always` and `untraced` change nothing for it and are no error.
   `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
-  `ignore` and `track` as for any untraced command.
+  `ignore` and `track` as for any untraced command: its network access is never checked.
 * It differs from `stream = True`, which shows the output live while kizz captures it from a pipe:
   an interactive command sees a terminal, reads what the user types, and nothing of it is captured or stored.
 
@@ -822,6 +863,8 @@ The stored result is marked incomplete and cannot be reused as a cache hit.
 Only the engine's program lookup is observed; command dependencies and writes are not learned.
 The engine clears its file hash cache afterwards, including after a failed command, because its writes are unknown.
 The `untraced` flag is part of the step key and recorded specification.
+An untraced command's network access is never checked, whatever its `network` argument says, and it needs no `network = True`,
+as the [network policy of commands](#network-policy-of-commands) of 2026-12-13 says.
 
 The platform runner preserves the exact environment, working directory, input, captured output, live echo and exit status.
 An observation report explicitly says tracing was disabled and does not invent child observations.
@@ -1001,11 +1044,15 @@ A request can also ask for the process tree, which [Processes and outcomes](#pro
 Through the same interface, the core reads what the standard library cannot: the extended attributes of a path,
 and the machine and process state that a command starts with.
 The core also asks it for the name of an error number, such as `ENOENT`, to report a failed check of its own.
+A request also carries the command's network access, `Deny`, `AllowAll`, or `Allow` with the step's allow-list,
+and the result carries the first denial of the run, as [Enforcement in the tracer](#enforcement-in-the-tracer) says.
 Version 1 has one tracer, for Linux, and tests use a fake one.
 Nothing in the core changes when the tracer does.
 Fetching keeps the same boundary.
 The core never opens a connection and never starts a process to fetch: it asks a fetcher, through the interface of `kizz-fetch`.
 The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
+Name lookups keep the boundary too: the core asks the resolvers of the `kizz-resolve` interface,
+and only the binary wires in `kizz-dns`.
 
 ### The Linux tracer
 
@@ -1042,6 +1089,8 @@ The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
   because `io_uring` operations would bypass the filter.
 * System calls made through a non-native interface
   (32-bit `int 0x80` or x32) mark the run as incompletely traced: the result is not cached and kizz warns loudly.
+  Under `network = False` or a list, a non-native socket call is a denial instead,
+  as [Enforcement in the tracer](#enforcement-in-the-tracer) says.
 * Paths are reported as absolute paths with `.` components and repeated separators removed.
   `..` components are kept, because collapsing them is wrong when part of the path is a symbolic link.
 * x86_64 comes first; aarch64 is a later extension.
@@ -1081,6 +1130,8 @@ so a missing socket is a dependency like a missing file.
 each IPv4 or IPv6 address and port whatever the outcome of the call, and each Unix socket, by path or abstract name,
 unless its path was not found.
 Other socket families, such as netlink, which talks to the kernel, are not recorded.
+Since the decision of 2026-12-13, the tracer also enforces the request's network access at the entry of `connect`, `sendto`,
+`sendmsg` and `sendmmsg`, as [Enforcement in the tracer](#enforcement-in-the-tracer) says; `AllowAll` changes nothing here.
 
 System calls that mark the run as incompletely traced, by x86_64 name:
 
@@ -1239,11 +1290,15 @@ Kizz's own network access, for remote modules and `fetch()`, is no such behavior
 checks it and stores what it gets, as [Network assets](#network-assets) says.
 
 Kizz detects connections to the network and to Unix sockets, because what comes back is an input it cannot see.
-It warns once per step when it sees unexpected socket activity, naming the destinations supplied to the system calls.
+Since the decision of 2026-12-13, a command's IPv4 and IPv6 network access is governed by its `network` argument,
+as [Network policy of commands](#network-policy-of-commands) says: by default it is denied,
+and `network = True` allows it and only records it.
+Unix socket connections are not governed: kizz warns once per step when it sees them,
+naming the destinations supplied to the system calls.
 An IP destination can appear even when a call fails or only selects a route, including when its supplied port is zero.
-`network = True` acknowledges expected network and Unix socket activity and suppresses this warning.
-The option affects only diagnostics and does not change the step key.
-The result is still cached, and `kizz why` lists the step's connections.
+`network = True` acknowledges expected Unix socket activity and suppresses this warning; `network = False` and a list do not.
+The option does not change the step key.
+A result with Unix socket connections is still cached, and `kizz why` lists the step's connections.
 Wherever the warning is printed whole, under `--verbose` and in a build's summary when warnings are not held,
 it is a [detail](#explaining-decisions): the command, the count of its targets and the rest of the reason, ended with `:`,
 then each address or socket on its own line, indented by two spaces.
@@ -1391,6 +1446,8 @@ so the same step always produces the same key.
 
 `always`, `stream`, `expect` and `network` are not in the key, because they change what kizz does with a step,
 not what the command does.
+The `network` list, the addresses that kizz resolved for it and the DNS servers are not in the key either, and are never stored,
+as decided on 2026-12-13, so changing them never invalidates a cached step.
 `timestamps` is in the key, because a record made without it keeps the timestamps of its latest cache hit.
 `interactive` is in the key, so that the key of a marked command differs from the key of the same command unmarked.
 No record of an interactive task is ever reused, because each of its commands is untraced, so the flag guards no replay;
@@ -1570,9 +1627,10 @@ A reset that removes destination records would leave the files of those mirrors 
 
 Kizz reads two kinds of asset over the network itself: Starlark modules, through a remote `load()`, and files or trees of files,
 through `fetch()`.
-The network access of commands is only recorded; these assets are explicit inputs that a task program names by URL.
+Since the decision of 2026-12-13, the network access of commands is governed by the
+[network policy of commands](#network-policy-of-commands); these assets are explicit inputs that a task program names by URL.
 Kizz fetches them, stores them in its cache, checks them upstream as the program asks, and validates what it gets.
-`--offline` stops those checks, and it never blocks or changes the network access of commands.
+`--offline` stops those checks, and it neither blocks nor allows the network access of commands, which only `network` governs.
 
 ### Sources and URLs
 
@@ -1913,6 +1971,8 @@ fetch(
 * `--offline` is an option of `kizz build` and `kizz run` only.
   `kizz execute` has no task program and no cache, and the option would read as blocking its program's network, which it never does:
   "--offline doesn't mean block any commands that do network from doing network access."
+* `--offline` neither blocks nor allows a command's network access in a build or a run:
+  the command's `network` argument alone decides, as [Network policy of commands](#network-policy-of-commands) says.
 * Offline, kizz never checks upstream and ignores `ttl`, and it uses the content that the store holds.
 * Without a store entry, offline use is read-only.
   With `sha256=`, an existing file is checked against the hash: a match is used with no warning, and a mismatch fails,
@@ -1990,6 +2050,153 @@ fetch(
   through `http.lowSpeedLimit` and `http.lowSpeedTime`.
 * The HTTP client is blocking, and it and its name resolver start no thread of their own.
   Ctrl-C aborts a transfer within kizz's interruption grace of 2 seconds.
+
+## Network policy of commands
+
+The network policy of commands was decided on 2026-12-13, as the [decision record](#decision-record) says.
+It governs the IPv4 and IPv6 network access of the commands that a task program starts with `run()`.
+Phase 26 builds default-deny, and phase 27 the allow-lists.
+
+### Scope of the policy
+
+* Only commands that `run()` starts are checked.
+  Kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted.
+* Only IPv4 and IPv6 are governed.
+  Unix sockets keep their record and their warning, as [Behavior kizz cannot see](#behavior-kizz-cannot-see) says.
+* An untraced command, with `untraced = True` or in an interactive task, has no network checks, by definition.
+  It needs no `network = True`, and the documentation says so.
+* There is no backward compatibility: no environment variable and no warn mode.
+  `network = False` now blocks.
+
+### Modes
+
+`network` takes one of three values:
+
+| Value | Meaning |
+| --- | --- |
+| `False`, the default | Every IPv4 and IPv6 network call is denied: `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an address, DNS included. |
+| A list of strings | Only the listed destinations are allowed, protocol and port aware, plus UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`. Only this mode uses the name cache and the protocol and port checks. |
+| `True` | The earlier behavior exactly: no checks, any traffic, and connections only recorded and shown by `kizz why`. The tracer takes its earlier path unchanged. |
+
+* A denied call is skipped, the command's process tree is killed at once, the whole build is cancelled, and the denial is reported.
+  Running steps are cancelled, and no further step starts.
+* Loopback is governed like any other address.
+  Under `network = False`, a command that only resolves `localhost`, or talks to a local daemon over TCP, is killed.
+* A rule cannot name "any port".
+
+### Rules
+
+* A rule is `[PROTO:]HOST[:PORT]`.
+  `PROTO` is `TCP`, `UDP` or `ANY`, in any case, and by default `ANY`; `PORT` is by default 443.
+* `1.2.3.4` is `ANY:1.2.3.4:443`, `dogs.com` is `ANY:dogs.com:443`, and `UDP:1.1.2.3:1234` is UDP to port 1234.
+* An IPv6 address needs brackets with a port, as in `TCP:[2001:db8::1]:22`; a bare IPv6 address without a port is allowed.
+* An invalid rule, a wildcard domain included, is a Starlark error when the program is evaluated, with its location.
+* A TCP rule blocks UDP to its address, and a UDP rule blocks TCP.
+  MPTCP counts as TCP, and other protocols match only `ANY`.
+* An IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`) matches as IPv4.
+  Matching ignores the IPv6 scope of a destination, which a rule cannot name.
+* DNS servers other than the nameservers of `/etc/resolv.conf` need explicit rules, such as `UDP:8.8.8.8:53` or `TCP:9.9.9.9:853`.
+  When the file is missing or names no server, there is no port 53 allowance.
+* The RFC 6724 UDP `connect()` probe of glibc's `getaddrinfo`, as the user restated the rule on 2026-12-13: a UDP `connect`,
+  which sends nothing, is allowed when any rule allows its address for any protocol and its port is either a port
+  that any rule allows for that address or 0.
+  A UDP send with an address stays under the ordinary protocol and port match, and a TCP `connect` to port 0 stays denied.
+
+### Names and activation
+
+* One in-memory name cache serves each `kizz build` or `kizz run` invocation, shared by all its steps.
+  Each name is looked up once, and concurrent requests for the same name share the lookup in flight.
+  It is a lookup table and grants nothing.
+* Warming a set of names skips the names already cached and IP literals.
+  It asks every resolver for every missing name in parallel, A and AAAA together,
+  waits for all of them within a timeout of 5 seconds for a batch, and merges the union of their answers.
+  A name is unresolved only if no resolver returned any address, and it stays unresolved for the rest of the invocation.
+* Only when a step's cache check misses does kizz warm the names of its rules.
+  An unresolved name fails that step before its command starts, naming the name and the resolvers asked.
+* The step's policy is then activated against the cache into an allow-list that holds only that step's rules' addresses,
+  each with its rule's protocol and port, and the port 53 allowance.
+  The list travels in that command's run request, and no step gains access through the shared cache.
+* A cache hit runs nothing: no lookup and no check.
+
+### DNS servers
+
+* Kizz resolves names with hickory-dns (`hickory-resolver`), on a tokio runtime on its own thread started through `kizz-threads`.
+  It uses the system configuration, and DoT and DoH through `rustls` with `aws-lc-rs`, the provider that the fetchers use.
+* The system resolver, `resolv.conf` and `/etc/hosts` read through hickory, is always used; extra servers add to it.
+* `--dns-server SPEC` on `kizz build` and `kizz run` is repeatable and takes a comma list.
+  `KIZZ_DNS_SERVERS` has the same syntax, such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+* A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`.
+  Without a prefix it is plain DNS on port 53, over UDP and over TCP on truncation; `dot` is port 853,
+  and `doh` port 443 with `/dns-query`.
+  TLS verifies the IP address unless `#name` is given.
+  An invalid spec, such as `9.9.9.9.9`, is a usage error that quotes it.
+* The option and the variable are additive, as the user decided on 2026-12-13: kizz uses the union of the servers of both,
+  without duplicates, plus the system resolver.
+  Neither replaces the other, so an invalid spec in either is an error even when both are given.
+* These servers serve kizz's own lookups only and are never added to any command's allow-list.
+
+### Enforcement in the tracer
+
+* `RunRequest` gains `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with the step's allow-list.
+  The matching is pure, in `kizz-trace`.
+* Under `Deny` and `Allow`, at the entry of a checked call,
+  the tracer copies the call's socket with `pidfd_getfd` and reads its protocol with `getsockopt(SO_PROTOCOL)`.
+* If any destination is not allowed, the call is skipped
+  (`orig_rax = -1`, result `EACCES`),
+  the command's tree is killed at once, and a denial names the protocol, the address, the port and the program.
+  For `sendmmsg`, one refused destination blocks the whole call.
+* A socket that cannot be inspected is a denial, with a reason that says so.
+* After an allowed `connect` returns, `EINPROGRESS` included,
+  `getpeername` on the copied socket must equal the approved destination;
+  a mismatch kills the tree and reports a denial with both addresses.
+  `ENOTCONN` and a failed `connect` prove no mismatch.
+  UDP sends without a peer are checked at entry only.
+* While checks are on, a non-native socket call (`int 0x80` or x32) is a denial.
+* `AllowAll` takes the earlier path unchanged, with no extra system call.
+* The program of a denial is the link `/proc/<pid>/exe` of the stopped thread; with a process tree,
+  the denial also belongs to the program that its process ran.
+
+### Engine and reporting
+
+* A denial kills the command and cancels the whole build through the existing cancellation path, and no further step runs.
+* The build ends failed: the final line is `build failed`, or `run failed`, and the exit status is 1, never the interrupt status.
+  A denial wins over a simultaneous interrupt.
+* The denied step's status is `denied`, and its task's failure block names the step, the program, the protocol,
+  the address and port, and the step's rules.
+* A denied run stores no record and leaves an older record of its key as it was, so the next build runs the step again.
+* The warning for network or socket connections now concerns Unix sockets only.
+  It is given under `network = False` and under a list; only `network = True` suppresses it.
+* The [observation report](#observation-report-fields) gains protocol and denial fields, as live data only.
+  `kizz execute` asks for `AllowAll` and has no network option.
+
+### Nothing about the policy is stored
+
+* The allow-list or policy is never in the step key, never stored, and in neither the step specification record nor the step record.
+* The schema version stays 29, and connection records stay as they were: address and port.
+* Changing a step's list or the DNS servers never invalidates a cached step.
+
+### Limits of the policy
+
+* Enforcement is by resolved address, protocol and port, so a destination that shares addresses, such as a shared CDN,
+  is only as exclusive as its operator makes it.
+* The checks see `connect` and sends with an address.
+  A socket that arrives already connected, inherited or passed over a Unix socket, is not checked.
+* `bind` and listening are not governed.
+* A name whose addresses rotate between kizz's lookup and the command's own is denied.
+
+### Documentation and tests of the policy
+
+* The pages describe the policy: `starlark.md` the `network` argument; `command-line.md` the options, the variable,
+  the denial report and the warnings; `caching.md` that the allow-list is not a dependency;
+  `execute-report.md` the protocol and denial fields; and `fetching.md` that `fetch()` is unaffected.
+  They state the CDN sentence and the limits above plainly.
+* Kizz's own `run` steps pass under default-deny.
+  `network = True` goes only on the commands that actually need the network,
+  and once allow-lists work those commands get allow-lists instead, as a working demonstration of the principle.
+* Tests use loopback and the fake resolver only.
+  They cover blocked and allowed TCP and UDP, a protocol and a port mismatch, `sendmmsg`,
+  DNS to the system nameserver against another server, the glibc probe, that the build stops and nothing else runs,
+  per-step scoping, unresolved names failing their step, and several resolvers where one fails.
 
 ## Explaining decisions
 
@@ -2227,6 +2434,8 @@ what a change of it can mean for the command's result, and what an ignore patter
   Where the cache has learned nothing about a task, the edges of the [preload file](#preload-file) give its producers;
   the cache's learned order, when present, wins.
 * Every pass tries every selected task; a failed task does not stop the pass.
+  The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the pass and the build:
+  see [Network policy of commands](#network-policy-of-commands).
 * If any command ran during a pass, or a task program changed a file with `fs.write`, `fs.write_json` or `fetch()`,
   kizz checks every selected task again in another pass; a write to a device changes no file.
   A task whose recorded inputs changed runs again: one whose inputs a later task wrote,
@@ -2399,6 +2608,7 @@ No object forbids additional properties, so unknown sections and unknown `$` key
 ## Failure and interruption
 
 There is no fail-fast and no `--keep-going`: a build tries everything.
+The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the build at once.
 This is the first version of the rule, to be refined later.
 
 * A task fails when its program calls `fail()`, raises an error, calls `run()` with `expect` and gets an unexpected exit,
@@ -2409,6 +2619,8 @@ This is the first version of the rule, to be refined later.
   the Starlark stack and the captured output of the failing command in the task's [failure block](#failures),
   never while the build runs.
 * A failed task does not stop the build: the pass continues with every other task, including tasks that may consume its outputs.
+  The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the pass and the build:
+  see [Network policy of commands](#network-policy-of-commands).
 * Kizz cannot tell why a task failed.
   If any of its commands looked for a path and did not find it (`ENOENT`), the task may have failed because that path was missing,
   or it may be failing for another reason.
@@ -2429,6 +2641,10 @@ This is the first version of the rule, to be refined later.
   Kizz then releases and deletes the lock file, closes the database, and exits with status 130.
   While an [interactive command](#interactive-commands) runs, Ctrl-C belongs to that command and interrupts no run,
   as [Interactive tasks](#interactive-tasks) says.
+* A command whose network call its `network` argument does not allow is killed at once, and the build is cancelled:
+  running steps stop, nothing new starts, and no record of the denied run is stored.
+  The build fails with exit status 1, and the task's [failure block](#failures) shows the denial,
+  as [Network policy of commands](#network-policy-of-commands) says.
 
 ### Kizz never panics
 
@@ -2470,6 +2686,7 @@ The workspace lints forbid code that panics, and `clippy.toml` bans the library 
 It needs no `kizz.md`, no repository and no cache.
 It shows what an existing build or tool touches, which helps to diagnose it before anything moves to kizz.
 It is a diagnostic tool: it never restricts the program, and it never caches anything, so every run executes the program.
+Its program's network access is allowed and recorded, as under `network = True`, and `kizz execute` has no network option.
 
 * Everything after the required `--` is the program and its arguments, and the program runs without a shell.
 * A program name without `/` is looked up in the caller's `PATH`, as `run()` looks one up in the task's.
@@ -2510,7 +2727,8 @@ Exit status:
 * It takes the cache lock, and it uses and updates the cache as a build does.
 * `--no-cache` runs every command of the task, as if each had `always = True`, and still records each result.
 * No option forces caching: a command marked `always`, or of a task marked `cache=never`, always runs.
-* `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls` and `--offline` work as they do for `kizz build`.
+* `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`, `--offline` and `--dns-server` work as they do for `kizz build`.
+* A denied network call fails the run with `run failed` and exit status 1, as in a build.
 * A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build,
   unless it is an [interactive command](#interactive-commands), which has the terminal.
 * Without `--quiet`, kizz prints each command as it starts, then its output as it comes, as if every `run()` had `stream = True`.
@@ -2698,6 +2916,11 @@ A program has `path`, `args`, `inherited`, `observations` and `connections`.
 An observation has `path` and `access`, an object that maps each access kind of the path to its outcomes.
 An outcome is `ok`, an error name such as `ENOENT`, `errno` followed by a number, or `unknown`, and `ok` comes first.
 A connection has a `kind`, `ip`, `unix` or `abstract`, and an `address`, a `path` or a `name` to match.
+Since the decision of 2026-12-13, a connection of kind `ip` also has `protocol`: `TCP`, `UDP` or `protocol <n>`,
+or `null` when the tracer did not read it, as under `network = True`.
+A command also has `denial`: `null`, or an object with the system call, the `protocol` or `null`, the `address` and port,
+the `peer` of a mismatch or `null`, the `program`, the process and the reason.
+These fields are live data, never stored, and new fields of version 1.
 `task_program` has `task`, the task as output names it, and, in a hierarchical report, `observations`.
 `fetches` lists the task's fetches, remote modules included, in the order its program made them, and is the same in both forms.
 A fetch has these fields, in this order:
@@ -2724,6 +2947,9 @@ crates/
   kizz-fetch/        the fetch interface: the URL grammar and canonical form, fragment options and their expansion,
                      the fetcher trait, the scheme registry, validators, error classes and a fake fetcher
   kizz-fetch-net/    the fetchers for https and http, github, git and s3
+  kizz-resolve/      the name lookup interface: host names, the resolver trait, DNS server specs, the parser of
+                     resolv.conf nameservers and a fake resolver
+  kizz-dns/          the hickory-dns resolvers, for the system configuration and for each extra DNS server
   kizz-store/        the cache location, the lock file, the SurrealKV store of typed records,
                      and the content files of the fetch store
   kizz-threads/      the one place that starts threads, waiting and retrying while the system cannot start one
@@ -2764,6 +2990,14 @@ Fetching follows the tracer's pattern:
 * The scheme registry, fixed when kizz is compiled, maps each scheme to its fetcher.
   An unknown scheme is an error that lists the supported schemes.
 
+Name lookups for the [network policy of commands](#network-policy-of-commands) follow the same pattern:
+
+* `kizz-resolve` is the interface and has no network dependency and no DNS library.
+* `kizz-dns` holds the hickory resolvers.
+  Only the binary depends on it, and it gives the resolvers to the engine.
+* `kizz-core` depends on `kizz-resolve`, never on `kizz-dns`; its tests use the fake resolver of `kizz-resolve`.
+* `kizz-trace` holds the network access of a request, the allow-list with its pure matching, and the denial.
+
 ## Technology
 
 Kizz is written in Rust, edition 2024, with a minimum Rust version of 1.100.
@@ -2795,6 +3029,8 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | TLS trust store | kizz's own reader of `SSL_CERT_FILE`, `SSL_CERT_DIR` or the distribution's bundle, with the PEM parser of `ureq` | none |
 | HMAC, for SigV4 | `hmac` | 0.13.0 |
 | S3 listings | kizz's own reader of the small XML documents of S3 (a `ListObjectsV2` page and an error), in `kizz-fetch-net` | none |
+| DNS resolution, for `network` lists | `hickory-resolver`, with DoT and DoH through `rustls` and `aws-lc-rs` | chosen in phase 27 |
+| Runtime of the resolvers, on one thread of their own | `tokio`, current-thread | chosen in phase 27 |
 
 File locking uses `std::fs::File::lock`, which is `flock` on Linux.
 The fetch crates add only dependencies that start no thread of their own in the kizz process.
@@ -2871,6 +3107,9 @@ Phase 22 builds the [output of a build](#output-of-a-build).
 Phase 23 builds the [preload file](#preload-file).
 Phase 24 names the [access kinds](#access-kinds-of-a-changed-input) of each changed input in explanations,
 compares self-written inputs by content, and replaces the fixed pass limit with the settling rule and `--max-passes`.
+Phase 25 builds [interactive tasks](#interactive-tasks).
+Phases 26 and 27 build the [network policy of commands](#network-policy-of-commands): phase 26 default-deny,
+and phase 27 the allow-lists and kizz's own DNS lookups.
 
 ### Phase 0: workspace scaffold
 
@@ -3314,7 +3553,8 @@ Acceptance, end to end with a loopback server:
   and a remote module fails the task.
 * A vendored tree offline warns only about mismatches with `.kizz.vendor`.
 * The next online build applies the mirror table.
-* A command still connects to the network under `--offline`, and its connection is recorded.
+* A command still connects to the network under `--offline`, and its connection is recorded;
+  since phase 26 this holds for a command whose `network` allows the connection.
 * `kizz execute --offline` is a usage error.
 
 ### Phase 20: reset and mirrors
@@ -3451,6 +3691,78 @@ In this order:
 Acceptance: every rule of [Interactive commands](#interactive-commands) and [Interactive tasks](#interactive-tasks) has a test,
 and an end-to-end test on a pseudo-terminal types input to an interactive command and sees its output live.
 
+### Phase 26: network policy, default-deny
+
+Depends on phase 25.
+
+In this order:
+
+1. `kizz-trace`: `Protocol`, `NetworkAccess` with `Deny` and `AllowAll`, the network access of a request,
+   and `NetworkDenial` on the result and on a program of the process tree.
+   Every request still asks for `AllowAll`, so nothing a user can see changes.
+2. The Linux tracer under `Deny`: a call with an IP destination is skipped with `EACCES`, the tree is killed,
+   and the denial names the call, the address and port and the program; a non-native socket call is a denial.
+   `AllowAll` and the untraced runner are unchanged.
+3. The engine and the binary: `network = False` asks for `Deny` and `network = True` for `AllowAll`.
+   A denial stores no record, cancels the build, gives the `denied` status,
+   with its row in the status table of [Statuses](#statuses), `build failed` and exit status 1,
+   and the warning for socket connections concerns Unix sockets only.
+   From here on, a user sees a command's IP network call with `network` unset stop the build with the denial.
+4. The observation report's denial fields, with their reference entries; `kizz run --output` of a denied task shows the denial.
+5. Kizz's own build under default-deny: `network = True` only on the commands that actually need the network,
+   each with the reason in `kizz.md`.
+6. The guide and reference pages of default-deny, with what `untraced` means for it.
+7. A test for every default-deny item of the design's test list.
+
+Acceptance:
+
+* A TCP connect and a UDP send to loopback under `network = False` reach nothing, every process of the command is dead,
+  and the denial names the address and port.
+* A build whose first task is denied starts no later task, ends `build failed` with exit status 1, and stores no record of the run.
+* `network = True` builds and records exactly as before, and an untraced command connects without a check.
+* A cache hit is neither checked nor denied, and a Unix socket connection still warns and is still cached.
+* The step key is the same for `network = False` and `network = True`, and the schema version is 29.
+* `kizz build fix+ci` passes with kizz's own build under default-deny.
+
+### Phase 27: network policy, allow-lists
+
+Depends on phase 26.
+
+In this order:
+
+1. The rule parser and `network` lists in Starlark, with errors at evaluation;
+   until item 6 a step with a list runs as strictly as `network = False`.
+2. `kizz-resolve`: host names, the resolver trait, DNS server specs and their parser, the parser of `resolv.conf` nameservers,
+   and a fake resolver.
+3. `kizz-dns`: the hickory resolvers, accepted by the dependency policy.
+4. `--dns-server` and `KIZZ_DNS_SERVERS`, additive, with their usage errors and reference entries,
+   and a resolver set that is built only when a step first needs it.
+   A user sees the option and the variable; a build without lists does not change.
+5. The shared name cache with single-flight lookups.
+6. The allow-list with its pure matching, `NetworkAccess::Allow`, the activation of each step's list, and the engine wiring:
+   an unresolved name fails its step, and a cache hit looks nothing up.
+7. The Linux tracer's protocol and port matching through `pidfd_getfd` and `SO_PROTOCOL`, the protocol in every denial,
+   and the denial of a socket that cannot be inspected.
+   From here on, a user sees a list allow exactly its destinations.
+8. The Linux tracer's `getpeername` check after an allowed `connect`.
+9. The port 53 allowance for the nameservers of `/etc/resolv.conf`.
+10. The glibc `getaddrinfo` UDP probe rule.
+11. The observation report's protocol of a connection, never stored.
+12. Kizz's own build with allow-lists in place of every `network = True`, as the working demonstration of the principle.
+13. The guide and reference pages of allow-lists and DNS servers, with the CDN sentence and the limits.
+14. A test for every item of the design's test list.
+
+Acceptance:
+
+* Under a list, an allowed TCP or UDP destination is reached, and a protocol or port mismatch, another address,
+  or a `sendmmsg` with one refused destination is denied with the protocol named.
+* Two steps with different lists are each denied the other's destination, although the name cache knows both.
+* An unresolved name fails its step before the command starts; one resolver failing while another answers resolves the name.
+* DNS to the system nameserver on port 53 is allowed under a list, and to another server only with a rule.
+* The glibc probe to port 0 or to a rule's port of an allowed address is allowed.
+* Changing a list or the DNS servers leaves a cached step cached, the stored record is unchanged, and the schema version is 29.
+* `kizz build fix+ci` passes with kizz's own build on allow-lists.
+
 ## Testing
 
 * Each crate has unit tests.
@@ -3493,6 +3805,12 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
   Like every test that runs the engine, they set `KIZZ_CACHE_DIR` to a temporary directory, and they give each child process,
   the `git` helper included, an explicit environment.
 * A test binary of its own shows that the fetchers start no thread while they resolve host names, connect and transfer.
+* Tests of the network policy use loopback addresses only and never the machine's resolver configuration.
+  `kizz-core` tests use the fake resolver of `kizz-resolve`, whose call log shows each lookup,
+  and `kizz-dns` tests use DNS servers that they start on loopback.
+  End-to-end tests with names replace the system resolver configuration through a developer variable of the `KIZZ_TEST_` family.
+  `kizz-trace-linux` tests check each rule of [Enforcement in the tracer](#enforcement-in-the-tracer) with real processes,
+  and each item of the design's test list has a test.
 * A site test builds the documentation site with `zola` into a temporary directory and reads the sidebar of every page.
   It requires a visible link to each command, Starlark global and member that the documentation test reads from the code.
   It also requires a link to every command option and `run()` parameter, inside a group that is closed by default.
@@ -3505,6 +3823,8 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
   They are `file_getattr`, `file_setattr`, the `xattrat` calls, `open_tree_attr` and `fchroot`.
   The program first makes each one with arguments that cannot succeed, and a call that returns `ENOSYS` is unavailable.
   `ENOSYS` means that the kernel lacks the call, or that a seccomp filter installed before kizz's own refuses it.
+  `file_getattr` and `file_setattr` are also unavailable where the file system of the test's directory does not support them.
+  A valid `file_getattr` on the parent of that directory shows this: it fails with `EOPNOTSUPP` or `ENOTTY` there.
   Their expected entries name the call they need, and where it is available they are required like every other entry.
   Where it is unavailable, nothing may be recorded at their paths, and the test prints a notice that names the call.
   A `coverage-incomplete` step whose call is unavailable need not be marked as incompletely traced.
