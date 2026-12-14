@@ -13,6 +13,7 @@
 //! | schema version | `meta/` | `schema-version` | [`SchemaVersion`] |
 //! | cache identity | `meta/` | `identity` | [`CacheIdentity`](crate::identity::CacheIdentity) |
 //! | generation | `meta/` | `generation` | [`Generation`] |
+//! | last compaction | `meta/` | `last-compacted` | [`LastCompacted`] |
 //! | step records | `step/` | the 32 bytes of the [`StepKey`] | [`StepRecord`](crate::step::StepRecord) |
 //! | step positions | `position/` | the [`TaskId`], then the position | [`StepPosition`] |
 //! | task records | `task/` | the [`TaskId`] | [`TaskRecord`] |
@@ -440,6 +441,44 @@ pub struct Generation {
 
 impl Record for Generation {
     type Key = GenerationKey;
+
+    const FAMILY: Family = Family::Meta;
+}
+
+/// The key of the time of the last compaction, a record of the `meta/` family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LastCompactedKey;
+
+impl LastCompactedKey {
+    /// The bytes of the key after the family prefix.
+    const BYTES: &'static [u8] = b"last-compacted";
+}
+
+impl RecordKey for LastCompactedKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(Self::BYTES);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        (bytes == Self::BYTES).then_some(Self)
+    }
+}
+
+/// When kizz last compacted the database, `meta/last-compacted`: written just
+/// before each compaction, so the compaction takes its own write in. It belongs to
+/// the canonical database and is never merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct LastCompacted {
+    /// The time, in Unix milliseconds.
+    #[n(0)]
+    pub unix_millis: u64,
+}
+
+impl Record for LastCompacted {
+    type Key = LastCompactedKey;
 
     const FAMILY: Family = Family::Meta;
 }
@@ -1005,6 +1044,14 @@ mod tests {
             Some(GenerationKey)
         );
         assert_eq!(GenerationKey::decode_key(b"identity"), None);
+        assert_eq!(
+            database_key::<LastCompacted>(&LastCompactedKey),
+            b"meta/last-compacted"
+        );
+        assert_eq!(
+            LastCompactedKey::decode_key(b"last-compacted"),
+            Some(LastCompactedKey)
+        );
     }
 
     #[test]

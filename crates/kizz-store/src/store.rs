@@ -68,27 +68,34 @@
 //! canonical database removes its delete marker in the same transaction.
 //! [`Store::marker_for`] gives the newest marker that applies to a key, and
 //! [`Store::prune_markers`] removes them all.
+//!
+//! [`Store::compact`] writes `meta/last-compacted` and compacts the whole database
+//! down to the last level, and [`Store::compact_if_due`] does so only when
+//! [`compaction_due`] says so; [`Store::table_counts`] gives the table counts and
+//! the size on disk that they report, read from the database's manifest.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use minicbor::{Decoder, Encoder};
 use surrealkv::{
-    ClockMode, Durability, LSMIterator as _, Mode, Options, ReadOptions, Transaction, Tree,
-    TreeBuilder,
+    ClockMode, CompactRangeOptions, Durability, LSMIterator as _, Mode, Options, ReadOptions,
+    Transaction, Tree, TreeBuilder, inspect::inspect_db_with_options,
 };
 
 use crate::{
+    compaction::{CompactionCheck, CompactionReport, TableCounts, compaction_due},
     content::{ContentError, FETCH_DIR},
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
     outputs::OUTPUTS_DIR,
     records::{
         DeleteMarker, DeletedKey, Family, Generation, GenerationKey, JournalChange, JournalEntry,
-        JournalKey, PathKey, PositionKey, Record, RecordKey, ResetMarker, SchemaKey, SchemaVersion,
-        TaskId, database_key, path_prefix,
+        JournalKey, LastCompacted, LastCompactedKey, PathKey, PositionKey, Record, RecordKey,
+        ResetMarker, SchemaKey, SchemaVersion, TaskId, database_key, path_prefix,
     },
     stamp::{Stamp, StampError},
     step::StepRecord,
@@ -314,6 +321,15 @@ pub enum StoreError {
     DatabaseMissing {
         /// The database directory that is missing.
         path: PathBuf,
+    },
+    /// The size of the database directory could not be read.
+    #[error("cannot read the size of `{}` in the cache database", path.display())]
+    Size {
+        /// The file or directory that could not be read.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: io::Error,
     },
     /// The database directory, or the fetch store's directory, could not be removed.
     #[error("cannot remove `{}` from the cache", path.display())]
@@ -598,6 +614,143 @@ impl Store {
         Ok(removed)
     }
 
+    /// The table counts of the database, from its manifest, and the size on disk of
+    /// every file in its directory.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the manifest cannot be read, and
+    /// [`StoreError::Size`] when a file's size cannot be.
+    pub fn table_counts(&self) -> Result<TableCounts, StoreError> {
+        let info = inspect_db_with_options(&self.path, &tree_options(self.path.clone()))?;
+        let level0 = info
+            .levels
+            .iter()
+            .find(|level| level.level == 0)
+            .map_or(0, |level| level.table_count);
+        Ok(TableCounts {
+            level0,
+            total: info.total_tables,
+            disk_bytes: disk_size(&self.path)?,
+        })
+    }
+
+    /// The number of tables of the top level, L0, of the database.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::table_counts`].
+    pub fn level0_tables(&self) -> Result<usize, StoreError> {
+        Ok(self.table_counts()?.level0)
+    }
+
+    /// The number of tables of every level of the database.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::table_counts`].
+    pub fn table_count(&self) -> Result<usize, StoreError> {
+        Ok(self.table_counts()?.total)
+    }
+
+    /// The bytes of every file in the database directory.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Size`] when a file's size cannot be read.
+    pub fn disk_size(&self) -> Result<u64, StoreError> {
+        disk_size(&self.path)
+    }
+
+    /// When the database was last compacted, `meta/last-compacted`, in Unix
+    /// milliseconds; `None` when it never was.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// the record cannot be decoded.
+    pub fn last_compacted(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .read()?
+            .get::<LastCompacted>(&LastCompactedKey)?
+            .map(|last| last.unix_millis))
+    }
+
+    /// Compacts the whole database: writes `meta/last-compacted` with the current
+    /// time, then compacts every key down to the last level with the memory table
+    /// flushed first, so the write of `last-compacted` is compacted in and the space of
+    /// deleted keys is freed. Live clones keep reading their own links to the old
+    /// tables. Returns the table counts and sizes before and after, and the time it
+    /// took.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stamp`] when the clock cannot be read, [`StoreError::Conflict`]
+    /// and [`StoreError::Database`] when `last-compacted` cannot be written or the
+    /// compaction fails, and the errors of [`Store::table_counts`].
+    pub fn compact(&self) -> Result<CompactionReport, StoreError> {
+        let before = self.table_counts()?;
+        let started = Instant::now();
+        self.write_last_compacted(Stamp::now()?.millis())?;
+        let options = CompactRangeOptions {
+            flush_memtable: true,
+            target_level: None,
+            rewrite_bottommost: true,
+        };
+        // The compaction is blocking file I/O; it runs in the store's runtime so that
+        // any task it wakes has a runtime.
+        wait_for(&self.runtime, async {
+            self.tree.compact_range(None, None, &options)
+        })??;
+        let elapsed = started.elapsed();
+        Ok(CompactionReport {
+            before,
+            after: self.table_counts()?,
+            elapsed,
+        })
+    }
+
+    /// The compaction check of the merge path: first removes every marker, with
+    /// [`Store::prune_markers`], when `no_clone_exists` says that `<cache>/clones/`
+    /// holds no clone at all, because then no older value can arrive; then compacts,
+    /// with [`Store::compact`], when [`compaction_due`] says so for the L0 table count
+    /// and `meta/last-compacted`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::prune_markers`], [`Store::last_compacted`] and
+    /// [`Store::compact`].
+    pub fn compact_if_due(
+        &self,
+        no_clone_exists: bool,
+    ) -> Result<CompactionCheck, StoreError> {
+        let markers_pruned = if no_clone_exists {
+            self.prune_markers()?
+        } else {
+            0
+        };
+        let due = compaction_due(
+            self.level0_tables()?,
+            self.last_compacted()?,
+            Stamp::now()?.millis(),
+        );
+        let compaction = if due { Some(self.compact()?) } else { None };
+        Ok(CompactionCheck {
+            compaction,
+            markers_pruned,
+        })
+    }
+
+    /// Writes `meta/last-compacted` with `unix_millis`.
+    fn write_last_compacted(
+        &self,
+        unix_millis: u64,
+    ) -> Result<(), StoreError> {
+        let mut txn = self.write()?;
+        txn.put(&LastCompactedKey, &LastCompacted { unix_millis })?;
+        txn.commit()
+    }
+
     /// Counts the entries of the database in the `db` directory of `cache_dir`,
     /// whatever its schema version, by their keys alone, and reads its schema version
     /// and its identity when it can, without decoding another record or changing
@@ -849,6 +1002,25 @@ impl Store {
             })
         }
     }
+}
+
+/// The bytes of every file under `path`, without following symbolic links;
+/// saturating.
+fn disk_size(path: &Path) -> Result<u64, StoreError> {
+    let size_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| StoreError::Size { path, source }
+    };
+    let metadata = fs::symlink_metadata(path).map_err(size_error(path))?;
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0_u64;
+    for entry in fs::read_dir(path).map_err(size_error(path))? {
+        let entry = entry.map_err(size_error(path))?;
+        total = total.saturating_add(disk_size(&entry.path())?);
+    }
+    Ok(total)
 }
 
 /// Removes the directory `path`, after renaming it to `wiped`, and first removes

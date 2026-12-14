@@ -35,8 +35,11 @@
 //! * [`merge`](mod@merge): the merge of a clone's journal into the canonical database,
 //!   where the newest stamp of each key wins; [`finish`] ends a clone, counting its
 //!   failed attempts, and [`recover`] finishes every clone that no process holds.
+//! * [`compaction`]: the compaction check of the canonical database after a merge,
+//!   [`compaction_due`], with `meta/last-compacted` and the table limit and interval.
 
 pub mod clone;
+pub mod compaction;
 pub mod content;
 pub mod explanation;
 pub mod fetched;
@@ -55,6 +58,10 @@ pub use clone::{
     BUILDING_SUFFIX, CLONES_DIR, CacheClone, CloneCounts, CloneError, CloneMethod, Discarded,
     HOLDER_FILE, HeldClone, MERGE_ATTEMPTS_FILE, OrphanClone, Orphans, clones_dir, create_clone,
     create_clone_with, discard_orphans, live_clone_holders, orphans,
+};
+pub use compaction::{
+    COMPACT_INTERVAL, COMPACT_TABLE_LIMIT, CompactionCheck, CompactionReport, TableCounts,
+    compaction_due,
 };
 pub use content::{
     COPY_BUFFER_SIZE, ContentError, ContentWriter, FETCH_DIR, FetchFiles, StoredContent,
@@ -89,9 +96,10 @@ pub use merge::{
 pub use outputs::{OUTPUTS_DIR, OutputFiles};
 pub use records::{
     DeleteMarker, DeletedKey, Family, FetchDecision, FetchExplanation, FetchKind, Generation,
-    GenerationKey, JournalChange, JournalEntry, JournalKey, LastWriter, LearnedOrder, ModuleHash,
-    ModuleName, PathKey, PositionKey, Record, RecordKey, ResetMarker, SchemaKey, SchemaVersion,
-    StepKey, StepPosition, TaskId, TaskRecord, WrittenBy, database_key, path_prefix,
+    GenerationKey, JournalChange, JournalEntry, JournalKey, LastCompacted, LastCompactedKey,
+    LastWriter, LearnedOrder, ModuleHash, ModuleName, PathKey, PositionKey, Record, RecordKey,
+    ResetMarker, SchemaKey, SchemaVersion, StepKey, StepPosition, TaskId, TaskRecord, WrittenBy,
+    database_key, path_prefix,
 };
 pub use stamp::{MAX_COUNTER, MAX_MILLIS, ParseStampError, Stamp, StampError, StampGenerator};
 pub use step::{

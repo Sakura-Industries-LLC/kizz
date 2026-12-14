@@ -1771,3 +1771,160 @@ fn reset_markers_cover_step_records_through_their_owners() {
     assert_eq!(Family::of_key(b"reset//a"), Some(Family::Reset));
     store.close().unwrap();
 }
+
+/// The last writer of `/c/<n>` that [`compacted_records`] writes, with `n` as its
+/// time.
+fn compacted_writer(n: u64) -> LastWriter {
+    LastWriter {
+        task: TaskId {
+            file: PathBuf::from("/c/kizz.md"),
+            index: 0,
+        },
+        by: WrittenBy::Program,
+        build: BuildId::from_millis(1),
+        written_at_nanos: n,
+    }
+}
+
+/// The key of the last writer of `/c/<n>`.
+fn compacted_key(n: u64) -> PathKey {
+    PathKey(PathBuf::from(format!("/c/{n}")))
+}
+
+/// Writes records 1 to 200 into the canonical database of `cache` in four
+/// sessions, each closed, so each flushes a table, and deletes every third record
+/// in a fifth session.
+fn compacted_records(cache: &Path) -> Result<(), StoreError> {
+    for session in [1..=50, 51..=100, 101..=150, 151..=200_u64] {
+        let store = Store::open(cache)?;
+        let mut txn = store.write()?;
+        for n in session {
+            txn.put(&compacted_key(n), &compacted_writer(n))?;
+        }
+        txn.commit()?;
+        store.close()?;
+    }
+    let store = Store::open(cache)?;
+    let mut txn = store.write()?;
+    for n in (3..=200).step_by(3) {
+        txn.delete_marked::<LastWriter>(&compacted_key(n))?;
+    }
+    txn.commit()?;
+    store.close()
+}
+
+/// What `store` reads for records 1 to 200 of [`compacted_records`].
+fn compacted_values(store: &Store) -> Result<Vec<Option<LastWriter>>, StoreError> {
+    let txn = store.read()?;
+    (1..=200)
+        .map(|n| txn.get::<LastWriter>(&compacted_key(n)))
+        .collect()
+}
+
+/// What a store reads for records 1 to 200 after [`compacted_records`]: every
+/// record but every third one.
+fn live_compacted_values() -> Vec<Option<LastWriter>> {
+    (1..=200)
+        .map(|n| (n % 3 != 0).then(|| compacted_writer(n)))
+        .collect()
+}
+
+#[test]
+fn compact_keeps_every_live_record_and_sets_last_compacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    compacted_records(&cache).unwrap();
+
+    let store = Store::open(&cache).unwrap();
+    assert_eq!(store.last_compacted().unwrap(), None);
+    let before = store.table_counts().unwrap();
+    println!("tables before the compaction: {before:?}");
+    assert!(before.total >= 2, "{before:?}");
+    assert!(before.disk_bytes > 0, "{before:?}");
+    assert_eq!(store.level0_tables().unwrap(), before.level0);
+    assert_eq!(store.table_count().unwrap(), before.total);
+
+    let started = Stamp::now().unwrap().millis();
+    let report = store.compact().unwrap();
+    println!("compaction: {report:?}");
+    assert_eq!(report.before, before);
+    assert!(report.after.total <= report.before.total, "{report:?}");
+    assert!(report.after.total >= 1, "{report:?}");
+    assert_eq!(report.after.level0, 0, "{report:?}");
+    let last = store.last_compacted().unwrap().unwrap();
+    assert!(last >= started, "{last} {started}");
+    assert_eq!(compacted_values(&store).unwrap(), live_compacted_values());
+    store.close().unwrap();
+
+    let store = Store::open(&cache).unwrap();
+    assert_eq!(store.last_compacted().unwrap(), Some(last));
+    assert_eq!(compacted_values(&store).unwrap(), live_compacted_values());
+    store.close().unwrap();
+}
+
+#[test]
+fn compact_if_due_compacts_once_and_prunes_markers_only_without_clones() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    compacted_records(&cache).unwrap();
+    let store = Store::open(&cache).unwrap();
+    let marker = DeletedKey(database_key::<LastWriter>(&compacted_key(3)));
+    let has_marker = |store: &Store| {
+        store
+            .read()
+            .unwrap()
+            .get::<DeleteMarker>(&marker)
+            .unwrap()
+            .is_some()
+    };
+
+    // A missing stamp is due; a clone exists, so the markers stay.
+    let first = store.compact_if_due(false).unwrap();
+    assert!(first.compaction.is_some(), "{first:?}");
+    assert_eq!(first.markers_pruned, 0);
+    assert!(has_marker(&store));
+
+    // Just compacted, with few tables: not due; no clone exists, so the markers go.
+    let second = store.compact_if_due(true).unwrap();
+    assert_eq!(second.compaction, None);
+    assert_eq!(second.markers_pruned, 66);
+    assert!(!has_marker(&store));
+    assert_eq!(compacted_values(&store).unwrap(), live_compacted_values());
+    store.close().unwrap();
+}
+
+#[test]
+fn a_hard_link_clone_reads_all_its_records_after_the_canonical_store_compacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    compacted_records(&cache).unwrap();
+    let details = kizz_store::LockDetails {
+        pid: 7,
+        user: "tester".to_owned(),
+        host: "host".to_owned(),
+        working_directory: "/c".to_owned(),
+        command_line: vec!["kizz".to_owned(), "build".to_owned()],
+        start_time_nanos: 1,
+    };
+    let clone =
+        kizz_store::create_clone_with(&cache, &details, kizz_store::CloneMethod::HardLink).unwrap();
+    let copy = Store::open_clone(&cache, &clone.database_dir()).unwrap();
+    assert_eq!(compacted_values(&copy).unwrap(), live_compacted_values());
+
+    let canonical = Store::open(&cache).unwrap();
+    let report = canonical.compact().unwrap();
+    assert_eq!(report.after.level0, 0, "{report:?}");
+    assert_eq!(
+        compacted_values(&canonical).unwrap(),
+        live_compacted_values()
+    );
+    canonical.close().unwrap();
+
+    // The clone, open during the compaction and after a reopen, reads all its records.
+    assert_eq!(compacted_values(&copy).unwrap(), live_compacted_values());
+    copy.close().unwrap();
+    let copy = Store::open_clone(&cache, &clone.database_dir()).unwrap();
+    assert_eq!(compacted_values(&copy).unwrap(), live_compacted_values());
+    assert_eq!(copy.last_compacted().unwrap(), None);
+    copy.close().unwrap();
+}
