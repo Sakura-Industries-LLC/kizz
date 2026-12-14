@@ -9,7 +9,9 @@
 //!
 //! Every cache command takes `clones.lock` exclusively and then the cache lock, so
 //! none runs while a build or a run is live, and a waiting command says what it is
-//! waiting for, as a waiting build does. The
+//! waiting for, as a waiting build does. Each first deletes the orphaned clones
+//! unread. `clean` and a path reset remove the markers they wrote, since no clone is
+//! live, and end with a full compaction; `reset --all` also removes the clones. The
 //! commands change cache entries only, never project files, with one exception: a
 //! reset with `--remove-mirrors` deletes the recorded files of the mirrors whose
 //! destination records it removes, before it removes any record.
@@ -34,7 +36,8 @@ use std::{
 use kizz_core::{MirrorFiles, WorkerPool, all_mirrors, clean as clean_cache, plan_reset};
 use kizz_store::{
     CacheIdentity, CacheLock, ClonesLock, EntryCounts, FETCH_DIR, LockDetails, LockOptions,
-    SCHEMA_VERSION, Store, StoreError, cache_dir_from_env, identity_differences_text,
+    SCHEMA_VERSION, Store, StoreError, cache_dir_from_env, discard_orphans,
+    identity_differences_text,
 };
 
 use crate::{cli::USAGE_ERROR, ui};
@@ -109,6 +112,7 @@ pub(crate) fn clean() -> ExitCode {
         let pool = WorkerPool::new().map_err(|error| error.to_string())?;
         let store = Store::open(cache).map_err(|error| error.to_string())?;
         let cleaned = clean_cache(&store, &pool).map_err(|error| cannot("clean", &error))?;
+        prune_and_compact(&store)?;
         store.close().map_err(|error| error.to_string())?;
         ui::print_line(&format!(
             "checked {}; {} no longer {}",
@@ -280,6 +284,11 @@ fn reset_under(
     let plan = plan_reset(&store, dir).map_err(|error| cannot("read", &error))?;
     let counts = plan.counts();
     if counts.is_empty() {
+        // A clone may hold entries under the directory that the canonical database
+        // lacks, so even an empty reset writes the reset marker of its directory.
+        plan.apply(&store)
+            .map_err(|error| cannot("change", &error))?;
+        prune_and_compact(&store)?;
         ui::print_line(&format!(
             "the cache has no entries for tasks under `{}`; nothing to remove",
             plan.dir().display()
@@ -300,12 +309,24 @@ fn reset_under(
     remove_mirror_files(mirrors, &left)?;
     plan.apply(&store)
         .map_err(|error| cannot("change", &error))?;
+    prune_and_compact(&store)?;
     store.close().map_err(|error| error.to_string())?;
     ui::print_line(&format!(
         "removed {}{}",
         entries(&counts),
         kept(&counts, RESET_KEEPS)
     ));
+    Ok(())
+}
+
+/// Removes the delete and reset markers that `kizz cache clean` or a path reset
+/// just wrote, since no clone exists to carry an older value back, and then
+/// compacts the whole database, which sets `meta/last-compacted`.
+fn prune_and_compact(store: &Store) -> Result<(), String> {
+    store
+        .prune_markers()
+        .map_err(|error| cannot("change", &error))?;
+    store.compact().map_err(|error| cannot("compact", &error))?;
     Ok(())
 }
 
@@ -562,7 +583,8 @@ fn kept(
 /// Run `work` on the cache directory under `clones.lock`, taken exclusively, and the
 /// cache lock, in that order, saying what it waits for while other processes hold
 /// them (the live clones' holders, then the holder of the cache lock), and release
-/// both afterwards.
+/// both afterwards. Before `work` reads the database, every orphaned clone is
+/// deleted unread, with a line that says how many when there are any.
 fn locked(work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let cache: PathBuf = cache_dir_from_env().map_err(|error| error.to_string())?;
     let clones = ClonesLock::exclusive(&cache, LockOptions::default(), |holders| {
@@ -575,10 +597,36 @@ fn locked(work: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> 
         ui::print_waiting(&holder.to_string());
     })
     .map_err(|error| error.to_string())?;
-    let result = work(&cache);
+    let result = discard(&cache).and_then(|()| work(&cache));
     let released = lock.release().map_err(|error| error.to_string());
     drop(clones);
     result.and(released)
+}
+
+/// Deletes, unread and without merging, every orphaned clone of `cache` and every
+/// unfinished one, and says how many when any.
+///
+/// # Errors
+///
+/// A message when `<cache>/clones/` cannot be read or a clone cannot be deleted;
+/// the command then reads and changes nothing, since a clone left behind could
+/// bring back values that its markers no longer stop.
+fn discard(cache: &Path) -> Result<(), String> {
+    let discarded = discard_orphans(cache).map_err(|error| error.to_string())?;
+    if !discarded.removed.is_empty() {
+        ui::print_line(&format!(
+            "deleted {} of the cache without merging",
+            ui::count(discarded.removed.len(), "orphaned clone")
+        ));
+    }
+    match discarded.failed.first() {
+        Some(error) => {
+            Err(format!(
+                "cannot delete an orphaned clone of the cache: {error}"
+            ))
+        },
+        None => Ok(()),
+    }
 }
 
 /// The message for a cache that cannot be changed or read as `action` says.

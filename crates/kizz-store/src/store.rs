@@ -88,6 +88,7 @@ use surrealkv::{
 };
 
 use crate::{
+    clone::CLONES_DIR,
     compaction::{CompactionCheck, CompactionReport, TableCounts, compaction_due},
     content::{ContentError, FETCH_DIR},
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
@@ -112,6 +113,9 @@ const WIPED_FETCH_DIR: &str = "fetch.wiped";
 
 /// The name the output CAS directory has while [`Store::wipe`] removes it.
 const WIPED_OUTPUTS_DIR: &str = "outputs.wiped";
+
+/// The name the clones' directory has while [`Store::wipe`] removes it.
+const WIPED_CLONES_DIR: &str = "clones.wiped";
 
 /// The number of immutable memory tables, and of level-0 files, at which `SurrealKV`
 /// would stall writes, as the store sets it: the largest number there is.
@@ -814,12 +818,14 @@ impl Store {
         Ok(inventory)
     }
 
-    /// Wipes the whole cache database in the `db` directory of `cache_dir`, whatever
-    /// its schema version and identity, and then the fetch store's directory,
-    /// `fetch`, with its content files and git repositories; the next
-    /// [`Store::open`] creates an empty database, stamped with the current identity.
-    /// The caller holds the cache lock, so no process has the database or the fetch
-    /// store open.
+    /// Wipes the whole cache: first the clones' directory, `clones`, unread, then
+    /// the database in the `db` directory of `cache_dir`, whatever its schema version
+    /// and identity, then the fetch store's directory, `fetch`, with its content
+    /// files and git repositories, and the output CAS, `outputs`; the next
+    /// [`Store::open`] creates an empty database, stamped with the current identity
+    /// and a new generation.
+    /// The caller holds `clones.lock` exclusively and the cache lock, so no clone is
+    /// live and no process has the database or the fetch store open.
     ///
     /// Each directory is first renamed, in one step, so a crash during the removal
     /// leaves no partial database or fetch store behind, only a directory that the
@@ -829,6 +835,10 @@ impl Store {
     ///
     /// [`StoreError::Wipe`] when a directory cannot be renamed or removed.
     pub fn wipe(cache_dir: &Path) -> Result<(), StoreError> {
+        wipe_dir(
+            &cache_dir.join(CLONES_DIR),
+            &cache_dir.join(WIPED_CLONES_DIR),
+        )?;
         wipe_dir(&cache_dir.join(DATABASE_DIR), &cache_dir.join(WIPED_DIR))?;
         wipe_dir(&cache_dir.join(FETCH_DIR), &cache_dir.join(WIPED_FETCH_DIR))?;
         wipe_dir(
