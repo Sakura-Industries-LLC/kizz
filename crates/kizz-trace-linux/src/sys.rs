@@ -589,6 +589,82 @@ pub(crate) fn process_handle(pid: pid_t) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A copy, in this process, of the descriptor `fd` of the process that the
+/// process descriptor `process` names, made with `pidfd_getfd`; it is closed on
+/// `exec` and refers to the same open file as the original.
+///
+/// The kernel copies the descriptor from the descriptor table of the process's
+/// leading thread, which a thread created without `CLONE_FILES` does not share:
+/// [`same_object`] tells whether the copy is the thread's own descriptor.
+///
+/// # Errors
+///
+/// The error of `pidfd_getfd`, such as `EBADF` for a descriptor that the process
+/// does not have, `EPERM` when this process may not copy it, or the error of a
+/// seccomp filter that refuses the call.
+pub(crate) fn copy_descriptor(
+    process: &OwnedFd,
+    fd: c_int,
+) -> io::Result<OwnedFd> {
+    let flags: c_uint = 0;
+    // SAFETY: `pidfd_getfd` takes a process descriptor, a descriptor number and
+    // flags, and touches no memory of this process.
+    let ret = unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, flags) };
+    let copy =
+        c_int::try_from(ret).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    check(copy)?;
+    // SAFETY: a successful `pidfd_getfd` returned a new descriptor that nothing
+    // else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// Whether `copy` refers to the same object as the descriptor `fd` of the thread
+/// `tid`, as its link `/proc/<tid>/fd/<fd>` names it: the same device and inode.
+///
+/// # Errors
+///
+/// The error of `fstat` of the copy, or of `stat` of the link, such as `ENOENT`
+/// when the thread no longer has the descriptor.
+pub(crate) fn same_object(
+    copy: &OwnedFd,
+    tid: pid_t,
+    fd: c_int,
+) -> io::Result<bool> {
+    let mut status = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `status` is writable memory of the size of a `struct stat`, which
+    // `fstat` fills when it succeeds.
+    check(unsafe { libc::fstat(copy.as_raw_fd(), status.as_mut_ptr()) })?;
+    // SAFETY: the successful `fstat` above filled `status`.
+    let status = unsafe { status.assume_init() };
+    let original = fs::metadata(Thread(tid).link(fd))?;
+    Ok(original.dev() == status.st_dev && original.ino() == status.st_ino)
+}
+
+/// The protocol number of the socket `socket`, as `getsockopt` with
+/// `SO_PROTOCOL` gives it, such as 6 for TCP.
+///
+/// # Errors
+///
+/// The error of `getsockopt`, such as `ENOTSOCK` for a descriptor that is not a
+/// socket.
+pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
+    let mut protocol: c_int = 0;
+    let mut length = libc::socklen_t::try_from(mem::size_of::<c_int>())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: `protocol` is writable memory of `length` bytes, the size of the
+    // `int` that `SO_PROTOCOL` writes, and `length` is writable too.
+    check(unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PROTOCOL,
+            (&raw mut protocol).cast::<c_void>(),
+            &raw mut length,
+        )
+    })?;
+    Ok(protocol)
+}
+
 /// Wait for the process of `handle`, a process descriptor of a child of this
 /// process, to exit, and collect it, unless a wait already collected it.
 ///

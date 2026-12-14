@@ -592,6 +592,9 @@ fn denial_reason(reason: &DenialReason) -> (&'static str, Option<&str>) {
         DenialReason::NonNativeCall { detail } => ("non_native_call", Some(detail.as_str())),
         DenialReason::UnreadDestination { detail } => ("unread_destination", Some(detail.as_str())),
         DenialReason::UnspecifiedFamily => ("unspecified_family", None),
+        DenialReason::UninspectableSocket { detail } => {
+            ("uninspectable_socket", Some(detail.as_str()))
+        },
     }
 }
 

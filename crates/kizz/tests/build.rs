@@ -2768,7 +2768,9 @@ fn a_command_that_connects_with_network_unset_stops_the_build() -> TestResult {
             shown.contains("Connect  kizz.md:3")
                 && shown.contains("denied")
                 && shown.contains(&format!("bash -c {script}"))
-                && shown.contains(&format!("network call denied: connect to {address} by /"))
+                && shown.contains(&format!(
+                    "network call denied: connect to TCP {address} by /"
+                ))
                 && shown.contains("bash (process ")
                 && shown.contains("the step's network rules: network=False"),
             "{attempt}: {run:?}"
@@ -2825,7 +2827,7 @@ fn a_command_that_connects_with_network_unset_stops_the_build() -> TestResult {
     };
     let message = failure["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains(&format!("network call denied: connect to {address}")),
+        message.contains(&format!("network call denied: connect to TCP {address}")),
         "{failure}"
     );
     let summaries = of_type("summary");
@@ -2889,8 +2891,9 @@ fn kizz_run_of_a_denied_task_fails() -> TestResult {
     assert_eq!(run.status, Some(1), "{run:?}");
     let all = format!("{}{}", run.stdout, run.stderr);
     assert!(
-        all.contains(&format!("network call denied: connect to 127.0.0.1:{port}"))
-            && all.contains("the step's network rules: network=False")
+        all.contains(&format!(
+            "network call denied: connect to TCP 127.0.0.1:{port}"
+        )) && all.contains("the step's network rules: network=False")
             && all.contains("run failed")
             && !all.contains("run interrupted"),
         "{run:?}"

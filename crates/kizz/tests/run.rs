@@ -1016,7 +1016,7 @@ fn run_output_lists_the_changed_inputs_of_a_command() -> TestResult {
 /// `kizz run --output` of a task whose command connects to a loopback listener
 /// with `network` unset fails the run and still writes the report: with
 /// `--json`, in both modes, the report's one command, the next step never having
-/// run, holds the denial with the loopback address and port, a `null` protocol
+/// run, holds the denial with the loopback address and port, the protocol `tcp`
 /// and the reason `not_allowed`; the text report shows the same on one line under
 /// the command. The listener accepts nothing.
 #[test]
@@ -1054,7 +1054,7 @@ fn run_output_of_a_denied_command_holds_the_denial() -> TestResult {
         );
         let denial = at(&report, "/commands/0/denial");
         assert_eq!(at(denial, "/system_call"), "connect", "{name}: {denial}");
-        assert_eq!(at(denial, "/protocol"), &Value::Null, "{name}: {denial}");
+        assert_eq!(at(denial, "/protocol"), "tcp", "{name}: {denial}");
         assert_eq!(at(denial, "/address"), "127.0.0.1", "{name}: {denial}");
         assert_eq!(at(denial, "/port"), &Value::from(port), "{name}: {denial}");
         assert_eq!(
@@ -1088,7 +1088,7 @@ fn run_output_of_a_denied_command_holds_the_denial() -> TestResult {
     };
     assert!(
         line.starts_with("  denied, process ")
-            && line.contains(&format!(": connect to 127.0.0.1:{port} by /"))
+            && line.contains(&format!(": connect to TCP 127.0.0.1:{port} by /"))
             && line.ends_with("): not allowed"),
         "{text}"
     );

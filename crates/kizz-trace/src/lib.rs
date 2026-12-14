@@ -1431,11 +1431,20 @@ pub enum DenialReason {
     /// IPv6 raw socket: the tracer does not know the socket's family, so it
     /// denies the call with no destination rather than make one up.
     UnspecifiedFamily,
+    /// The tracer could not inspect the socket of the call, to learn its
+    /// protocol: it could not copy the descriptor, the copy was not the calling
+    /// thread's own descriptor, or it could not read the socket's protocol. The
+    /// call is denied because it may reach a destination that is not allowed.
+    UninspectableSocket {
+        /// What could not be done, and why.
+        detail: String,
+    },
 }
 
 impl fmt::Display for DenialReason {
     /// `not allowed`, `non-native call` and its detail, `destination not read`
-    /// and its detail, or `unspecified address family`.
+    /// and its detail, `unspecified address family`, or `socket not inspected`
+    /// and its detail.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -1445,6 +1454,7 @@ impl fmt::Display for DenialReason {
             Self::NonNativeCall { detail } => write!(f, "non-native call ({detail})"),
             Self::UnreadDestination { detail } => write!(f, "destination not read ({detail})"),
             Self::UnspecifiedFamily => write!(f, "unspecified address family"),
+            Self::UninspectableSocket { detail } => write!(f, "socket not inspected ({detail})"),
         }
     }
 }

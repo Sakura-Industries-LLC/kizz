@@ -143,11 +143,11 @@ fn a_udp_datagram_with_network_unset_stops_the_build() -> TestResult {
     let run = project.build()?;
     assert_eq!(run.status, Some(1), "{run:?}");
     assert!(
-        run.stdout
-            .contains(&format!("network call denied: connect to 127.0.0.1:{port}"))
-            && run
-                .stdout
-                .contains("the step's network rules: network=False"),
+        run.stdout.contains(&format!(
+            "network call denied: connect to UDP 127.0.0.1:{port}"
+        )) && run
+            .stdout
+            .contains("the step's network rules: network=False"),
         "{run:?}"
     );
     assert!(

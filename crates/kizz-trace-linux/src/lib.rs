@@ -50,13 +50,18 @@
 //! destination (for `sendmmsg`, in any one of its messages) does not run: the
 //! tracer skips it at its entry, so it would return `EACCES`, kills the whole tree
 //! at once, and reports the first such call in the result's denial, with the call,
-//! the destination and the program; the run's termination is the kill's. A
-//! network call through a non-native interface, `int 0x80` or x32, is denied the
-//! same way, with an unknown destination. The check fails closed: such a call
-//! whose destination cannot be read in full, and a tracked or non-native call
-//! whose registers cannot be read, are denied too, with the reason that the
-//! destination could not be read. A Unix socket is only recorded, in every mode.
-//! The untraced runner checks nothing.
+//! the socket's protocol, the destination and the program; the run's termination
+//! is the kill's. With `Allow`, such a call runs only when its allow-list allows
+//! every destination of it on the socket's protocol, which the tracer learns at
+//! the call's entry by copying the socket with `pidfd_getfd` and reading
+//! `SO_PROTOCOL`; any other is denied the same way, and so is a call whose socket
+//! cannot be inspected. In both modes, a network call through a non-native
+//! interface, `int 0x80` or x32, is denied the same way, with an unknown protocol
+//! and destination. The check fails closed: such a call whose destination cannot
+//! be read in full, and a tracked or non-native call whose registers cannot be
+//! read, are denied too, with the reason that the destination could not be read.
+//! A Unix socket is only recorded, in every mode. The untraced runner checks
+//! nothing.
 //!
 //! At the exit of a successful call that opens a regular file for reading or runs
 //! one, the tracer also notes the file's metadata as its first read, unless the

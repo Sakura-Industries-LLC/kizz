@@ -89,7 +89,8 @@ kizz skips the call, kills the command and stops the run.
 The report still gets written, and the command that made the call holds the denial:
 
 * the system call, such as `connect`;
-* the protocol of the socket, when kizz learned it, which it does not yet;
+* the protocol of the socket, whenever kizz could inspect it; not for a non-native call,
+  when kizz could not read the call's registers, or when it could not inspect the socket;
 * the address and port of the destination, when kizz could read them;
 * the address and port that the socket reached instead, when they differ from the destination;
 * the program that made the call, when kizz could tell, and its process ID;
@@ -104,6 +105,8 @@ The reason has one of these kinds, which JSON names in the first form and text i
 * `unread_destination`, `destination not read`: kizz could not read the destination, with what it could not read as its detail.
 * `unspecified_family`, `unspecified address family`: a send named an address of the unspecified family,
   which kizz cannot tell apart from an IPv4 or an IPv6 address.
+* `uninspectable_socket`, `socket not inspected`: kizz could not inspect the socket of the call to learn its protocol,
+  with what it could not do as its detail.
 
 The denial is what the run reported; kizz neither stores it nor reads it back, and a cached command never holds one.
 `kizz execute` checks no network call, so its reports hold no denial.
@@ -133,7 +136,7 @@ Each command block starts with `command`, the command's number from 1, and its a
   `start failed:` or `failed:` and the error;
 * `denied` and the denied call on one line, when kizz denied a network call of the command,
   with its process in a hierarchical report,
-  such as `denied, process 2: connect to 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed`; the protocol,
+  such as `denied, process 2: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed`; the protocol,
   the address that the socket reached and the program appear only when known,
   and the detail of the reason follows it in parentheses;
 * `trace:` and `complete`, `incomplete` or `cached, not traced`, with each reason on a line of its own below it: its kind,
@@ -888,7 +891,8 @@ A string: the name of the denied system call, such as `connect` or `sendto`; bot
 ### `commands[].denial.protocol`
 
 A string: `tcp`, `udp`, or `protocol` and the kernel's number of another protocol, such as `protocol 132`,
-or `null` when kizz did not learn the protocol of the socket, which is always the case for now; both modes.
+or `null` when kizz could not learn the protocol of the socket: a non-native call, registers that kizz could not read,
+or a socket that it could not inspect; both modes.
 
 ### `commands[].denial.address`
 
@@ -920,12 +924,13 @@ A number: the process that made the call, as `commands[].processes[].id` gives i
 
 ### `commands[].denial.reason`
 
-A string: `not_allowed`, `non_native_call`, `unread_destination` or `unspecified_family`; both modes.
+A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family` or `uninspectable_socket`; both modes.
 [Denials](#denials) explains each.
 
 ### `commands[].denial.detail`
 
-A string that describes the reason, for `non_native_call` and `unread_destination`, and `null` for the other reasons; both modes.
+A string that describes the reason, for `non_native_call`, `unread_destination` and `uninspectable_socket`,
+and `null` for the other reasons; both modes.
 
 ### `commands[].incomplete`
 

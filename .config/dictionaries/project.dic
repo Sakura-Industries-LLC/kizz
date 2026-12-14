@@ -7,6 +7,7 @@ apos
 arrayref
 ASKPASS
 bavail
+bindv6only
 binfmt
 binprm
 bpaf
@@ -518,12 +519,14 @@ TSTP
 uapi
 uncacheable
 uninit
+uninspectable
 unistd
 unlinkat
 unlockpt
 unreaped
 unrelease
 unrunnable
+unshare
 UNSPEC
 untimed
 untrackable

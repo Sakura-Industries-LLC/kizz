@@ -130,22 +130,34 @@
 //!
 //! The request's [`NetworkAccess`] says which IPv4 and IPv6 network calls the
 //! tree may make. With [`NetworkAccess::AllowAll`] the loop only records
-//! connections, as above, and makes no extra system call. Until the loop checks
-//! protocols and ports, [`NetworkAccess::Allow`] is handled exactly as
-//! [`NetworkAccess::Deny`]. With [`NetworkAccess::Deny`], at the seccomp stop of a
-//! `connect`, `sendto`,
-//! `sendmsg` or `sendmmsg` that names at least one IPv4 or IPv6 destination
-//! ([`decode::Call::destinations`]; for `sendmmsg`, one among its messages is
-//! enough), the loop denies the call: it sets the call number to -1 and the
-//! result to `EACCES`, so the kernel skips the call; it notes the first denial of
-//! the run with the call, the destination, the program and the process, and with
-//! the process tree attributes it to the program; then it sets the [`Escalation`]
-//! flag and kills the tree at once, as after a cancellation's grace period, so the
-//! run's termination is what the kill produced. A Unix socket destination is only
+//! connections, as above, and makes no extra system call. With
+//! [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`], at the seccomp stop of a
+//! `connect`, `sendto`, `sendmsg` or `sendmmsg` that names at least one IPv4 or
+//! IPv6 destination ([`decode::Call::destinations`]), or whose destination the
+//! loop could not read in full, the loop first inspects the call's socket, its
+//! first argument: it copies the descriptor into its own process with
+//! `pidfd_getfd`, through a process descriptor of the thread's process that it
+//! opens once for each process and closes when the process ends, checks that the
+//! copy is the thread's own descriptor, and reads the socket's protocol with
+//! `SO_PROTOCOL`, so every denial of the call names the protocol when the loop
+//! learned it. Then with [`NetworkAccess::Deny`] it denies the call; with
+//! [`NetworkAccess::Allow`] it denies the call unless the allow-list allows every
+//! destination of it on that protocol ([`kizz_trace::AllowList::allows`]): for
+//! `sendmmsg`, one refused message denies the whole call, and a socket that
+//! cannot be inspected is a denial too, with
+//! [`DenialReason::UninspectableSocket`]. An allowed call keeps the copy of its
+//! socket until it returns, and closes it then. To deny a call, the loop sets the
+//! call number to -1 and the result to `EACCES`, so the kernel skips the call; it
+//! notes the first denial of the run with the call, the protocol, the
+//! destination, the program and the process, and with the process tree
+//! attributes it to the program; then it sets the [`Escalation`] flag and kills
+//! the tree at once, as after a cancellation's grace period, so the run's
+//! termination is what the kill produced. A Unix socket destination is only
 //! recorded and denies nothing, and `bind` names no destination. A non-native
 //! network call, through the 32-bit `int 0x80` interface or x32, whose
-//! destination the loop does not read, is denied the same way, with no
-//! destination: the denial says that it is unknown and never makes one up.
+//! destination the loop does not read, is denied the same way in both modes,
+//! with no protocol and no destination: the denial says that they are unknown
+//! and never makes them up.
 //! The check fails closed. A governed call whose destination cannot be read in
 //! full ([`decode::Call::unread_destination`]: an unreadable or short socket
 //! address, message header or `msg_name`, which leaves a message of `sendmmsg`
@@ -203,16 +215,17 @@ use std::{
     ffi::OsString,
     io, mem,
     net::SocketAddr,
+    os::fd::OwnedFd,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use kizz_trace::{
-    AbsolutePath, Accesses, BeforeWrite, Connection, DenialReason, FirstReads, IncompleteReason,
-    NetworkAccess, NetworkDenial, ProcessTree, RunRequest, Termination,
+    AbsolutePath, Accesses, BeforeWrite, CallKind, Connection, DenialReason, FirstReads,
+    IncompleteReason, NetworkAccess, NetworkDenial, ProcessTree, Protocol, RunRequest, Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -229,6 +242,10 @@ const SYSTEM_CALL_STOP: c_int = libc::SIGTRAP | 0x80;
 /// The name of the call in a denial when the loop could not read the registers
 /// that would say which call it is.
 const UNKNOWN_CALL: &str = "a system call";
+
+/// The mark of a network call that [`Tree::check_network`] denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Denied;
 
 /// The live processes of a traced tree, by process ID, which the loop shares with
 /// the cancellation watchdog in [`LiveProcesses`]. It never holds the ID of a
@@ -540,6 +557,10 @@ struct Pending {
     /// first read and no state before a write yet; noted when the call did not
     /// fail.
     before_writes: Vec<(AbsolutePath, BeforeWrite)>,
+    /// In [`NetworkAccess::Allow`], the copy of the socket of an allowed network
+    /// call, made at its entry, which lives until the call returns and is closed
+    /// then.
+    socket: Option<OwnedFd>,
 }
 
 /// What the loop knows about one traced thread.
@@ -599,6 +620,10 @@ struct Tree<'a> {
     processes: Option<Processes>,
     /// Which IPv4 and IPv6 network calls the tree may make.
     network: NetworkAccess,
+    /// The process descriptors of the processes of the tree whose sockets the
+    /// loop inspected, by process ID: each is opened at the first network call
+    /// that the loop checks in its process, and closed when the process ends.
+    handles: BTreeMap<pid_t, OwnedFd>,
 }
 
 /// Whether an error means the thread no longer exists, which happens when it was
@@ -712,6 +737,7 @@ impl<'a> Tree<'a> {
             },
             processes: None,
             network: NetworkAccess::AllowAll,
+            handles: BTreeMap::new(),
         })
     }
 
@@ -808,8 +834,12 @@ impl<'a> Tree<'a> {
             mut call,
             caller,
             before_writes,
+            socket,
             ..
         } = pending;
+        // The copy of the socket of an allowed network call lives until the
+        // call returns, and is closed now.
+        drop(socket);
         let thread = sys::Thread(pid);
         call.loaded(result, &thread);
         if !decode::Call::failed(result) {
@@ -872,6 +902,7 @@ impl<'a> Tree<'a> {
         // Every thread has been collected; an ID left behind is one whose
         // disappearance the loop could not read, and must never be signaled.
         self.tracees.clear();
+        self.handles.clear();
         lock(self.live)?.clear();
         Ok(())
     }
@@ -906,6 +937,9 @@ impl<'a> Tree<'a> {
         status: c_int,
     ) {
         let tracee = self.tracees.remove(&pid);
+        // The exit of the thread that leads a process, which Linux reports last,
+        // ends the process, and its descriptor goes with it.
+        self.handles.remove(&pid);
         let announced = tracee.as_ref().is_some_and(|tracee| tracee.announced);
         if !announced {
             self.exited_unannounced.insert(pid);
@@ -1030,37 +1064,46 @@ impl<'a> Tree<'a> {
     ///
     /// In [`NetworkAccess::Deny`], a call that names an IPv4 or IPv6 destination
     /// is denied instead (see [`Tree::deny`]): for `sendmmsg`, one such
-    /// destination among its messages denies the whole call. A Unix socket
-    /// denies nothing. The check fails closed: a call whose destination could
-    /// not be read (see [`decode::Call::unread_destination`]), and a call whose
-    /// registers could not be read, which may be any tracked call, network calls
-    /// included, are denied too, with [`DenialReason::UnreadDestination`]. So is
-    /// a send call to an address of the unspecified family (see
+    /// destination among its messages denies the whole call. In
+    /// [`NetworkAccess::Allow`], such a call is denied unless the list allows
+    /// every destination of it on the protocol of its socket (see
+    /// [`Tree::check_network`]). A Unix socket denies nothing. The check fails
+    /// closed: a call whose destination could not be read (see
+    /// [`decode::Call::unread_destination`]), and a call whose registers could
+    /// not be read, which may be any tracked call, network calls included, are
+    /// denied too, with [`DenialReason::UnreadDestination`]. So is a send call to
+    /// an address of the unspecified family (see
     /// [`decode::Call::unspecified_family`]), with
-    /// [`DenialReason::UnspecifiedFamily`]. With
-    /// [`NetworkAccess::AllowAll`] the call is only decoded.
+    /// [`DenialReason::UnspecifiedFamily`]. With [`NetworkAccess::AllowAll`] the
+    /// call is only decoded.
     fn system_call_entry(
         &mut self,
         pid: pid_t,
     ) {
-        let registers =
-            match sys::registers(pid) {
-                Ok(registers) => registers,
-                // A thread that vanished makes no call.
-                Err(error) if vanished(&error) => return,
-                Err(error) => {
-                    self.unreadable_registers(pid, &error);
-                    if matches!(self.network, NetworkAccess::Deny) {
-                        self.deny(pid, None, UNKNOWN_CALL, None, DenialReason::UnreadDestination {
-                        detail: format!(
-                            "could not read the registers of thread {pid} at a tracked system \
-                             call: {error}"
-                        ),
-                    });
-                    }
-                    return;
-                },
-            };
+        let registers = match sys::registers(pid) {
+            Ok(registers) => registers,
+            // A thread that vanished makes no call.
+            Err(error) if vanished(&error) => return,
+            Err(error) => {
+                self.unreadable_registers(pid, &error);
+                if self.checks() {
+                    self.deny(
+                        pid,
+                        None,
+                        UNKNOWN_CALL,
+                        None,
+                        None,
+                        DenialReason::UnreadDestination {
+                            detail: format!(
+                                "could not read the registers of thread {pid} at a tracked \
+                                     system call: {error}"
+                            ),
+                        },
+                    );
+                }
+                return;
+            },
+        };
         let thread = sys::Thread(pid);
         let Some((number, call)) = c_long::try_from(registers.orig_rax)
             .ok()
@@ -1070,35 +1113,9 @@ impl<'a> Tree<'a> {
         else {
             return;
         };
-        if matches!(self.network, NetworkAccess::Deny) {
-            if let Some(destination) = call.destinations().next() {
-                self.deny(
-                    pid,
-                    Some(registers),
-                    call.name(),
-                    Some(destination),
-                    DenialReason::NotAllowed,
-                );
-                return;
-            }
-            if let Some(problem) = call.unread_destination() {
-                let reason = DenialReason::UnreadDestination {
-                    detail: problem.to_owned(),
-                };
-                self.deny(pid, Some(registers), call.name(), None, reason);
-                return;
-            }
-            if call.unspecified_family() {
-                self.deny(
-                    pid,
-                    Some(registers),
-                    call.name(),
-                    None,
-                    DenialReason::UnspecifiedFamily,
-                );
-                return;
-            }
-        }
+        let Ok(socket) = self.check_network(pid, registers, &call) else {
+            return;
+        };
         let (caller, vector) = if self.processes.is_some() {
             (
                 self.current(pid),
@@ -1118,6 +1135,7 @@ impl<'a> Tree<'a> {
             caller,
             arguments: vector,
             before_writes,
+            socket,
         };
         let earlier = self
             .tracees
@@ -1128,6 +1146,169 @@ impl<'a> Tree<'a> {
             // is handled, and is recorded as one whose result is unknown.
             self.finish(pid, earlier, None);
         }
+    }
+
+    /// Whether the loop checks network calls: in [`NetworkAccess::Deny`] and
+    /// [`NetworkAccess::Allow`], not in [`NetworkAccess::AllowAll`].
+    const fn checks(&self) -> bool {
+        !matches!(self.network, NetworkAccess::AllowAll)
+    }
+
+    /// Check the network call `call` that the thread `pid` is entering, with the
+    /// `registers` that the loop read at its seccomp stop, as the request's
+    /// network access says, and deny it (see [`Tree::deny`]) when it is not
+    /// allowed: return `Err` for a denied call, and otherwise the copy of the
+    /// call's socket, in [`NetworkAccess::Allow`], which lives until the call
+    /// returns.
+    ///
+    /// A call that names no IPv4 or IPv6 destination, and whose destination and
+    /// family are known, is not governed and makes no extra system call; nor
+    /// does any call in [`NetworkAccess::AllowAll`]. A governed call's socket is
+    /// inspected first (see [`Tree::inspect`]), so that every denial of it names
+    /// the socket's protocol when the loop learned it. Then:
+    ///
+    /// * In [`NetworkAccess::Deny`], the first IPv4 or IPv6 destination is denied as
+    ///   [`DenialReason::NotAllowed`]; a destination that could not be read as
+    ///   [`DenialReason::UnreadDestination`]; the unspecified family as
+    ///   [`DenialReason::UnspecifiedFamily`].
+    /// * In [`NetworkAccess::Allow`], a destination that could not be read and the
+    ///   unspecified family are denied first, the same way; then a socket that could not
+    ///   be inspected is denied as [`DenialReason::UninspectableSocket`], with the first
+    ///   destination; then the first destination that [`kizz_trace::AllowList::allows`]
+    ///   refuses on the socket's protocol is denied as [`DenialReason::NotAllowed`]: for
+    ///   `sendmmsg`, one refused message denies the whole call.
+    fn check_network(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+    ) -> Result<Option<OwnedFd>, Denied> {
+        let first = call.destinations().next();
+        let unread = call.unread_destination();
+        let unspecified = call.unspecified_family();
+        if !self.checks() || (first.is_none() && unread.is_none() && !unspecified) {
+            return Ok(None);
+        }
+        // A governed call is a `connect`, `sendto`, `sendmsg` or `sendmmsg`,
+        // whose first argument is the socket; the kernel reads it as an `int`.
+        let fd = c_int::from_ne_bytes(
+            u32::try_from(registers.rdi & u64::from(u32::MAX))
+                .unwrap_or_default()
+                .to_ne_bytes(),
+        );
+        let inspected = self.inspect(pid, fd);
+        let protocol = inspected.as_ref().ok().map(|(_, protocol)| *protocol);
+        let name = call.name();
+        let allow = match &self.network {
+            NetworkAccess::AllowAll => return Ok(None),
+            NetworkAccess::Deny => None,
+            NetworkAccess::Allow(list) => Some(Arc::clone(list)),
+        };
+        if allow.is_none()
+            && let Some(destination) = first
+        {
+            let reason = DenialReason::NotAllowed;
+            self.deny(
+                pid,
+                Some(registers),
+                name,
+                protocol,
+                Some(destination),
+                reason,
+            );
+            return Err(Denied);
+        }
+        if let Some(problem) = unread {
+            let reason = DenialReason::UnreadDestination {
+                detail: problem.to_owned(),
+            };
+            self.deny(pid, Some(registers), name, protocol, None, reason);
+            return Err(Denied);
+        }
+        if unspecified {
+            let reason = DenialReason::UnspecifiedFamily;
+            self.deny(pid, Some(registers), name, protocol, None, reason);
+            return Err(Denied);
+        }
+        let Some(list) = allow else {
+            return Ok(None);
+        };
+        let (socket, protocol) = match inspected {
+            Ok(inspected) => inspected,
+            Err(detail) => {
+                let reason = DenialReason::UninspectableSocket { detail };
+                self.deny(pid, Some(registers), name, None, first, reason);
+                return Err(Denied);
+            },
+        };
+        let kind = if name == "connect" {
+            CallKind::Connect
+        } else {
+            CallKind::Send
+        };
+        let refused = call
+            .destinations()
+            .find(|destination| !list.allows(kind, Some(protocol), *destination));
+        if let Some(destination) = refused {
+            let reason = DenialReason::NotAllowed;
+            self.deny(
+                pid,
+                Some(registers),
+                name,
+                Some(protocol),
+                Some(destination),
+                reason,
+            );
+            return Err(Denied);
+        }
+        Ok(Some(socket))
+    }
+
+    /// Inspect the socket `fd` of the thread `pid`: copy it into this process
+    /// with `pidfd_getfd`, through the process descriptor of the thread's
+    /// process, which the loop opens at the first inspection in that process and
+    /// keeps until the process ends; check that the copy is the thread's own
+    /// descriptor, which it is not when the thread has a descriptor table of its
+    /// own; and read the socket's protocol with `SO_PROTOCOL`. Return the copy
+    /// and the protocol, or what failed, for a denial that fails closed.
+    fn inspect(
+        &mut self,
+        pid: pid_t,
+        fd: c_int,
+    ) -> Result<(OwnedFd, Protocol), String> {
+        let process = sys::thread_group(pid)
+            .map_err(|error| format!("could not read the process of thread {pid}: {error}"))?;
+        let handle = match self.handles.entry(process) {
+            btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            btree_map::Entry::Vacant(entry) => {
+                // The process is a tracee that the loop has not collected, so its
+                // ID still names it.
+                let handle = sys::process_handle(process).map_err(|error| {
+                    format!("could not open a process descriptor of process {process}: {error}")
+                })?;
+                entry.insert(handle)
+            },
+        };
+        let copy = sys::copy_descriptor(handle, fd).map_err(|error| {
+            format!("could not copy descriptor {fd} of process {process}: {error}")
+        })?;
+        match sys::same_object(&copy, pid, fd) {
+            Ok(true) => {},
+            Ok(false) => {
+                return Err(format!(
+                    "descriptor {fd} of process {process} is not that of thread {pid}"
+                ));
+            },
+            Err(error) => {
+                return Err(format!(
+                    "could not compare descriptor {fd} of thread {pid} with its copy: {error}"
+                ));
+            },
+        }
+        let number = sys::socket_protocol(&copy).map_err(|error| {
+            format!("could not read the protocol of descriptor {fd} of process {process}: {error}")
+        })?;
+        Ok((copy, Protocol::from_number(number)))
     }
 
     /// Follow a thread or process that the thread `creator` just created at an
@@ -1332,11 +1513,11 @@ impl<'a> Tree<'a> {
     /// decoded, and the thread is resumed to its exit. A call that can make the
     /// trace incomplete is judged, and a native call that the tracer does not know
     /// is noted, at its entry only. A non-native call marks the run as incompletely
-    /// traced; in [`NetworkAccess::Deny`], one that is a network call, as
-    /// [`non_native_network_call`] tells, is also denied, with
-    /// [`DenialReason::NonNativeCall`] and no destination, since the loop does not
-    /// read its arguments. One whose registers cannot be read may be a network
-    /// call, so in [`NetworkAccess::Deny`] it is denied too, with
+    /// traced; in [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`], one that
+    /// is a network call, as [`non_native_network_call`] tells, is also denied,
+    /// with [`DenialReason::NonNativeCall`], no protocol and no destination, since
+    /// the loop does not read its arguments. One whose registers cannot be read
+    /// may be a network call, so in those modes it is denied too, with
     /// [`DenialReason::UnreadDestination`].
     fn seccomp_stop(
         &mut self,
@@ -1362,7 +1543,7 @@ impl<'a> Tree<'a> {
             Ok(filter::DATA_X32) => (filter::DATA_X32, "the x32 interface"),
             Ok(_) | Err(_) => return,
         };
-        let checks = matches!(self.network, NetworkAccess::Deny);
+        let checks = self.checks();
         let marks = self.outcome.incomplete.is_none() || self.processes.is_some();
         if !checks && !marks {
             return;
@@ -1394,6 +1575,7 @@ impl<'a> Tree<'a> {
                         Some(registers),
                         name,
                         None,
+                        None,
                         DenialReason::NonNativeCall {
                             detail: format!("`{name}` as {call} through {interface}"),
                         },
@@ -1408,6 +1590,7 @@ impl<'a> Tree<'a> {
                     None,
                     UNKNOWN_CALL,
                     None,
+                    None,
                     DenialReason::UnreadDestination {
                         detail: format!(
                             "could not read the registers of thread {pid} at a system call through \
@@ -1419,10 +1602,12 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Deny the network call `system_call` to `destination`, or to a destination
-    /// that the loop does not know when it is `None`, that the thread `pid` is
-    /// entering, with the `registers` that the loop read at the call's seccomp
-    /// stop, or `None` when it could not read them: skip the call, so it returns
+    /// Deny the network call `system_call` on a socket of `protocol`, or of a
+    /// protocol that the loop did not learn when it is `None`, to `destination`,
+    /// or to a destination that the loop does not know when it is `None`, that the
+    /// thread `pid` is entering, with the `registers` that the loop read at the
+    /// call's seccomp stop, or `None` when it could not read them: skip the call,
+    /// so it returns
     /// `EACCES` without running, note the first denial of the run, and with the
     /// process tree also attribute it to the program that the thread's process
     /// runs; then escalate, so the loop kills the thread at once, and every live
@@ -1436,6 +1621,7 @@ impl<'a> Tree<'a> {
         pid: pid_t,
         registers: Option<libc::user_regs_struct>,
         system_call: &str,
+        protocol: Option<Protocol>,
         destination: Option<SocketAddr>,
         reason: DenialReason,
     ) {
@@ -1459,7 +1645,7 @@ impl<'a> Tree<'a> {
             let process = sys::thread_group(pid).unwrap_or(pid);
             let denial = NetworkDenial {
                 system_call: system_call.to_owned(),
-                protocol: None,
+                protocol,
                 destination,
                 peer: None,
                 program: attributed.or_else(|| sys::executable(pid)),
@@ -1560,12 +1746,7 @@ pub(crate) fn follow(
     network: &NetworkAccess,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
-    // Until the tracer checks protocols and ports, an allow-list is as strict as no
-    // network access at all: every governed call is denied.
-    followed.network = match network {
-        NetworkAccess::Allow(_) => NetworkAccess::Deny,
-        other => other.clone(),
-    };
+    followed.network = network.clone();
     if let Some(request) = tree {
         followed.keep_processes(request);
     }

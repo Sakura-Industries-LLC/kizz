@@ -579,7 +579,7 @@ and where the `run()` call is:
 ```text
 ━━ FAIL download  kizz.md:3  step 1 ━━
 command: bash -c exec 3<>/dev/tcp/127.0.0.1/9
-error: run(): network call denied: connect to 127.0.0.1:9 by /usr/bin/bash (process 845362): not allowed
+error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/bash (process 845362): not allowed
   the step's network rules: network=False
    --> kizz.md:5:1
   <the Starlark stack>
@@ -587,10 +587,11 @@ error: the build stopped at a denied network call: it started nothing new, and t
 build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
 ```
 
-* The denial names the call, `connect` or a send, the address and port, and the program with its process ID.
+* The denial names the call, `connect` or a send, the socket's protocol, `TCP` or `UDP`, when kizz learned it, the address and port,
+  and the program with its process ID.
   A denial where kizz failed closed reads `an unknown destination` and may name no program; it gives its reason,
-  `non-native call (…)`, `destination not read (…)` or `unspecified address family`, where an ordinary denial gives `not allowed`,
-  as [the reasons](@/reference/execute-report.md#denials) describe.
+  `non-native call (…)`, `destination not read (…)`, `unspecified address family` or `socket not inspected (…)`,
+  where an ordinary denial gives `not allowed`, as [the reasons](@/reference/execute-report.md#denials) describe.
   Kizz killed the command's process tree, so the block has no `exit:` and no output.
 * A denial stops the whole build at once, unlike any other failure: the steps still running are cancelled,
   no further step or pass starts, and the denied run stores no record, so the next build runs the step again.
