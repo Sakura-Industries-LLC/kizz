@@ -24,6 +24,7 @@ use std::{
     error::Error,
     fs,
     io::{self, BufRead as _, BufReader, Lines},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     thread,
@@ -1009,6 +1010,93 @@ fn run_output_lists_the_changed_inputs_of_a_command() -> TestResult {
         in_file.display()
     );
     assert!(text.contains(&entry), "{entry:?} in {text}");
+    Ok(())
+}
+
+/// `kizz run --output` of a task whose command connects to a loopback listener
+/// with `network` unset fails the run and still writes the report: with
+/// `--json`, in both modes, the report's one command, the next step never having
+/// run, holds the denial with the loopback address and port, a `null` protocol
+/// and the reason `not_allowed`; the text report shows the same on one line under
+/// the command. The listener accepts nothing.
+#[test]
+fn run_output_of_a_denied_command_holds_the_denial() -> TestResult {
+    let project = Project::new()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    project.task(
+        "kizz.md",
+        "Connect",
+        "connect runnable",
+        &format!(
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", expect = [0])\nrun(\"sh\", \
+             \"-c\", \"echo made > marker.txt\")"
+        ),
+    )?;
+    for (flags, name) in [
+        (&["--json"][..], "hierarchical.json"),
+        (&["--json", "--compact"][..], "compact.json"),
+    ] {
+        let output = format!("--output={name}");
+        let args: Vec<&str> = ["run"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain([output.as_str(), "connect"])
+            .collect();
+        let run = project.run("", &args)?;
+        assert_eq!(run.status, Some(1), "{name}: {run:?}");
+        let report: Value = serde_json::from_str(&fs::read_to_string(project.root.join(name))?)?;
+        assert_eq!(
+            elements(&report, "/commands").count(),
+            1,
+            "{name}: {report}"
+        );
+        let denial = at(&report, "/commands/0/denial");
+        assert_eq!(at(denial, "/system_call"), "connect", "{name}: {denial}");
+        assert_eq!(at(denial, "/protocol"), &Value::Null, "{name}: {denial}");
+        assert_eq!(at(denial, "/address"), "127.0.0.1", "{name}: {denial}");
+        assert_eq!(at(denial, "/port"), &Value::from(port), "{name}: {denial}");
+        assert_eq!(
+            at(denial, "/peer_address"),
+            &Value::Null,
+            "{name}: {denial}"
+        );
+        assert_eq!(at(denial, "/reason"), "not_allowed", "{name}: {denial}");
+        assert!(
+            at(denial, "/program")
+                .as_str()
+                .is_some_and(|program| program.starts_with('/')),
+            "{name}: {denial}"
+        );
+        assert!(at(denial, "/pid").is_u64(), "{name}: {denial}");
+        assert_eq!(
+            at(denial, "/process").is_u64(),
+            name == "hierarchical.json",
+            "{name}: {denial}"
+        );
+    }
+    let run = project.run("", &["run", "--output=report.txt", "connect"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let text = fs::read_to_string(project.root.join("report.txt"))?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("  denied"))
+        .collect();
+    let [line] = lines.as_slice() else {
+        return Err(format!("expected one denial line in {text}").into());
+    };
+    assert!(
+        line.starts_with("  denied, process ")
+            && line.contains(&format!(": connect to 127.0.0.1:{port} by /"))
+            && line.ends_with("): not allowed"),
+        "{text}"
+    );
+    assert!(!project.root.join("marker.txt").exists());
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the listener accepted a connection"
+    );
     Ok(())
 }
 

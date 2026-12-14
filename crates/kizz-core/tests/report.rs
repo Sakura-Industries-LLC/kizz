@@ -50,8 +50,8 @@ use kizz_core::{
 };
 use kizz_store::{FetchDecision, FetchExplanation, FetchKind};
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Connection, IncompleteReason, Observations, Outcome,
-    Process, ProcessTree, Program, Termination, TraceError,
+    AbsolutePath, AccessKind, Accesses, Connection, DenialReason, IncompleteReason, NetworkDenial,
+    Observations, Outcome, Process, ProcessTree, Program, Protocol, Termination, TraceError,
 };
 use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
@@ -558,12 +558,83 @@ fn escapes_report() -> TestResult<Report> {
     Ok(Report::new(commands, task_program))
 }
 
+/// The denial of the denied fixture: `connect` to the loopback address and port
+/// `127.0.0.1:9` by `/usr/bin/curl`, process ID 4301, not allowed, with no
+/// protocol, as Phase 1 reports it.
+fn loopback_denial() -> TestResult<NetworkDenial> {
+    Ok(NetworkDenial {
+        system_call: "connect".to_owned(),
+        protocol: None,
+        destination: Some("127.0.0.1:9".parse()?),
+        peer: None,
+        program: Some(absolute(b"/usr/bin/curl")?),
+        pid: 4301,
+        reason: DenialReason::NotAllowed,
+    })
+}
+
+/// The commands of the denied fixture: `sh -c 'curl …'`, whose shell's child runs
+/// `curl`, which the tracer killed for `denial`, and a cached command, which
+/// never holds a denial.
+fn denied_fixture(denial: NetworkDenial) -> TestResult<Vec<CommandInput>> {
+    let shell = program(
+        b"/bin/sh",
+        &[b"sh", b"-c", b"curl http://127.0.0.1:9/"],
+        false,
+        &[(b"/bin/sh", AccessKind::Exec, "ok")],
+        false,
+    )?;
+    let mut curl = program(
+        b"/usr/bin/curl",
+        &[b"curl", b"http://127.0.0.1:9/"],
+        false,
+        &[(b"/usr/bin/curl", AccessKind::Exec, "ok")],
+        false,
+    )?;
+    curl.denial = Some(denial);
+    let processes = vec![
+        process(1, 4300, None, vec![shell], Termination::Signaled(9)),
+        process(2, 4301, Some(1), vec![curl], Termination::Signaled(9)),
+    ];
+    Ok(vec![
+        CommandInput {
+            argv: args(&[b"sh", b"-c", b"curl http://127.0.0.1:9/"]),
+            program: Some(absolute(b"/bin/sh")?),
+            cwd: absolute(b"/work")?,
+            execution: Execution::Ran {
+                outcome: CommandOutcome::Signaled(9),
+                tree: Some(ProcessTree { processes }),
+                lookup: Observations::new(),
+            },
+        },
+        CommandInput {
+            argv: args(&[b"cc", b"--version"]),
+            program: Some(absolute(b"/usr/bin/cc")?),
+            cwd: absolute(b"/work")?,
+            execution: Execution::Cached {
+                outcome: CommandOutcome::Exited(0),
+            },
+        },
+    ])
+}
+
+/// The report of the denied fixture with `denial`.
+fn denied_report_with(denial: NetworkDenial) -> TestResult<Report> {
+    Ok(Report::new(denied_fixture(denial)?, None))
+}
+
+/// The report of the denied fixture, with [`loopback_denial`].
+fn denied_report() -> TestResult<Report> {
+    denied_report_with(loopback_denial()?)
+}
+
 /// Every fixture's report, by name.
 fn every_report() -> TestResult<Vec<(&'static str, Report)>> {
     Ok(vec![
         ("full", full_report(false)?),
         ("execute", execute_report(false)?),
         ("escapes", escapes_report()?),
+        ("denied", denied_report()?),
     ])
 }
 
@@ -871,6 +942,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
         "signal": 15
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "other",
@@ -1188,6 +1260,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
         "code": 0
       },
       "complete": null,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": [],
       "processes": []
@@ -1205,6 +1278,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
         "error": "missing-tool: not found in PATH"
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": [],
       "processes": [
@@ -1257,6 +1331,7 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
         "error": "cannot trace: ptrace failed"
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "tracer_failed",
@@ -1402,6 +1477,7 @@ const FULL_COMPACT_JSON: &str = r#"{
         "signal": 15
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "other",
@@ -1481,6 +1557,7 @@ const FULL_COMPACT_JSON: &str = r#"{
         "code": 0
       },
       "complete": null,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": []
     },
@@ -1497,6 +1574,7 @@ const FULL_COMPACT_JSON: &str = r#"{
         "error": "missing-tool: not found in PATH"
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": []
     },
@@ -1512,6 +1590,7 @@ const FULL_COMPACT_JSON: &str = r#"{
         "error": "cannot trace: ptrace failed"
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "tracer_failed",
@@ -1823,6 +1902,7 @@ const EXECUTE_HIERARCHICAL_JSON: &str = r#"{
         "code": 0
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": [],
       "processes": [
@@ -1969,6 +2049,7 @@ const EXECUTE_COMPACT_JSON: &str = r#"{
         "code": 0
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": []
     }
@@ -2153,6 +2234,7 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
         "code": 0
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "other",
@@ -2257,6 +2339,7 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
         "error": "miss<LS>ing: not found\nin PATH"
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": [],
       "processes": [
@@ -2344,6 +2427,7 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
         "code": 0
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "other",
@@ -2365,6 +2449,7 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
         "error": "miss<LS>ing: not found\nin PATH"
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "changed_inputs": []
     }
@@ -3039,9 +3124,12 @@ fn checked_fields(
 /// the fields that [`JSON_FIELDS`] lists for that mode, in their order; the full
 /// fixture holds every listed field, apart from the task program's `exec` and
 /// `xattr`, which no task program can have: its `fs` functions and module loads
-/// only read, check, list and write paths.
+/// only read, check, list and write paths, and apart from the members of a
+/// command's `denial`, which is `null` there; the denied fixture holds every
+/// member of `denial`.
 #[test]
 fn json_holds_exactly_the_listed_fields() -> TestResult {
+    let is_denial_member = |field: &str| field.starts_with("commands[].denial.");
     for (name, report) in every_report()? {
         for mode in [ReportMode::Hierarchical, ReportMode::Compact] {
             let seen = checked_fields(name, &report.json(mode), mode)?;
@@ -3054,10 +3142,20 @@ fn json_holds_exactly_the_listed_fields() -> TestResult {
                 ];
                 let expected: BTreeSet<String> = listed
                     .iter()
-                    .filter(|field| !never.contains(&field.as_str()))
+                    .filter(|field| !never.contains(&field.as_str()) && !is_denial_member(field))
                     .cloned()
                     .collect();
                 assert_eq!(seen, expected, "{name} {mode:?}: every field appears");
+            }
+            if name == "denied" {
+                let denial: BTreeSet<&String> = listed
+                    .iter()
+                    .filter(|field| is_denial_member(field))
+                    .collect();
+                assert!(!denial.is_empty(), "{mode:?}");
+                for field in denial {
+                    assert!(seen.contains(field), "{name} {mode:?}: {field} appears");
+                }
             }
         }
     }
@@ -3647,5 +3745,154 @@ fn processes_are_numbered_across_commands() -> TestResult {
         text.contains("\n  process 4, not started\n    program tool: tool\n"),
         "{text}"
     );
+    Ok(())
+}
+
+/// The denial of each command of the JSON report `json`, in order.
+fn json_denials(json: &str) -> TestResult<Vec<Value>> {
+    let report: Value = serde_json::from_str(json)?;
+    items(&report, "commands")?
+        .iter()
+        .map(|command| member(command, "denial").cloned())
+        .collect()
+}
+
+/// The lines of `text` that show a denial, without their indentation.
+fn denial_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("denied"))
+        .collect()
+}
+
+/// A command whose call the tracer denied holds the denial in every rendering:
+/// in JSON its `denial` object, with the loopback address and port, a `null`
+/// protocol, as Phase 1 reports it, and in a hierarchical report its process; in
+/// text one line under the command. A cached command's `denial` is `null`.
+#[test]
+fn a_denied_command_holds_its_denial_in_every_rendering() -> TestResult {
+    let report = denied_report()?;
+    let hierarchical = json!({
+        "system_call": "connect",
+        "protocol": null,
+        "address": "127.0.0.1",
+        "port": 9,
+        "peer_address": null,
+        "peer_port": null,
+        "program": "/usr/bin/curl",
+        "pid": 4301,
+        "process": 2,
+        "reason": "not_allowed",
+        "detail": null,
+    });
+    assert_eq!(json_denials(&report.json(ReportMode::Hierarchical))?, [
+        hierarchical.clone(),
+        Value::Null
+    ]);
+    let mut compact = hierarchical;
+    compact
+        .as_object_mut()
+        .and_then(|object| object.remove("process"));
+    assert_eq!(json_denials(&report.json(ReportMode::Compact))?, [
+        compact,
+        Value::Null
+    ]);
+    let line = "connect to 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed";
+    let text = report.text(ReportMode::Hierarchical);
+    assert_eq!(
+        denial_lines(&text),
+        [format!("denied, process 2: {line}")],
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "\n  outcome: signaled with 9\n  denied, process 2: {line}\n  trace: complete\n"
+        )),
+        "{text}"
+    );
+    let text = report.text(ReportMode::Compact);
+    assert_eq!(denial_lines(&text), [format!("denied: {line}")], "{text}");
+    Ok(())
+}
+
+/// A denial with a protocol, an IPv6 destination, a peer, no program and a
+/// reason with a detail shows each of them, the detail escaped in text; a
+/// protocol that is neither TCP nor UDP is named by its number.
+#[test]
+fn a_denial_shows_its_protocol_peer_and_detail() -> TestResult {
+    let denial = NetworkDenial {
+        system_call: "sendto".to_owned(),
+        protocol: Some(Protocol::Udp),
+        destination: Some("[::1]:53".parse()?),
+        peer: Some("[::1]:5353".parse()?),
+        program: None,
+        pid: 4301,
+        reason: DenialReason::UnreadDestination {
+            detail: "lost\nregisters".to_owned(),
+        },
+    };
+    let report = denied_report_with(denial.clone())?;
+    assert_eq!(json_denials(&report.json(ReportMode::Compact))?, [
+        json!({
+            "system_call": "sendto",
+            "protocol": "udp",
+            "address": "::1",
+            "port": 53,
+            "peer_address": "::1",
+            "peer_port": 5353,
+            "program": null,
+            "pid": 4301,
+            "reason": "unread_destination",
+            "detail": "lost\nregisters",
+        }),
+        Value::Null
+    ]);
+    let text = report.text(ReportMode::Hierarchical);
+    assert_eq!(
+        denial_lines(&text),
+        [
+            "denied, process 2: sendto to UDP [::1]:53 (reached [::1]:5353) (process 4301): \
+             destination not read (lost\\nregisters)"
+        ],
+        "{text}"
+    );
+    let other = denied_report_with(NetworkDenial {
+        protocol: Some(Protocol::Other(132)),
+        destination: None,
+        peer: None,
+        reason: DenialReason::NonNativeCall {
+            detail: "int 0x80 call 102".to_owned(),
+        },
+        ..denial
+    })?;
+    let denials = json_denials(&other.json(ReportMode::Hierarchical))?;
+    let first = denials.first().ok_or("no command")?;
+    assert_eq!(member(first, "protocol")?, "protocol 132");
+    assert_eq!(member(first, "address")?, &Value::Null);
+    assert_eq!(member(first, "port")?, &Value::Null);
+    assert_eq!(member(first, "reason")?, "non_native_call");
+    assert_eq!(member(first, "detail")?, "int 0x80 call 102");
+    Ok(())
+}
+
+/// A report without a denial has a `null` denial for every command and no line
+/// of a denial in text.
+#[test]
+fn a_report_without_a_denial_shows_none() -> TestResult {
+    for (name, report) in [
+        ("full", full_report(false)?),
+        ("execute", execute_report(false)?),
+        ("escapes", escapes_report()?),
+    ] {
+        for mode in [ReportMode::Hierarchical, ReportMode::Compact] {
+            let denials = json_denials(&report.json(mode))?;
+            assert!(!denials.is_empty(), "{name}");
+            assert!(denials.iter().all(Value::is_null), "{name} {mode:?}");
+            assert!(
+                denial_lines(&report.text(mode)).is_empty(),
+                "{name} {mode:?}"
+            );
+        }
+    }
     Ok(())
 }

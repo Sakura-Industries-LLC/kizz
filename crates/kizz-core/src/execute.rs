@@ -259,9 +259,9 @@ fn finish(
 /// The process tree of `result`, the run of `request`, with everything that the run
 /// reports: the tracer's tree, or the tree of one process when the tracer gave none,
 /// and on the first program of its first process the run's reason that the trace is
-/// incomplete, its unknown system calls and its connections that no program of the
-/// tree lists. The engine builds the trees of the report of `kizz run --output`
-/// with it too.
+/// incomplete, its unknown system calls, its connections that no program of the
+/// tree lists, and its network denial when no program of the tree holds one. The
+/// engine builds the trees of the report of `kizz run --output` with it too.
 pub(crate) fn run_tree(
     request: &RunRequest,
     result: &RunResult,
@@ -288,13 +288,21 @@ pub(crate) fn run_tree(
                 .any(|(_, program)| program.incomplete.contains(reason))
         })
         .cloned();
-    if unknown.is_empty() && connections.is_empty() && reason.is_none() {
+    let denial = result
+        .denial
+        .as_ref()
+        .filter(|_| !tree.programs().any(|(_, program)| program.denial.is_some()))
+        .cloned();
+    if unknown.is_empty() && connections.is_empty() && reason.is_none() && denial.is_none() {
         return tree;
     }
     if let Some(first) = first_program(&mut tree, request, result.termination) {
         first.unknown_system_calls.extend(unknown);
         first.connections.extend(connections);
         first.incomplete.extend(reason);
+        if denial.is_some() {
+            first.denial = denial;
+        }
     }
     tree
 }
