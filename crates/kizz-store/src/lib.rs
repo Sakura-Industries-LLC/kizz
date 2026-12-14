@@ -27,7 +27,10 @@
 //!   their BLAKE3 hash and written through a temporary file.
 //! * [`stamp`]: `UUIDv7` stamps of when a value was written, strictly increasing within
 //!   the process.
+//! * [`clone`]: clones of the database under `<cache>/clones/`, made by reflink, hard
+//!   link or copy, which a build or a run uses as its private database.
 
+pub mod clone;
 pub mod content;
 pub mod explanation;
 pub mod fetched;
@@ -41,6 +44,10 @@ pub mod stamp;
 pub mod step;
 pub mod store;
 
+pub use clone::{
+    BUILDING_SUFFIX, CLONES_DIR, CacheClone, CloneCounts, CloneError, CloneMethod, HOLDER_FILE,
+    clones_dir, create_clone, create_clone_with,
+};
 pub use content::{
     COPY_BUFFER_SIZE, ContentError, ContentWriter, FETCH_DIR, FetchFiles, StoredContent,
 };

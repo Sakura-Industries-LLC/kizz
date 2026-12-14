@@ -373,6 +373,7 @@ readlink
 readlinkat
 readv
 reflink
+reflinked
 reflog
 refspecs
 regs
