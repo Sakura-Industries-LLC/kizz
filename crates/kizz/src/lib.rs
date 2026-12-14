@@ -20,6 +20,8 @@ mod fetchers;
 mod help;
 mod list;
 mod markdown;
+#[allow(dead_code, reason = "the engine does not ask for the resolvers yet")]
+mod resolvers;
 mod run;
 mod signals;
 mod ui;

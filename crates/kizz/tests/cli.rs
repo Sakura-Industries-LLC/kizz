@@ -259,6 +259,77 @@ fn command_line_errors_exit_with_status_2() {
     }
 }
 
+/// The arguments, the variables and the source named in the error of one case of
+/// [`invalid_dns_servers_are_usage_errors`].
+type DnsCase = (
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
+/// An invalid DNS server spec is a usage error with status 2 that quotes the spec
+/// and names its source, before anything runs: in `--dns-server`, in
+/// `KIZZ_DNS_SERVERS`, and in either beside a valid other source, for `kizz build`
+/// and `kizz run`. Valid servers of both sources pass the check.
+#[test]
+fn invalid_dns_servers_are_usage_errors() {
+    let cases: [DnsCase; 5] = [
+        (
+            &["build", "--dns-server", "9.9.9.9.9", "ci"],
+            &[],
+            "--dns-server",
+        ),
+        (
+            &["build", "ci"],
+            &[("KIZZ_DNS_SERVERS", "9.9.9.9.9")],
+            "KIZZ_DNS_SERVERS",
+        ),
+        (
+            &["build", "--dns-server", "dot:9.9.9.9", "ci"],
+            &[("KIZZ_DNS_SERVERS", "8.8.8.8,9.9.9.9.9")],
+            "KIZZ_DNS_SERVERS",
+        ),
+        (
+            &["build", "--dns-server", "9.9.9.9.9", "ci"],
+            &[("KIZZ_DNS_SERVERS", "8.8.8.8")],
+            "--dns-server",
+        ),
+        (
+            &["run", "--dns-server=8.8.8.8,9.9.9.9.9", "lint"],
+            &[],
+            "--dns-server",
+        ),
+    ];
+    for (args, env, source) in cases {
+        let run = kizz_with(args, env).unwrap();
+        assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
+        assert!(
+            run.stderr
+                .contains(&format!("invalid DNS server `9.9.9.9.9` in {source}")),
+            "{args:?}: {run:?}"
+        );
+    }
+    let run = kizz_with(&["build", "--dns-server", "dot:9.9.9.9", "ci"], &[(
+        "KIZZ_DNS_SERVERS",
+        "8.8.8.8",
+    )])
+    .unwrap();
+    assert!(!run.stderr.contains("DNS server"), "{run:?}");
+}
+
+/// `kizz build --help` and `kizz run --help` list `--dns-server`.
+#[test]
+fn help_lists_the_dns_server_option() {
+    for command in ["build", "run"] {
+        let run = kizz(&[command, "--help"]).unwrap();
+        assert_eq!(run.status, Some(0), "{command}: {run:?}");
+        assert!(
+            run.stdout.contains("--dns-server=SPEC"),
+            "{command}: {run:?}"
+        );
+    }
+}
+
 /// The banner is printed only when standard output is a terminal, so piped output
 /// never has it: not by default, not with `--color always`, and not for `kizz
 /// list` or `kizz why`; `--quiet` and `--no-banner` leave it out too. The

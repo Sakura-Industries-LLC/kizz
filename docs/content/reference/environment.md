@@ -18,6 +18,7 @@ This page covers the variables that kizz itself reads, not those that a task giv
   whether a remote `load()` or a `fetch()` names them.
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
   together with whether standard output is a terminal.
+* `KIZZ_DNS_SERVERS` adds DNS servers for kizz's own name lookups in `kizz build` and `kizz run`.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
 
@@ -312,6 +313,25 @@ AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACC
 ## `AWS_ENDPOINT_URL`
 
 The URL of the S3 endpoint when `AWS_ENDPOINT_URL_S3` is not set, with the same rules.
+
+## `KIZZ_DNS_SERVERS`
+
+Extra DNS servers for kizz's own name lookups in `kizz build` and `kizz run`,
+as a comma list with the syntax of [`--dns-server`](@/reference/command-line.md#dns-server),
+such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+It is unset by default, and an empty value names no server.
+
+The variable and the option add to each other: kizz uses the union of the servers of both, each server once,
+and always the system resolver besides, the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
+Neither the variable nor the option replaces anything.
+An invalid spec, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names `KIZZ_DNS_SERVERS`,
+before anything runs, also when `--dns-server` is valid; so is a value that is not valid UTF-8.
+The servers serve kizz's own lookups only and are never added to the network access of any command.
+They are not part of a step's key, so changing them never runs a cached step again.
+
+```sh
+KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
+```
 
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 

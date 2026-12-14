@@ -14,6 +14,10 @@
 
 use kizz_store::location::{HOME, KIZZ_CACHE_DIR, XDG_CACHE_HOME};
 
+/// The variable of the extra DNS servers of kizz's own name lookups, a comma list
+/// with the syntax of `--dns-server`, whose servers add to the option's.
+pub const DNS_SERVERS: &str = "KIZZ_DNS_SERVERS";
+
 /// The variable that makes thread starts fail on purpose; only debug builds, which
 /// tests use, read it.
 pub const FAIL_THREAD_STARTS: &str = "KIZZ_TEST_FAIL_THREAD_STARTS";
@@ -35,8 +39,9 @@ pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 /// `--color=auto`; and the names that the fetchers of remote modules read in the
 /// caller environment ([`kizz_fetch_net::VARIABLES`]): the proxies, upper- and
 /// lower-case, the trusted certificates, the GitHub token and API, and the S3 keys,
-/// region and endpoints.
-pub const VARIABLES: [&str; 28] = [
+/// region and endpoints; and [`DNS_SERVERS`], the extra DNS servers of `kizz build`
+/// and `kizz run`.
+pub const VARIABLES: [&str; 29] = [
     KIZZ_CACHE_DIR,
     XDG_CACHE_HOME,
     HOME,
@@ -65,6 +70,7 @@ pub const VARIABLES: [&str; 28] = [
     kizz_fetch_net::AWS_DEFAULT_REGION,
     kizz_fetch_net::AWS_ENDPOINT_URL_S3,
     kizz_fetch_net::AWS_ENDPOINT_URL,
+    DNS_SERVERS,
 ];
 
 /// The variables that only the tests of kizz and its debug builds read, which the

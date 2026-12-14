@@ -137,7 +137,7 @@ It works only before a command.
 Runs the tasks of the given targets that kizz discovers in the current directory and below, tracing and caching every command.
 
 ```text
-kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
+kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline] [--dns-server=<spec>]...
            [--json] [--output=<file>] [--no-preload] [--no-save-preload] [--max-passes=<N>]
            [--sequential | --parallel] <targets>
 ```
@@ -229,6 +229,29 @@ which their [`network`](@/reference/starlark.md#network) argument governs as in 
 
 The option is off by default, and it is not part of a step's key.
 [Working offline](@/guide/fetching.md#working-offline) shows how to use it.
+
+### `--dns-server`
+
+`--dns-server=<spec>` adds DNS servers to the system resolver for kizz's own name lookups.
+It is repeatable, and each value is a comma list, such as `--dns-server=doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`:
+
+* No prefix is plain DNS on port 53, over UDP, and over TCP when an answer is truncated; `udp:` and `tcp:` use only that one.
+* `dot:` is DNS over TLS, on port 853 by default.
+* `doh:` is DNS over HTTPS at `/dns-query`, on port 443 by default.
+* An IPv6 address with a port is written in brackets, `[2001:db8::1]:53`.
+* TLS verifies the server's certificate against its IP address, unless `#tls-name` names the host to verify instead,
+  such as `dot:9.9.9.9#dns.quad9.net`; a `#name` needs `dot:` or `doh:`.
+
+The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers):
+kizz uses the union of both sources, each server once, and always the system resolver besides,
+the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
+Neither the option nor the variable replaces anything.
+An invalid spec in either source, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names its source,
+`--dns-server` or `KIZZ_DNS_SERVERS`, before anything runs, also when the other source is valid.
+The servers serve kizz's own lookups only, never a command's: they are never added to the network access of any `run()`.
+Starting a resolver waits until kizz first looks a name up, so a build that looks up no name starts none.
+The option is not part of a step's key, so changing the servers never runs a cached step again.
 
 ### `--json`
 
@@ -1306,7 +1329,7 @@ printing what `kizz build` prints.
 
 ```text
 kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-syscalls] [--offline]
-         [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
+         [--dns-server=<spec>]... [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
 ```
 
 1. It checks `--output`, `--compact` and `--json`, then takes the cache lock, waiting as `kizz build` does.
@@ -1399,6 +1422,15 @@ Stops kizz's own fetches from asking upstream, and uses what the fetch store hol
 as for [`kizz build`](@/reference/command-line.md#offline).
 It does not block the network access of the task's commands.
 It is off by default.
+
+### `--dns-server`
+
+Adds DNS servers to the system resolver for kizz's own name lookups, as for [`kizz build`](@/reference/command-line.md#dns-server):
+repeatable, each value a comma list, with the same spec syntax.
+The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers),
+and the system resolver is always used besides; neither the option nor the variable replaces anything.
+An invalid spec in either source is a usage error with status 2 that quotes the spec and names its source, before anything runs.
+The servers are never added to the network access of the task's commands.
 
 ### `--output`
 

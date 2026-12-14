@@ -7,13 +7,22 @@
 //! This module owns parsing, dynamic shell completion wiring, contextual Markdown
 //! help (`kizz run <name> --help`, `kizz build <tag...> --help`), and command dispatch.
 
-use std::{ffi::OsString, fmt, num::NonZeroUsize, path::PathBuf, process::ExitCode, str::FromStr};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    fmt,
+    num::NonZeroUsize,
+    path::PathBuf,
+    process::ExitCode,
+    str::FromStr,
+};
 
 use bpaf::{Args, Bpaf, ParseFailure, Parser};
+use kizz_resolve::{DnsServer, DnsServerError};
 
 #[cfg(debug_assertions)]
 use crate::environment::TEST_FAULT;
-use crate::{complete, help, ui};
+use crate::{complete, environment::DNS_SERVERS, help, resolvers::Resolvers, ui};
 
 /// The exit status for usage and configuration errors, and for scaffolded commands.
 pub const USAGE_ERROR: u8 = 2;
@@ -120,6 +129,7 @@ impl Cli {
                 fail_unchecked,
                 cache_unknown_syscalls,
                 offline,
+                dns_server: _,
                 output,
                 compact,
                 json,
@@ -153,6 +163,84 @@ impl Cli {
             Command::Image => stub("image", "Build container images.", None),
         }
     }
+}
+
+/// The option that names extra DNS servers.
+const DNS_SERVER_OPTION: &str = "--dns-server";
+
+/// The set of resolvers of `command` when it is `kizz build` or `kizz run`, from its
+/// `--dns-server` values and kizz's `KIZZ_DNS_SERVERS`, or else none.
+///
+/// # Errors
+///
+/// The usage error of an invalid spec in either source.
+fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
+    match command {
+        Command::Build { dns_server, .. } | Command::Run { dns_server, .. } => {
+            let variable = std::env::var_os(DNS_SERVERS);
+            let servers = dns_servers(dns_server, variable.as_deref())?;
+            // The TLS of an extra server reads only the trusted certificates of the
+            // caller environment.
+            let mut environment = BTreeMap::new();
+            if let Ok(file) = std::env::var(kizz_fetch_net::SSL_CERT_FILE) {
+                environment.insert(kizz_fetch_net::SSL_CERT_FILE.to_owned(), file);
+            }
+            if let Ok(dir) = std::env::var(kizz_fetch_net::SSL_CERT_DIR) {
+                environment.insert(kizz_fetch_net::SSL_CERT_DIR.to_owned(), dir);
+            }
+            Ok(Some(Resolvers::new(servers, environment)))
+        },
+        Command::Why { .. }
+        | Command::List { .. }
+        | Command::Cache(_)
+        | Command::Execute { .. }
+        | Command::Completions { .. }
+        | Command::Graph
+        | Command::Image => Ok(None),
+    }
+}
+
+/// The extra DNS servers of the `--dns-server` values `option` and of the value
+/// `variable` of `KIZZ_DNS_SERVERS`, each a comma list: the union of both sources,
+/// the variable's first, each server once, in order. Neither source replaces the
+/// other, and the system resolver, which is always used, is not among them.
+///
+/// # Errors
+///
+/// A message that quotes the first invalid spec and names its source, the option's
+/// first; a variable that is not UTF-8 is an error too.
+fn dns_servers(
+    option: &[String],
+    variable: Option<&OsStr>,
+) -> Result<Vec<DnsServer>, String> {
+    let invalid = |source: &'static str| {
+        move |error: DnsServerError| {
+            format!(
+                "invalid DNS server `{}` in {source}: {}",
+                error.spec, error.problem
+            )
+        }
+    };
+    let mut from_option = Vec::new();
+    for value in option {
+        from_option.extend(DnsServer::parse_list(value).map_err(invalid(DNS_SERVER_OPTION))?);
+    }
+    let from_variable = match variable {
+        None => Vec::new(),
+        Some(value) => {
+            let text = value
+                .to_str()
+                .ok_or_else(|| format!("{DNS_SERVERS} is not valid UTF-8"))?;
+            DnsServer::parse_list(text).map_err(invalid(DNS_SERVERS))?
+        },
+    };
+    let mut servers: Vec<DnsServer> = Vec::new();
+    for server in from_variable.into_iter().chain(from_option) {
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    Ok(servers)
 }
 
 /// Emit shell completion script for `shell`.
@@ -273,7 +361,20 @@ pub fn run() -> ExitCode {
     }
 
     match cli().run_inner(Args::current_args()) {
-        Ok(parsed) => parsed.exec(),
+        Ok(parsed) => {
+            // The extra DNS servers are checked before anything runs; the set of
+            // resolvers lives as long as the command, and starts nothing until the
+            // engine asks for it.
+            let _resolvers = match command_resolvers(&parsed.command) {
+                Ok(resolvers) => resolvers,
+                Err(message) => {
+                    parsed.color.apply();
+                    ui::print_error(&message);
+                    return ExitCode::from(USAGE_ERROR);
+                },
+            };
+            parsed.exec()
+        },
         Err(failure) => {
             let status = parse_failure_status(&failure);
             ui::print_parse_failure(&failure);
@@ -311,7 +412,7 @@ fn try_contextual_help(words: &[OsString]) -> Option<ExitCode> {
             continue;
         }
         if word.starts_with('-') {
-            if matches!(word, "--output" | "--max-passes") {
+            if matches!(word, "--output" | "--max-passes" | DNS_SERVER_OPTION) {
                 let _ = iter.next();
             }
             continue;
@@ -370,6 +471,11 @@ pub enum Command {
         #[bpaf(long)]
         offline: bool,
 
+        /// Add DNS servers for kizz's own lookups to the system resolver (repeatable,
+        /// comma lists).
+        #[bpaf(long("dns-server"), argument("SPEC"), many)]
+        dns_server: Vec<String>,
+
         /// Emit build records as JSON Lines on stdout instead of text.
         #[bpaf(long)]
         json: bool,
@@ -426,6 +532,11 @@ pub enum Command {
         /// Use only cached fetches and remote modules; never contact upstream.
         #[bpaf(long)]
         offline: bool,
+
+        /// Add DNS servers for kizz's own lookups to the system resolver (repeatable,
+        /// comma lists).
+        #[bpaf(long("dns-server"), argument("SPEC"), many)]
+        dns_server: Vec<String>,
 
         /// Write a traced observation report of the run to FILE.
         #[bpaf(long, argument("FILE"))]
@@ -703,9 +814,11 @@ impl FromStr for ColorMode {
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use std::path::PathBuf;
+    use std::{ffi::OsStr, path::PathBuf};
 
-    use super::{Cli, ColorMode, Command, Execution, cli};
+    use kizz_resolve::DnsServer;
+
+    use super::{Cli, ColorMode, Command, Execution, cli, dns_servers};
     use crate::complete::Shell;
 
     /// Parse a command line that must be valid.
@@ -784,5 +897,98 @@ mod tests {
             Command::Completions { shell } => assert_eq!(shell, Shell::Zsh),
             other => panic!("expected completions, got {other:?}"),
         }
+    }
+
+    /// The `--dns-server` values of a parsed `kizz build` or `kizz run`.
+    fn dns_values(args: &[&str]) -> Vec<String> {
+        match parse(args).command {
+            Command::Build { dns_server, .. } | Command::Run { dns_server, .. } => dns_server,
+            other => panic!("expected build or run, got {other:?}"),
+        }
+    }
+
+    /// The servers of the valid specs `specs`.
+    fn servers(specs: &[&str]) -> Vec<DnsServer> {
+        specs
+            .iter()
+            .map(|spec| DnsServer::parse(spec).unwrap())
+            .collect()
+    }
+
+    /// The union of the option values `option` and the variable `variable`.
+    fn union(
+        option: &[&str],
+        variable: Option<&str>,
+    ) -> Result<Vec<DnsServer>, String> {
+        let option: Vec<String> = option.iter().map(|value| (*value).to_owned()).collect();
+        dns_servers(&option, variable.map(OsStr::new))
+    }
+
+    /// `--dns-server` is repeatable on `kizz build` and `kizz run`, each value a comma
+    /// list, and absent by default.
+    #[test]
+    fn parses_repeated_dns_servers() {
+        assert_eq!(dns_values(&["build", "ci"]), Vec::<String>::new());
+        assert_eq!(dns_values(&["run", "lint"]), Vec::<String>::new());
+        let values = dns_values(&[
+            "build",
+            "--dns-server",
+            "8.8.8.8,dot:9.9.9.9",
+            "--dns-server=doh:1.1.1.1",
+            "ci",
+        ]);
+        assert_eq!(values, ["8.8.8.8,dot:9.9.9.9", "doh:1.1.1.1"]);
+        assert_eq!(
+            union(&["8.8.8.8,dot:9.9.9.9", "doh:1.1.1.1"], None),
+            Ok(servers(&["8.8.8.8", "dot:9.9.9.9", "doh:1.1.1.1"]))
+        );
+        let values = dns_values(&["run", "--dns-server", "tcp:8.8.4.4", "lint"]);
+        assert_eq!(values, ["tcp:8.8.4.4"]);
+    }
+
+    /// The servers are the union of the variable's and the option's, each once: only
+    /// one source, both, and a server that both name.
+    #[test]
+    fn the_option_and_the_variable_add_up() {
+        assert_eq!(union(&[], None), Ok(Vec::new()));
+        assert_eq!(union(&["dot:9.9.9.9"], None), Ok(servers(&["dot:9.9.9.9"])));
+        assert_eq!(
+            union(&[], Some("8.8.8.8,doh:1.1.1.1")),
+            Ok(servers(&["8.8.8.8", "doh:1.1.1.1"]))
+        );
+        assert_eq!(
+            union(&["dot:9.9.9.9"], Some("8.8.8.8")),
+            Ok(servers(&["8.8.8.8", "dot:9.9.9.9"]))
+        );
+        assert_eq!(
+            union(
+                &["8.8.8.8,dot:9.9.9.9", "8.8.8.8:53"],
+                Some("dot:9.9.9.9,8.8.8.8")
+            ),
+            Ok(servers(&["dot:9.9.9.9", "8.8.8.8"]))
+        );
+        assert_eq!(union(&[], Some("")), Ok(Vec::new()));
+    }
+
+    /// An invalid spec of either source is an error that quotes it and names its
+    /// source, alone and beside a valid other source.
+    #[test]
+    fn an_invalid_spec_of_either_source_fails() {
+        for (option, variable, source) in [
+            (&["9.9.9.9.9"][..], None, "--dns-server"),
+            (&["8.8.8.8,9.9.9.9.9"][..], Some("1.1.1.1"), "--dns-server"),
+            (&[][..], Some("9.9.9.9.9"), "KIZZ_DNS_SERVERS"),
+            (
+                &["dot:9.9.9.9"][..],
+                Some("8.8.8.8,9.9.9.9.9"),
+                "KIZZ_DNS_SERVERS",
+            ),
+        ] {
+            let message = union(option, variable).unwrap_err();
+            assert!(message.contains("`9.9.9.9.9`"), "{message}");
+            assert!(message.contains(source), "{message}");
+        }
+        let message = union(&["8.8.8.8,"], None).unwrap_err();
+        assert!(message.contains("--dns-server"), "{message}");
     }
 }
