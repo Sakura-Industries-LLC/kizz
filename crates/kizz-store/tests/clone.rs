@@ -50,7 +50,7 @@ fn put(
             index: 0,
         },
         by: WrittenBy::Program,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: value,
     })
     .unwrap();
@@ -306,4 +306,21 @@ fn a_cache_without_a_database_has_nothing_to_clone() {
         "{result:?}"
     );
     assert!(!cache.join(CLONES_DIR).exists());
+}
+
+/// A clone, made by any portable method, has the generation of its source.
+#[test]
+fn a_clone_has_the_generation_of_its_source() {
+    for method in PORTABLE {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_with_records(dir.path());
+        let canonical = Store::open(&cache).unwrap();
+        let generation = canonical.generation().unwrap();
+        canonical.close().unwrap();
+        assert!(generation.is_some());
+        let clone = create_clone_with(&cache, &details(), method).unwrap();
+        let copy = Store::open_clone(&cache, &clone.database_dir()).unwrap();
+        assert_eq!(copy.generation().unwrap(), generation, "{method:?}");
+        copy.close().unwrap();
+    }
 }

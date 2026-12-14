@@ -88,6 +88,14 @@ impl Stamp {
         Some(Self((high | low | VERSION_VARIANT).to_be_bytes()))
     }
 
+    /// The smallest stamp of the Unix millisecond `millis`, its counter 0; milliseconds
+    /// past [`MAX_MILLIS`] are taken as [`MAX_MILLIS`].
+    #[must_use]
+    pub fn from_millis(millis: u64) -> Self {
+        let high = u128::from(millis.min(MAX_MILLIS)).wrapping_shl(80);
+        Self((high | VERSION_VARIANT).to_be_bytes())
+    }
+
     /// Takes a stamp from its 16 bytes, or `None` when they lack the version and
     /// variant of a `UUIDv7`.
     #[must_use]

@@ -747,7 +747,7 @@ mod tests {
         TaskRecord {
             program_hash: [1; 32],
             succeeded: true,
-            build: BuildId(1),
+            build: BuildId::from_millis(1),
             steps: 1,
             line: 1,
             heading: None,
@@ -956,7 +956,7 @@ mod tests {
         };
         let ran = StepPosition {
             step: StepKey([1; 32]),
-            build: BuildId(1),
+            build: BuildId::from_millis(1),
             verdict: Verdict::Ran(Explanation {
                 reasons: vec![Reason::InputsChanged {
                     inputs: vec![input],
@@ -965,21 +965,24 @@ mod tests {
             }),
             carried: vec![PathBuf::from("/w/older")],
         };
-        assert_eq!(carried_from(Some(&ran), BuildId(2)), [PathBuf::from(
-            "/w/cache"
-        )]);
-        assert_eq!(carried_from(Some(&ran), BuildId(1)), [PathBuf::from(
-            "/w/older"
-        )]);
+        assert_eq!(carried_from(Some(&ran), BuildId::from_millis(2)), [
+            PathBuf::from("/w/cache")
+        ]);
+        assert_eq!(carried_from(Some(&ran), BuildId::from_millis(1)), [
+            PathBuf::from("/w/older")
+        ]);
         let cached = StepPosition {
             verdict: Verdict::Cached,
             ..ran
         };
         assert_eq!(
-            carried_from(Some(&cached), BuildId(2)),
+            carried_from(Some(&cached), BuildId::from_millis(2)),
             Vec::<PathBuf>::new()
         );
-        assert_eq!(carried_from(None, BuildId(2)), Vec::<PathBuf>::new());
+        assert_eq!(
+            carried_from(None, BuildId::from_millis(2)),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]

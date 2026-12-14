@@ -172,21 +172,18 @@ use std::{
     mem,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime},
 };
 
 use kizz_fetch::Registry;
 use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
-    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
-    MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
-    PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, StepExit,
-    StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn,
-    Verdict, WrittenBy, machine_changes,
+    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MAX_COUNTER,
+    MAX_MILLIS, MachineChange, MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason,
+    Observation, PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput,
+    RunReason, Stamp, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store,
+    StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
@@ -285,22 +282,21 @@ enum ReportKeeping {
     Commands,
 }
 
-/// The identity of the most recent build this process started, so every build
-/// gets a larger one than the last.
-static LAST_BUILD: AtomicU64 = AtomicU64::new(0);
-
-/// A new build identity: now, in nanoseconds since the Unix epoch, or one more
-/// than the last build of this process when that is larger.
+/// A new build identity: the next stamp of the process's generator, so every build
+/// gets a larger one than the last. Should the generator fail (it ran out of
+/// stamps, or another thread kept it locked), the identity is the largest stamp of
+/// the current millisecond instead, so the build still runs.
 fn next_build() -> BuildId {
-    let now = now_nanos();
-    let mut last = LAST_BUILD.load(Ordering::SeqCst);
-    loop {
-        let id = now.max(last.saturating_add(1));
-        match LAST_BUILD.compare_exchange_weak(last, id, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return BuildId(id),
-            Err(current) => last = current,
-        }
-    }
+    Stamp::now().map_or_else(
+        |_| {
+            let millis = now_nanos() / 1_000_000;
+            BuildId(
+                Stamp::from_parts(millis.min(MAX_MILLIS), MAX_COUNTER)
+                    .unwrap_or_else(|| Stamp::from_millis(millis)),
+            )
+        },
+        BuildId,
+    )
 }
 
 /// A result that was not cached, kept in memory for the rest of the build.

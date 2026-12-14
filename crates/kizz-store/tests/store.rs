@@ -21,7 +21,7 @@
 )]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::CStr,
     fs,
     io::{BufRead as _, BufReader},
@@ -34,12 +34,13 @@ use std::{
 
 use kizz_store::{
     AccessBits, Attribute, Attributes, BuildId, CacheIdentity, Capture, ContentHash, DATABASE_DIR,
-    EntryCounts, FileMeta, IdentityDifference, IdentityKey, IdentityPart, Inventory, JournalChange,
-    JournalEntry, KernelRecord, LastWriter, LearnedOrder, MachineStateRecord, MemoryRecord,
-    Observation, Owner, PathKey, PathState, PositionKey, ProgramPath, RecordedOutput, RunReason,
-    SCHEMA_VERSION, SchemaKey, SchemaVersion, StepExit, StepKey, StepPosition, StepRecord,
-    StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Times, Verdict, WrittenBy, database_key,
-    path_prefix,
+    DestinationRecord, EntryCounts, FileMeta, IdentityDifference, IdentityKey, IdentityPart,
+    Inventory, JournalChange, JournalEntry, KernelRecord, LastWriter, LearnedOrder,
+    MachineStateRecord, MemoryRecord, Observation, Owner, PathKey, PathState, PositionKey,
+    ProgramPath, Record, RecordedOutput, RunReason, SCHEMA_VERSION, SchemaKey, SchemaVersion,
+    SourceContent, SourceKey, SourceRecord, Stamp, StepExit, StepKey, StepPosition, StepRecord,
+    StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Times, Validator, Verdict, WrittenBy,
+    database_key, path_prefix,
 };
 
 /// The variable that selects the helper mode of this test executable.
@@ -169,7 +170,7 @@ fn task_record(n: u8) -> TaskRecord {
     TaskRecord {
         program_hash: [n; 32],
         succeeded: n.is_multiple_of(2),
-        build: BuildId(u64::from(n)),
+        build: BuildId::from_millis(u64::from(n)),
         steps: 1,
         line: u32::from(n),
         heading: None,
@@ -185,7 +186,7 @@ fn task_record(n: u8) -> TaskRecord {
 fn step_position(n: u8) -> StepPosition {
     StepPosition {
         step: StepKey([n; 32]),
-        build: BuildId(u64::from(n)),
+        build: BuildId::from_millis(u64::from(n)),
         verdict: Verdict::Cached,
         carried: Vec::new(),
     }
@@ -241,14 +242,14 @@ fn records_survive_closing_and_reopening_the_store() {
             step: StepKey([1; 32]),
             position: 0,
         },
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 1,
     })
     .unwrap();
     txn.put(&PathKey(PathBuf::from("/w/a/notes")), &LastWriter {
         task: task("/w/a", 0),
         by: WrittenBy::Program,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 2,
     })
     .unwrap();
@@ -293,7 +294,7 @@ fn records_survive_closing_and_reopening_the_store() {
         Some(LastWriter {
             task: task("/w/a", 0),
             by: WrittenBy::Program,
-            build: BuildId(1),
+            build: BuildId::from_millis(1),
             written_at_nanos: 2,
         })
     );
@@ -548,17 +549,17 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
     assert!(message.contains("kizz cache reset --all"), "{message}");
 }
 
-/// A cache of version 26, the version before step specifications held whether a
-/// command is interactive and runs had the interactive reason, is refused by this
-/// kizz with the message that names both versions and the reset command, and it is
-/// kept.
+/// A cache of version 29, the version before every value carried a stamp and the
+/// database a generation, is refused by this kizz with the message that names both
+/// versions and the reset command, and it is kept; the inventory of
+/// `kizz cache reset --all` still counts it, and a wipe empties it.
 #[test]
-fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 29);
+fn a_version_29_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 30);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 28 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 29 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -567,8 +568,8 @@ fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 28,
-            expected: 29,
+            found: 29,
+            expected: 30,
             ..
         }),
         "{error:?}"
@@ -576,15 +577,17 @@ fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 28, but this kizz uses schema \
-             version 29; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 29, but this kizz uses schema \
+             version 30; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
-    assert_eq!(
-        Store::inventory(dir.path()).unwrap().schema_version,
-        Some(28)
-    );
+    let inventory = Store::inventory(dir.path()).unwrap();
+    assert_eq!(inventory.schema_version, Some(29));
+    assert_eq!(inventory.entries.steps, 1);
+    Store::wipe(dir.path()).unwrap();
+    assert_eq!(Store::inventory(dir.path()).unwrap(), Inventory::default());
+    Store::open(dir.path()).unwrap().close().unwrap();
 }
 
 /// The inventory counts every family and the distinct tasks of a cache of another
@@ -626,7 +629,7 @@ fn the_inventory_counts_any_cache_and_a_wipe_empties_it() {
             step: StepKey([1; 32]),
             position: 0,
         },
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 1,
     })
     .unwrap();
@@ -767,10 +770,10 @@ fn a_database_apart_from_the_cache_root_shares_its_files_and_not_its_records() {
 }
 
 /// The pairs of full database keys and changes of a journal.
-fn changes(journal: Vec<(Vec<u8>, JournalEntry)>) -> Vec<(Vec<u8>, JournalChange)> {
+fn changes(journal: Vec<(Vec<u8>, Stamp, JournalEntry)>) -> Vec<(Vec<u8>, JournalChange)> {
     journal
         .into_iter()
-        .map(|(key, JournalEntry { change })| (key, change))
+        .map(|(key, _, JournalEntry { change })| (key, change))
         .collect()
 }
 
@@ -944,6 +947,222 @@ fn the_journal_changes_no_record_and_no_count() {
         inventory.entries,
         Store::inventory(&dir.path().join("plain")).unwrap().entries
     );
+}
+
+/// Writes `record` at `key` twice, in two transactions, and checks that it
+/// round-trips with a stamp each time, that the raw read gives the same stamp and
+/// the record's own bytes without decoding it, and that the two values differ only
+/// in their stamps, the second larger.
+fn check_stamped<R: Record + PartialEq + std::fmt::Debug>(
+    store: &Store,
+    key: &R::Key,
+    record: &R,
+) -> HelperResult {
+    let full_key = database_key::<R>(key);
+    let mut values = Vec::new();
+    for _ in 0..2 {
+        let mut txn = store.write()?;
+        txn.put(key, record)?;
+        txn.commit()?;
+        let txn = store.read()?;
+        let (stamp, read) = txn.get_stamped::<R>(key)?.ok_or("no stamped record")?;
+        assert_eq!(&read, record, "{}", R::FAMILY);
+        assert_eq!(txn.get::<R>(key)?.as_ref(), Some(record));
+        let raw = txn.get_raw(&full_key)?.ok_or("no raw value")?;
+        assert_eq!(raw.stamp, stamp, "{}", R::FAMILY);
+        assert_eq!(raw.record, minicbor::to_vec(record)?, "{}", R::FAMILY);
+        values.push(raw);
+    }
+    let [first, second] = values.as_slice() else {
+        return Err(format!("two values of a {}", R::FAMILY).into());
+    };
+    assert!(first.stamp < second.stamp, "{}", R::FAMILY);
+    assert_eq!(first.record, second.record, "{}", R::FAMILY);
+    Ok(())
+}
+
+/// Every record of every family outside `meta/` round-trips with a stamp, and two
+/// puts of the same record differ only in their stamps; the journal's entries
+/// carry stamps too.
+#[test]
+fn every_value_outside_meta_round_trips_with_a_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let store = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    check_stamped(&store, &StepKey([1; 32]), &step_record(1)).unwrap();
+    check_stamped(
+        &store,
+        &PositionKey {
+            task: task("/w/a", 0),
+            position: 0,
+        },
+        &step_position(1),
+    )
+    .unwrap();
+    check_stamped(&store, &task("/w/a", 0), &task_record(1)).unwrap();
+    check_stamped(&store, &PathKey(PathBuf::from("/w/a/out")), &LastWriter {
+        task: task("/w/a", 0),
+        by: WrittenBy::Program,
+        build: BuildId::from_millis(1),
+        written_at_nanos: 1,
+    })
+    .unwrap();
+    check_stamped(&store, &task("/w/b", 0), &LearnedOrder {
+        producers: [task("/w/a", 0)].into(),
+        ..LearnedOrder::default()
+    })
+    .unwrap();
+    check_stamped(
+        &store,
+        &SourceKey("https://example.com/a.txt".to_owned()),
+        &SourceRecord {
+            validator: Validator::none(),
+            revision: Some("v1".to_owned()),
+            checked_at_nanos: 1,
+            content: SourceContent::Tree {
+                entries: BTreeMap::new(),
+            },
+        },
+    )
+    .unwrap();
+    check_stamped(
+        &store,
+        &PathKey(PathBuf::from("/w/mirror")),
+        &DestinationRecord {
+            source: "https://example.com/a.txt".to_owned(),
+            files: BTreeMap::new(),
+            created_dirs: BTreeSet::new(),
+        },
+    )
+    .unwrap();
+    let txn = store.read().unwrap();
+    let journal = txn.scan_stamped::<JournalEntry>(b"").unwrap();
+    assert_eq!(journal.len(), 7);
+    drop(txn);
+    store.close().unwrap();
+}
+
+/// A caller's stamp is kept; the `meta/` family carries none, so asking for its
+/// stamp, or giving it one, is an error; a raw read of a missing key is `None`.
+#[test]
+fn a_given_stamp_is_kept_and_meta_values_have_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let given = Stamp::from_millis(5);
+    let mut txn = store.write().unwrap();
+    txn.put_stamped(&StepKey([1; 32]), &step_record(1), given)
+        .unwrap();
+    assert!(matches!(
+        txn.put_stamped(&SchemaKey, &SchemaVersion { version: 1 }, given),
+        Err(StoreError::NotStamped { .. })
+    ));
+    txn.commit().unwrap();
+
+    let txn = store.read().unwrap();
+    assert_eq!(
+        txn.get_stamped::<StepRecord>(&StepKey([1; 32])).unwrap(),
+        Some((given, step_record(1)))
+    );
+    assert_eq!(
+        txn.get_raw(&database_key::<StepRecord>(&StepKey([1; 32])))
+            .unwrap()
+            .map(|raw| raw.stamp),
+        Some(given)
+    );
+    assert_eq!(
+        txn.get_raw(&database_key::<StepRecord>(&StepKey([2; 32])))
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        txn.get_stamped::<SchemaVersion>(&SchemaKey),
+        Err(StoreError::NotStamped { .. })
+    ));
+    assert!(matches!(
+        txn.get_raw(&database_key::<SchemaVersion>(&SchemaKey)),
+        Err(StoreError::NotStamped { .. })
+    ));
+    assert!(matches!(
+        txn.get_raw(b"nothing/1"),
+        Err(StoreError::NotStamped { .. })
+    ));
+    assert!(matches!(
+        txn.scan_stamped::<SchemaVersion>(b""),
+        Err(StoreError::NotStamped { .. })
+    ));
+    // The schema version is still stored bare.
+    assert_eq!(
+        txn.get::<SchemaVersion>(&SchemaKey).unwrap(),
+        Some(SchemaVersion {
+            version: SCHEMA_VERSION,
+        })
+    );
+    drop(txn);
+    store.close().unwrap();
+}
+
+/// A journal entry of a write has the stamp of the value written, and one of a
+/// delete a stamp taken for the delete, later than every earlier one.
+#[test]
+fn the_journal_carries_the_stamp_of_each_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let given = Stamp::from_millis(7);
+    let mut txn = clone.write().unwrap();
+    txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+    txn.put_stamped(&StepKey([2; 32]), &step_record(2), given)
+        .unwrap();
+    txn.commit().unwrap();
+    let written = clone
+        .read()
+        .unwrap()
+        .get_stamped::<StepRecord>(&StepKey([1; 32]))
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut txn = clone.write().unwrap();
+    txn.delete::<StepRecord>(&StepKey([3; 32])).unwrap();
+    txn.commit().unwrap();
+
+    let journal = clone.journal().unwrap();
+    let [one, two, three] = journal.as_slice() else {
+        panic!("three journal entries: {journal:?}");
+    };
+    assert_eq!(one.0, database_key::<StepRecord>(&StepKey([1; 32])));
+    assert_eq!(one.1, written);
+    assert_eq!(one.2.change, JournalChange::Written);
+    assert_eq!(two.0, database_key::<StepRecord>(&StepKey([2; 32])));
+    assert_eq!(two.1, given);
+    assert_eq!(three.0, database_key::<StepRecord>(&StepKey([3; 32])));
+    assert_eq!(three.2.change, JournalChange::Deleted);
+    assert!(three.1 > written);
+    clone.close().unwrap();
+}
+
+/// A new database has a generation, which reopening keeps; two databases created
+/// one after the other, the second after a wipe, have different generations.
+#[test]
+fn each_new_database_has_its_own_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let first = store.generation().unwrap().unwrap();
+    store.close().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.generation().unwrap(), Some(first));
+    store.close().unwrap();
+
+    Store::wipe(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let second = store.generation().unwrap().unwrap();
+    store.close().unwrap();
+    assert_ne!(first, second);
+
+    let other = Store::open(&dir.path().join("other")).unwrap();
+    let third = other.generation().unwrap().unwrap();
+    other.close().unwrap();
+    assert_ne!(third, first);
+    assert_ne!(third, second);
 }
 
 /// The schema version and the identity are checked in the database directory that

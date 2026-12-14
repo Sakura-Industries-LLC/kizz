@@ -162,7 +162,7 @@ fn task_record() -> TaskRecord {
     TaskRecord {
         program_hash: [0; 32],
         succeeded: true,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         steps: 1,
         line: 3,
         name: Some("task".to_owned()),
@@ -188,7 +188,7 @@ fn task_record() -> TaskRecord {
 fn position(step: StepKey) -> StepPosition {
     StepPosition {
         step,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         verdict: Verdict::Cached,
         carried: Vec::new(),
     }
@@ -208,7 +208,7 @@ fn writer(
     LastWriter {
         task: task.clone(),
         by,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 1,
     }
 }

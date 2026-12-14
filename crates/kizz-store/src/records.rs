@@ -12,6 +12,7 @@
 //! | --- | --- | --- | --- |
 //! | schema version | `meta/` | `schema-version` | [`SchemaVersion`] |
 //! | cache identity | `meta/` | `identity` | [`CacheIdentity`](crate::identity::CacheIdentity) |
+//! | generation | `meta/` | `generation` | [`Generation`] |
 //! | step records | `step/` | the 32 bytes of the [`StepKey`] | [`StepRecord`](crate::step::StepRecord) |
 //! | step positions | `position/` | the [`TaskId`], then the position | [`StepPosition`] |
 //! | task records | `task/` | the [`TaskId`] | [`TaskRecord`] |
@@ -31,6 +32,10 @@
 //! lengths, fields in a fixed order (struct fields are arrays, in index order), and
 //! sets and maps sorted by key, so the same record always has the same bytes.
 //!
+//! Every value outside `meta/` is stored in an envelope: a CBOR array of two items,
+//! the [`Stamp`] of when the value was written and the record, so the stamp of any
+//! value can be read without knowing its type. The `meta/` records are stored bare.
+//!
 //! Step records hold the full step specification and the observations; their
 //! contents are in [`step`](crate::step). Later phases extend the other record
 //! contents, and a change of encoding raises [`SCHEMA_VERSION`](crate::SCHEMA_VERSION).
@@ -47,13 +52,15 @@ use minicbor::{Decode, Decoder, Encode, Encoder, bytes::ByteArray, decode, encod
 
 use crate::{
     explanation::{BuildId, Verdict},
+    stamp::Stamp,
     step::{ContentHash, path_bytes, path_list},
 };
 
 /// The record families of the cache database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Family {
-    /// Facts about the database itself: the schema version and the cache identity.
+    /// Facts about the database itself: the schema version, the cache identity and
+    /// the generation. Their values carry no stamp.
     Meta,
     /// Step records, by step key.
     Step,
@@ -121,6 +128,22 @@ impl Family {
             Self::Destination => "destination record",
             Self::Journal => "journal entry",
         }
+    }
+
+    /// The family of the full database key `key`, by its prefix, or `None` for a key
+    /// of no family.
+    #[must_use]
+    pub fn of_key(key: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|family| key.starts_with(family.prefix()))
+    }
+
+    /// Whether the values of this family are stored in an envelope with a stamp:
+    /// every family but [`Family::Meta`].
+    #[must_use]
+    pub const fn is_stamped(self) -> bool {
+        !matches!(self, Self::Meta)
     }
 }
 
@@ -325,8 +348,8 @@ impl RecordKey for PathKey {
     }
 }
 
-/// The key of the schema version, one of the two records of its family with the
-/// cache identity.
+/// The key of the schema version, one of the records of its family with the cache
+/// identity and the generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SchemaKey;
 
@@ -362,6 +385,44 @@ impl Record for SchemaVersion {
     const FAMILY: Family = Family::Meta;
 }
 
+/// The key of the generation, a record of the `meta/` family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GenerationKey;
+
+impl GenerationKey {
+    /// The bytes of the key after the family prefix.
+    const BYTES: &'static [u8] = b"generation";
+}
+
+impl RecordKey for GenerationKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(Self::BYTES);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        (bytes == Self::BYTES).then_some(Self)
+    }
+}
+
+/// The generation of the database: a stamp written in the transaction that
+/// creates it, so a database created after `kizz cache reset --all` has another
+/// generation than the one before, and a clone has the generation of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct Generation {
+    /// The stamp.
+    #[n(0)]
+    pub stamp: Stamp,
+}
+
+impl Record for Generation {
+    type Key = GenerationKey;
+
+    const FAMILY: Family = Family::Meta;
+}
+
 /// The key of a journal entry: the full database key, family prefix included, of the
 /// entry that a clone wrote or deleted.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -391,8 +452,9 @@ pub enum JournalChange {
     Deleted,
 }
 
-/// A journal entry of a clone: how the clone last changed one key. The stamp of
-/// the change comes with the stamps of every value.
+/// A journal entry of a clone: how the clone last changed one key. Its envelope's
+/// stamp is the stamp of that change: the stamp of the value for a write, and a
+/// stamp taken for the delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct JournalEntry {
     /// Whether the last change was a write or a delete.
@@ -807,6 +869,26 @@ mod tests {
     }
 
     #[test]
+    fn every_family_but_meta_is_stamped_and_keys_name_their_family() {
+        for family in Family::ALL {
+            assert_eq!(family.is_stamped(), family != Family::Meta, "{family}");
+            let mut key = family.prefix().to_vec();
+            key.extend_from_slice(b"x");
+            assert_eq!(Family::of_key(&key), Some(family));
+        }
+        assert_eq!(Family::of_key(b"nothing/x"), None);
+        assert_eq!(
+            database_key::<Generation>(&GenerationKey),
+            b"meta/generation"
+        );
+        assert_eq!(
+            GenerationKey::decode_key(b"generation"),
+            Some(GenerationKey)
+        );
+        assert_eq!(GenerationKey::decode_key(b"identity"), None);
+    }
+
+    #[test]
     fn the_journal_key_is_the_full_database_key() {
         let written = database_key::<SchemaVersion>(&SchemaKey);
         let key = JournalKey(written.clone());
@@ -910,7 +992,7 @@ mod tests {
 
         let position = encode_stably(&StepPosition {
             step: StepKey([1; 32]),
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             verdict: Verdict::Cached,
             carried: vec![PathBuf::from("/work/a/out")],
         });
@@ -920,7 +1002,7 @@ mod tests {
         encode_stably(&TaskRecord {
             program_hash: [2; 32],
             succeeded: true,
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             steps: 2,
             line: 3,
             heading: Some("Build".to_owned()),
@@ -972,13 +1054,13 @@ mod tests {
                 step: StepKey([3; 32]),
                 position: 1,
             },
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             written_at_nanos: 6,
         });
         let program_writer = encode_stably(&LastWriter {
             task: task("a", 0),
             by: WrittenBy::Program,
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             written_at_nanos: 6,
         });
         // A definite-length array of four items, then the task; the two records
