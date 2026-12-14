@@ -34,11 +34,12 @@ use std::{
 
 use kizz_store::{
     AccessBits, Attribute, Attributes, BuildId, CacheIdentity, Capture, ContentHash, DATABASE_DIR,
-    EntryCounts, FileMeta, IdentityDifference, IdentityKey, IdentityPart, Inventory, KernelRecord,
-    LastWriter, LearnedOrder, MachineStateRecord, MemoryRecord, Observation, Owner, PathKey,
-    PathState, PositionKey, ProgramPath, RecordedOutput, RunReason, SCHEMA_VERSION, SchemaKey,
-    SchemaVersion, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError,
-    TaskId, TaskRecord, Times, Verdict, WrittenBy, path_prefix,
+    EntryCounts, FileMeta, IdentityDifference, IdentityKey, IdentityPart, Inventory, JournalChange,
+    JournalEntry, KernelRecord, LastWriter, LearnedOrder, MachineStateRecord, MemoryRecord,
+    Observation, Owner, PathKey, PathState, PositionKey, ProgramPath, RecordedOutput, RunReason,
+    SCHEMA_VERSION, SchemaKey, SchemaVersion, StepExit, StepKey, StepPosition, StepRecord,
+    StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Times, Verdict, WrittenBy, database_key,
+    path_prefix,
 };
 
 /// The variable that selects the helper mode of this test executable.
@@ -763,6 +764,186 @@ fn a_database_apart_from_the_cache_root_shares_its_files_and_not_its_records() {
     );
     drop(txn);
     apart.close().unwrap();
+}
+
+/// The pairs of full database keys and changes of a journal.
+fn changes(journal: Vec<(Vec<u8>, JournalEntry)>) -> Vec<(Vec<u8>, JournalChange)> {
+    journal
+        .into_iter()
+        .map(|(key, JournalEntry { change })| (key, change))
+        .collect()
+}
+
+/// A clone's commit journals exactly the keys it put and deleted, in key order; a
+/// transaction dropped without a commit adds nothing.
+#[test]
+fn a_clone_journals_exactly_the_keys_a_commit_put_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    assert!(clone.is_clone());
+    assert_eq!(changes(clone.journal().unwrap()), Vec::new());
+
+    let mut txn = clone.write().unwrap();
+    txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+    txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
+    txn.delete::<StepRecord>(&StepKey([1; 32])).unwrap();
+    txn.commit().unwrap();
+
+    let mut dropped = clone.write().unwrap();
+    dropped.put(&StepKey([3; 32]), &step_record(3)).unwrap();
+    dropped.delete::<TaskRecord>(&task("/w/b", 0)).unwrap();
+    drop(dropped);
+
+    let mut expected = vec![
+        (
+            database_key::<StepRecord>(&StepKey([1; 32])),
+            JournalChange::Deleted,
+        ),
+        (
+            database_key::<StepRecord>(&StepKey([2; 32])),
+            JournalChange::Written,
+        ),
+        (
+            database_key::<TaskRecord>(&task("/w/a", 0)),
+            JournalChange::Written,
+        ),
+    ];
+    expected.sort();
+    assert_eq!(changes(clone.journal().unwrap()), expected);
+    clone.close().unwrap();
+}
+
+/// A key written and later deleted has one entry that says deleted, and the
+/// reverse says written, whether the changes are in one transaction or in two.
+#[test]
+fn the_journal_keeps_the_last_change_of_each_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let written_then_deleted = database_key::<StepRecord>(&StepKey([1; 32]));
+    let deleted_then_written = database_key::<StepRecord>(&StepKey([2; 32]));
+    let across_then_deleted = database_key::<StepRecord>(&StepKey([3; 32]));
+    let across_then_written = database_key::<StepRecord>(&StepKey([4; 32]));
+
+    let mut txn = clone.write().unwrap();
+    txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+    txn.delete::<StepRecord>(&StepKey([1; 32])).unwrap();
+    txn.delete::<StepRecord>(&StepKey([2; 32])).unwrap();
+    txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+    txn.put(&StepKey([3; 32]), &step_record(3)).unwrap();
+    txn.delete::<StepRecord>(&StepKey([4; 32])).unwrap();
+    txn.commit().unwrap();
+    let mut txn = clone.write().unwrap();
+    txn.delete::<StepRecord>(&StepKey([3; 32])).unwrap();
+    txn.put(&StepKey([4; 32]), &step_record(4)).unwrap();
+    txn.commit().unwrap();
+
+    assert_eq!(changes(clone.journal().unwrap()), vec![
+        (written_then_deleted, JournalChange::Deleted),
+        (deleted_then_written, JournalChange::Written),
+        (across_then_deleted, JournalChange::Deleted),
+        (across_then_written, JournalChange::Written),
+    ]);
+    clone.close().unwrap();
+}
+
+/// A clone that is dropped without `close`, the stand-in for a crash, still has
+/// every journal entry of every committed transaction when it is reopened.
+#[test]
+fn the_journal_survives_a_clone_dropped_without_closing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let database = dir.path().join("clone").join("db");
+    let clone = Store::open_clone(&cache, &database).unwrap();
+    for n in 1..=3 {
+        let mut txn = clone.write().unwrap();
+        txn.put(&StepKey([n; 32]), &step_record(n)).unwrap();
+        txn.commit().unwrap();
+    }
+    let mut txn = clone.write().unwrap();
+    txn.delete::<StepRecord>(&StepKey([2; 32])).unwrap();
+    txn.commit().unwrap();
+    drop(clone);
+
+    let clone = Store::open_clone(&cache, &database).unwrap();
+    assert_eq!(changes(clone.journal().unwrap()), vec![
+        (
+            database_key::<StepRecord>(&StepKey([1; 32])),
+            JournalChange::Written,
+        ),
+        (
+            database_key::<StepRecord>(&StepKey([2; 32])),
+            JournalChange::Deleted,
+        ),
+        (
+            database_key::<StepRecord>(&StepKey([3; 32])),
+            JournalChange::Written,
+        ),
+    ]);
+    clone.close().unwrap();
+}
+
+/// A store on the canonical database, or on another directory opened with
+/// `open_at`, writes no journal entry after any sequence of commits.
+#[test]
+fn a_canonical_store_writes_no_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    for store in [
+        Store::open(&cache).unwrap(),
+        Store::open_at(&cache, &dir.path().join("apart")).unwrap(),
+    ] {
+        assert!(!store.is_clone());
+        let mut txn = store.write().unwrap();
+        txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+        txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
+        txn.commit().unwrap();
+        let mut txn = store.write().unwrap();
+        txn.delete::<StepRecord>(&StepKey([1; 32])).unwrap();
+        txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(changes(store.journal().unwrap()), Vec::new());
+        store.close().unwrap();
+    }
+}
+
+/// Journaling changes no record's bytes and no schema version, and the inventory
+/// counts no journal entry.
+#[test]
+fn the_journal_changes_no_record_and_no_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let plain = Store::open(&dir.path().join("plain")).unwrap();
+    let clone = Store::open_clone(&cache, &cache.join(DATABASE_DIR)).unwrap();
+    for store in [&plain, &clone] {
+        let mut txn = store.write().unwrap();
+        txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+        txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
+        txn.commit().unwrap();
+    }
+    for store in [&plain, &clone] {
+        let txn = store.read().unwrap();
+        assert_eq!(txn.get(&StepKey([1; 32])).unwrap(), Some(step_record(1)));
+        assert_eq!(
+            txn.get::<SchemaVersion>(&SchemaKey).unwrap(),
+            Some(SchemaVersion {
+                version: SCHEMA_VERSION,
+            })
+        );
+    }
+    assert_eq!(changes(clone.journal().unwrap()).len(), 2);
+    plain.close().unwrap();
+    clone.close().unwrap();
+
+    let inventory = Store::inventory(&cache).unwrap();
+    assert_eq!(inventory.entries.steps, 1);
+    assert_eq!(inventory.entries.task_records, 1);
+    assert_eq!(inventory.entries.tasks, 1);
+    assert_eq!(
+        inventory.entries,
+        Store::inventory(&dir.path().join("plain")).unwrap().entries
+    );
 }
 
 /// The schema version and the identity are checked in the database directory that

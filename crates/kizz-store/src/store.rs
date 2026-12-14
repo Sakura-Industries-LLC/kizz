@@ -42,9 +42,15 @@
 //! `kizz cache reset --all` does, after asking, through [`Store::inventory`], which
 //! counts the entries of a cache of any schema version and reads its identity, and
 //! [`Store::wipe`].
+//!
+//! A store opened with [`Store::open_clone`] on the database of a cache clone
+//! journals: every commit also writes, in the same transaction, one entry of the
+//! `journal/` family for every key that the transaction put or deleted, so a clone
+//! whose run crashed still knows what it changed. A store opened on the canonical
+//! database writes no journal entry.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -59,7 +65,8 @@ use crate::{
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
     outputs::OUTPUTS_DIR,
     records::{
-        Family, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, TaskId, database_key,
+        Family, JournalChange, JournalEntry, JournalKey, PositionKey, Record, RecordKey, SchemaKey,
+        SchemaVersion, TaskId, database_key,
     },
 };
 
@@ -346,6 +353,9 @@ pub struct Store {
     /// The cache directory, which holds `fetch/` and `outputs/`, and the canonical
     /// database directory, `db`.
     cache_dir: PathBuf,
+    /// Whether every commit journals the keys it changed: true only for a store
+    /// opened with [`Store::open_clone`].
+    journaling: bool,
     /// Whether the tree has been closed.
     closed: bool,
 }
@@ -398,6 +408,48 @@ impl Store {
         let store = Self::open_tree(cache_dir, database_dir)?;
         store.check_stamp(&CacheIdentity::current())?;
         Ok(store)
+    }
+
+    /// Opens the database of a cache clone in `database_dir`, as [`Store::open_at`]
+    /// does, and journals every later commit: each commit also writes, in the same
+    /// transaction, a `journal/<database key>` entry for every key it put or deleted,
+    /// with whether its last change was a write or a delete. The schema version and
+    /// the identity are checked before journaling starts, so a newly created
+    /// database journals neither.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::open`].
+    pub fn open_clone(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::open_at(cache_dir, database_dir)?;
+        store.journaling = true;
+        Ok(store)
+    }
+
+    /// Whether this store journals its commits, because it was opened with
+    /// [`Store::open_clone`].
+    #[must_use]
+    pub const fn is_clone(&self) -> bool {
+        self.journaling
+    }
+
+    /// Every journal entry, by the full database key of the entry it names, in key
+    /// order. A store that never journaled has none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// an entry cannot be decoded.
+    pub fn journal(&self) -> Result<Vec<(Vec<u8>, JournalEntry)>, StoreError> {
+        Ok(self
+            .read()?
+            .scan::<JournalEntry>(&[])?
+            .into_iter()
+            .map(|(JournalKey(key), entry)| (key, entry))
+            .collect())
     }
 
     /// Counts the entries of the database in the `db` directory of `cache_dir`,
@@ -517,6 +569,7 @@ impl Store {
             path,
             cache_dir: cache_dir.to_path_buf(),
             closed: false,
+            journaling: false,
         })
     }
 
@@ -544,6 +597,7 @@ impl Store {
         Ok(Txn {
             store: self,
             inner: self.tree.begin_with_mode(Mode::ReadOnly)?,
+            changes: BTreeMap::new(),
         })
     }
 
@@ -556,6 +610,7 @@ impl Store {
         Ok(Txn {
             store: self,
             inner: self.tree.begin_with_mode(Mode::ReadWrite)?,
+            changes: BTreeMap::new(),
         })
     }
 
@@ -671,6 +726,9 @@ pub struct Txn<'s> {
     store: &'s Store,
     /// The `SurrealKV` transaction.
     inner: Transaction,
+    /// The last change of each key the transaction put or deleted, by its full
+    /// database key, which [`Txn::commit`] journals when the store journals.
+    changes: BTreeMap<Vec<u8>, JournalChange>,
 }
 
 impl std::fmt::Debug for Txn<'_> {
@@ -719,7 +777,9 @@ impl Txn<'_> {
                 message: error.to_string(),
             }
         })?;
-        self.inner.set(database_key::<R>(key), bytes)?;
+        let key = database_key::<R>(key);
+        self.inner.set(&key, bytes)?;
+        self.note(key, JournalChange::Written);
         Ok(())
     }
 
@@ -733,8 +793,22 @@ impl Txn<'_> {
         &mut self,
         key: &R::Key,
     ) -> Result<(), StoreError> {
-        self.inner.delete(database_key::<R>(key))?;
+        let key = database_key::<R>(key);
+        self.inner.delete(&key)?;
+        self.note(key, JournalChange::Deleted);
         Ok(())
+    }
+
+    /// Notes `change` as the last change of the full database key `key`, for the
+    /// journal of a store that journals.
+    fn note(
+        &mut self,
+        key: Vec<u8>,
+        change: JournalChange,
+    ) {
+        if self.store.journaling {
+            self.changes.insert(key, change);
+        }
     }
 
     /// Every record of type `R` whose key, after the family prefix, starts with
@@ -793,14 +867,27 @@ impl Txn<'_> {
         Ok(keys)
     }
 
-    /// Commits every change of the transaction, or none of them.
+    /// Commits every change of the transaction, or none of them. On a store that
+    /// journals, the same commit writes a journal entry for every key the
+    /// transaction put or deleted.
     ///
     /// # Errors
     ///
     /// [`StoreError::Conflict`] when a concurrent transaction committed a change to a
-    /// record this one wrote, and [`StoreError::Database`] when the commit fails; in
-    /// both cases nothing was written.
+    /// record this one wrote, [`StoreError::Encode`] when a journal entry cannot be
+    /// encoded, and [`StoreError::Database`] when the commit fails; in every case
+    /// nothing was written.
     pub fn commit(mut self) -> Result<(), StoreError> {
+        for (key, change) in std::mem::take(&mut self.changes) {
+            let bytes = minicbor::to_vec(JournalEntry { change }).map_err(|error| {
+                StoreError::Encode {
+                    family: Family::Journal,
+                    message: error.to_string(),
+                }
+            })?;
+            self.inner
+                .set(database_key::<JournalEntry>(&JournalKey(key)), bytes)?;
+        }
         self.inner.set_durability(Durability::Eventual);
         match wait_for(&self.store.runtime, self.inner.commit())? {
             Ok(()) => {},

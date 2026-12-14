@@ -78,9 +78,10 @@ pub use machine::{
 };
 pub use outputs::{OUTPUTS_DIR, OutputFiles};
 pub use records::{
-    Family, FetchDecision, FetchExplanation, FetchKind, LastWriter, LearnedOrder, ModuleHash,
-    ModuleName, PathKey, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, StepKey,
-    StepPosition, TaskId, TaskRecord, WrittenBy, database_key, path_prefix,
+    Family, FetchDecision, FetchExplanation, FetchKind, JournalChange, JournalEntry, JournalKey,
+    LastWriter, LearnedOrder, ModuleHash, ModuleName, PathKey, PositionKey, Record, RecordKey,
+    SchemaKey, SchemaVersion, StepKey, StepPosition, TaskId, TaskRecord, WrittenBy, database_key,
+    path_prefix,
 };
 pub use stamp::{MAX_COUNTER, MAX_MILLIS, ParseStampError, Stamp, StampError, StampGenerator};
 pub use step::{

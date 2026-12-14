@@ -19,6 +19,7 @@
 //! | learned order | `order/` | the [`TaskId`] | [`LearnedOrder`] |
 //! | fetched sources | `source/` | the canonical URL, as a [`SourceKey`](crate::fetched::SourceKey) | [`SourceRecord`](crate::fetched::SourceRecord) |
 //! | mirror destinations | `destination/` | the absolute destination directory, as a [`PathKey`] | [`DestinationRecord`](crate::fetched::DestinationRecord) |
+//! | journal, only in a clone | `journal/` | the full database key of the changed entry, as a [`JournalKey`] | [`JournalEntry`] |
 //!
 //! A [`TaskId`] is the bytes of the absolute path of the task's `kizz.md`, a zero
 //! byte, which no path contains, and the task's index in the file as four big-endian
@@ -70,11 +71,15 @@ pub enum Family {
     /// Mirror destinations: the files and directories of each mirror that is not
     /// vendored, by its destination directory.
     Destination,
+    /// The journal of a clone: for each key that the clone wrote or deleted, whether
+    /// its last change was a write or a delete. Only a store opened with
+    /// [`Store::open_clone`](crate::Store::open_clone) writes it.
+    Journal,
 }
 
 impl Family {
     /// Every family.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Meta,
         Self::Step,
         Self::Position,
@@ -83,6 +88,7 @@ impl Family {
         Self::Order,
         Self::Source,
         Self::Destination,
+        Self::Journal,
     ];
 
     /// The prefix of every key of this family. No prefix is a prefix of another.
@@ -97,6 +103,7 @@ impl Family {
             Self::Order => b"order/",
             Self::Source => b"source/",
             Self::Destination => b"destination/",
+            Self::Journal => b"journal/",
         }
     }
 
@@ -112,6 +119,7 @@ impl Family {
             Self::Order => "learned order",
             Self::Source => "source record",
             Self::Destination => "destination record",
+            Self::Journal => "journal entry",
         }
     }
 }
@@ -352,6 +360,50 @@ impl Record for SchemaVersion {
     type Key = SchemaKey;
 
     const FAMILY: Family = Family::Meta;
+}
+
+/// The key of a journal entry: the full database key, family prefix included, of the
+/// entry that a clone wrote or deleted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JournalKey(pub Vec<u8>);
+
+impl RecordKey for JournalKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(&self.0);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.to_vec()))
+    }
+}
+
+/// How a clone last changed a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+pub enum JournalChange {
+    /// The clone wrote a value at the key; the merge reads the clone's current value.
+    #[n(0)]
+    Written,
+    /// The clone deleted the key.
+    #[n(1)]
+    Deleted,
+}
+
+/// A journal entry of a clone: how the clone last changed one key. The stamp of
+/// the change comes with the stamps of every value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct JournalEntry {
+    /// Whether the last change was a write or a delete.
+    #[n(0)]
+    pub change: JournalChange,
+}
+
+impl Record for JournalEntry {
+    type Key = JournalKey;
+
+    const FAMILY: Family = Family::Journal;
 }
 
 /// The step key a task used last time at one step position, with what that build
@@ -714,6 +766,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_family_is_in_all_once() {
+        // The match has no wildcard, so a new family fails to compile until it is
+        // listed here, and the assertions then require it in `Family::ALL`.
+        let listed = |family: Family| {
+            match family {
+                Family::Meta
+                | Family::Step
+                | Family::Position
+                | Family::Task
+                | Family::Writer
+                | Family::Order
+                | Family::Source
+                | Family::Destination
+                | Family::Journal => family,
+            }
+        };
+        let every = [
+            Family::Meta,
+            Family::Step,
+            Family::Position,
+            Family::Task,
+            Family::Writer,
+            Family::Order,
+            Family::Source,
+            Family::Destination,
+            Family::Journal,
+        ];
+        for family in every {
+            let count = Family::ALL
+                .iter()
+                .filter(|one| **one == listed(family))
+                .count();
+            assert_eq!(count, 1, "{family}");
+        }
+        assert_eq!(Family::ALL.len(), every.len());
+    }
+
+    #[test]
+    fn the_journal_key_is_the_full_database_key() {
+        let written = database_key::<SchemaVersion>(&SchemaKey);
+        let key = JournalKey(written.clone());
+        let mut journal = b"journal/".to_vec();
+        journal.extend_from_slice(&written);
+        assert_eq!(database_key::<JournalEntry>(&key), journal);
+        assert_eq!(JournalKey::decode_key(&written), Some(key));
     }
 
     #[test]

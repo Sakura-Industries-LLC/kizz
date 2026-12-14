@@ -262,6 +262,8 @@ interp
 iovec
 isdigit
 isnt
+journaled
+journaling
 JSET
 jsonl
 jsonschema
