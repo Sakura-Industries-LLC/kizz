@@ -3,18 +3,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The `kizz cache` commands: `kizz cache clean`, which removes the entries about
-//! files that no longer exist without asking, and `kizz cache reset`, which wipes the
+//! files that no longer exist without asking, `kizz cache reset`, which wipes the
 //! entries for the tasks under a path, or the whole cache with `--all`, after showing
-//! what it will remove and asking for confirmation.
+//! what it will remove and asking for confirmation, and `kizz cache optimize`, which
+//! merges the clones that crashed runs left and compacts the database.
 //!
-//! Every cache command takes `clones.lock` exclusively and then the cache lock, so
-//! none runs while a build or a run is live, and a waiting command says what it is
-//! waiting for, as a waiting build does. Each first deletes the orphaned clones
+//! `clean` and `reset` take `clones.lock` exclusively and then the cache lock, so
+//! neither runs while a build or a run is live, and a waiting command says what it
+//! is waiting for, as a waiting build does. Each first deletes the orphaned clones
 //! unread. `clean` and a path reset remove the markers they wrote, since no clone is
-//! live, and end with a full compaction; `reset --all` also removes the clones. The
-//! commands change cache entries only, never project files, with one exception: a
-//! reset with `--remove-mirrors` deletes the recorded files of the mirrors whose
-//! destination records it removes, before it removes any record.
+//! live, and end with a full compaction; `reset --all` also removes the clones.
+//! `optimize` takes the cache lock alone, with the same notice when it waits, and
+//! runs while builds and runs are live: it merges and deletes the orphaned clones as
+//! a build's recovery does, removes the markers only when no clone exists, and
+//! compacts the whole database. The commands change cache entries only, never
+//! project files, with one exception: a reset with `--remove-mirrors` deletes the
+//! recorded files of the mirrors whose destination records it removes, before it
+//! removes any record.
 //!
 //! A reset asks on standard error and reads the answer from standard input, so it
 //! needs both to be a terminal; without one it refuses to run unless `--yes` is
@@ -31,16 +36,21 @@ use std::{
     io::{self, BufRead as _, IsTerminal as _},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use kizz_core::{MirrorFiles, WorkerPool, all_mirrors, clean as clean_cache, plan_reset};
 use kizz_store::{
-    CacheIdentity, CacheLock, ClonesLock, EntryCounts, FETCH_DIR, LockDetails, LockOptions,
-    SCHEMA_VERSION, Store, StoreError, cache_dir_from_env, discard_orphans,
-    identity_differences_text,
+    CacheIdentity, CacheLock, ClonesLock, CompactionReport, DATABASE_DIR, EntryCounts, FETCH_DIR,
+    LockDetails, LockOptions, SCHEMA_VERSION, Store, StoreError, cache_dir_from_env, clones_dir,
+    discard_orphans, identity_differences_text, recover,
 };
 
-use crate::{cli::USAGE_ERROR, ui};
+use crate::{
+    cli::USAGE_ERROR,
+    session::{no_clone_in, recovery_notices},
+    ui,
+};
 
 /// The error of a reset that has no terminal to ask on and no `--yes`.
 const NO_TERMINAL: &str = "refusing to reset the cache without a terminal to ask for \
@@ -174,6 +184,135 @@ pub(crate) fn reset(
             reset_under(cache, &target, yes, mirrors)
         }
     }))
+}
+
+/// Optimize the cache: under the cache lock alone, merge and delete the clones that
+/// crashed runs left, with the notices of a build's recovery; then, when no clone
+/// exists, remove the delete and reset markers; then compact the whole database and
+/// print one line with the table counts, the sizes before and after, and the time;
+/// return the exit status.
+///
+/// It does not take `clones.lock`, so it neither waits for a live build or run nor
+/// stops one from starting: compacting the canonical database is safe while clones
+/// are live, because they hold their own links to its files. A cache without a
+/// database, or whose database holds no entry, has nothing to optimize, which exits
+/// with status 0. A cache that cannot be located, locked or opened, one that kizz
+/// refuses because of its schema version or identity included, and one whose
+/// clones cannot be read or whose database cannot be compacted exit with
+/// [`USAGE_ERROR`].
+pub(crate) fn optimize() -> ExitCode {
+    finish(optimize_cache())
+}
+
+/// The work of [`optimize`].
+fn optimize_cache() -> Result<(), String> {
+    let cache: PathBuf = cache_dir_from_env().map_err(|error| error.to_string())?;
+    let lock = CacheLock::acquire(&cache, &LockDetails::current(), |holder| {
+        ui::print_waiting(&holder.to_string());
+    })
+    .map_err(|error| error.to_string())?;
+    let result = optimize_locked(&cache);
+    let released = lock.release().map_err(|error| error.to_string());
+    result.and(released)
+}
+
+/// The work of [`optimize`] on `cache`, whose cache lock the caller holds.
+fn optimize_locked(cache: &Path) -> Result<(), String> {
+    let nothing = || {
+        ui::print_line(&format!(
+            "the cache at `{}` is empty; nothing to optimize",
+            cache.display()
+        ));
+    };
+    if !cache.join(DATABASE_DIR).is_dir() {
+        nothing();
+        return Ok(());
+    }
+    let store = Store::open(cache).map_err(|error| error.to_string())?;
+    let recovered = recover(cache, &store);
+    let recovery = match recovered {
+        Ok(recovery) => recovery,
+        Err(error) => {
+            let _closed = store.close();
+            return Err(error.to_string());
+        },
+    };
+    for notice in recovery_notices(&recovery) {
+        ui::print_cache_notice(&notice);
+    }
+    store.close().map_err(|error| error.to_string())?;
+    if Store::inventory(cache)
+        .map_err(|error| cannot("read", &error))?
+        .entries
+        .is_empty()
+    {
+        nothing();
+        return Ok(());
+    }
+    let store = Store::open(cache).map_err(|error| error.to_string())?;
+    let compacted = compact_canonical(cache, &store);
+    let closed = store.close().map_err(|error| error.to_string());
+    let report = compacted?;
+    closed?;
+    ui::print_line(&optimized_text(&report));
+    Ok(())
+}
+
+/// Removes every marker of `store` when `<cache>/clones/` holds no clone, then
+/// compacts the whole database.
+fn compact_canonical(
+    cache: &Path,
+    store: &Store,
+) -> Result<CompactionReport, String> {
+    if no_clone_in(&clones_dir(cache)) {
+        store
+            .prune_markers()
+            .map_err(|error| cannot("change", &error))?;
+    }
+    store.compact().map_err(|error| cannot("compact", &error))
+}
+
+/// The line of `kizz cache optimize`, such as
+/// `cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s`.
+fn optimized_text(report: &CompactionReport) -> String {
+    format!(
+        "cache optimized: {} → {}, {} → {}, {}",
+        ui::count(report.before.total, "table"),
+        report.after.total,
+        size_text(report.before.disk_bytes),
+        size_text(report.after.disk_bytes),
+        seconds_text(report.elapsed)
+    )
+}
+
+/// `bytes` in decimal units with one decimal, such as `16.1 MB`; below 1000, in
+/// bytes, such as `512 B`.
+fn size_text(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut divisor: u128 = 1000;
+    let mut unit = "kB";
+    for next in ["MB", "GB", "TB", "PB", "EB"] {
+        if u128::from(bytes) < divisor.saturating_mul(1000) {
+            break;
+        }
+        divisor = divisor.saturating_mul(1000);
+        unit = next;
+    }
+    // Tenths, rounded half up, in integers that cannot overflow in u128.
+    let tenths = u128::from(bytes)
+        .saturating_mul(10)
+        .saturating_add(divisor / 2)
+        .checked_div(divisor)
+        .unwrap_or_default();
+    format!("{}.{} {unit}", tenths / 10, tenths % 10)
+}
+
+/// `elapsed` in seconds with two decimals, such as `0.21s`.
+fn seconds_text(elapsed: Duration) -> String {
+    let hundredths = elapsed.as_millis().saturating_add(5) / 10;
+    format!("{}.{:02}s", hundredths / 100, hundredths % 100)
 }
 
 /// Wipe the whole cache in `cache`, whatever its schema version and identity, after
@@ -659,12 +798,57 @@ fn failure(message: &str) -> ExitCode {
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use kizz_store::EntryCounts;
+    use std::time::Duration;
+
+    use kizz_store::{CompactionReport, EntryCounts, TableCounts};
 
     use super::{
         CLEAN_KEEPS, MirrorChoice, RESET_KEEPS, entries, fetch_files, is_yes, kept,
-        mirror_choice_needed, tasks_and_entries,
+        mirror_choice_needed, optimized_text, seconds_text, size_text, tasks_and_entries,
     };
+
+    /// Sizes are whole bytes below 1000 and otherwise one decimal of the largest
+    /// decimal unit that is at most the size, rounded half up; times are seconds with
+    /// two decimals; the line of `kizz cache optimize` joins them.
+    #[test]
+    fn optimize_line_formats_sizes_and_times() {
+        assert_eq!(size_text(0), "0 B");
+        assert_eq!(size_text(999), "999 B");
+        assert_eq!(size_text(1000), "1.0 kB");
+        assert_eq!(size_text(1049), "1.0 kB");
+        assert_eq!(size_text(1050), "1.1 kB");
+        assert_eq!(size_text(16_100_000), "16.1 MB");
+        assert_eq!(size_text(15_849_999), "15.8 MB");
+        assert_eq!(size_text(2_000_000_000), "2.0 GB");
+        assert_eq!(size_text(u64::MAX), "18.4 EB");
+        assert_eq!(seconds_text(Duration::from_millis(0)), "0.00s");
+        assert_eq!(seconds_text(Duration::from_millis(214)), "0.21s");
+        assert_eq!(seconds_text(Duration::from_millis(215)), "0.22s");
+        assert_eq!(seconds_text(Duration::from_millis(12_345)), "12.35s");
+        let report = |before: usize| {
+            CompactionReport {
+                before: TableCounts {
+                    level0: before,
+                    total: before,
+                    disk_bytes: 16_100_000,
+                },
+                after: TableCounts {
+                    level0: 0,
+                    total: 1,
+                    disk_bytes: 15_800_000,
+                },
+                elapsed: Duration::from_millis(210),
+            }
+        };
+        assert_eq!(
+            optimized_text(&report(4)),
+            "cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s"
+        );
+        assert_eq!(
+            optimized_text(&report(1)),
+            "cache optimized: 1 table → 1, 16.1 MB → 15.8 MB, 0.21s"
+        );
+    }
 
     /// Each mirror option alone is its choice, neither asks, and both together are
     /// no choice; the refusal of a reset that cannot ask names both options.

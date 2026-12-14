@@ -116,7 +116,9 @@ fn help_lists_every_subcommand() {
     let cache = kizz(&["cache", "--help"]).unwrap();
     assert_eq!(cache.status, Some(0), "{cache:?}");
     assert!(
-        cache.stdout.contains("clean") && cache.stdout.contains("reset"),
+        cache.stdout.contains("clean")
+            && cache.stdout.contains("reset")
+            && cache.stdout.contains("optimize"),
         "{cache:?}"
     );
 
@@ -247,6 +249,8 @@ fn command_line_errors_exit_with_status_2() {
         &["cache"][..],
         &["cache", "nonexistent"][..],
         &["cache", "reset", "--all", "sub"][..],
+        &["cache", "optimize", "extra"][..],
+        &["cache", "optimize", "--all"][..],
         &["graph", "extra"][..],
     ] {
         let run = kizz(args).unwrap();
@@ -257,6 +261,40 @@ fn command_line_errors_exit_with_status_2() {
             "{args:?}: {run:?}"
         );
     }
+}
+
+/// `kizz cache optimize` parses with no argument and runs: on an empty cache it says
+/// that there is nothing to optimize, creates no database, and exits with status 0.
+/// Its help starts with its summary.
+#[test]
+fn cache_optimize_parses_and_runs_on_an_empty_cache() {
+    let cache = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(["--no-banner", "cache", "optimize"])
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", cache.path())
+        .current_dir(work.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "the cache at `{}` is empty; nothing to optimize\n",
+            cache.path().display()
+        )
+    );
+    assert!(!cache.path().join("db").exists(), "{output:?}");
+
+    let optimize = kizz(&["cache", "optimize", "--help"]).unwrap();
+    assert_eq!(optimize.status, Some(0), "{optimize:?}");
+    assert!(
+        optimize
+            .stdout
+            .starts_with("Merge crashed runs' results and compact the cache database."),
+        "{optimize:?}"
+    );
 }
 
 /// The banner is printed only when standard output is a terminal, so piped output

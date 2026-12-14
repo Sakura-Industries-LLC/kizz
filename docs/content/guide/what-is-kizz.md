@@ -61,7 +61,7 @@ Positive space (kizz):
 | `kizz list [tag...]` | List runnable tasks and build tags with their Markdown doc summaries. |
 | `kizz why [target]` | Explain why commands ran or were cached in the most recent build. |
 | `kizz execute --output=FILE -- <cmd>` | Trace any command outside `kizz.md` and report every path it touched. |
-| `kizz cache clean \| reset` | Prune stale entries or wipe cached records. |
+| `kizz cache clean \| reset \| optimize` | Prune stale entries, wipe cached records, or compact the cache. |
 | `kizz completions <shell>` | Emit dynamic tab-completion setup for Bash, Zsh, Fish, or Elvish. |
 
 Pass `--help` after a task name (`kizz run <name> --help`) or build tag

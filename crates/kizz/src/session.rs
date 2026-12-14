@@ -218,7 +218,7 @@ fn finish_own(
 /// Whether the directory of clones `clones` holds no entry at all; a directory that
 /// is missing holds none, and one that cannot be read is taken to hold some, so the
 /// markers stay.
-fn no_clone_in(clones: &Path) -> bool {
+pub(crate) fn no_clone_in(clones: &Path) -> bool {
     match fs::read_dir(clones) {
         Ok(mut entries) => entries.next().is_none(),
         Err(error) => error.kind() == io::ErrorKind::NotFound,
@@ -251,7 +251,7 @@ fn not_merged(
 /// The notices of a [`Recovery`]: one for each orphaned clone that was dropped,
 /// left, or not deleted, and one for each unfinished clone that could not be
 /// deleted. A clone merged and deleted gets none.
-fn recovery_notices(recovery: &Recovery) -> Vec<String> {
+pub(crate) fn recovery_notices(recovery: &Recovery) -> Vec<String> {
     let mut notices: Vec<String> = recovery
         .clones
         .iter()

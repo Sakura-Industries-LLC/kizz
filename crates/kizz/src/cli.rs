@@ -86,6 +86,7 @@ impl Cli {
             },
             Command::List { raw, tags } => crate::list::run(&tags, raw),
             Command::Cache(CacheCommand::Clean) => crate::cache::clean(),
+            Command::Cache(CacheCommand::Optimize) => crate::cache::optimize(),
             Command::Cache(CacheCommand::Reset {
                 all,
                 yes,
@@ -472,7 +473,7 @@ pub enum Command {
         tags: Vec<String>,
     },
 
-    /// Clean up or reset the shared build cache.
+    /// Clean up, reset or optimize the shared build cache.
     #[bpaf(command)]
     Cache(#[bpaf(external(cache_command))] CacheCommand),
 
@@ -643,6 +644,10 @@ pub enum CacheCommand {
         #[bpaf(external(reset_path))]
         path: Option<PathBuf>,
     },
+
+    /// Merge crashed runs' results and compact the cache database.
+    #[bpaf(command)]
+    Optimize,
 }
 
 /// Color policy for terminal output.

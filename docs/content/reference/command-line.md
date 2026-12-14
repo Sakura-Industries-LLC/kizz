@@ -16,7 +16,8 @@ These are the commands:
 * [`kizz build`](#kizz-build) runs the tasks of one or more targets.
 * [`kizz why`](#kizz-why) prints why each command of the most recent build ran or was cached.
 * [`kizz list`](#kizz-list) lists the tasks that kizz discovers.
-* [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset) clean up the cache.
+* [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset) clean up the cache,
+  and [`kizz cache optimize`](#kizz-cache-optimize) compacts it.
 * [`kizz execute`](#kizz-execute) runs any program under the tracer and writes a report of what it touched.
 * [`kizz run`](#kizz-run) runs one task by its name.
 * [`kizz graph`](#kizz-graph) and [`kizz image`](#kizz-image) are planned: they are parsed, but not implemented yet.
@@ -938,23 +939,27 @@ kizz.md:21 (Shell) [] name=shell interactive=true; runnable, interactive
 
 ## `kizz cache`
 
-The commands that clean up the shared cache: [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset).
+The commands that look after the shared cache: [`kizz cache clean`](#kizz-cache-clean),
+[`kizz cache reset`](#kizz-cache-reset) and [`kizz cache optimize`](#kizz-cache-optimize).
 
 ```text
 kizz cache clean
 kizz cache reset ...
+kizz cache optimize
 ```
 
-Both take the cache lock first, so neither runs during a build, and each waits and says what it waits for.
+`kizz cache clean` and `kizz cache reset` wait until no build or run is live, and then take the cache lock,
+so neither runs during a build; `kizz cache optimize` takes only the cache lock and runs while builds are live.
+Each waits and says what it waits for.
 They change cache entries only, never project files, with one exception:
 `kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 `kizz cache` without one of them is a command-line error, with status 2.
 [Caching](@/guide/caching.md) explains what the cache holds.
-Neither reads, writes nor deletes [`.kizz.json`](@/reference/kizz-json.md).
+None reads, writes or deletes [`.kizz.json`](@/reference/kizz-json.md).
 
 ### `-h`, `--help`
 
-Prints the two commands and exits with 0.
+Prints the three commands and exits with 0.
 
 ## `kizz cache clean`
 
@@ -1131,6 +1136,52 @@ Without a terminal and without `--yes`, a reset prints what it would remove, the
 
 ```text
 error: refusing to reset the cache without a terminal to ask for confirmation; pass --yes to reset without asking
+```
+
+## `kizz cache optimize`
+
+Merges the results that crashed runs left and compacts the cache database.
+
+```text
+kizz cache optimize
+```
+
+* It takes the cache lock, and waits and says what it waits for while another process holds it,
+  but it does not wait for live builds or runs: compacting the database is safe while they run.
+* It first merges the results that crashed builds and runs left behind into the cache, and deletes what they left,
+  as the next build would.
+* When no build or run is live, it also removes the records that kizz keeps of deleted entries while one is.
+* It then compacts the whole database, which frees the space of deleted entries and reads faster.
+  Builds compact on their own from time to time; this command does it at once.
+* A cache without a database, or whose database holds no entry, has nothing to optimize.
+
+It takes no option or argument besides help.
+
+### `-h`, `--help`
+
+Prints the help of `kizz cache optimize` and exits with 0.
+
+### Output
+
+`cache optimized:`, then the number of tables of the database before and after, its size on disk before and after,
+and the time the compaction took.
+A notice on standard error for each crashed run's results that could not be merged or deleted.
+For a cache with nothing to optimize, `the cache at`, the cache directory, and `is empty; nothing to optimize`.
+
+### Exit statuses
+
+* 0 when the compaction finished, and when there was nothing to optimize.
+* 2 for a cache that cannot be located, locked, opened or compacted,
+  also one that kizz refuses because of its schema version or identity.
+
+### Examples
+
+```sh
+kizz --no-banner cache optimize
+```
+
+```text
+cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s
 ```
 
 ## `kizz execute`
