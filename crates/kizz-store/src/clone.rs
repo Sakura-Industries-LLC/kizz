@@ -26,9 +26,26 @@
 //! The default starts with reflink; tests name a method to start with, and every
 //! method falls back as above. The clone reports the method in force at the end,
 //! how many files each way took, and how long the creation took.
+//!
+//! Locks:
+//!
+//! * A clone holds an exclusive `flock` on its directory, `<cache>/clones/<uuid>/`, from
+//!   its creation until the [`CacheClone`] is dropped or deleted. The lock is taken on
+//!   the `.tmp` directory before the rename and follows it, so a clone is never seen
+//!   unlocked while its creator lives. The kernel releases the lock when the holder exits
+//!   for any reason, so a clone that a crashed run left behind can be locked by anyone.
+//! * [`orphans`] lists, under the cache lock, the clones whose directory lock it can take
+//!   at once, each returned with that lock held, and the `.tmp` directories. A live clone
+//!   is never returned.
+//! * [`live_clone_holders`] names the holders of the live clones, for the waiting notices
+//!   of [`ClonesLock`](crate::lock::ClonesLock).
+//!
+//! The lock order is the caller's duty and is the one that [`crate::lock`] documents:
+//! `clones.lock` before `kizz.lock`, never the other way round. [`create_clone`] and
+//! [`orphans`] run under `kizz.lock`.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     os::{
         fd::AsRawFd as _,
@@ -90,7 +107,7 @@ pub struct CloneCounts {
 }
 
 /// A clone that [`create_clone`] made.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CacheClone {
     /// The clone's stamp, whose text form names its directory.
     pub id: Stamp,
@@ -103,6 +120,8 @@ pub struct CacheClone {
     pub counts: CloneCounts,
     /// How long the creation took, from the stamp to the rename.
     pub elapsed: Duration,
+    /// The open directory that holds the clone's lock.
+    lock: File,
 }
 
 impl CacheClone {
@@ -112,6 +131,88 @@ impl CacheClone {
     pub fn database_dir(&self) -> PathBuf {
         self.dir.join(DATABASE_DIR)
     }
+
+    /// Deletes the clone's directory while its lock is still held, then releases the
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// [`CloneError::Io`] when the directory cannot be deleted; the lock is released
+    /// anyway.
+    pub fn delete(self) -> Result<(), CloneError> {
+        delete_locked(&self.dir, self.lock)
+    }
+
+    /// Releases the clone's lock and leaves its directory, as dropping it does.
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+/// A clone that no process holds, which [`orphans`] found and locked.
+#[derive(Debug)]
+pub struct OrphanClone {
+    /// The clone's stamp, read from its directory's name; `None` when the name is
+    /// not a stamp.
+    pub id: Option<Stamp>,
+    /// The clone's directory, `<cache>/clones/<uuid>`.
+    pub dir: PathBuf,
+    /// The open directory that holds the clone's lock.
+    lock: File,
+}
+
+impl OrphanClone {
+    /// The clone's database directory, `<cache>/clones/<uuid>/db`.
+    #[must_use]
+    pub fn database_dir(&self) -> PathBuf {
+        self.dir.join(DATABASE_DIR)
+    }
+
+    /// The details of the run that made the clone, if its `holder` file holds them.
+    #[must_use]
+    pub fn holder(&self) -> Option<LockDetails> {
+        LockDetails::read(&self.dir.join(HOLDER_FILE))
+    }
+
+    /// Deletes the clone's directory while its lock is still held, then releases the
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// [`CloneError::Io`] when the directory cannot be deleted; the lock is released
+    /// anyway.
+    pub fn delete(self) -> Result<(), CloneError> {
+        delete_locked(&self.dir, self.lock)
+    }
+}
+
+/// What [`orphans`] found under `<cache>/clones/`.
+#[derive(Debug, Default)]
+pub struct Orphans {
+    /// The clones that no process holds, each with its lock held, in name order,
+    /// which is the order of their stamps.
+    pub clones: Vec<OrphanClone>,
+    /// The `.tmp` directories of creations that stopped part way, in name order;
+    /// recovery deletes them unread.
+    pub building: Vec<PathBuf>,
+}
+
+/// Deletes `dir` while `lock` still holds its lock, then releases the lock.
+fn delete_locked(
+    dir: &Path,
+    lock: File,
+) -> Result<(), CloneError> {
+    let removed = match fs::remove_dir_all(dir) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => {
+            Err(CloneError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })
+        },
+        _ => Ok(()),
+    };
+    drop(lock);
+    removed
 }
 
 /// Why a clone could not be made.
@@ -154,6 +255,13 @@ pub enum CloneError {
     #[error("the clone creation stopped part way and left `{}`", path.display())]
     Interrupted {
         /// The `.tmp` directory left behind.
+        path: PathBuf,
+    },
+    /// The new clone's directory could not be locked, because another process holds
+    /// a lock on it.
+    #[error("cannot lock the new clone `{}`: another process holds it", path.display())]
+    Busy {
+        /// The clone's directory.
         path: PathBuf,
     },
 }
@@ -223,6 +331,14 @@ pub fn create_clone_with(
             return Err(error);
         },
     }
+    // The lock follows the directory through the rename.
+    let lock = match lock_new(&building) {
+        Ok(lock) => lock,
+        Err(error) => {
+            fs::remove_dir_all(&building).ok();
+            return Err(error);
+        },
+    };
     if let Err(source) = fs::rename(&building, &dir) {
         fs::remove_dir_all(&building).ok();
         return Err(CloneError::Io { path: dir, source });
@@ -233,7 +349,146 @@ pub fn create_clone_with(
         method: copier.method,
         counts: copier.counts,
         elapsed: started.elapsed(),
+        lock,
     })
+}
+
+/// Takes the exclusive lock on the new clone directory `dir`.
+fn lock_new(dir: &Path) -> Result<File, CloneError> {
+    let io_error = |source: io::Error| {
+        CloneError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }
+    };
+    let file = File::open(dir).map_err(io_error)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(CloneError::Busy {
+                path: dir.to_path_buf(),
+            })
+        },
+        Err(TryLockError::Error(source)) => Err(io_error(source)),
+    }
+}
+
+/// What a probe of a clone directory's lock found.
+enum Probe {
+    /// The lock was taken; the file holds it.
+    Locked(File),
+    /// Another process holds the lock: the clone is live.
+    Held,
+    /// The directory is gone.
+    Gone,
+}
+
+/// Tries to take the lock of the clone directory `dir` at once, exclusively or
+/// shared.
+fn probe(
+    dir: &Path,
+    exclusive: bool,
+) -> io::Result<Probe> {
+    let file = match File::open(dir) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Probe::Gone),
+        Err(error) => return Err(error),
+    };
+    let taken = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match taken {
+        Ok(()) => Ok(Probe::Locked(file)),
+        Err(TryLockError::WouldBlock) => Ok(Probe::Held),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// The entries of `<cache>/clones/` that are directories, in name order, each with
+/// whether it is a `.tmp` directory; none when the directory does not exist.
+fn clone_entries(clones: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
+    let entries = match fs::read_dir(clones) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let building = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(BUILDING_SUFFIX));
+        found.push((entry.path(), building));
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The clones under `<cache>/clones/` that no process holds, each returned with its
+/// lock held, and the `.tmp` directories.
+///
+/// The caller holds the cache lock, `kizz.lock`, so no creation is under way and a
+/// `.tmp` directory is left over from a creation that stopped. A clone whose lock
+/// another process holds is live and never returned; neither is one whose lock is
+/// briefly taken by [`live_clone_holders`] in a process that waits for `clones.lock`,
+/// which the next recovery finds instead.
+///
+/// # Errors
+///
+/// [`CloneError::Io`] when `<cache>/clones/` cannot be read or a clone's directory
+/// cannot be opened or locked for another reason than a live holder.
+pub fn orphans(cache_dir: &Path) -> Result<Orphans, CloneError> {
+    let clones = clones_dir(cache_dir);
+    let entries = clone_entries(&clones).map_err(|source| {
+        CloneError::Io {
+            path: clones.clone(),
+            source,
+        }
+    })?;
+    let mut found = Orphans::default();
+    for (dir, building) in entries {
+        if building {
+            found.building.push(dir);
+            continue;
+        }
+        match probe(&dir, true) {
+            Ok(Probe::Locked(lock)) => {
+                let id = dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.parse().ok());
+                found.clones.push(OrphanClone { id, dir, lock });
+            },
+            Ok(Probe::Held | Probe::Gone) => {},
+            Err(source) => return Err(CloneError::Io { path: dir, source }),
+        }
+    }
+    Ok(found)
+}
+
+/// The details of the runs that hold the live clones under `<cache>/clones/`, in the
+/// order of the clones' names, for the notices of a process that waits for them.
+///
+/// A live clone is one whose directory lock another process holds; a clone whose
+/// `holder` file cannot be read is left out. Each clone's lock is probed with a
+/// shared lock that is released at once, and any error leaves that clone out, since
+/// the result only informs a notice.
+#[must_use]
+pub fn live_clone_holders(cache_dir: &Path) -> Vec<LockDetails> {
+    let Ok(entries) = clone_entries(&clones_dir(cache_dir)) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter(|(dir, building)| !building && matches!(probe(dir, false), Ok(Probe::Held)))
+        .filter_map(|(dir, _)| LockDetails::read(&dir.join(HOLDER_FILE)))
+        .collect()
 }
 
 /// Builds the clone in `building`: its directory, the copy of `source` as `db/`, and

@@ -7,7 +7,8 @@
 //! * [`location`]: the cache is `KIZZ_CACHE_DIR` when set, otherwise
 //!   `$XDG_CACHE_HOME/kizz`, otherwise `~/.cache/kizz`.
 //! * [`lock`]: one process at a time holds `kizz.lock` in the cache directory, and any
-//!   other waits and says what it is waiting for.
+//!   other waits and says what it is waiting for; runs share `clones.lock`, which `clean`
+//!   and `reset` take alone.
 //! * [`store`]: the records live in `SurrealKV`, embedded, in the `db` directory of the
 //!   cache, or in another database directory that the store is opened with, as CBOR
 //!   encoded with `minicbor`; the store starts no thread of its own.
@@ -28,7 +29,8 @@
 //! * [`stamp`]: `UUIDv7` stamps of when a value was written, strictly increasing within
 //!   the process.
 //! * [`clone`]: clones of the database under `<cache>/clones/`, made by reflink, hard
-//!   link or copy, which a build or a run uses as its private database.
+//!   link or copy, which a build or a run uses as its private database and holds locked;
+//!   [`orphans`] finds the clones that no process holds.
 
 pub mod clone;
 pub mod content;
@@ -46,7 +48,7 @@ pub mod store;
 
 pub use clone::{
     BUILDING_SUFFIX, CLONES_DIR, CacheClone, CloneCounts, CloneError, CloneMethod, HOLDER_FILE,
-    clones_dir, create_clone, create_clone_with,
+    OrphanClone, Orphans, clones_dir, create_clone, create_clone_with, live_clone_holders, orphans,
 };
 pub use content::{
     COPY_BUFFER_SIZE, ContentError, ContentWriter, FETCH_DIR, FetchFiles, StoredContent,
@@ -66,7 +68,10 @@ pub use identity::{
 /// of the records need no second import.
 pub use kizz_fetch::{Validator, ValidatorKind};
 pub use location::{LocationError, cache_dir, cache_dir_from_env};
-pub use lock::{CacheLock, LOCK_FILE_NAME, LockDetails, LockError, LockOptions};
+pub use lock::{
+    CLONES_LOCK_FILE_NAME, CacheLock, ClonesLock, ClonesLockMode, LOCK_FILE_NAME, LockDetails,
+    LockError, LockOptions,
+};
 pub use machine::{
     DiskRecord, FileSystemRecord, KernelRecord, LimitRecord, MachineChange, MachinePart,
     MachineStateRecord, MemoryRecord, machine_changes, machine_changes_text,
