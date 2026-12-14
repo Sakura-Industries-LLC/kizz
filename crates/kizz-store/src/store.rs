@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The cache database: `SurrealKV`, embedded, in the `db` directory of the cache.
+//! The cache database: `SurrealKV`, embedded, in the `db` directory of the cache, or
+//! in another database directory given to [`Store::open_at`].
 //!
 //! A [`Store`] is shared by the threads of one process. Every read and write goes
 //! through a [`Txn`], which sees a consistent snapshot; a write transaction changes
@@ -339,9 +340,11 @@ pub struct Store {
     tree: Tree,
     /// The runtime that drives the tree's commits and background work.
     runtime: StoreRuntime,
-    /// The database directory.
+    /// The database directory: `db` in the cache directory, or another directory
+    /// given to [`Store::open_at`].
     path: PathBuf,
-    /// The cache directory, which holds the database directory.
+    /// The cache directory, which holds `fetch/` and `outputs/`, and the canonical
+    /// database directory, `db`.
     cache_dir: PathBuf,
     /// Whether the tree has been closed.
     closed: bool,
@@ -372,7 +375,27 @@ impl Store {
     /// identity, and another [`StoreError`] when the database cannot be created or
     /// opened.
     pub fn open(cache_dir: &Path) -> Result<Self, StoreError> {
-        let store = Self::open_tree(cache_dir)?;
+        Self::open_at(cache_dir, &cache_dir.join(DATABASE_DIR))
+    }
+
+    /// Opens the database in `database_dir`, creating it, with the current schema
+    /// version and the current [`CacheIdentity`], if it does not exist, and keeps
+    /// `cache_dir` as the root of the fetch store's directory, `fetch`, and of the
+    /// output files, `outputs`. [`Store::open`] is `open_at` with the `db` directory
+    /// of `cache_dir`; with another database directory, `open_at` does not create
+    /// `db` in `cache_dir`.
+    ///
+    /// The schema version and the identity are checked in `database_dir`, as
+    /// [`Store::open`] checks them.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::open`].
+    pub fn open_at(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        let store = Self::open_tree(cache_dir, database_dir)?;
         store.check_stamp(&CacheIdentity::current())?;
         Ok(store)
     }
@@ -393,7 +416,7 @@ impl Store {
                 ..Inventory::default()
             });
         }
-        let store = Self::open_tree(cache_dir)?;
+        let store = Self::open_tree(cache_dir, &cache_dir.join(DATABASE_DIR))?;
         let inventory = {
             let txn = store.read()?;
             let schema_version = txn
@@ -463,10 +486,14 @@ impl Store {
         )
     }
 
-    /// Opens the database in the `db` directory of `cache_dir`, creating it if it does
-    /// not exist, without checking or writing the schema version.
-    fn open_tree(cache_dir: &Path) -> Result<Self, StoreError> {
-        let path = cache_dir.join(DATABASE_DIR);
+    /// Opens the database in `database_dir`, creating it if it does not exist,
+    /// without checking or writing the schema version; `cache_dir` is the root of
+    /// `fetch` and `outputs`.
+    fn open_tree(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        let path = database_dir.to_path_buf();
         fs::create_dir_all(&path).map_err(|source| {
             StoreError::CreateDir {
                 path: path.clone(),
@@ -493,14 +520,16 @@ impl Store {
         })
     }
 
-    /// The database directory.
+    /// The database directory: `db` in the cache directory, unless the store was
+    /// opened with another one by [`Store::open_at`].
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The cache directory, which holds the database directory and the fetch
-    /// store's directory.
+    /// The cache directory, which holds the fetch store's directory, the output
+    /// files and the canonical database directory, whatever directory this store's
+    /// database is in.
     #[must_use]
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir

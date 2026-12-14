@@ -9,7 +9,8 @@
 //! * [`lock`]: one process at a time holds `kizz.lock` in the cache directory, and any
 //!   other waits and says what it is waiting for.
 //! * [`store`]: the records live in `SurrealKV`, embedded, in the `db` directory of the
-//!   cache, as CBOR encoded with `minicbor`; the store starts no thread of its own.
+//!   cache, or in another database directory that the store is opened with, as CBOR
+//!   encoded with `minicbor`; the store starts no thread of its own.
 //! * [`identity`]: the stamp of the machine and user that the cache belongs to, which the
 //!   store writes into a new database and compares on every later open.
 //! * [`records`]: the record families, their key layout, and their typed records.

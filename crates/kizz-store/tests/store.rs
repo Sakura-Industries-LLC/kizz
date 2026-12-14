@@ -704,6 +704,109 @@ fn threads_of_one_process_share_the_store() {
     }
 }
 
+/// Two stores on one cache root, one with the canonical database and one with its
+/// database in a sibling directory, see each other's content files and output files
+/// under the cache root and not each other's records; opening the sibling store
+/// creates no `db` directory.
+#[test]
+fn a_database_apart_from_the_cache_root_shares_its_files_and_not_its_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let sibling = dir.path().join("clone").join("db");
+
+    let apart = Store::open_at(&cache, &sibling).unwrap();
+    assert_eq!(apart.path(), sibling);
+    assert_eq!(apart.cache_dir(), cache);
+    assert!(!cache.join(DATABASE_DIR).exists());
+    assert_eq!(apart.fetch_files().root(), cache.join("fetch"));
+    let fetched = apart
+        .fetch_files()
+        .write(&mut &b"fetched by the sibling"[..])
+        .unwrap();
+    let source = dir.path().join("output");
+    fs::write(&source, b"written by the sibling").unwrap();
+    let (output, _) = apart.output_files().store_file(&source).unwrap();
+    assert!(
+        apart
+            .output_files()
+            .content_path(&output)
+            .starts_with(cache.join("outputs"))
+    );
+    let mut txn = apart.write().unwrap();
+    txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+    txn.commit().unwrap();
+
+    let canonical = Store::open(&cache).unwrap();
+    assert_eq!(canonical.path(), cache.join(DATABASE_DIR));
+    assert!(canonical.fetch_files().contains(&fetched.hashes.blake3));
+    assert!(canonical.output_files().has(&output));
+    let mut txn = canonical.write().unwrap();
+    assert_eq!(txn.get::<StepRecord>(&StepKey([1; 32])).unwrap(), None);
+    txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+    txn.commit().unwrap();
+
+    let txn = apart.read().unwrap();
+    assert_eq!(
+        txn.get::<StepRecord>(&StepKey([1; 32])).unwrap(),
+        Some(step_record(1))
+    );
+    assert_eq!(txn.get::<StepRecord>(&StepKey([2; 32])).unwrap(), None);
+    drop(txn);
+    canonical.close().unwrap();
+    apart.close().unwrap();
+
+    let apart = Store::open_at(&cache, &sibling).unwrap();
+    let txn = apart.read().unwrap();
+    assert_eq!(
+        txn.get::<StepRecord>(&StepKey([1; 32])).unwrap(),
+        Some(step_record(1))
+    );
+    drop(txn);
+    apart.close().unwrap();
+}
+
+/// The schema version and the identity are checked in the database directory that
+/// was opened, not in the canonical one.
+#[test]
+fn the_schema_and_identity_checks_apply_to_the_database_directory_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    Store::open(&cache).unwrap().close().unwrap();
+
+    let other_schema = dir.path().join("schema");
+    let store = Store::open_at(&cache, &other_schema).unwrap();
+    let mut txn = store.write().unwrap();
+    let other = SCHEMA_VERSION.checked_add(1).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: other })
+        .unwrap();
+    txn.commit().unwrap();
+    store.close().unwrap();
+    match Store::open_at(&cache, &other_schema) {
+        Err(StoreError::SchemaMismatch { path, found, .. }) => {
+            assert_eq!(path, other_schema);
+            assert_eq!(found, other);
+        },
+        other => panic!("expected a schema mismatch, got {other:?}"),
+    }
+
+    let other_identity = dir.path().join("identity");
+    let store = Store::open_at(&cache, &other_identity).unwrap();
+    let mut txn = store.write().unwrap();
+    txn.put(
+        &IdentityKey,
+        &with_another(IdentityPart::Host, &CacheIdentity::current()),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    store.close().unwrap();
+    match Store::open_at(&cache, &other_identity) {
+        Err(StoreError::IdentityMismatch { path, .. }) => assert_eq!(path, other_identity),
+        other => panic!("expected an identity mismatch, got {other:?}"),
+    }
+
+    Store::open(&cache).unwrap().close().unwrap();
+}
+
 /// The result of a test helper that can fail.
 type HelperResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

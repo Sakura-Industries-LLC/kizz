@@ -14,8 +14,9 @@
 //! * `<cache>/fetch/git/`: the bare repositories of the git fetcher.
 //!
 //! [`FetchFiles`] comes only from an open [`Store`], through [`Store::fetch_files`],
-//! and borrows it, so the content files are used only while the store is open, under
-//! the cache lock that its opener holds, as the database is.
+//! and borrows it, so the content files are used only while the store is open,
+//! whatever directory its database is in. Live runs may share them at once: every
+//! write goes to a temporary file that is then renamed into place.
 //!
 //! `kizz cache clean` removes the content files that no source record references
 //! and the temporary files that a write left behind, through
@@ -108,13 +109,13 @@ pub struct StoredContent {
 pub struct FetchFiles<'s> {
     /// The fetch directory, `<cache>/fetch`.
     root: PathBuf,
-    /// The store, open under the cache lock while the files are used.
+    /// The store, open while the files are used.
     store: PhantomData<&'s Store>,
 }
 
 impl Store {
-    /// The content files of the fetch store in this store's cache directory, which
-    /// are used while the store is open, under the cache lock that its opener holds.
+    /// The content files of the fetch store in this store's cache directory, whatever
+    /// directory its database is in, which are used while the store is open.
     #[must_use]
     pub fn fetch_files(&self) -> FetchFiles<'_> {
         FetchFiles {
