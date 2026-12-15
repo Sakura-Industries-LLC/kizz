@@ -397,6 +397,7 @@ removexattrat
 renameat
 replacen
 repositoryformatversion
+reqwest
 resolv
 RESTARTBLOCK
 retarget

@@ -4,7 +4,7 @@
 
 """Manage the Git tag that triggers the release workflow."""
 
-load("common.star", "cargo_ignores", "task_env")
+load("common.star", "allow", "github", "cargo_ignores", "task_env")
 
 
 def release_env():
@@ -54,7 +54,7 @@ def publish_tag():
     elif run("git", "rev-parse", "--verify", ref + "^{commit}", expect=[0]).stdout.strip() != head:
         fail("Local tag {} points to another commit".format(tag))
 
-    run("git", "push", "--no-follow-tags", "origin", ref + ":" + ref, network=True, stream=True, expect=[0])
+    run("git", "push", "--no-follow-tags", "origin", ref + ":" + ref, network=allow(github(ssh=True)), stream=True, expect=[0])
 
 
 def remove_tag():
@@ -62,7 +62,8 @@ def remove_tag():
     tag = release_tag()
     ref = "refs/tags/" + tag
     local = local_tag_oid(ref)
-    remote = run("git", "ls-remote", "--refs", "--exit-code", "origin", ref, network=True, expect=[0, 2])
+    network = allow(github(ssh=True))
+    remote = run("git", "ls-remote", "--refs", "--exit-code", "origin", ref, network=network, expect=[0, 2])
     if remote.rc == 0:
         oid = remote.stdout.partition("\t")[0]
         if local != None and local != oid:
@@ -74,7 +75,7 @@ def remove_tag():
             "--force-with-lease=" + ref + ":" + oid,
             "origin",
             ":" + ref,
-            network=True,
+            network=network,
             stream=True,
             expect=[0],
         )

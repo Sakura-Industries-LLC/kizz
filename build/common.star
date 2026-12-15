@@ -4,6 +4,11 @@
 
 """Explicit task environment overrides and tool version checks for kizz's build."""
 
+load("../stdlib/service/github.star", "github_meta", "github_rules")
+
+# Where `github()` keeps GitHub's Meta API answer; `/target` is ignored by Git. Relative to the task directory.
+GITHUB_META = "target/stdlib/github-meta.json"
+
 
 def task_env(*names):
     """Inherit only named variables, with matching .env entries taking precedence."""
@@ -70,6 +75,84 @@ def cargo_ignores():
     if cargo_home:
         patterns.extend([cargo_home + "/.global-cache" + suffix for suffix in ["", "-journal", "-shm", "-wal"]])
     return patterns
+
+
+# Cargo's sparse index and crate downloads; no `.cargo/config` replaces the crates.io source.
+CRATES_IO = ["index.crates.io", "static.crates.io"]
+
+# What `mise install` reaches for the tools of mise.toml, besides GitHub (`github(https=True)`): mise's version
+# index, the download host of GitHub releases, the Sigstore trust root for release attestations, and, for cspell's
+# npm backend, the npm registry, JSR and the OSV vulnerability database.
+MISE_INSTALL = [
+    "mise-versions.jdx.dev",
+    "release-assets.githubusercontent.com",
+    "tuf-repo-cdn.sigstore.dev",
+    "registry.npmjs.org",
+    "npm.jsr.io",
+    "api.osv.dev",
+]
+
+
+def github(ssh=False, https=False):
+    """Return rules for GitHub's published address blocks, read once from its Meta API.
+
+    `github.com` rotates its addresses, so no rule names it: `ssh` allows the `git` blocks on TCP port 22 and
+    `https` the `web` blocks on TCP port 443. The Meta API answer is refreshed at most once a day; an offline
+    build uses the stored copy.
+    """
+    meta = github_meta(GITHUB_META)
+    rules = []
+    if ssh:
+        rules.extend(github_rules(meta, ["git"], port=22))
+    if https:
+        rules.extend(github_rules(meta, ["web"], port=443))
+    return rules
+
+
+def proxy_rules():
+    """Allow the proxies named by the task's proxy variables, which the command connects to instead.
+
+    A variable holds a URL such as `http://user:secret@proxy:3128`; the rule is `TCP:proxy:3128`.
+    Without a port, the clients' defaults differ by scheme: `https://` gives 443, a SOCKS scheme gives 1080, and
+    `http://` or no scheme gives both 80 (reqwest clients, such as mise) and 1080 (libcurl: Cargo and Git).
+    """
+    rules = []
+    for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]:
+        value = env.get(name, "").strip()
+        if not value:
+            continue
+        scheme, _, authority = value.partition("://") if "://" in value else ("", "", value)
+        scheme = scheme.lower()
+        authority = authority.partition("/")[0].rpartition("@")[2]
+        if authority.startswith("["):
+            host, _, port = authority.partition("]")
+            host = host + "]"
+            port = port[1:] if port.startswith(":") else port
+        elif ":" in authority:
+            host, _, port = authority.partition(":")
+        else:
+            host, port = authority, ""
+        if port:
+            ports = [port]
+        elif scheme == "https":
+            ports = ["443"]
+        elif scheme in ["socks4", "socks4a", "socks5", "socks5h"]:
+            ports = ["1080"]
+        else:
+            ports = ["80", "1080"]
+        for default in ports:
+            rule = "TCP:" + host + ":" + default
+            if rule not in rules:
+                rules.append(rule)
+    return rules
+
+
+def allow(*rules):
+    """Return a `network` allow-list of the given rules and lists of rules, and the task's proxies."""
+    result = []
+    for rule in rules:
+        result.extend(rule if type(rule) == "list" else [rule])
+    return result + proxy_rules()
 
 
 def mise_tool(tool):

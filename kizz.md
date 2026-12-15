@@ -76,11 +76,15 @@ Commands whose exit status matters use `expect = [0]`; the advisory check delibe
 
 `kizz run install-tools` installs every tool in `mise.toml`.
 Bootstrap runs this task using the binary it just installed.
+Every `mise install` task allows only `MISE_INSTALL` of [build/common.star](build/common.star) and GitHub on port 443:
+mise's version index, the download host of GitHub releases, the Sigstore trust root that mise uses to verify release attestations,
+and for cspell's npm backend the npm registry, JSR and the OSV vulnerability database.
+An installed tool needs none of them.
 
 ```starlark install-tools runnable cache=never
-load("build/common.star", "mise_task_env")
+load("build/common.star", "MISE_INSTALL", "allow", "github", "mise_task_env")
 mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
-run("mise", "install", network=True, stream=True, expect=[0])
+run("mise", "install", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
 ```
 
 ## Install cspell
@@ -89,9 +93,9 @@ run("mise", "install", network=True, stream=True, expect=[0])
 It is opt-in, runs on every invocation, and needs network access only when the tool is missing.
 
 ```starlark install-cspell runnable cache=never
-load("build/common.star", "mise_task_env")
+load("build/common.star", "MISE_INSTALL", "allow", "github", "mise_task_env")
 mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
-run("mise", "install", "cspell", network=True, stream=True, expect=[0])
+run("mise", "install", "cspell", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
 ```
 
 ## Install rumdl
@@ -100,9 +104,9 @@ run("mise", "install", "cspell", network=True, stream=True, expect=[0])
 It is opt-in, runs on every invocation, and needs network access only when the tool is missing.
 
 ```starlark install-rumdl runnable cache=never
-load("build/common.star", "mise_task_env")
+load("build/common.star", "MISE_INSTALL", "allow", "github", "mise_task_env")
 mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
-run("mise", "install", "rumdl", network=True, stream=True, expect=[0])
+run("mise", "install", "rumdl", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
 ```
 
 ## Install ruff
@@ -111,9 +115,9 @@ run("mise", "install", "rumdl", network=True, stream=True, expect=[0])
 It is opt-in, runs on every invocation, and needs network access only when the tool is missing.
 
 ```starlark install-ruff runnable cache=never
-load("build/common.star", "mise_task_env")
+load("build/common.star", "MISE_INSTALL", "allow", "github", "mise_task_env")
 mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
-run("mise", "install", "ruff", network=True, stream=True, expect=[0])
+run("mise", "install", "ruff", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
 ```
 
 ## Check cspell version
@@ -225,13 +229,25 @@ They also ignore Cargo's global cache database under `CARGO_HOME`, which Cargo u
 Source files, manifests, `Cargo.lock`, the toolchain files and final binaries such as `target/release/kizz` remain tracked,
 so a task that uses a built binary still depends on the task that builds it.
 
-Kizz denies network access to every traced command unless its `run` sets `network=True`.
-The Cargo tasks that resolve dependencies set it, since Cargo downloads any crate that `Cargo.lock` names and `CARGO_HOME` lacks;
-with a filled `CARGO_HOME` they make no connection.
+Kizz denies network access to every traced command unless its `run` allows it.
+Each command of this file that needs the network gets an allow-list of exactly the destinations it reaches, not `network=True`:
+this file is the example of the principle that a command gets only the network access it needs.
+The lists are in [build/common.star](build/common.star), and `allow(...)` adds the proxy of the task's `HTTPS_PROXY`,
+`HTTP_PROXY` or `ALL_PROXY`, since a command behind a proxy connects to the proxy instead.
+The Cargo tasks that resolve dependencies allow `CRATES_IO`, the crates.io sparse index and download hosts,
+since Cargo downloads any crate that `Cargo.lock` names and `CARGO_HOME` lacks; with a filled `CARGO_HOME` they make no connection.
 `cargo fmt` and `cargo metadata --no-deps` resolve no dependencies and need no network.
 
+No rule names `github.com`, whose DNS answer rotates among many addresses,
+so the command could resolve another address than kizz did.
+`github()` in `build/common.star` instead allows GitHub's published address blocks,
+the `git` blocks on port 22 for SSH and the `web` blocks on port 443 for HTTPS,
+from the GitHub Meta API through [stdlib/service/github.star](stdlib/service/github.star).
+It keeps the answer in `target/stdlib/github-meta.json` and asks GitHub again at most once a day; when GitHub gives no answer,
+and in an offline build, it uses the stored copy.
+
 ```starlark clippy tags=[ci] runnable
-load("build/common.star", "cargo_ignores", "task_env")
+load("build/common.star", "CRATES_IO", "allow", "cargo_ignores", "task_env")
 task_env(
     "PATH",
     "HOME",
@@ -260,7 +276,7 @@ run(
     "-D",
     "warnings",
     ignore=cargo_ignores(),
-    network=True,
+    network=allow(CRATES_IO),
     stream=True,
     expect=[0],
 )
@@ -299,7 +315,7 @@ run("cargo", "test", "--workspace", "--all-features", ignore=cargo_ignores(), un
 ## Build Rust documentation
 
 Cargo generates the workspace API reference and the task exposes it to Zola under `docs/static/rustdoc`.
-`cargo doc` sets `network=True` because it downloads the crates that `CARGO_HOME` lacks.
+`cargo doc` allows `CRATES_IO` because it downloads the crates that `CARGO_HOME` lacks.
 
 ```starlark rustdoc tags=[docs,ci] runnable
 load("build/docs.star", "build_rustdoc")
@@ -339,19 +355,22 @@ run("zola", "--root", "docs", "build", url_args, stream=True, expect=[0])
 `kizz run install-cargo-deny` installs the pinned version used by the dependency checks.
 
 ```starlark install-cargo-deny runnable cache=never
-load("build/common.star", "mise_task_env")
+load("build/common.star", "MISE_INSTALL", "allow", "github", "mise_task_env")
 mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
-run("mise", "install", "cargo-deny", network=True, stream=True, expect=[0])
+run("mise", "install", "cargo-deny", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
 ```
 
 ## Report dependency advisories
 
 Advisory findings are informational and do not fail the build.
 Always fetch current advisories, since network responses are not tracked file dependencies.
-The check needs the network to fetch the advisory database, and to download crates that `CARGO_HOME` lacks.
+The check needs the network to fetch the [RustSec advisory database](https://github.com/rustsec/advisory-db) from GitHub,
+the default since [deny.toml](deny.toml) sets no `db-urls`, and `CRATES_IO` for the crates that `CARGO_HOME` lacks.
+It allows GitHub on port 443 and on port 22, since cargo-deny fetches with Git,
+and a Git configuration such as `url."git@github.com:".insteadOf` turns the HTTPS URL into SSH.
 
 ```starlark advisories tags=[ci] runnable
-load("build/common.star", "cargo_ignores", "mise_task_env", "mise_tool")
+load("build/common.star", "CRATES_IO", "allow", "github", "cargo_ignores", "mise_task_env", "mise_tool")
 mise_task_env(
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
@@ -362,7 +381,15 @@ mise_task_env(
     "ALL_PROXY",
     "NO_PROXY",
 )
-result = run(mise_tool("cargo-deny"), "check", "advisories", ignore=cargo_ignores(), always=True, network=True, stream=True)
+result = run(
+    mise_tool("cargo-deny"),
+    "check",
+    "advisories",
+    ignore=cargo_ignores(),
+    always=True,
+    network=allow(github(ssh=True, https=True), CRATES_IO),
+    stream=True,
+)
 if result.rc != 0:
     print("Advisory check did not succeed. Continuing with the required checks.")
 ```
@@ -370,10 +397,10 @@ if result.rc != 0:
 ## Check dependency policy
 
 License, source and dependency bans are required checks.
-The check sets `network=True` because cargo-deny has Cargo download the crates that `CARGO_HOME` lacks.
+The check allows `CRATES_IO` because cargo-deny has Cargo download the crates that `CARGO_HOME` lacks.
 
 ```starlark licenses tags=[ci] runnable
-load("build/common.star", "cargo_ignores", "mise_task_env", "mise_tool")
+load("build/common.star", "CRATES_IO", "allow", "cargo_ignores", "mise_task_env", "mise_tool")
 mise_task_env(
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
@@ -391,7 +418,7 @@ run(
     "licenses",
     "sources",
     ignore=cargo_ignores(),
-    network=True,
+    network=allow(CRATES_IO),
     stream=True,
     expect=[0],
 )
@@ -402,10 +429,10 @@ run(
 Build all workspace release binaries into Cargo's target directory.
 `./bootstrap.sh` rebuilds and installs kizz with Cargo; it does not install this existing release artifact.
 Because `cargo install` is not locked, bootstrap may resolve newer dependencies than the release task used.
-The build sets `network=True` because Cargo downloads the crates that `CARGO_HOME` lacks.
+The build allows `CRATES_IO` because Cargo downloads the crates that `CARGO_HOME` lacks.
 
 ```starlark build-release tags=[build,ci] runnable
-load("build/common.star", "cargo_ignores", "task_env")
+load("build/common.star", "CRATES_IO", "allow", "cargo_ignores", "task_env")
 task_env(
     "PATH",
     "HOME",
@@ -424,7 +451,7 @@ task_env(
     "AR",
     "PKG_CONFIG_PATH",
 )
-run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), network=True, stream=True, expect=[0])
+run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), network=allow(CRATES_IO), stream=True, expect=[0])
 ```
 
 ## Trigger a release
@@ -433,6 +460,8 @@ run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), networ
 Commit tracked changes before running it and make sure Git can authenticate to `origin`.
 If the push fails, rerun the task from the same commit to retry the push.
 The tag triggers the [GitHub release workflow](.github/workflows/release.yml).
+The `git` commands that reach `origin`, `git@github.com:Sakura-Industries-LLC/kizz.git`, allow only GitHub's SSH blocks on port 22,
+`github(ssh=True)`, in [build/release.star](build/release.star); the other `git` commands are local.
 
 ```starlark release runnable cache=never
 load("build/release.star", "publish_tag")
