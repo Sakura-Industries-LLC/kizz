@@ -2471,11 +2471,11 @@ fn a_changed_list_of_rules_leaves_the_step_cached() -> TestResult {
     let request = requests.first().ok_or("no request")?;
     assert_eq!(
         request.network,
-        NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry {
-            address: "10.0.0.1".parse()?,
-            port: 22,
-            protocol: AllowedProtocol::Tcp,
-        }])))
+        NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry::host(
+            "10.0.0.1".parse()?,
+            22,
+            AllowedProtocol::Tcp,
+        )])))
     );
     let hit = fixture.build(&tracer, &[&changed])?;
     assert!(hit.cached(0)?);

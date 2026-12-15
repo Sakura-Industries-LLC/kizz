@@ -506,7 +506,9 @@ fn network_takes_a_boolean_or_a_list_of_rules() -> TestResult {
     let task = fixture.block(
         "run(\"p\")\nrun(\"p\", network = False)\nrun(\"p\", network = True)\nrun(\"p\", network \
          = [])\nrun(\"p\", network = [\"1.2.3.4\", \"dogs.com\", \"UDP:1.1.2.3:1234\", \
-         \"TCP:[2001:db8::1]:22\"])\nrun(\"p\", network = (\"udp:8.8.8.8:53\",))\n",
+         \"TCP:[2001:db8::1]:22\"])\nrun(\"p\", network = (\"udp:8.8.8.8:53\",))\nrun(\"p\", \
+         network = [\"TCP:140.82.112.0/20:22\", \"UDP:[2a0a:a440::/29]:443\", \
+         \"2a0a:a440::/29\"])\n",
     )?;
     let (result, _) = run(task, &executor)?;
     result?;
@@ -532,6 +534,11 @@ fn network_takes_a_boolean_or_a_list_of_rules() -> TestResult {
             rule("TCP:[2001:db8::1]:22")?,
         ]),
         NetworkPolicy::Rules(vec![rule("UDP:8.8.8.8:53")?]),
+        NetworkPolicy::Rules(vec![
+            rule("TCP:140.82.112.0/20:22")?,
+            rule("UDP:[2a0a:a440::/29]:443")?,
+            rule("ANY:[2a0a:a440::/29]:443")?,
+        ]),
     ]);
     Ok(())
 }
@@ -570,6 +577,31 @@ fn an_invalid_network_value_fails_the_task_with_its_location() -> TestResult {
         (
             "x = 1\nrun(\"p\", network = [\"1.2.3.4:0\"])\n",
             "run(): network rule \"1.2.3.4:0\": the port is 0",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"TCP:140.82.112.1/20:22\"])\n",
+            "run(): network rule \"TCP:140.82.112.1/20:22\": the block \"140.82.112.1/20\" has \
+             host bits set; the block of that prefix is \"140.82.112.0/20\"",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"10.0.0.0/33\"])\n",
+            "run(): network rule \"10.0.0.0/33\": the prefix \"33\" is not a number from 0 to 32",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"[2a0a::/129]:22\"])\n",
+            "the prefix \"129\" is not a number from 0 to 128",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"example.com/24\"])\n",
+            "run(): network rule \"example.com/24\": the host name \"example.com\" takes no prefix",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"::ffff:10.0.0.0/104\"])\n",
+            "write the IPv4 block \"10.0.0.0/8\"",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"*.dogs.com/24\"])\n",
+            "is a wildcard",
         ),
     ] {
         let executor = FakeExecutor::new();

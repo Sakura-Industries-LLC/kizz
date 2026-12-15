@@ -10,13 +10,16 @@
 //! `architecture.md`):
 //!
 //! * PROTO is `TCP`, `UDP` or `ANY`, in any case, and defaults to `ANY`;
-//! * HOST is an IPv4 address, an IPv6 address, or a host name; an IPv6 address with a
-//!   port is written in brackets, `[2001:db8::1]:22`, and a bare IPv6 address takes no
-//!   port;
+//! * HOST is an IPv4 address, an IPv6 address, a block of addresses in CIDR form
+//!   (`140.82.112.0/20`, `2a0a:a440::/29`), or a host name; an IPv6 address or block with
+//!   a port is written in brackets, `[2001:db8::1]:22`, `[2a0a:a440::/29]:22`, and a bare
+//!   IPv6 address or block takes no port;
 //! * PORT is 1 to 65535 and defaults to 443.
 //!
 //! A host name is lower-cased and kept without a trailing dot. A wildcard, such as
-//! `*.example.com`, is not a host name. [`NetworkRule::parse`] rejects every
+//! `*.example.com`, is not a host name. A block's prefix is 0 to 32 for IPv4 and 0
+//! to 128 for IPv6, its host bits are clear, and it is not a block of IPv4-mapped
+//! IPv6 addresses. [`NetworkRule::parse`] rejects every
 //! invalid rule with a [`RuleError`] that names the rule and the problem.
 //!
 //! The policy is never part of a step's key and is never stored.
@@ -28,7 +31,7 @@ use std::{
 };
 
 use kizz_resolve::HostName;
-use kizz_trace::{AllowEntry, AllowList, AllowedProtocol};
+use kizz_trace::{AllowEntry, AllowList, AllowedProtocol, full_prefix, network_address};
 
 use crate::names::NameCache;
 
@@ -69,8 +72,9 @@ impl NetworkPolicy {
     }
 
     /// The allow-list of this step alone, from the shared name `cache`: an IP rule
-    /// gives its address, and a name rule every address that the cache holds for the
-    /// name, none when it holds none; each entry has its rule's protocol and port.
+    /// gives its address, a block rule its block, and a name rule every address
+    /// that the cache holds for the name, none when it holds none; each entry has
+    /// its rule's protocol and port. A block is never looked up.
     /// A list of rules also gets UDP and TCP port 53 of each of `nameservers`, the
     /// nameservers of the system's `resolv.conf`, and nothing more: no other port and
     /// no other DNS server, which only a rule allows.
@@ -86,33 +90,35 @@ impl NetworkPolicy {
             return Arc::new(AllowList::default());
         };
         let entries = rules.iter().flat_map(|rule| {
-            let addresses: Vec<IpAddr> = match &rule.host {
-                RuleHost::Ip(address) => vec![*address],
+            let blocks: Vec<(IpAddr, u8)> = match &rule.host {
+                RuleHost::Ip(address) => vec![(*address, full_prefix(*address))],
+                RuleHost::Block { address, prefix } => vec![(*address, *prefix)],
                 RuleHost::Name(name) => {
                     HostName::new(name)
                         .ok()
                         .and_then(|name| cache.addresses(&name))
-                        .map_or_default(|addresses| addresses.into_iter().collect())
+                        .map_or_default(|addresses| {
+                            addresses
+                                .into_iter()
+                                .map(|address| (address, full_prefix(address)))
+                                .collect()
+                        })
                 },
             };
             let protocol = rule.protocol.allowed();
             let port = rule.port;
-            addresses.into_iter().map(move |address| {
+            blocks.into_iter().map(move |(address, prefix)| {
                 AllowEntry {
                     address,
+                    prefix,
                     port,
                     protocol,
                 }
             })
         });
         let dns = nameservers.iter().flat_map(|&address| {
-            [AllowedProtocol::Udp, AllowedProtocol::Tcp].map(|protocol| {
-                AllowEntry {
-                    address,
-                    port: DNS_PORT,
-                    protocol,
-                }
-            })
+            [AllowedProtocol::Udp, AllowedProtocol::Tcp]
+                .map(|protocol| AllowEntry::host(address, DNS_PORT, protocol))
         });
         Arc::new(AllowList::new(entries.chain(dns)))
     }
@@ -185,6 +191,14 @@ impl RuleProtocol {
 pub enum RuleHost {
     /// An IPv4 or IPv6 address.
     Ip(IpAddr),
+    /// A block of addresses in CIDR form: its network address, whose bits after
+    /// the prefix are clear, and the prefix length, 0 to 32 or 0 to 128.
+    Block {
+        /// The network address of the block.
+        address: IpAddr,
+        /// The prefix length.
+        prefix: u8,
+    },
     /// A host name, lower-cased and without a trailing dot.
     Name(String),
 }
@@ -197,6 +211,14 @@ impl fmt::Display for RuleHost {
         match self {
             Self::Ip(IpAddr::V4(address)) => write!(f, "{address}"),
             Self::Ip(IpAddr::V6(address)) => write!(f, "[{address}]"),
+            Self::Block {
+                address: IpAddr::V4(address),
+                prefix,
+            } => write!(f, "{address}/{prefix}"),
+            Self::Block {
+                address: IpAddr::V6(address),
+                prefix,
+            } => write!(f, "[{address}/{prefix}]"),
             Self::Name(name) => f.write_str(name),
         }
     }
@@ -213,7 +235,8 @@ pub struct NetworkRule {
     pub port: u16,
 }
 
-/// The rule in its full form, `PROTO:HOST:PORT`, with an IPv6 address in brackets.
+/// The rule in its full form, `PROTO:HOST:PORT`, with an IPv6 address or block in
+/// brackets.
 impl fmt::Display for NetworkRule {
     fn fmt(
         &self,
@@ -244,13 +267,42 @@ pub enum RuleProblem {
     /// The text in brackets is not an IPv6 address.
     #[error("\"{0}\" in brackets is not an IPv6 address")]
     InvalidIpv6(String),
-    /// An IPv6 address with a port but without brackets.
+    /// An IPv6 address or block with a port but without brackets.
     #[error("an IPv6 address with a port needs brackets, such as \"[{address}]:{port}\"")]
     UnbracketedIpv6 {
-        /// The address.
-        address: Ipv6Addr,
+        /// The address or block, as written.
+        address: String,
         /// The port.
         port: String,
+    },
+    /// The prefix of a block is not a number from 0 to the full length.
+    #[error("the prefix \"{prefix}\" is not a number from 0 to {max}")]
+    InvalidPrefix {
+        /// The prefix, as written.
+        prefix: String,
+        /// The full length of the address family, 32 or 128.
+        max: u8,
+    },
+    /// A block whose address has bits set after the prefix.
+    #[error("the block \"{block}\" has host bits set; the block of that prefix is \"{network}\"")]
+    HostBitsSet {
+        /// The block, as written.
+        block: String,
+        /// The block with the bits after the prefix cleared.
+        network: String,
+    },
+    /// A prefix on a host name.
+    #[error("the host name \"{0}\" takes no prefix; only an IP address starts a block")]
+    PrefixOnName(String),
+    /// A block of IPv4-mapped IPv6 addresses.
+    #[error(
+        "the block \"{block}\" holds IPv4-mapped IPv6 addresses; write the IPv4 block \"{ipv4}\""
+    )]
+    MappedBlock {
+        /// The block, as written.
+        block: String,
+        /// The IPv4 block that it maps.
+        ipv4: String,
     },
     /// The port is 0.
     #[error("the port is 0; a port is 1 to 65535")]
@@ -280,8 +332,10 @@ impl NetworkRule {
     ///
     /// Returns a [`RuleError`] that names `rule` and its problem when it is empty,
     /// names an unknown protocol, a wildcard or otherwise invalid host, an IPv6
-    /// address with a port but without brackets, port 0 or a port out of range, or
-    /// has text after the brackets of an IPv6 address.
+    /// address or block with a port but without brackets, port 0 or a port out of
+    /// range, has text after the brackets of an IPv6 address, or names a block
+    /// with an invalid prefix, with host bits set, of IPv4-mapped IPv6 addresses,
+    /// or on a host name.
     pub fn parse(rule: &str) -> Result<Self, RuleError> {
         Self::parse_problem(rule).map_err(|problem| {
             RuleError {
@@ -335,9 +389,7 @@ fn parse_destination(text: &str) -> Result<(RuleHost, u16), RuleProblem> {
         let Some((address, after)) = inner.split_once(']') else {
             return Err(RuleProblem::InvalidIpv6(inner.to_owned()));
         };
-        let address: Ipv6Addr = address
-            .parse()
-            .map_err(|_| RuleProblem::InvalidIpv6(address.to_owned()))?;
+        let host = parse_ipv6(address)?;
         let port = if after.is_empty() {
             DEFAULT_PORT
         } else if let Some(port) = after.strip_prefix(':') {
@@ -345,27 +397,94 @@ fn parse_destination(text: &str) -> Result<(RuleHost, u16), RuleProblem> {
         } else {
             return Err(RuleProblem::TrailingText(after.to_owned()));
         };
-        return Ok((RuleHost::Ip(IpAddr::V6(address)), port));
+        return Ok((host, port));
     }
     if text.matches(':').count() >= 2 {
-        if let Ok(address) = text.parse::<Ipv6Addr>() {
-            return Ok((RuleHost::Ip(IpAddr::V6(address)), DEFAULT_PORT));
-        }
+        let problem = match parse_ipv6(text) {
+            Ok(host) => return Ok((host, DEFAULT_PORT)),
+            Err(problem) => problem,
+        };
+        // `2001:db8:::22` and `2a0a:a440::/29:443` are an address and a block with a
+        // port but without brackets; `::ffff:10.0.0.0/104` is a block whose own
+        // problem counts.
+        let address_problem = matches!(problem, RuleProblem::InvalidIpv6(_));
         if let Some((address, port)) = text.rsplit_once(':')
-            && let Ok(address) = address.parse::<Ipv6Addr>()
+            && (address_problem || port.bytes().all(|byte| byte.is_ascii_digit()))
+            && parse_ipv6(address).is_ok()
         {
             return Err(RuleProblem::UnbracketedIpv6 {
-                address,
+                address: address.to_owned(),
                 port: port.to_owned(),
             });
         }
-        return Err(RuleProblem::InvalidHost(text.to_owned()));
+        return Err(if address_problem {
+            RuleProblem::InvalidHost(text.to_owned())
+        } else {
+            problem
+        });
     }
     let (host, port) = match text.split_once(':') {
         Some((host, port)) => (host, parse_port(port)?),
         None => (text, DEFAULT_PORT),
     };
     Ok((parse_host(host)?, port))
+}
+
+/// Parse an IPv6 address or block, `ADDRESS` or `ADDRESS/PREFIX`, without
+/// brackets.
+fn parse_ipv6(text: &str) -> Result<RuleHost, RuleProblem> {
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (text, None),
+    };
+    let address: Ipv6Addr = address
+        .parse()
+        .map_err(|_| RuleProblem::InvalidIpv6(address.to_owned()))?;
+    match prefix {
+        None => Ok(RuleHost::Ip(IpAddr::V6(address))),
+        Some(prefix) => parse_block(IpAddr::V6(address), prefix),
+    }
+}
+
+/// The block of `address` and the prefix `prefix`, as written: 0 to 32 for
+/// IPv4 and 0 to 128 for IPv6, with every address bit after it clear, and not a
+/// block of IPv4-mapped IPv6 addresses.
+fn parse_block(
+    address: IpAddr,
+    prefix: &str,
+) -> Result<RuleHost, RuleProblem> {
+    let max = full_prefix(address);
+    let length = Some(prefix)
+        .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse::<u8>().ok())
+        .filter(|&length| length <= max)
+        .ok_or_else(|| {
+            RuleProblem::InvalidPrefix {
+                prefix: prefix.to_owned(),
+                max,
+            }
+        })?;
+    if let IpAddr::V6(v6) = address
+        && length >= 96
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        let ipv4 = length.saturating_sub(96);
+        return Err(RuleProblem::MappedBlock {
+            block: format!("{v6}/{prefix}"),
+            ipv4: format!("{}/{ipv4}", network_address(IpAddr::V4(v4), ipv4)),
+        });
+    }
+    let network = network_address(address, length);
+    if network != address {
+        return Err(RuleProblem::HostBitsSet {
+            block: format!("{address}/{prefix}"),
+            network: format!("{network}/{length}"),
+        });
+    }
+    Ok(RuleHost::Block {
+        address,
+        prefix: length,
+    })
 }
 
 /// Parse a port, 1 to 65535.
@@ -380,7 +499,8 @@ fn parse_port(text: &str) -> Result<u16, RuleProblem> {
     }
 }
 
-/// Parse a host that is not in brackets: an IPv4 address or a host name.
+/// Parse a host that is not in brackets: an IPv4 address or block, or a host
+/// name.
 fn parse_host(text: &str) -> Result<RuleHost, RuleProblem> {
     if text.is_empty() {
         return Err(RuleProblem::MissingHost);
@@ -390,6 +510,19 @@ fn parse_host(text: &str) -> Result<RuleHost, RuleProblem> {
     }
     if text.contains('*') {
         return Err(RuleProblem::Wildcard(text.to_owned()));
+    }
+    if let Some((host, prefix)) = text.split_once('/') {
+        if let Ok(address) = host.parse::<Ipv4Addr>() {
+            return parse_block(IpAddr::V4(address), prefix);
+        }
+        if host.is_empty() {
+            return Err(RuleProblem::MissingHost);
+        }
+        let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        if is_host_name(&name) {
+            return Err(RuleProblem::PrefixOnName(host.to_owned()));
+        }
+        return Err(RuleProblem::InvalidHost(text.to_owned()));
     }
     let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
     if is_host_name(&name) {
@@ -559,8 +692,7 @@ mod tests {
 
     /// Each invalid form fails with its problem, and the error names the rule.
     #[test]
-    fn invalid_rules_fail() -> Result<(), Box<dyn std::error::Error>> {
-        let v6: Ipv6Addr = "2001:db8::".parse()?;
+    fn invalid_rules_fail() {
         for (text, problem) in [
             ("", RuleProblem::Empty),
             ("tcp:", RuleProblem::MissingHost),
@@ -601,7 +733,7 @@ mod tests {
             ),
             ("1:2:3", RuleProblem::InvalidHost("1:2:3".to_owned())),
             ("2001:db8:::22", RuleProblem::UnbracketedIpv6 {
-                address: v6,
+                address: "2001:db8::".to_owned(),
                 port: "22".to_owned(),
             }),
             (
@@ -626,14 +758,7 @@ mod tests {
                 RuleProblem::InvalidHost("1.2.3.4:53:1".to_owned()),
             ),
         ] {
-            assert_eq!(
-                parsed(text),
-                Err(RuleError {
-                    rule: text.to_owned(),
-                    problem,
-                }),
-                "{text}"
-            );
+            assert_fails(text, problem);
         }
         let message = parsed("*.dogs.com").err().map(|error| error.to_string());
         assert_eq!(
@@ -641,6 +766,198 @@ mod tests {
             Some(
                 "network rule \"*.dogs.com\": the host \"*.dogs.com\" is a wildcard, which a rule \
                  cannot name"
+            )
+        );
+    }
+
+    /// Check that `text` fails with `problem`, in an error that names the rule.
+    fn assert_fails(
+        text: &str,
+        problem: RuleProblem,
+    ) {
+        assert_eq!(
+            parsed(text),
+            Err(RuleError {
+                rule: text.to_owned(),
+                problem,
+            }),
+            "{text}"
+        );
+    }
+
+    /// Each invalid block fails with its problem: host bits set, a prefix that is
+    /// not a number or is too long, a prefix on a host name, a wildcard, a block of
+    /// IPv4-mapped IPv6 addresses, and an IPv6 block with a port but without
+    /// brackets.
+    #[test]
+    fn invalid_blocks_fail() {
+        for (text, problem) in [
+            ("140.82.112.1/20", RuleProblem::HostBitsSet {
+                block: "140.82.112.1/20".to_owned(),
+                network: "140.82.112.0/20".to_owned(),
+            }),
+            ("TCP:[2a0a:a440::1/29]:22", RuleProblem::HostBitsSet {
+                block: "2a0a:a440::1/29".to_owned(),
+                network: "2a0a:a440::/29".to_owned(),
+            }),
+            ("2a0a:a441::/29", RuleProblem::HostBitsSet {
+                block: "2a0a:a441::/29".to_owned(),
+                network: "2a0a:a440::/29".to_owned(),
+            }),
+            ("10.0.0.0/33", invalid_prefix("33", 32)),
+            ("10.0.0.0/256", invalid_prefix("256", 32)),
+            ("10.0.0.0/x", invalid_prefix("x", 32)),
+            ("10.0.0.0/", invalid_prefix("", 32)),
+            ("tcp:10.0.0.0/-1:22", invalid_prefix("-1", 32)),
+            ("10.0.0.0/+8", invalid_prefix("+8", 32)),
+            ("[::/129]", invalid_prefix("129", 128)),
+            ("2a0a::/1x", invalid_prefix("1x", 128)),
+            (
+                "example.com/24",
+                RuleProblem::PrefixOnName("example.com".to_owned()),
+            ),
+            (
+                "tcp:Example.com./24:22",
+                RuleProblem::PrefixOnName("Example.com.".to_owned()),
+            ),
+            (
+                "my_host/24",
+                RuleProblem::InvalidHost("my_host/24".to_owned()),
+            ),
+            ("/24", RuleProblem::MissingHost),
+            (
+                "*.example.com/24",
+                RuleProblem::Wildcard("*.example.com/24".to_owned()),
+            ),
+            ("::ffff:10.0.0.0/104", RuleProblem::MappedBlock {
+                block: "::ffff:10.0.0.0/104".to_owned(),
+                ipv4: "10.0.0.0/8".to_owned(),
+            }),
+            ("udp:[::ffff:0:0/96]:53", RuleProblem::MappedBlock {
+                block: "::ffff:0.0.0.0/96".to_owned(),
+                ipv4: "0.0.0.0/0".to_owned(),
+            }),
+            ("[::ffff:192.0.2.1/128]", RuleProblem::MappedBlock {
+                block: "::ffff:192.0.2.1/128".to_owned(),
+                ipv4: "192.0.2.1/32".to_owned(),
+            }),
+            ("2a0a:a440::/29:443", RuleProblem::UnbracketedIpv6 {
+                address: "2a0a:a440::/29".to_owned(),
+                port: "443".to_owned(),
+            }),
+            (
+                "[2a0a:a440::]/29",
+                RuleProblem::TrailingText("/29".to_owned()),
+            ),
+        ] {
+            assert_fails(text, problem);
+        }
+    }
+
+    /// The problem of the prefix `prefix` of a family whose full length is `max`.
+    fn invalid_prefix(
+        prefix: &str,
+        max: u8,
+    ) -> RuleProblem {
+        RuleProblem::InvalidPrefix {
+            prefix: prefix.to_owned(),
+            max,
+        }
+    }
+
+    /// The block `address/prefix`.
+    fn block(
+        address: &str,
+        prefix: u8,
+    ) -> Result<RuleHost, std::net::AddrParseError> {
+        Ok(RuleHost::Block {
+            address: address.parse()?,
+            prefix,
+        })
+    }
+
+    /// Each form of a block parses to its protocol, block and port, and shows in
+    /// full, with an IPv6 block in brackets.
+    #[test]
+    fn blocks_parse_and_show_in_full() -> Result<(), Box<dyn std::error::Error>> {
+        for (text, expected, full) in [
+            (
+                "140.82.112.0/20",
+                rule(RuleProtocol::Any, block("140.82.112.0", 20)?, 443),
+                "ANY:140.82.112.0/20:443",
+            ),
+            (
+                "ANY:192.30.252.0/22",
+                rule(RuleProtocol::Any, block("192.30.252.0", 22)?, 443),
+                "ANY:192.30.252.0/22:443",
+            ),
+            (
+                "TCP:140.82.112.0/20:22",
+                rule(RuleProtocol::Tcp, block("140.82.112.0", 20)?, 22),
+                "TCP:140.82.112.0/20:22",
+            ),
+            (
+                "UDP:[2a0a:a440::/29]:443",
+                rule(RuleProtocol::Udp, block("2a0a:a440::", 29)?, 443),
+                "UDP:[2a0a:a440::/29]:443",
+            ),
+            (
+                "2a0a:a440::/29",
+                rule(RuleProtocol::Any, block("2a0a:a440::", 29)?, 443),
+                "ANY:[2a0a:a440::/29]:443",
+            ),
+            (
+                "tcp:[2A0A:A440::/29]",
+                rule(RuleProtocol::Tcp, block("2a0a:a440::", 29)?, 443),
+                "TCP:[2a0a:a440::/29]:443",
+            ),
+            (
+                "1.2.3.4/32:80",
+                rule(RuleProtocol::Any, block("1.2.3.4", 32)?, 80),
+                "ANY:1.2.3.4/32:80",
+            ),
+            (
+                "tcp:[::1/128]:22",
+                rule(RuleProtocol::Tcp, block("::1", 128)?, 22),
+                "TCP:[::1/128]:22",
+            ),
+            (
+                "0.0.0.0/0",
+                rule(RuleProtocol::Any, block("0.0.0.0", 0)?, 443),
+                "ANY:0.0.0.0/0:443",
+            ),
+            (
+                "::/0",
+                rule(RuleProtocol::Any, block("::", 0)?, 443),
+                "ANY:[::/0]:443",
+            ),
+            (
+                "[2001:DB8::/48]",
+                rule(RuleProtocol::Any, block("2001:db8::", 48)?, 443),
+                "ANY:[2001:db8::/48]:443",
+            ),
+        ] {
+            let parsed = parsed(text)?;
+            assert_eq!(parsed, expected, "{text}");
+            assert_eq!(parsed.to_string(), full, "{text}");
+            assert_eq!(NetworkRule::parse(full)?, expected, "{full}");
+        }
+        let policy = NetworkPolicy::Rules(vec![
+            parsed("TCP:140.82.112.0/20:22")?,
+            parsed("UDP:[2a0a:a440::/29]:443")?,
+        ]);
+        assert_eq!(
+            policy.rules_text(),
+            "network=[\"TCP:140.82.112.0/20:22\", \"UDP:[2a0a:a440::/29]:443\"]"
+        );
+        let message = parsed("140.82.112.1/20")
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            message.as_deref(),
+            Some(
+                "network rule \"140.82.112.1/20\": the block \"140.82.112.1/20\" has host bits \
+                 set; the block of that prefix is \"140.82.112.0/20\""
             )
         );
         Ok(())

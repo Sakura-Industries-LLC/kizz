@@ -1292,31 +1292,133 @@ impl fmt::Display for AllowedProtocol {
     }
 }
 
-/// One destination of an [`AllowList`]: an address and a port, for the protocols
-/// of a rule. Entries sort by address, then port, then protocol.
+/// One destination of an [`AllowList`]: an address or a block of addresses, and a
+/// port, for the protocols of a rule. A block is written in CIDR form, an address
+/// and a prefix length; one address is a block whose prefix is the full length of
+/// its family, 32 or 128 ([`AllowEntry::host`]). Entries sort by address, then
+/// prefix, then port, then protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AllowEntry {
-    /// The address. An IPv4-mapped IPv6 address is kept as the IPv4 address.
+    /// The address, or the network address of the block. An IPv4-mapped IPv6
+    /// address, or a block inside `::ffff:0:0/96`, is kept as IPv4.
     pub address: IpAddr,
+    /// The prefix length of the block: 32 or 128 for one address. An
+    /// [`AllowList`] clears the address bits after it, and caps it at the full
+    /// length.
+    pub prefix: u8,
     /// The port.
     pub port: u16,
     /// The protocols allowed.
     pub protocol: AllowedProtocol,
 }
 
+/// The full prefix length of the family of `address`: 32 or 128.
+#[must_use]
+pub const fn full_prefix(address: IpAddr) -> u8 {
+    match address {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+/// `address` with every bit after the first `prefix` bits cleared: the network
+/// address of its block of `prefix`. A prefix past the full length keeps every bit.
+#[must_use]
+pub fn network_address(
+    address: IpAddr,
+    prefix: u8,
+) -> IpAddr {
+    match address {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX
+                .checked_shl(32_u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            IpAddr::V4((u32::from(v4) & mask).into())
+        },
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX
+                .checked_shl(128_u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            IpAddr::V6((u128::from(v6) & mask).into())
+        },
+    }
+}
+
+impl AllowEntry {
+    /// The entry of the one address `address`, with `port` and `protocol`.
+    #[must_use]
+    pub const fn host(
+        address: IpAddr,
+        port: u16,
+        protocol: AllowedProtocol,
+    ) -> Self {
+        Self {
+            address,
+            prefix: full_prefix(address),
+            port,
+            protocol,
+        }
+    }
+
+    /// Whether the entry is a block of more than one address.
+    #[must_use]
+    pub const fn is_block(&self) -> bool {
+        self.prefix < full_prefix(self.address)
+    }
+
+    /// Whether the entry's address or block holds `address`, which must already be
+    /// canonical ([`IpAddr::to_canonical`]): an IPv4 block holds IPv4 addresses
+    /// only, and an IPv6 block IPv6 addresses only.
+    #[must_use]
+    pub fn covers(
+        &self,
+        address: IpAddr,
+    ) -> bool {
+        self.address.is_ipv4() == address.is_ipv4()
+            && network_address(address, self.prefix) == self.address
+    }
+
+    /// The entry as an [`AllowList`] keeps it: an IPv4-mapped address or block as
+    /// IPv4, the prefix capped at the full length, and the bits after it cleared.
+    fn canonical(self) -> Self {
+        let (address, prefix) = match self.address {
+            IpAddr::V6(v6) if self.prefix >= 96 => {
+                v6.to_ipv4_mapped()
+                    .map_or((self.address, self.prefix), |v4| {
+                        (IpAddr::V4(v4), self.prefix.saturating_sub(96))
+                    })
+            },
+            address => (address, self.prefix),
+        };
+        let prefix = prefix.min(full_prefix(address));
+        Self {
+            address: network_address(address, prefix),
+            prefix,
+            ..self
+        }
+    }
+}
+
 impl fmt::Display for AllowEntry {
     /// `PROTO:ADDRESS:PORT`, with an IPv6 address in brackets, such as
-    /// `TCP:[2001:db8::1]:22`.
+    /// `TCP:[2001:db8::1]:22`; a block shows its prefix, inside the brackets for
+    /// IPv6, such as `TCP:140.82.112.0/20:22` and `UDP:[2a0a:a440::/29]:443`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        write!(
-            f,
-            "{}:{}",
-            self.protocol,
-            SocketAddr::new(self.address, self.port)
-        )
+        let protocol = self.protocol;
+        let port = self.port;
+        match (self.address, self.is_block()) {
+            (IpAddr::V4(address), false) => write!(f, "{protocol}:{address}:{port}"),
+            (IpAddr::V4(address), true) => {
+                write!(f, "{protocol}:{address}/{}:{port}", self.prefix)
+            },
+            (IpAddr::V6(address), false) => write!(f, "{protocol}:[{address}]:{port}"),
+            (IpAddr::V6(address), true) => {
+                write!(f, "{protocol}:[{address}/{}]:{port}", self.prefix)
+            },
+        }
     }
 }
 
@@ -1339,20 +1441,12 @@ pub struct AllowList {
 }
 
 impl AllowList {
-    /// The list of `entries`; an IPv4-mapped IPv6 address becomes its IPv4
-    /// address.
+    /// The list of `entries`; an IPv4-mapped IPv6 address, or a block of them,
+    /// becomes IPv4, and the address of a block becomes its network address.
     #[must_use]
     pub fn new(entries: impl IntoIterator<Item = AllowEntry>) -> Self {
         Self {
-            entries: entries
-                .into_iter()
-                .map(|entry| {
-                    AllowEntry {
-                        address: entry.address.to_canonical(),
-                        ..entry
-                    }
-                })
-                .collect(),
+            entries: entries.into_iter().map(AllowEntry::canonical).collect(),
         }
     }
 
@@ -1383,16 +1477,16 @@ impl AllowList {
     /// tracer did not learn it) to `destination` matches the list, or `None`
     /// when it may not reach it.
     ///
-    /// [`AllowMatch::Exact`]: some entry has the destination's address and port
-    /// and allows the protocol ([`AllowedProtocol::allows`]). An IPv4-mapped
-    /// IPv6 destination matches as its IPv4 address, and the scope of an IPv6
-    /// destination is ignored.
+    /// [`AllowMatch::Exact`]: some entry has the destination's address, or a block
+    /// that holds it, and its port, and allows the protocol
+    /// ([`AllowedProtocol::allows`]). An IPv4-mapped IPv6 destination matches as
+    /// its IPv4 address, and the scope of an IPv6 destination is ignored.
     ///
     /// [`AllowMatch::Probe`]: a UDP `connect` that no entry matches exactly is
     /// matched more loosely, for the probe that glibc's `getaddrinfo` makes to
     /// sort the addresses it found: it is allowed when some entry, of any
-    /// protocol, has the destination's address, and the port is either a port
-    /// that some entry allows for that address or 0. Port 0 is allowed for a UDP
+    /// protocol, has the destination's address or a block that holds it, and the
+    /// port is either a port that such an entry allows or 0. Port 0 is allowed for a UDP
     /// `connect` only; a send, and a connect of any other protocol, needs an
     /// exact match. A socket connected only as a probe must send nothing: the
     /// tracer shuts it down for writing before the `connect` runs.
@@ -1406,7 +1500,7 @@ impl AllowList {
         let address = destination.ip().to_canonical();
         let port = destination.port();
         if self.entries.iter().any(|entry| {
-            entry.address == address && entry.port == port && entry.protocol.allows(protocol)
+            entry.covers(address) && entry.port == port && entry.protocol.allows(protocol)
         }) {
             return Some(AllowMatch::Exact);
         }
@@ -1415,7 +1509,7 @@ impl AllowList {
             && self
                 .entries
                 .iter()
-                .any(|entry| entry.address == address && (port == 0 || entry.port == port)))
+                .any(|entry| entry.covers(address) && (port == 0 || entry.port == port)))
         .then_some(AllowMatch::Probe)
     }
 }
@@ -3052,10 +3146,21 @@ mod tests {
         address: &str,
         port: u16,
     ) -> AllowEntry {
+        AllowEntry::host(address.parse().unwrap(), port, protocol)
+    }
+
+    /// The entry for `protocol`, the block `address/prefix` and `port`.
+    fn block(
+        protocol: AllowedProtocol,
+        address: &str,
+        prefix: u8,
+        port: u16,
+    ) -> AllowEntry {
         AllowEntry {
-            protocol,
             address: address.parse().unwrap(),
+            prefix,
             port,
+            protocol,
         }
     }
 
@@ -3215,6 +3320,112 @@ mod tests {
         assert_eq!(connect(udp, "127.0.0.1:0"), Some(AllowMatch::Probe));
         assert_eq!(connect(tcp, "127.0.0.1:8080"), Some(AllowMatch::Exact));
         assert_eq!(connect(udp, "127.0.0.1:7070"), None);
+    }
+
+    /// A block allows every address in it, from the first to the last, with its
+    /// protocol and port, and not the address just below or just above it.
+    #[test]
+    fn a_block_matches_every_address_in_it() {
+        let list = AllowList::new([
+            block(AllowedProtocol::Tcp, "140.82.112.0", 20, 22),
+            block(AllowedProtocol::Udp, "2a0a:a440::", 29, 443),
+        ]);
+        let tcp = Some(Protocol::Tcp);
+        let udp = Some(Protocol::Udp);
+        for inside in ["140.82.112.0:22", "140.82.115.4:22", "140.82.127.255:22"] {
+            assert!(connects(&list, tcp, inside), "{inside}");
+        }
+        assert!(!connects(&list, tcp, "140.82.111.255:22"));
+        assert!(!connects(&list, tcp, "140.82.128.0:22"));
+        // Another port, or another protocol.
+        assert!(!connects(&list, tcp, "140.82.115.4:23"));
+        assert!(!sends(&list, udp, "140.82.115.4:22"));
+        assert!(!connects(&list, None, "140.82.115.4:22"));
+        // An IPv4-mapped destination matches as IPv4.
+        assert!(connects(&list, tcp, "[::ffff:140.82.115.4]:22"));
+        // IPv6.
+        for inside in [
+            "[2a0a:a440::]:443",
+            "[2a0a:a441::1]:443",
+            "[2a0a:a447:ffff:ffff:ffff:ffff:ffff:ffff]:443",
+        ] {
+            assert!(sends(&list, udp, inside), "{inside}");
+        }
+        assert!(!sends(
+            &list,
+            udp,
+            "[2a0a:a43f:ffff:ffff:ffff:ffff:ffff:ffff]:443"
+        ));
+        assert!(!sends(&list, udp, "[2a0a:a448::]:443"));
+        assert!(!sends(&list, tcp, "[2a0a:a441::1]:443"));
+        assert_eq!(
+            list.to_string(),
+            "TCP:140.82.112.0/20:22, UDP:[2a0a:a440::/29]:443"
+        );
+    }
+
+    /// `/32` and `/128` are one address, `/0` is every address of its family only,
+    /// a mapped block is kept as IPv4, and a block keeps only its network address.
+    #[test]
+    fn full_empty_and_mapped_prefixes() {
+        let tcp = Some(Protocol::Tcp);
+        let list = AllowList::new([
+            block(AllowedProtocol::Tcp, "192.0.2.1", 32, 80),
+            block(AllowedProtocol::Tcp, "2001:db8::1", 128, 80),
+        ]);
+        assert!(connects(&list, tcp, "192.0.2.1:80"));
+        assert!(!connects(&list, tcp, "192.0.2.2:80"));
+        assert!(!connects(&list, tcp, "192.0.2.0:80"));
+        assert!(connects(&list, tcp, "[2001:db8::1]:80"));
+        assert!(!connects(&list, tcp, "[2001:db8::2]:80"));
+        assert_eq!(list.to_string(), "TCP:192.0.2.1:80, TCP:[2001:db8::1]:80");
+        assert!(list.entries().all(|entry| !entry.is_block()));
+
+        let v4 = AllowList::new([block(AllowedProtocol::Any, "0.0.0.0", 0, 443)]);
+        assert!(connects(&v4, tcp, "0.0.0.0:443"));
+        assert!(connects(&v4, tcp, "255.255.255.255:443"));
+        assert!(connects(&v4, tcp, "[::ffff:10.1.2.3]:443"));
+        assert!(!connects(&v4, tcp, "[::1]:443"));
+        assert!(!connects(&v4, tcp, "10.1.2.3:444"));
+        assert_eq!(v4.to_string(), "ANY:0.0.0.0/0:443");
+
+        let v6 = AllowList::new([block(AllowedProtocol::Any, "::", 0, 443)]);
+        assert!(connects(&v6, tcp, "[2001:db8::7]:443"));
+        assert!(!connects(&v6, tcp, "10.1.2.3:443"));
+        assert!(!connects(&v6, tcp, "[::ffff:10.1.2.3]:443"));
+
+        let mapped = AllowList::new([
+            block(AllowedProtocol::Tcp, "::ffff:10.0.0.0", 104, 22),
+            block(AllowedProtocol::Tcp, "192.0.2.77", 24, 22),
+        ]);
+        assert_eq!(mapped.to_string(), "TCP:10.0.0.0/8:22, TCP:192.0.2.0/24:22");
+        assert!(connects(&mapped, tcp, "10.255.0.1:22"));
+        assert!(connects(&mapped, tcp, "192.0.2.200:22"));
+    }
+
+    /// The probe rule holds with blocks: a UDP `connect` to an address in a block
+    /// of any protocol is allowed at port 0 and at the port of an entry that holds
+    /// the address; a UDP send to port 0 stays denied.
+    #[test]
+    fn the_getaddrinfo_probe_matches_blocks() {
+        let list = AllowList::new([
+            block(AllowedProtocol::Tcp, "127.0.0.0", 8, 8080),
+            block(AllowedProtocol::Tcp, "::", 0, 22),
+        ]);
+        let udp = Some(Protocol::Udp);
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let connect = |text| list.matches(CallKind::Connect, udp, at(text));
+        assert_eq!(connect("127.9.9.9:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("127.9.9.9:8080"), Some(AllowMatch::Probe));
+        assert_eq!(connect("[::ffff:127.0.0.1]:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("[2001:db8::1]:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("[2001:db8::1]:22"), Some(AllowMatch::Probe));
+        assert_eq!(connect("127.9.9.9:22"), None);
+        assert_eq!(connect("128.0.0.1:0"), None);
+        assert!(!sends(&list, udp, "127.9.9.9:0"));
+        assert!(!sends(&list, udp, "127.9.9.9:8080"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "127.9.9.9:0"));
+        assert!(connects(&list, Some(Protocol::Tcp), "127.9.9.9:8080"));
     }
 
     /// The peer of an allowed `connect` matches its destination only with the same

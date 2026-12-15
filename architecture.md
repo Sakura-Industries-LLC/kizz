@@ -191,12 +191,14 @@ The user agreed the design with the orchestrator on that day and then answered i
 the option and the variable that name DNS servers add to each other,
 kizz's own commands get `network = True` only where they need the network and later allow-lists,
 and the UDP probe of `getaddrinfo` may use port 0.
+On 2026-12-15 the user added blocks of addresses in CIDR form to the rules, as the row "CIDR rules" says.
 
 | Topic | Decision |
 | --- | --- |
 | Scope | Only commands that a task program starts with `run()` are checked; kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted. Only IPv4 and IPv6 are governed, and Unix sockets keep their record and their warning. An untraced command is not checked, by definition, and needs no `network = True`. There is no backward compatibility: no environment variable and no warn mode, and `network = False` now blocks. |
 | Three modes | `network = False`, the default, denies every IPv4 and IPv6 network call, DNS included: the call is skipped, the command's process tree is killed at once, the whole build is cancelled and the denial is reported. A list of rules allows only the listed destinations, protocol and port aware, plus UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`; anything else is denied the same way. `network = True` keeps the earlier behavior exactly: no checks, any traffic, and connections only recorded and shown by `kizz why`. |
 | Rule syntax | `[PROTO:]HOST[:PORT]`, with `TCP`, `UDP` or `ANY` in any case, by default `ANY`, and port 443 by default. IPv6 needs brackets with a port. An invalid rule, a wildcard domain included, is a Starlark error with its location. A TCP rule blocks UDP to its address and the reverse; MPTCP counts as TCP, other protocols match only `ANY`, and an IPv4-mapped IPv6 address matches as IPv4. DNS servers other than those of `/etc/resolv.conf` need rules of their own. A UDP `connect`, which sends nothing, is allowed when any rule allows its address for any protocol and its port is a port that a rule allows for that address, or 0. |
+| CIDR rules | Decided on 2026-12-15. `HOST` may be a block of addresses in CIDR form: `TCP:140.82.112.0/20:22`, `ANY:192.30.252.0/22` (port 443 by default), and IPv6 in brackets, `UDP:[2a0a:a440::/29]:443`, or bare without a port. A block matches every address in it, and an IPv4-mapped IPv6 destination matches as IPv4. A block whose host bits are set, a prefix longer than 32 or 128, a prefix on a host name, and a block of IPv4-mapped IPv6 addresses are Starlark errors; wildcard names stay rejected. The matching is in `AllowList`, and the probe rule and the port 53 allowance work with blocks too. A block is never looked up and never enters the name cache. |
 | Name cache and activation | One in-memory name cache per invocation, shared by all steps, looks each name up once, and concurrent requests share the lookup in flight; it grants nothing. Only a step whose cache check missed warms its names, and an unresolved name fails that step before its command starts. The step's allow-list holds only its own rules' addresses, with their protocols and ports, and travels in its run request. A cache hit runs nothing: no lookup and no check. |
 | DNS servers | hickory-dns, on a tokio runtime on its own thread, with the system configuration, and DoT and DoH through `aws-lc-rs`, as the fetchers use it. The interface crate is `kizz-resolve`, and `kizz-dns` holds the hickory implementation, on which only the binary depends. The system resolver is always used. `--dns-server` on `kizz build` and `kizz run`, and `KIZZ_DNS_SERVERS`, add servers: the two are additive, kizz uses the union of both, and neither replaces the other. These servers serve kizz's own lookups only and are never allowed to a command. |
 | Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination. A non-native socket call is a denial. `AllowAll` takes the earlier path unchanged. |
@@ -2091,6 +2093,19 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
   `PROTO` is `TCP`, `UDP` or `ANY`, in any case, and by default `ANY`; `PORT` is by default 443.
 * `1.2.3.4` is `ANY:1.2.3.4:443`, `dogs.com` is `ANY:dogs.com:443`, and `UDP:1.1.2.3:1234` is UDP to port 1234.
 * An IPv6 address needs brackets with a port, as in `TCP:[2001:db8::1]:22`; a bare IPv6 address without a port is allowed.
+* `HOST` may be a block of addresses in CIDR form, as the user decided on 2026-12-15: `TCP:140.82.112.0/20:22`,
+  `ANY:192.30.252.0/22`, which is port 443, and `UDP:[2a0a:a440::/29]:443`.
+  An IPv6 block with a port needs brackets, with the prefix inside them; a bare IPv6 block without a port is allowed.
+  The prefix is 0 to 32 for IPv4 and 0 to 128 for IPv6,
+  so `/32` and `/128` are one address and `/0` is every address of that family on the rule's port.
+* A block matches every address in it, with its rule's protocol and port; an IPv4 block matches only IPv4 destinations,
+  an IPv4-mapped IPv6 destination included, and an IPv6 block only IPv6 destinations.
+* A block whose host bits are set is a Starlark error that names the block of that prefix,
+  so `140.82.112.1/20` suggests `140.82.112.0/20`.
+  So are a prefix that is not a number or is too long, a prefix on a host name, and a block of IPv4-mapped IPv6 addresses
+  (`::ffff:0:0/96` and the blocks inside it), whose error says to write the IPv4 block.
+  Wildcard names stay rejected.
+* A rule shows in full with its block, as in `TCP:140.82.112.0/20:22` and `UDP:[2a0a:a440::/29]:443`, also in a denial.
 * An invalid rule, a wildcard domain included, is a Starlark error when the program is evaluated, with its location.
 * A TCP rule blocks UDP to its address, and a UDP rule blocks TCP.
   MPTCP counts as TCP, and other protocols match only `ANY`.
@@ -2108,14 +2123,14 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
 * One in-memory name cache serves each `kizz build` or `kizz run` invocation, shared by all its steps.
   Each name is looked up once, and concurrent requests for the same name share the lookup in flight.
   It is a lookup table and grants nothing.
-* Warming a set of names skips the names already cached and IP literals.
+* Warming a set of names skips the names already cached, IP literals and blocks; a block is never looked up.
   It asks every resolver for every missing name in parallel, A and AAAA together,
   waits for all of them within a timeout of 5 seconds for a batch, and merges the union of their answers.
   A name is unresolved only if no resolver returned any address, and it stays unresolved for the rest of the invocation.
 * Only when a step's cache check misses does kizz warm the names of its rules.
   An unresolved name fails that step before its command starts, naming the name and the resolvers asked.
 * The step's policy is then activated against the cache into an allow-list that holds only that step's rules' addresses,
-  each with its rule's protocol and port, and the port 53 allowance.
+  each with its rule's protocol and port, one entry for each block, and the port 53 allowance.
   The list travels in that command's run request, and no step gains access through the shared cache.
 * A cache hit runs nothing: no lookup and no check.
 
@@ -3749,9 +3764,11 @@ In this order:
 9. The port 53 allowance for the nameservers of `/etc/resolv.conf`.
 10. The glibc `getaddrinfo` UDP probe rule.
 11. The observation report's protocol of a connection, never stored.
-12. Kizz's own build with allow-lists in place of every `network = True`, as the working demonstration of the principle.
-13. The guide and reference pages of allow-lists and DNS servers, with the CDN sentence and the limits.
-14. A test for every item of the design's test list.
+12. CIDR rules, decided on 2026-12-15: blocks in the rule parser and in the allow-list's matching,
+    the probe rule and the port 53 allowance with blocks, and a block never looked up.
+13. Kizz's own build with allow-lists in place of every `network = True`, as the working demonstration of the principle.
+14. The guide and reference pages of allow-lists and DNS servers, with the CDN sentence and the limits.
+15. A test for every item of the design's test list.
 
 Acceptance:
 

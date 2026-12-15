@@ -1030,11 +1030,11 @@ fn allow(
     protocol: AllowedProtocol,
     address: SocketAddr,
 ) -> NetworkAccess {
-    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry {
-        address: address.ip(),
-        port: address.port(),
+    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry::host(
+        address.ip(),
+        address.port(),
         protocol,
-    }])))
+    )])))
 }
 
 /// A TCP listener and a UDP receiver on the same port of `ip`, or `None` when
@@ -1181,6 +1181,82 @@ fn a_tcp_rule_allows_tcp_to_its_port_only_over_ipv6() {
         IpAddr::from(Ipv6Addr::LOCALHOST),
     )
     .unwrap();
+}
+
+/// The network access of an allow-list of one block: `protocol` to
+/// `address/prefix` on `port`.
+fn allow_block(
+    protocol: AllowedProtocol,
+    address: IpAddr,
+    prefix: u8,
+    port: u16,
+) -> NetworkAccess {
+    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry {
+        address,
+        prefix,
+        port,
+        protocol,
+    }])))
+}
+
+/// With `TCP:127.0.0.0/8:<port>`, a TCP `connect` to 127.0.0.1 on the port
+/// passes; with `TCP:10.0.0.0/8:<port>`, which does not hold 127.0.0.1, it is
+/// denied and reaches nothing; with `TCP:[::1/128]:<port>`, a TCP `connect` to
+/// `::1` on the port passes.
+#[test]
+fn a_block_rule_allows_the_addresses_in_it_only() {
+    let test = "a_block_rule_allows_the_addresses_in_it_only";
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let target = address.to_string();
+    let inside = allow_block(
+        AllowedProtocol::Tcp,
+        IpAddr::from([127, 0, 0, 0]),
+        8,
+        address.port(),
+    );
+    let request = helper("tcp_connect", &workspace.root, &target, inside).unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(!accepted_nothing(&listener).unwrap());
+
+    let outside = allow_block(
+        AllowedProtocol::Tcp,
+        IpAddr::from([10, 0, 0, 0]),
+        8,
+        address.port(),
+    );
+    let request = helper("tcp_connect", &workspace.root, &target, outside).unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "connect", Protocol::Tcp, address).unwrap();
+    assert!(accepted_nothing(&listener).unwrap());
+
+    let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on ::1, skipped")).unwrap();
+        return;
+    };
+    let address = listener.local_addr().unwrap();
+    let network = allow_block(
+        AllowedProtocol::Tcp,
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        128,
+        address.port(),
+    );
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        network,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(!accepted_nothing(&listener).unwrap());
 }
 
 /// The checks of a list that holds only `UDP:<ip>:<port>`: a UDP `sendto` to the
@@ -2206,16 +2282,8 @@ fn the_probe_may_use_the_port_of_any_rule_for_the_address() {
     let tcp_address = tcp.local_addr().unwrap();
     let udp_address = udp.local_addr().unwrap();
     let network = NetworkAccess::Allow(Arc::new(AllowList::new([
-        AllowEntry {
-            address: tcp_address.ip(),
-            port: tcp_address.port(),
-            protocol: AllowedProtocol::Tcp,
-        },
-        AllowEntry {
-            address: udp_address.ip(),
-            port: udp_address.port(),
-            protocol: AllowedProtocol::Udp,
-        },
+        AllowEntry::host(tcp_address.ip(), tcp_address.port(), AllowedProtocol::Tcp),
+        AllowEntry::host(udp_address.ip(), udp_address.port(), AllowedProtocol::Udp),
     ])));
     for destination in [tcp_address, udp_address] {
         let request = probe(&workspace.root, destination, network.clone()).unwrap();
@@ -2302,13 +2370,7 @@ fn getaddrinfo_runs_under_tcp_rules() {
     let address = listener.local_addr().unwrap();
     let second = SocketAddr::from(([127, 0, 0, 2], address.port()));
     let network = NetworkAccess::Allow(Arc::new(AllowList::new([address, second].map(
-        |destination| {
-            AllowEntry {
-                address: destination.ip(),
-                port: destination.port(),
-                protocol: AllowedProtocol::Tcp,
-            }
-        },
+        |destination| AllowEntry::host(destination.ip(), destination.port(), AllowedProtocol::Tcp),
     ))));
     let port = address.port().to_string();
     for service in [Some(port.as_str()), None] {

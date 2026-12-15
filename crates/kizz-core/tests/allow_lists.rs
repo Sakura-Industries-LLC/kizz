@@ -40,9 +40,9 @@ use kizz_core::{
 use kizz_resolve::{HostName, NameLookup, fake::FakeLookup};
 use kizz_store::Store;
 use kizz_trace::{
-    AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, Cancellation, CapturedOutput,
-    EchoSink, ExtendedAttributes, FirstReads, MachineState, NetworkAccess, RunRequest, RunResult,
-    Termination, TraceError, Tracer,
+    AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, CallKind, Cancellation,
+    CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, MachineState, NetworkAccess,
+    Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -256,8 +256,19 @@ fn entry(
     address: &str,
     port: u16,
 ) -> TestResult<AllowEntry> {
+    Ok(AllowEntry::host(ip(address)?, port, protocol))
+}
+
+/// The entry for `protocol`, the block `address/prefix` and `port`.
+fn block(
+    protocol: AllowedProtocol,
+    address: &str,
+    prefix: u8,
+    port: u16,
+) -> TestResult<AllowEntry> {
     Ok(AllowEntry {
         address: ip(address)?,
+        prefix,
         port,
         protocol,
     })
@@ -403,6 +414,55 @@ fn no_nameserver_gives_no_allowance() -> TestResult {
     let report = fixture.build(&tracer, &lookups)?;
     assert_eq!(report.outcome, BuildOutcome::Succeeded);
     assert_eq!(tracer.access("tool empty")?, allow(Vec::new()));
+    Ok(())
+}
+
+/// A step whose rules are only blocks and IP literals gets one entry for each
+/// block, with its rule's protocol and port, beside the port 53 allowance of the
+/// system nameservers, and asks no resolver: a block is never looked up.
+#[test]
+fn blocks_are_entries_and_are_never_looked_up() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[(
+        "Blocks",
+        "run(\"tool\", \"blocks\", network = [\"TCP:140.82.112.0/20:22\", \
+         \"UDP:[2a0a:a440::/29]:443\", \"192.30.252.0/22\", \"10.0.0.1\"])",
+    )])?;
+    let fake = resolver()?;
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![fake.clone()];
+    let tracer = FakeTracer::default();
+    let nameservers = vec![ip("127.0.0.53")?];
+    let report = fixture.build_with_nameservers(&tracer, &lookups, &nameservers)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(
+        tracer.access("tool blocks")?,
+        allow(vec![
+            block(AllowedProtocol::Tcp, "140.82.112.0", 20, 22)?,
+            block(AllowedProtocol::Udp, "2a0a:a440::", 29, 443)?,
+            block(AllowedProtocol::Any, "192.30.252.0", 22, 443)?,
+            entry(AllowedProtocol::Any, "10.0.0.1", 443)?,
+            entry(AllowedProtocol::Udp, "127.0.0.53", 53)?,
+            entry(AllowedProtocol::Tcp, "127.0.0.53", 53)?,
+        ])
+    );
+    assert_eq!(fake.calls(), Vec::<Vec<HostName>>::new());
+    let NetworkAccess::Allow(list) = tracer.access("tool blocks")? else {
+        return Err("no allow-list".into());
+    };
+    // The nameserver keeps port 53 beside the blocks, and a block allows only its
+    // own port.
+    let at = |text: &str| -> TestResult<std::net::SocketAddr> { Ok(text.parse()?) };
+    assert!(list.allows(CallKind::Send, Some(Protocol::Udp), at("127.0.0.53:53")?));
+    assert!(list.allows(
+        CallKind::Connect,
+        Some(Protocol::Tcp),
+        at("140.82.120.9:22")?
+    ));
+    assert!(!list.allows(
+        CallKind::Connect,
+        Some(Protocol::Tcp),
+        at("140.82.120.9:53")?
+    ));
     Ok(())
 }
 

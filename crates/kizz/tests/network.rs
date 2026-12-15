@@ -21,8 +21,9 @@
 use std::{
     error::Error,
     fmt::Write as _,
-    fs, io,
-    net::{Ipv4Addr, TcpListener, UdpSocket},
+    fs,
+    io::{self, Write as _},
+    net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket},
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -220,5 +221,90 @@ fn a_cache_hit_of_a_step_is_not_checked_or_denied() -> TestResult {
         "{hit:?}"
     );
     assert!(!accepted(&listener)?, "the hit connected: {hit:?}");
+    Ok(())
+}
+
+/// Whether a build `run` failed only because the tracer could not inspect the
+/// socket, as when a seccomp filter installed before kizz's own refuses
+/// `pidfd_getfd`, and `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS` is `1`, which then skips
+/// the test with a notice.
+fn skipped_uninspectable(run: &Run) -> TestResult<bool> {
+    let skip =
+        std::env::var_os("KIZZ_TEST_SKIP_BLOCKED_SYSCALLS").is_some_and(|value| value == "1");
+    if skip && run.status != Some(0) && run.stdout.contains("socket not inspected") {
+        writeln!(
+            io::stderr(),
+            "NOTICE: the tracer could not inspect the socket, as when a seccomp filter \
+             installed before kizz's own refuses `pidfd_getfd`, so \
+             KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1 skipped the test"
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// A step whose list holds only a block that holds its destination,
+/// `TCP:127.0.0.0/8:<port>`, connects to the loopback listener; a step whose
+/// block does not hold it, `TCP:10.0.0.0/8:<port>`, is denied, reaches nothing,
+/// and the failure names the block among the rules; `TCP:[::1/128]:<port>`
+/// allows a connect to `::1`.
+#[test]
+fn a_block_rule_allows_only_the_addresses_in_it() -> TestResult {
+    let (listener, port) = tcp_listener()?;
+    let connect = |rule: &str| -> TestResult<Run> {
+        let project = Project::new()?;
+        project.kizz_md(&[(
+            "Connect",
+            &format!(
+                "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = \
+                 [\"{rule}\"], expect = [0])"
+            ),
+        )])?;
+        project.build()
+    };
+
+    let inside = connect(&format!("TCP:127.0.0.0/8:{port}"))?;
+    if skipped_uninspectable(&inside)? {
+        return Ok(());
+    }
+    assert_eq!(inside.status, Some(0), "{inside:?}");
+    assert!(!inside.stdout.contains("denied"), "{inside:?}");
+    assert!(accepted(&listener)?, "no connection: {inside:?}");
+
+    let outside = connect(&format!("tcp:10.0.0.0/8:{port}"))?;
+    assert_eq!(outside.status, Some(1), "{outside:?}");
+    assert!(
+        outside.stdout.contains("network call denied: connect to ")
+            && outside.stdout.contains(&format!("127.0.0.1:{port}"))
+            && outside.stdout.contains(&format!(
+                "the step's network rules: network=[\"TCP:10.0.0.0/8:{port}\"]"
+            )),
+        "{outside:?}"
+    );
+    assert!(
+        !accepted(&listener)?,
+        "the denied step connected: {outside:?}"
+    );
+
+    let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+        writeln!(io::stderr(), "NOTICE: cannot listen on ::1, skipped")?;
+        return Ok(());
+    };
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let project = Project::new()?;
+    project.kizz_md(&[(
+        "Connect",
+        &format!(
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/::1/{port}\", network = \
+             [\"TCP:[::1/128]:{port}\"], expect = [0])"
+        ),
+    )])?;
+    let run = project.build()?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(accepted(&listener)?, "no connection: {run:?}");
     Ok(())
 }
