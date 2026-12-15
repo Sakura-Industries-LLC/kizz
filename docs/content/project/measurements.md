@@ -392,20 +392,49 @@ with the timing lines that `KIZZ_CACHE_TIMINGS=1` prints (see [the reference](@/
   and the `kizz` command cannot be told to use it.
   As an estimate only, `cp -r --reflink=never` of the busy database, 371 MB at the time, took 150 to 179 ms,
   against 5 to 12 ms for `cp -r --reflink=always`.
-* The merge applies about 100,000 journal entries per second, all in the canonical database while `kizz.lock` is held.
+* The merge of Step 18's runs applied about 100,000 journal entries per second,
+  all in the canonical database while `kizz.lock` is held.
   A fully cached build writes 100,100 entries: each hit re-stamps its step record (Q13),
   and each task writes its positions and record.
   The occasional slow merge of a small build is SurrealKV compacting its L0 tables (below).
 
+### A shorter merge
+
+About 60 % of that merge was the check of the markers of each journal entry,
+which read every reset marker of the database and decoded the step record's owners once per entry.
+The merge now reads the reset markers once, before the first entry, since none can be written while it holds `kizz.lock`,
+and decodes a step record's owners only when a reset marker exists.
+It still looks up each key's delete marker, and it applies, skips and drops the same entries as before.
+The runs below used the same busy cache and method,
+with the kizz of commit `27df4f5c3ab7ade1b15ee55ae44204cc8ac9bdd2` ("before") and the same with this change ("after"),
+each installed by `./bootstrap.sh --root`.
+
+| Run | Journal entries | Merge before | Merge after |
+| --- | --- | --- | --- |
+| Fully cached build, ZFS | 100,100, all applied | 5 runs: 899 to 1,165 ms, median 1,028 ms; 5 more: 925 to 1,068 ms, median 1,019 ms | 5 runs: 379 to 433 ms, median 389 ms |
+| First build, 50,000 steps run, ZFS | 100,100, all applied | 738 ms (Step 18, 1 run) | 417 ms (1 run) |
+| One-step build on the busy cache, ZFS | 4 | 5 ms; 82 to 160 ms in 3 of 12 runs (Step 18) | 5.5 to 5.8 ms; 87 ms in 1 of 6 runs |
+
+The 20 fully cached builds of Step 18 above, median 1,006 ms, are a "before" too.
+The merge of a fully cached build now holds `kizz.lock` for about 0.4 seconds instead of 1, and small merges did not get slower.
+Larger merge transactions were measured as well, 4,096, 65,536 and 1,048,576 entries, with a temporary timing probe built in
+(medians 1,115, 1,592 and 1,557 ms).
+Against 256 entries with the same probe
+(medians 1,104 and 1,235 ms in two sets of runs),
+4,096 was no faster and the two larger sizes were slower: a large write set costs more to commit than the commits it saves,
+which take no sync each; so a merge transaction stays at 256 entries, and the canonical database is synced once,
+at the end of the merge.
+
 ### A fully cached build
 
 The fully cached build of the 50,000 steps took 5.7 to 6.3 seconds of wall time, median 5.8 seconds, over 20 runs.
-Of that, kizz's own build line reports 4.4 to 4.9 seconds; the merge takes about 1 second and the clone 0.03 seconds.
-The 1-second merge is the cost of the re-stamped hits in the canonical database, under `kizz.lock`;
+Of that, kizz's own build line reports 4.4 to 4.9 seconds; the merge took about 1 second, now about 0.4 (above),
+and the clone 0.03 seconds.
+The merge is the cost of the re-stamped hits in the canonical database, under `kizz.lock`;
 the re-stamp writes inside the build are part of the 4.4 seconds.
 
-The same build before this plan was not measured: no kizz from before phase 26 could be run within this measurement's rules,
-which allow only this branch's kizz (see the follow-up below).
+The same build before this plan is not measured: the comparison that Q13 asked for was dropped by decision,
+and no kizz from before phase 26 was built for it.
 For scale only, phase 9 measured 9 seconds for 50,000 cached steps with a much older kizz, which is not a comparison.
 
 ### L0 tables between compactions
@@ -424,10 +453,10 @@ For scale only, phase 9 measured 9 seconds for 50,000 cached steps with a much o
 What the numbers say about Q1: the limit of 8 is a backstop that SurrealKV's own L0 compaction keeps out of reach,
 so compactions of the merge path come from `COMPACT_INTERVAL` alone; nothing measured calls for another value.
 
-### Follow-up work of the cache clones
+### Decisions on the cache clones measurements
 
-1. A fully cached build before and after phase 26 (Q13) needs a kizz from before the phase, which this measurement could not run;
-   it is reported to the planner.
-2. The merge of a fully cached build, 1 second for 100,100 entries under `kizz.lock`, is where a busy cache spends its lock time.
-   Merging only the step records whose hit adds information, or batching larger, would shorten it;
-   that touches Q13 and is reported to the planner, not applied.
+1. The comparison of a fully cached build before and after phase 26 (Q13) was dropped by decision;
+   no kizz from before the phase is measured.
+2. The merge of a fully cached build, which held `kizz.lock` for about 1 second for 100,100 entries,
+   was shortened by reading the reset markers once per merge
+   (see [A shorter merge](#a-shorter-merge)); every hit is still re-stamped and merged.

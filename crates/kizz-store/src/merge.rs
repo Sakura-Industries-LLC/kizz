@@ -13,9 +13,12 @@
 //! Then it applies the clone's journal, key by key. The clone's side of a key is its
 //! value with the value's stamp, or, for a delete, the stamp of the delete. The
 //! canonical side is the newest of the stamp of its value and of the markers that
-//! apply to the key ([`Txn::marker_for`](crate::Txn::marker_for)), which reads the
-//! owners of a step record from the clone's value, so a record that a path reset
-//! covers is dropped. The larger stamp wins, by byte order:
+//! apply to the key, by the rule of [`Txn::marker_for`](crate::Txn::marker_for): the
+//! key's own delete marker, read for each key, and the reset markers, which the
+//! merge reads once before the first entry, since none can be written while it
+//! holds `kizz.lock`. The owners of a step record are read from the clone's value,
+//! and only when a reset marker exists, so a record that a path reset covers is
+//! dropped. The larger stamp wins, by byte order:
 //!
 //! * a winning write replaces the canonical value whole, with the clone's stamp, and
 //!   removes the key's delete marker;
@@ -66,7 +69,10 @@ use crate::{
 /// temporary deletes it.
 pub const MAX_MERGE_ATTEMPTS: u32 = 3;
 
-/// The most journal entries that one transaction of a merge applies.
+/// The most journal entries that one transaction of a merge applies. Larger
+/// transactions were measured slower (4,096, 65,536 and 1,048,576 entries against
+/// 256, on a merge of 100,100 entries): a large write set costs more to commit
+/// than the commits it saves, which take no sync each.
 pub const MERGE_BATCH: usize = 256;
 
 /// What a merge did with the clone's journal.
@@ -218,6 +224,10 @@ pub fn merge(
     let stop_after = hooks::stop_after();
     let source = clone.read()?;
     let mut txn = canonical.write()?;
+    // Read once for the whole merge: a reset marker is written only under
+    // `kizz.lock`, which the caller holds until the merge ends, so the list cannot
+    // change while the journal is applied. A stopped merge reads it again.
+    let resets = txn.reset_markers()?;
     let mut in_txn = 0_usize;
     for (key, stamp, entry) in &journal {
         if stop_after.is_some_and(|after| report.applied >= after) {
@@ -244,7 +254,11 @@ pub fn merge(
         };
         let clone_stamp = value.as_ref().map_or(*stamp, |value| value.stamp);
         let current = txn.get_raw(key)?.map(|current| current.stamp);
-        let marker = txn.marker_for(key, value.as_ref().map(|value| value.record.as_slice()))?;
+        let marker = txn.marker_with(
+            key,
+            value.as_ref().map(|value| value.record.as_slice()),
+            &resets,
+        )?;
         match current.max(marker) {
             Some(newest) if newest == clone_stamp => {
                 report.skipped = report.skipped.saturating_add(1);

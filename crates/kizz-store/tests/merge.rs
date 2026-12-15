@@ -426,6 +426,142 @@ fn records_that_a_later_reset_or_clean_removed_are_dropped() {
     clone.delete().unwrap();
 }
 
+/// The key of the `n`th step record that fills the first transaction of the reset
+/// test: it sorts before the keys of that test's other step records.
+fn filler_key(n: usize) -> StepKey {
+    let mut key = [0_u8; 32];
+    for (byte, value) in key.iter_mut().skip(1).zip(n.to_be_bytes()) {
+        *byte = value;
+    }
+    StepKey(key)
+}
+
+/// The reset markers, read once at the start of the merge, still drop a covered
+/// step record that lies after the first transaction: a clone that wrote more
+/// than one transaction's worth of step records outside `/r`, whose keys sort
+/// first in the journal, then a step record of a task under `/r`, then one of a
+/// task outside it; the canonical store gets a reset marker of `/r` after them,
+/// and the clone then writes another step record under `/r`, newer than the
+/// marker. Only the record that the marker covers is dropped.
+#[test]
+fn the_reset_markers_read_once_drop_a_covered_record_in_a_later_transaction() {
+    let many = MERGE_BATCH.saturating_add(10);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(dir.path(), |_| {});
+    let (clone, store) = take_clone(&cache);
+    let mut txn = store.write().unwrap();
+    for n in 1..=many {
+        txn.put(&filler_key(n), &step("/k", 5, Stamp::now().unwrap(), None))
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    let covered = StepKey([0xF2; 32]);
+    let outside = StepKey([0xF3; 32]);
+    let newer = StepKey([0xF4; 32]);
+    put_step(
+        &store,
+        &covered,
+        &step("/r/a", 2, Stamp::now().unwrap(), None),
+    );
+    put_step(
+        &store,
+        &outside,
+        &step("/k", 3, Stamp::now().unwrap(), None),
+    );
+    let canonical = Store::open(&cache).unwrap();
+    let mut txn = canonical.write().unwrap();
+    txn.put(&PathKey(PathBuf::from("/r")), &ResetMarker)
+        .unwrap();
+    txn.commit().unwrap();
+    put_step(
+        &store,
+        &newer,
+        &step("/r/b", 4, Stamp::now().unwrap(), None),
+    );
+    let covered_key = database_key::<StepRecord>(&covered);
+    let position = store
+        .journal()
+        .unwrap()
+        .iter()
+        .position(|(key, ..)| *key == covered_key)
+        .unwrap();
+    assert!(position >= MERGE_BATCH, "{position}");
+
+    assert_eq!(merge(&store, &canonical).unwrap(), MergeReport {
+        entries: many.saturating_add(3),
+        applied: many.saturating_add(2),
+        skipped: 0,
+        dropped: 1,
+    });
+    assert_eq!(get_step(&canonical, &covered), None);
+    assert_eq!(get_step(&canonical, &outside).unwrap().1.total_runs, 3);
+    assert_eq!(get_step(&canonical, &newer).unwrap().1.total_runs, 4);
+    for n in 1..=many {
+        assert_eq!(
+            get_step(&canonical, &filler_key(n)).unwrap().1.total_runs,
+            5
+        );
+    }
+    assert_no_journal(&canonical);
+    store.close().unwrap();
+    canonical.close().unwrap();
+    clone.delete().unwrap();
+}
+
+/// A merge into a canonical store with no reset marker at all applies the clone's
+/// step records, and a delete marker still drops the key it marks.
+#[test]
+fn without_reset_markers_step_records_arrive_and_a_delete_marker_drops_its_key() {
+    let cleaned = StepKey([1; 32]);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(dir.path(), |store| {
+        put_step(
+            store,
+            &cleaned,
+            &step("/w/x", 1, Stamp::now().unwrap(), None),
+        );
+    });
+    let (clone, store) = take_clone(&cache);
+    let first = StepKey([2; 32]);
+    let second = StepKey([3; 32]);
+    let first_record = step("/r/a", 2, Stamp::now().unwrap(), None);
+    let second_record = step("/k", 3, Stamp::now().unwrap(), None);
+    put_step(&store, &first, &first_record);
+    put_step(&store, &second, &second_record);
+    put_step(
+        &store,
+        &cleaned,
+        &step("/w/x", 4, Stamp::now().unwrap(), None),
+    );
+    let canonical = Store::open(&cache).unwrap();
+    let mut txn = canonical.write().unwrap();
+    txn.delete_marked::<StepRecord>(&cleaned).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        canonical
+            .read()
+            .unwrap()
+            .scan::<ResetMarker>(&[])
+            .unwrap()
+            .len(),
+        0
+    );
+
+    assert_eq!(merge(&store, &canonical).unwrap(), MergeReport {
+        entries: 3,
+        applied: 2,
+        skipped: 0,
+        dropped: 1,
+    });
+    assert_eq!(get_step(&canonical, &first).unwrap().1, first_record);
+    assert_eq!(get_step(&canonical, &second).unwrap().1, second_record);
+    assert_eq!(get_step(&canonical, &cleaned), None);
+    assert_no_journal(&canonical);
+    store.close().unwrap();
+    canonical.close().unwrap();
+    clone.delete().unwrap();
+}
+
 /// Builds the cache of the stop test in `dir`: a canonical newer value for one key,
 /// and a clone that wrote five keys with given stamps, two of them deleted again.
 fn stop_scenario(dir: &Path) -> (PathBuf, CacheClone, Store) {

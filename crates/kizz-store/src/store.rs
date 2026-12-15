@@ -372,6 +372,11 @@ pub struct RawValue {
     pub record: Vec<u8>,
 }
 
+/// The reset markers of a database, each directory with its stamp, as
+/// [`Txn::reset_markers`] read them once, for [`Txn::marker_with`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResetMarkers(Vec<(PathBuf, Stamp)>);
+
 /// How many entries of each family a set of cache entries holds, and how many tasks
 /// they belong to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1299,6 +1304,10 @@ impl Txn<'_> {
     /// No reset marker applies to the other families. `record` is read only for a
     /// step record.
     ///
+    /// It reads every reset marker of the database for each call; the merge, which
+    /// checks many keys while no reset marker can change, reads them once and checks
+    /// each key by the same rule.
+    ///
     /// # Errors
     ///
     /// [`StoreError::Database`] when the read fails, [`StoreError::MalformedKey`] when
@@ -1309,9 +1318,61 @@ impl Txn<'_> {
         key: &[u8],
         record: Option<&[u8]>,
     ) -> Result<Option<Stamp>, StoreError> {
+        self.newest_marker(key, record, None)
+    }
+
+    /// Every reset marker of the database, with its directory and stamp, read once,
+    /// for [`Txn::marker_with`]. The list stays right only while no reset marker can
+    /// be written: a reset marker is written only under `kizz.lock`, so a caller
+    /// that holds `kizz.lock` for as long as it uses the list, as the merge does,
+    /// sees no change.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, [`StoreError::MalformedKey`] when
+    /// a reset marker's key cannot be decoded, and [`StoreError::Decode`] when a
+    /// marker cannot be decoded.
+    pub(crate) fn reset_markers(&self) -> Result<ResetMarkers, StoreError> {
+        Ok(ResetMarkers(
+            self.scan_stamped::<ResetMarker>(&[])?
+                .into_iter()
+                .map(|(PathKey(dir), stamp, ResetMarker)| (dir, stamp))
+                .collect(),
+        ))
+    }
+
+    /// As [`Txn::marker_for`], with the reset markers taken from `resets`, read
+    /// earlier by [`Txn::reset_markers`], instead of from the database; the key's
+    /// delete marker is still read from the database. When `resets` is empty, no
+    /// reset marker can apply, and a step record's `record` is not decoded.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// the delete marker cannot be decoded, or `record` when it is read.
+    pub(crate) fn marker_with(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+        resets: &ResetMarkers,
+    ) -> Result<Option<Stamp>, StoreError> {
+        self.newest_marker(key, record, Some(resets))
+    }
+
+    /// The rule of [`Txn::marker_for`], with the reset markers from `resets` when
+    /// given, and else read from the database.
+    fn newest_marker(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+        resets: Option<&ResetMarkers>,
+    ) -> Result<Option<Stamp>, StoreError> {
         let mut newest = self
             .get_stamped::<DeleteMarker>(&DeletedKey(key.to_vec()))?
             .map(|(stamp, DeleteMarker)| stamp);
+        if resets.is_some_and(|resets| resets.0.is_empty()) {
+            return Ok(newest);
+        }
         let Some(family) = Family::of_key(key) else {
             return Ok(newest);
         };
@@ -1350,10 +1411,22 @@ impl Txn<'_> {
                 return Ok(newest);
             },
         };
-        for (PathKey(dir), stamp, ResetMarker) in self.scan_stamped::<ResetMarker>(&[])? {
-            if covered(&dir) && newest.is_none_or(|newest| stamp > newest) {
+        let mut consider = |dir: &Path, stamp: Stamp| {
+            if covered(dir) && newest.is_none_or(|newest| stamp > newest) {
                 newest = Some(stamp);
             }
+        };
+        match resets {
+            Some(resets) => {
+                for (dir, stamp) in &resets.0 {
+                    consider(dir, *stamp);
+                }
+            },
+            None => {
+                for (PathKey(dir), stamp, ResetMarker) in self.scan_stamped::<ResetMarker>(&[])? {
+                    consider(&dir, stamp);
+                }
+            },
         }
         Ok(newest)
     }
