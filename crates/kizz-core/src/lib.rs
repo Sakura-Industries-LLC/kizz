@@ -197,4 +197,6 @@ pub use tasks::{
     TaskOptions, doc_summary, parse_tasks,
 };
 pub use warning::Warning;
-pub use why::{WhyNameLookup, WhyReport, WhyStep, WhyTask, task_lines, why, why_at, why_by_name};
+pub use why::{
+    StepMetadata, WhyNameLookup, WhyReport, WhyStep, WhyTask, task_lines, why, why_at, why_by_name,
+};

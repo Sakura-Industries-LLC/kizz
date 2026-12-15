@@ -22,6 +22,7 @@ mod list;
 mod markdown;
 mod resolvers;
 mod run;
+mod session;
 mod signals;
 mod ui;
 mod why;

@@ -1459,8 +1459,15 @@ fn a_step_record_read_back_holds_every_field() -> TestResult {
     assert_eq!(stored.output, RecordedOutput::Merged {
         output: b"out \xff err\n".to_vec(),
     });
-    let ran_at = u128::from(stored.ran_at_nanos);
-    assert!(before.as_nanos() <= ran_at && ran_at <= after.as_nanos());
+    let finished = u128::from(stored.run_finished.millis());
+    assert!(before.as_millis() <= finished && finished <= after.as_millis());
+    assert_eq!(
+        u128::from(stored.run_started),
+        finished - u128::from(kizz_store::run_millis(stored.duration_nanos))
+    );
+    assert_eq!(stored.total_runs, 1);
+    assert_eq!(stored.total_hits, 0);
+    assert_eq!(stored.last_hit, None);
     assert!(
         u128::from(stored.duration_nanos) <= after.as_nanos().saturating_sub(before.as_nanos())
     );

@@ -355,10 +355,37 @@ the machine architecture and the CPU model.
 If any of them differs later, kizz refuses to use the cache, names each value that differs, and exits with status 2.
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
 
+## Builds that share the cache
+
+Several builds and runs can use one cache at the same time, and none waits for another to finish.
+Each holds the cache lock only for moments: at its start, to copy the cache database into a clone of its own, and at its end,
+to merge its clone back.
+While its tasks run, a build reads and writes only its clone of the cache database,
+so a build starts from everything that was merged before it began;
+the fetched content and the stored outputs stay shared at the cache's root.
+When another command holds the lock, kizz says which process it waits for.
+
+The merge follows one rule: for each entry that the build wrote, the newest result wins,
+whether it is the build's own or one that another build merged in the meantime.
+A step record wins or loses whole, and an entry under a path that `kizz cache reset` reset after the build began is dropped.
+A wrong pick costs only a rerun, never a wrong result,
+because a step record is reused only when every input it recorded still matches the disk.
+
+* A build's or a run's results show in `kizz why`, and reach other builds and runs, once it has merged.
+* A build interrupted with Ctrl-C still merges.
+  A build that was killed or crashed leaves its clone, and the next build or run merges it.
+* A merge that fails leaves the build's exit status alone and prints, on standard error,
+  `this run's results were not merged into the cache yet:` and the reason; later builds and runs try again, three times in all,
+  and a clone of a cache that was since wiped with `kizz cache reset --all` is dropped with a notice.
+* `kizz cache clean` and `kizz cache reset` wait until no build or run is live.
+
+The cache does not make two builds in the same worktree safe: their commands still overwrite each other's files.
+[The clone and the merge](@/reference/command-line.md#the-clone-and-the-merge) gives every rule.
+
 ## Fetched content
 
 Remote modules and the files that `fetch()` brings in are kept in the fetch store, a part of the cache,
-under the same lock and the same [cache identity](#the-cache-identity) as every other record:
+with the same [cache identity](#the-cache-identity) as every other record:
 
 * A source record for each canonical URL holds what kizz last fetched from it: its content, its revision,
   what the next check compares, and when it was last checked successfully.
@@ -394,6 +421,8 @@ which [`network`](@/reference/starlark.md#network) governs.
 The cache only grows during builds.
 These commands clean it up; they change cache entries only, never project files,
 except for the one case of [mirrors](#cleaning-up-mirrors) below.
+`kizz cache clean` and `kizz cache reset` wait until no build or run is live, delete unread what crashed builds left behind,
+and compact the cache when they are done.
 
 * `kizz cache clean` removes the entries about files and dependencies that existed when kizz recorded them but no longer exist.
   A step record that depends on such a file is removed as a whole.
@@ -406,6 +435,10 @@ except for the one case of [mirrors](#cleaning-up-mirrors) below.
   their recorded fetches included, and the destination records of the mirrors under it.
   It keeps the source records, the fetched content and the git repositories, which builds share by URL.
 * `kizz cache reset --all` wipes the whole cache, the fetch store and the git repositories with their `refs/kizz/` refs included.
+* `kizz cache optimize` merges what crashed builds and runs left behind, then compacts the cache database,
+  which frees the space of deleted entries and makes it faster to read.
+  It runs while builds are live, and prints, for example, `cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s`.
+  Builds compact the cache on their own from time to time, so it is rarely needed.
 
 Both resets show what they will remove and ask for confirmation first.
 `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.
@@ -457,9 +490,14 @@ Kizz says why it ran each command, so nobody has to guess why something keeps re
   for cached commands too, one path or name to a line.
 * `--verbose` also lists the cached commands, prints the detail of each status under its line, at most 20 entries of a list,
   and shows the values of changed environment variables.
-* `kizz why [path]` prints the reasons that the most recent build stored, for the tasks under the path.
+* `kizz why [path]` prints the reasons that the most recent build stored, for the tasks under the path,
+  once that build has [merged](#builds-that-share-the-cache) its results.
   It also lists each step's untracked `/proc` and `/sys` accesses, its connections, its ignored accesses,
   and the system calls it made that the tracer does not know.
+  Under each step's ending, one line gives the history of the step's record: how often it was restored from the cache and when last,
+  and how often it ran, when last, and how long it took.
+  That line is the record's history, not this build's verdict:
+  a step that ran in this build can still say `cached; 3 hits` from earlier builds, and the line after it says what this build did.
 
 When a step runs again because of a file that it, or another step, writes on every build, the explanation says so.
 A step that runs again in consecutive builds for the same self-inflicted reason gets a loud warning,

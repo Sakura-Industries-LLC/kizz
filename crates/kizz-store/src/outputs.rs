@@ -10,7 +10,9 @@
 //!   renamed into `content/`.
 //!
 //! [`OutputFiles`] comes only from an open [`Store`] through [`Store::output_files`],
-//! under the cache lock. `kizz cache clean` and `kizz cache reset` prune unreferenced
+//! whatever directory its database is in; live runs may share the blobs at once,
+//! since every write goes to a temporary file that is then renamed into place.
+//! `kizz cache clean` and `kizz cache reset` prune unreferenced
 //! blobs with [`OutputFiles::remove_unreferenced`] and [`OutputFiles::remove_temporary`];
 //! [`Store::wipe`] removes the whole `outputs` directory.
 
@@ -64,12 +66,13 @@ fn failed(
 pub struct OutputFiles<'s> {
     /// `<cache>/outputs`
     root: PathBuf,
-    /// Borrow of the open store under the cache lock.
+    /// Borrow of the open store, whatever directory its database is in.
     store: PhantomData<&'s Store>,
 }
 
 impl Store {
-    /// Access the content-addressed output files of this store's cache directory.
+    /// Access the content-addressed output files of this store's cache directory,
+    /// whatever directory its database is in.
     #[must_use]
     pub fn output_files(&self) -> OutputFiles<'_> {
         OutputFiles {

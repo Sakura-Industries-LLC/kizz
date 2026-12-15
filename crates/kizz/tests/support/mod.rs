@@ -17,6 +17,10 @@
 //!
 //! The records of `kizz build --json` and `--output` are compared after
 //! [`untimed_records`] replaces the values of their time fields with `null`.
+//!
+//! The metadata line of each step of `kizz why` holds times since the epoch and
+//! durations; [`untimed_why`] replaces each with `TIME`, so the golden tests of
+//! `kizz why` keep its counts and its form.
 
 #![allow(
     clippy::disallowed_macros,
@@ -101,6 +105,50 @@ pub fn final_line(output: &str) -> String {
         .count();
     assert_eq!(finals, 1, "more than one final line:\n{output}");
     untimed_line(last).to_owned()
+}
+
+/// Whether `word` is a time since the epoch as `kizz why` shows it: seconds with
+/// nine decimals, such as `1764756131.000000000`.
+fn is_stamp(word: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    word.split_once('.')
+        .is_some_and(|(whole, part)| digits(whole) && part.len() == 9 && digits(part))
+}
+
+/// Whether `line` is the metadata line of a step in `kizz why`: `ran N times, …`,
+/// or `cached; N hits…` for a record that was hit.
+fn is_metadata_line(line: &str) -> bool {
+    let line = line.trim_start();
+    (line.starts_with("ran ") && line.contains(", last at ")) || line.starts_with("cached; ")
+}
+
+/// `output`, the standard output of `kizz why`, with every time since the epoch
+/// and every duration of each step's metadata line replaced by `TIME`, each line
+/// still ended with a newline. Every other line, and the counts of the metadata
+/// line, stay as they are.
+#[must_use]
+pub fn untimed_why(output: &str) -> String {
+    let mut text = String::new();
+    for line in output.lines() {
+        if is_metadata_line(line) {
+            let words: Vec<String> = line
+                .split(' ')
+                .map(|word| {
+                    let bare = word.trim_end_matches([',', ';']);
+                    if is_time(bare) || is_stamp(bare) {
+                        format!("TIME{}", word.strip_prefix(bare).unwrap_or_default())
+                    } else {
+                        word.to_owned()
+                    }
+                })
+                .collect();
+            text.push_str(&words.join(" "));
+        } else {
+            text.push_str(line);
+        }
+        text.push('\n');
+    }
+    text
 }
 
 /// Wait until the file `path` exists, for at most a minute: a test's command

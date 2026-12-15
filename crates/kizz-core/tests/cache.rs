@@ -473,6 +473,46 @@ impl Fixture {
         self.build_with(tracer, Cancellation::new(), steps)
     }
 
+    /// Run `steps` in one build with `tracer`, as one run of a task that then
+    /// finishes, as `kizz build` ends a task's run, which counts its cache hits.
+    fn build_finished(
+        &self,
+        tracer: &FakeTracer,
+        steps: &[&StepSpec],
+    ) -> TestResult<Vec<Result<StepOutcome, kizz_core::StepError>>> {
+        let store = self.store()?;
+        let engine = Engine::new(
+            tracer,
+            &store,
+            &NoEcho,
+            Cancellation::new(),
+            None,
+            &WorkerPool::new()?,
+        );
+        let task = engine.task(PROGRAM, self.dir()?);
+        let results = steps.iter().map(|step| task.execute(step)).collect();
+        task.finish(true)?;
+        drop(task);
+        drop(engine);
+        store.close()?;
+        Ok(results)
+    }
+
+    /// The record of `step`, the first occurrence in its task run, with the stamp
+    /// of its envelope.
+    fn stamped_record(
+        &self,
+        step: &StepSpec,
+    ) -> TestResult<(kizz_store::Stamp, StepRecord)> {
+        let store = self.store()?;
+        let record = store
+            .read()?
+            .get_stamped::<StepRecord>(&step_key(PROGRAM, step, 0)?)?
+            .ok_or("no record")?;
+        store.close()?;
+        Ok(record)
+    }
+
     /// The record of `step`, the first occurrence in its task run.
     fn record(
         &self,
@@ -704,12 +744,76 @@ fn a_touched_file_with_unchanged_content_is_a_hit_with_new_metadata() -> TestRes
     assert_eq!(observation(&after, &data)?.state, read_state(&data)?);
     assert!(after.recorded_at_nanos > before.recorded_at_nanos);
     assert_eq!(after.reason, before.reason);
-    assert_eq!(after.ran_at_nanos, before.ran_at_nanos);
+    assert_eq!(after.run_finished, before.run_finished);
+    assert_eq!(after.total_runs, before.total_runs);
+    assert_eq!(after.total_hits, before.total_hits + 1);
+    assert!(after.last_hit > Some(before.run_finished));
 
     let again = fixture.build(&tracer, &[&step])?;
     assert!(again.cached(0)?);
     assert_eq!(again.hashed, 0);
     assert_eq!(fixture.record(&step)?, Some(after));
+    Ok(())
+}
+
+/// A step that ran twice and was hit three times counts 2 runs and 3 hits, its
+/// cumulative run time is the sum of the two rounded durations, its second run
+/// finished after its first, its last hit came after its last run, and the stamp of
+/// its record's envelope is always the later of its last run and its last hit.
+#[test]
+fn runs_and_hits_are_counted_and_stamp_the_record() -> TestResult {
+    let fixture = Fixture::new()?;
+    let data = fixture.write_old("data.txt", "one")?;
+    let tracer = FakeTracer::reading(vec![data.clone()]);
+    let step = fixture.step(&["tool"])?;
+    let check_stamp = |(stamp, record): &(kizz_store::Stamp, StepRecord)| {
+        assert_eq!(
+            *stamp,
+            record
+                .last_hit
+                .map_or(record.run_finished, |hit| { hit.max(record.run_finished) })
+        );
+    };
+
+    fixture.build_finished(&tracer, &[&step])?;
+    let first = fixture.stamped_record(&step)?;
+    check_stamp(&first);
+    assert_eq!((first.1.total_runs, first.1.total_hits), (1, 0));
+    assert_eq!(first.1.last_hit, None);
+
+    fixture.write_old("data.txt", "second")?;
+    fixture.build_finished(&tracer, &[&step])?;
+    assert_eq!(tracer.runs(), 2);
+    let second = fixture.stamped_record(&step)?;
+    check_stamp(&second);
+    assert!(second.1.run_finished > first.1.run_finished);
+    assert_eq!(
+        second.1.cumulative_run_time,
+        kizz_store::run_millis(first.1.duration_nanos)
+            + kizz_store::run_millis(second.1.duration_nanos)
+    );
+
+    let mut hits = Vec::new();
+    for _ in 0..3 {
+        let results = fixture.build_finished(&tracer, &[&step])?;
+        let result = results.first().ok_or("no result")?;
+        assert!(result.as_ref().map_err(ToString::to_string)?.cached);
+        let hit = fixture.stamped_record(&step)?;
+        check_stamp(&hit);
+        hits.push(hit);
+    }
+    assert_eq!(tracer.runs(), 2);
+    let (stamp, last) = hits.last().ok_or("no hit")?;
+    assert_eq!(last.total_runs, 2);
+    assert_eq!(last.total_hits, 3);
+    assert_eq!(last.cumulative_run_time, second.1.cumulative_run_time);
+    assert_eq!(last.run_finished, second.1.run_finished);
+    assert!(last.last_hit > Some(last.run_finished));
+    assert_eq!(Some(*stamp), last.last_hit);
+    assert!(
+        hits.windows(2)
+            .all(|pair| matches!(pair, [earlier, later] if earlier.0 < later.0))
+    );
     Ok(())
 }
 
@@ -2414,13 +2518,12 @@ fn stamped(step: &StepSpec) -> StepSpec {
     }
 }
 
-/// The store's schema version stays 29, and `network` is in no step key: the
-/// same step with `network=True` and without it has one key, so the record of a
+/// The network policy changes no schema: `network` is in no step key, so the
+/// same step with `network=True` and without it has one key, and the record of a
 /// run with `network=True` is a cache hit for the step without it, which then
 /// runs nothing and is neither checked nor denied.
 #[test]
 fn network_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
-    assert_eq!(kizz_store::SCHEMA_VERSION, 29);
     let fixture = Fixture::new()?;
     let outcome = fixture.write_old("outcome", "connect")?;
     let tracer = outcome_tracer(outcome);

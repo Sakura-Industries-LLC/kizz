@@ -11,6 +11,7 @@ bavail
 bindv6only
 binfmt
 binprm
+bottommost
 bpaf
 cacache
 cacheinfo
@@ -197,6 +198,7 @@ FDCWD
 fdff
 febf
 fgetxattr
+FICLONE
 filesz
 flistxattr
 flowinfo
@@ -270,6 +272,8 @@ iovlen
 IPPROTO
 isdigit
 isnt
+journaled
+journaling
 JSET
 jsonl
 jsonschema
@@ -388,6 +392,9 @@ RDWR
 readlink
 readlinkat
 readv
+reflink
+reflinked
+reflinks
 reflog
 refspecs
 regs
@@ -486,6 +493,7 @@ sjbox
 sockaddr
 socketcall
 socklen
+sstables
 Starlark
 startswith
 statfs
@@ -512,6 +520,7 @@ timeformat
 TIOCSCTTY
 TIOCSWINSZ
 TKILL
+tmpfs
 tmpline
 totalram
 TRACECLONE
@@ -528,6 +537,7 @@ TRUNC
 TSTP
 uapi
 uncacheable
+undercount
 uninit
 uninspectable
 unistd

@@ -594,68 +594,6 @@ fn an_interrupted_run_exits_with_130_and_leaves_no_lock_file() -> TestResult {
     Ok(())
 }
 
-/// A build started while a run holds the cache lock waits, says at once what it
-/// waits for, and runs once the run ends, finding the run's result in the cache.
-#[test]
-fn a_build_waits_for_a_run_and_says_what_it_waits_for() -> TestResult {
-    let project = Project::new()?;
-    project.task(
-        "kizz.md",
-        "Hold",
-        "hold tags=[ci] runnable",
-        "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep \
-         0.1; i=$((i + 1)); done\")",
-    )?;
-    let (first, _, first_lines) = project.start(&["run", "hold"])?;
-
-    let mut second = project
-        .command("", &["build", "ci"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr = second.stderr.take().ok_or("no standard error")?;
-    let mut lines = BufReader::new(stderr).lines();
-    let waiting = lines.next().ok_or("the build ended without waiting")??;
-    assert!(
-        waiting.starts_with(&format!(
-            "waiting for the kizz cache, which is in use by process {} ",
-            first.id()
-        )),
-        "{waiting}"
-    );
-    assert!(
-        waiting.ends_with(" --color never --no-banner run hold"),
-        "{waiting}"
-    );
-
-    project.write("go", "")?;
-    let first_rest: Vec<String> = first_lines.collect::<Result<_, _>>()?;
-    let first = first.wait_with_output()?;
-    assert_eq!(first.status.code(), Some(0), "{first:?} {first_rest:?}");
-    assert_eq!(
-        first_rest.last().map(String::as_str),
-        Some("run succeeded: kizz.md:3 (Hold); 1 command ran, 0 cached"),
-        "{first_rest:?}"
-    );
-    let second = second.wait_with_output()?;
-    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
-    assert_eq!(second.status.code(), Some(0), "{second:?} {rest:?}");
-    let stdout = String::from_utf8_lossy(&second.stdout);
-    assert_eq!(
-        support::final_line(&stdout),
-        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached"
-    );
-    assert_eq!(
-        support::untimed(&stdout),
-        text(&[
-            "ok: 1 task unchanged",
-            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        ])
-    );
-    assert!(!project.has_lock_file());
-    Ok(())
-}
-
 /// How long a run of `kizz` that must fail at once may take before the test kills
 /// it and fails, so a usage error that waited for the cache lock cannot hang the
 /// test.

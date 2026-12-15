@@ -27,6 +27,16 @@ pub const FAIL_THREAD_STARTS: &str = "KIZZ_TEST_FAIL_THREAD_STARTS";
 /// read it.
 pub const TEST_FAULT: &str = "KIZZ_TEST_FAULT";
 
+/// The variable that makes the merge of a build's or a run's own clone fail on
+/// purpose, as a temporary failure would; only debug builds, which tests use, read
+/// it.
+pub const FAIL_MERGE: &str = "KIZZ_TEST_FAIL_MERGE";
+
+/// The variable that makes `kizz build` and `kizz run` print, on standard error,
+/// one line of timings for their clone of the cache and one for its merge, when
+/// its value is `1`.
+pub const CACHE_TIMINGS: &str = "KIZZ_CACHE_TIMINGS";
+
 /// The variable that lets the tracer's tests skip the checks of system calls that
 /// the tracer never saw; only those tests read it, never the `kizz` command.
 pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
@@ -43,12 +53,12 @@ pub const TEST_RESOLV_CONF: &str = "KIZZ_TEST_RESOLV_CONF";
 /// `PATH` in which `kizz execute` looks up its program, and in which the git fetcher
 /// finds `git`; `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, which `console`
 /// reads to decide whether to style standard output and standard error under
-/// `--color=auto`; and the names that the fetchers of remote modules read in the
-/// caller environment ([`kizz_fetch_net::VARIABLES`]): the proxies, upper- and
-/// lower-case, the trusted certificates, the GitHub token and API, and the S3 keys,
-/// region and endpoints; and [`DNS_SERVERS`], the extra DNS servers of `kizz build`
-/// and `kizz run`.
-pub const VARIABLES: [&str; 29] = [
+/// `--color=auto`; the switch of the cache timings; the names that the fetchers
+/// of remote modules read in the caller environment ([`kizz_fetch_net::VARIABLES`]):
+/// the proxies, upper- and lower-case, the trusted certificates, the GitHub token
+/// and API, and the S3 keys, region and endpoints; and [`DNS_SERVERS`], the extra
+/// DNS servers of `kizz build` and `kizz run`.
+pub const VARIABLES: [&str; 30] = [
     KIZZ_CACHE_DIR,
     XDG_CACHE_HOME,
     HOME,
@@ -57,6 +67,7 @@ pub const VARIABLES: [&str; 29] = [
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "TERM",
+    CACHE_TIMINGS,
     kizz_fetch_net::HTTPS_PROXY,
     kizz_fetch_net::HTTP_PROXY,
     kizz_fetch_net::ALL_PROXY,
@@ -82,10 +93,11 @@ pub const VARIABLES: [&str; 29] = [
 
 /// The variables that only the tests of kizz and its debug builds read, which the
 /// reference documents for developers.
-pub const DEVELOPER_VARIABLES: [&str; 4] = [
+pub const DEVELOPER_VARIABLES: [&str; 5] = [
     SKIP_BLOCKED_SYSCALLS,
     FAIL_THREAD_STARTS,
     TEST_FAULT,
+    FAIL_MERGE,
     TEST_RESOLV_CONF,
 ];
 

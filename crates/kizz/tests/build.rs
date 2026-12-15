@@ -626,10 +626,11 @@ fn a_cache_never_task_runs_in_every_build() -> TestResult {
         let why = project.run("", &["why"])?;
         assert_eq!(why.status, Some(0), "{why:?}");
         assert!(
-            why.stdout.contains(
-                "  step 1: `cat in.txt`\n    exit: 0\n    ran because:\n      its task is marked \
-                 `cache=never`\n"
-            ),
+            support::untimed_why(&why.stdout).contains(&format!(
+                "  step 1: `cat in.txt`\n    exit: 0\n    ran {build} times, last at TIME taking \
+                 TIME, TIME in total, TIME on average\n    ran because:\n      its task is \
+                 marked `cache=never`\n"
+            )),
             "{why:?}"
         );
     }
@@ -755,64 +756,6 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
         ])
     );
     assert_eq!(parent.stderr, "", "{parent:?}");
-    Ok(())
-}
-
-/// A second build waits for the first, says at once what it waits for, and runs
-/// once the first build ends.
-#[test]
-fn a_second_build_waits_for_the_first_and_says_what_it_waits_for() -> TestResult {
-    let project = Project::new()?;
-    project.kizz_md("", &[(
-        "Hold",
-        "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep \
-         0.1; i=$((i + 1)); done\")",
-    )])?;
-    let (first, first_lines) = project.start_build()?;
-
-    let mut second = project
-        .command("", &["build", "ci"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr = second.stderr.take().ok_or("no standard error")?;
-    let mut lines = BufReader::new(stderr).lines();
-    let waiting = lines
-        .next()
-        .ok_or("the second build ended without waiting")??;
-    assert!(
-        waiting.starts_with(&format!(
-            "waiting for the kizz cache, which is in use by process {} ",
-            first.id()
-        )),
-        "{waiting}"
-    );
-    assert!(
-        waiting.ends_with(" --color never --no-banner build ci"),
-        "{waiting}"
-    );
-
-    project.write("go", "")?;
-    let first_rest: Vec<String> = first_lines.collect::<Result<_, _>>()?;
-    let first = first.wait_with_output()?;
-    assert_eq!(first.status.code(), Some(0), "{first:?} {first_rest:?}");
-    assert_eq!(
-        first_rest.last().map(|line| support::untimed_line(line)),
-        Some("build succeeded: 1 task, 0 failed, 1 ran, 0 cached"),
-        "{first_rest:?}"
-    );
-    let second = second.wait_with_output()?;
-    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
-    assert_eq!(second.status.code(), Some(0), "{second:?} {rest:?}");
-    assert_eq!(rest, Vec::<String>::new());
-    assert_eq!(
-        support::untimed(&String::from_utf8_lossy(&second.stdout)),
-        text(&[
-            "ok: 1 task unchanged",
-            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        ])
-    );
-    assert!(!project.has_lock_file());
     Ok(())
 }
 

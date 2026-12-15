@@ -21,7 +21,7 @@
 )]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::CStr,
     fs,
     io::{BufRead as _, BufReader},
@@ -34,11 +34,13 @@ use std::{
 
 use kizz_store::{
     AccessBits, Attribute, Attributes, BuildId, CacheIdentity, Capture, ContentHash, DATABASE_DIR,
-    EntryCounts, FileMeta, IdentityDifference, IdentityKey, IdentityPart, Inventory, KernelRecord,
-    LastWriter, LearnedOrder, MachineStateRecord, MemoryRecord, Observation, Owner, PathKey,
-    PathState, PositionKey, ProgramPath, RecordedOutput, RunReason, SCHEMA_VERSION, SchemaKey,
-    SchemaVersion, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError,
-    TaskId, TaskRecord, Times, Verdict, WrittenBy, path_prefix,
+    DeleteMarker, DeletedKey, DestinationRecord, EntryCounts, Family, FileMeta, IdentityDifference,
+    IdentityKey, IdentityPart, Inventory, JournalChange, JournalEntry, KernelRecord, LastWriter,
+    LearnedOrder, MachineStateRecord, MemoryRecord, Observation, Owner, PathKey, PathState,
+    PositionKey, ProgramPath, Record, RecordedOutput, ResetMarker, RunReason, SCHEMA_VERSION,
+    SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord, Stamp, StepExit, StepKey,
+    StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Times,
+    Validator, Verdict, WrittenBy, database_key, path_prefix,
 };
 
 /// The variable that selects the helper mode of this test executable.
@@ -128,7 +130,7 @@ fn step_record(n: u8) -> StepRecord {
             stderr: Vec::new(),
         },
         duration_nanos: u64::from(n),
-        ran_at_nanos: u64::from(n),
+        run_started: u64::from(n),
         reason: RunReason::NeverRun,
         recorded_at_nanos: u64::from(n),
         failure: None,
@@ -136,19 +138,29 @@ fn step_record(n: u8) -> StepRecord {
         owners: [task(&format!("/w/{n}"), u32::from(n)), task("/w/shared", 0)].into(),
         unknown_system_calls: Vec::new(),
         connections: Vec::new(),
-        machine: MachineStateRecord {
-            kernel: Some(KernelRecord {
-                release: format!("6.{n}.0"),
-                version: "#1".to_owned(),
-            }),
-            memory: Some(MemoryRecord {
-                total: u64::from(n),
-                available: u64::from(n),
-            }),
-            ..MachineStateRecord::default()
-        },
+        machine: machine_state(n),
         rewritten: Vec::new(),
         outputs: None,
+        run_finished: Stamp::from_millis(u64::from(n)),
+        last_hit: None,
+        total_runs: u64::from(n),
+        cumulative_run_time: u64::from(n),
+        total_hits: u64::from(n),
+    }
+}
+
+/// A machine state with the kernel and the memory, which vary with `n`.
+fn machine_state(n: u8) -> MachineStateRecord {
+    MachineStateRecord {
+        kernel: Some(KernelRecord {
+            release: format!("6.{n}.0"),
+            version: "#1".to_owned(),
+        }),
+        memory: Some(MemoryRecord {
+            total: u64::from(n),
+            available: u64::from(n),
+        }),
+        ..MachineStateRecord::default()
     }
 }
 
@@ -168,7 +180,7 @@ fn task_record(n: u8) -> TaskRecord {
     TaskRecord {
         program_hash: [n; 32],
         succeeded: n.is_multiple_of(2),
-        build: BuildId(u64::from(n)),
+        build: BuildId::from_millis(u64::from(n)),
         steps: 1,
         line: u32::from(n),
         heading: None,
@@ -184,7 +196,7 @@ fn task_record(n: u8) -> TaskRecord {
 fn step_position(n: u8) -> StepPosition {
     StepPosition {
         step: StepKey([n; 32]),
-        build: BuildId(u64::from(n)),
+        build: BuildId::from_millis(u64::from(n)),
         verdict: Verdict::Cached,
         carried: Vec::new(),
     }
@@ -240,14 +252,14 @@ fn records_survive_closing_and_reopening_the_store() {
             step: StepKey([1; 32]),
             position: 0,
         },
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 1,
     })
     .unwrap();
     txn.put(&PathKey(PathBuf::from("/w/a/notes")), &LastWriter {
         task: task("/w/a", 0),
         by: WrittenBy::Program,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 2,
     })
     .unwrap();
@@ -292,7 +304,7 @@ fn records_survive_closing_and_reopening_the_store() {
         Some(LastWriter {
             task: task("/w/a", 0),
             by: WrittenBy::Program,
-            build: BuildId(1),
+            build: BuildId::from_millis(1),
             written_at_nanos: 2,
         })
     );
@@ -547,17 +559,17 @@ fn a_schema_version_mismatch_is_refused_and_the_cache_is_kept() {
     assert!(message.contains("kizz cache reset --all"), "{message}");
 }
 
-/// A cache of version 26, the version before step specifications held whether a
-/// command is interactive and runs had the interactive reason, is refused by this
-/// kizz with the message that names both versions and the reset command, and it is
-/// kept.
+/// A cache of version 30, the version before step records carried their step
+/// metadata, is refused by this kizz with the message that names both versions and
+/// the reset command, and it is kept; the inventory of `kizz cache reset --all`
+/// still counts it, and a wipe empties it.
 #[test]
-fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
-    assert_eq!(SCHEMA_VERSION, 29);
+fn a_version_30_cache_is_refused_with_both_versions_and_the_reset_command() {
+    assert_eq!(SCHEMA_VERSION, 31);
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     let mut txn = store.write().unwrap();
-    txn.put(&SchemaKey, &SchemaVersion { version: 28 }).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: 30 }).unwrap();
     txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
     txn.commit().unwrap();
     store.close().unwrap();
@@ -566,8 +578,8 @@ fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
     let message = error.to_string();
     assert!(
         matches!(error, StoreError::SchemaMismatch {
-            found: 28,
-            expected: 29,
+            found: 30,
+            expected: 31,
             ..
         }),
         "{error:?}"
@@ -575,15 +587,17 @@ fn a_version_28_cache_is_refused_with_both_versions_and_the_reset_command() {
     assert_eq!(
         message,
         format!(
-            "the cache database at `{}` has schema version 28, but this kizz uses schema \
-             version 29; run `kizz cache reset --all` to wipe the cache",
+            "the cache database at `{}` has schema version 30, but this kizz uses schema \
+             version 31; run `kizz cache reset --all` to wipe the cache",
             dir.path().join(DATABASE_DIR).display()
         )
     );
-    assert_eq!(
-        Store::inventory(dir.path()).unwrap().schema_version,
-        Some(28)
-    );
+    let inventory = Store::inventory(dir.path()).unwrap();
+    assert_eq!(inventory.schema_version, Some(30));
+    assert_eq!(inventory.entries.steps, 1);
+    Store::wipe(dir.path()).unwrap();
+    assert_eq!(Store::inventory(dir.path()).unwrap(), Inventory::default());
+    Store::open(dir.path()).unwrap().close().unwrap();
 }
 
 /// The inventory counts every family and the distinct tasks of a cache of another
@@ -625,7 +639,7 @@ fn the_inventory_counts_any_cache_and_a_wipe_empties_it() {
             step: StepKey([1; 32]),
             position: 0,
         },
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 1,
     })
     .unwrap();
@@ -702,6 +716,520 @@ fn threads_of_one_process_share_the_store() {
     for (key, record) in records {
         assert_eq!(record, step_record(key.0[1]));
     }
+}
+
+/// Two stores on one cache root, one with the canonical database and one with its
+/// database in a sibling directory, see each other's content files and output files
+/// under the cache root and not each other's records; opening the sibling store
+/// creates no `db` directory.
+#[test]
+fn a_database_apart_from_the_cache_root_shares_its_files_and_not_its_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let sibling = dir.path().join("clone").join("db");
+
+    let apart = Store::open_at(&cache, &sibling).unwrap();
+    assert_eq!(apart.path(), sibling);
+    assert_eq!(apart.cache_dir(), cache);
+    assert!(!cache.join(DATABASE_DIR).exists());
+    assert_eq!(apart.fetch_files().root(), cache.join("fetch"));
+    let fetched = apart
+        .fetch_files()
+        .write(&mut &b"fetched by the sibling"[..])
+        .unwrap();
+    let source = dir.path().join("output");
+    fs::write(&source, b"written by the sibling").unwrap();
+    let (output, _) = apart.output_files().store_file(&source).unwrap();
+    assert!(
+        apart
+            .output_files()
+            .content_path(&output)
+            .starts_with(cache.join("outputs"))
+    );
+    let mut txn = apart.write().unwrap();
+    txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+    txn.commit().unwrap();
+
+    let canonical = Store::open(&cache).unwrap();
+    assert_eq!(canonical.path(), cache.join(DATABASE_DIR));
+    assert!(canonical.fetch_files().contains(&fetched.hashes.blake3));
+    assert!(canonical.output_files().has(&output));
+    let mut txn = canonical.write().unwrap();
+    assert_eq!(txn.get::<StepRecord>(&StepKey([1; 32])).unwrap(), None);
+    txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+    txn.commit().unwrap();
+
+    let txn = apart.read().unwrap();
+    assert_eq!(
+        txn.get::<StepRecord>(&StepKey([1; 32])).unwrap(),
+        Some(step_record(1))
+    );
+    assert_eq!(txn.get::<StepRecord>(&StepKey([2; 32])).unwrap(), None);
+    drop(txn);
+    canonical.close().unwrap();
+    apart.close().unwrap();
+
+    let apart = Store::open_at(&cache, &sibling).unwrap();
+    let txn = apart.read().unwrap();
+    assert_eq!(
+        txn.get::<StepRecord>(&StepKey([1; 32])).unwrap(),
+        Some(step_record(1))
+    );
+    drop(txn);
+    apart.close().unwrap();
+}
+
+/// The pairs of full database keys and changes of a journal.
+fn changes(journal: Vec<(Vec<u8>, Stamp, JournalEntry)>) -> Vec<(Vec<u8>, JournalChange)> {
+    journal
+        .into_iter()
+        .map(|(key, _, JournalEntry { change })| (key, change))
+        .collect()
+}
+
+/// A clone's commit journals exactly the keys it put and deleted, in key order; a
+/// transaction dropped without a commit adds nothing.
+#[test]
+fn a_clone_journals_exactly_the_keys_a_commit_put_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    assert!(clone.is_clone());
+    assert_eq!(changes(clone.journal().unwrap()), Vec::new());
+
+    let mut txn = clone.write().unwrap();
+    txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+    txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
+    txn.delete::<StepRecord>(&StepKey([1; 32])).unwrap();
+    txn.commit().unwrap();
+
+    let mut dropped = clone.write().unwrap();
+    dropped.put(&StepKey([3; 32]), &step_record(3)).unwrap();
+    dropped.delete::<TaskRecord>(&task("/w/b", 0)).unwrap();
+    drop(dropped);
+
+    let mut expected = vec![
+        (
+            database_key::<StepRecord>(&StepKey([1; 32])),
+            JournalChange::Deleted,
+        ),
+        (
+            database_key::<StepRecord>(&StepKey([2; 32])),
+            JournalChange::Written,
+        ),
+        (
+            database_key::<TaskRecord>(&task("/w/a", 0)),
+            JournalChange::Written,
+        ),
+    ];
+    expected.sort();
+    assert_eq!(changes(clone.journal().unwrap()), expected);
+    clone.close().unwrap();
+}
+
+/// A key written and later deleted has one entry that says deleted, and the
+/// reverse says written, whether the changes are in one transaction or in two.
+#[test]
+fn the_journal_keeps_the_last_change_of_each_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let written_then_deleted = database_key::<StepRecord>(&StepKey([1; 32]));
+    let deleted_then_written = database_key::<StepRecord>(&StepKey([2; 32]));
+    let across_then_deleted = database_key::<StepRecord>(&StepKey([3; 32]));
+    let across_then_written = database_key::<StepRecord>(&StepKey([4; 32]));
+
+    let mut txn = clone.write().unwrap();
+    txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+    txn.delete::<StepRecord>(&StepKey([1; 32])).unwrap();
+    txn.delete::<StepRecord>(&StepKey([2; 32])).unwrap();
+    txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+    txn.put(&StepKey([3; 32]), &step_record(3)).unwrap();
+    txn.delete::<StepRecord>(&StepKey([4; 32])).unwrap();
+    txn.commit().unwrap();
+    let mut txn = clone.write().unwrap();
+    txn.delete::<StepRecord>(&StepKey([3; 32])).unwrap();
+    txn.put(&StepKey([4; 32]), &step_record(4)).unwrap();
+    txn.commit().unwrap();
+
+    assert_eq!(changes(clone.journal().unwrap()), vec![
+        (written_then_deleted, JournalChange::Deleted),
+        (deleted_then_written, JournalChange::Written),
+        (across_then_deleted, JournalChange::Deleted),
+        (across_then_written, JournalChange::Written),
+    ]);
+    clone.close().unwrap();
+}
+
+/// A clone that is dropped without `close`, the stand-in for a crash, still has
+/// every journal entry of every committed transaction when it is reopened.
+#[test]
+fn the_journal_survives_a_clone_dropped_without_closing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let database = dir.path().join("clone").join("db");
+    let clone = Store::open_clone(&cache, &database).unwrap();
+    for n in 1..=3 {
+        let mut txn = clone.write().unwrap();
+        txn.put(&StepKey([n; 32]), &step_record(n)).unwrap();
+        txn.commit().unwrap();
+    }
+    let mut txn = clone.write().unwrap();
+    txn.delete::<StepRecord>(&StepKey([2; 32])).unwrap();
+    txn.commit().unwrap();
+    drop(clone);
+
+    let clone = Store::open_clone(&cache, &database).unwrap();
+    assert_eq!(changes(clone.journal().unwrap()), vec![
+        (
+            database_key::<StepRecord>(&StepKey([1; 32])),
+            JournalChange::Written,
+        ),
+        (
+            database_key::<StepRecord>(&StepKey([2; 32])),
+            JournalChange::Deleted,
+        ),
+        (
+            database_key::<StepRecord>(&StepKey([3; 32])),
+            JournalChange::Written,
+        ),
+    ]);
+    clone.close().unwrap();
+}
+
+/// A store on the canonical database, or on another directory opened with
+/// `open_at`, writes no journal entry after any sequence of commits.
+#[test]
+fn a_canonical_store_writes_no_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    for store in [
+        Store::open(&cache).unwrap(),
+        Store::open_at(&cache, &dir.path().join("apart")).unwrap(),
+    ] {
+        assert!(!store.is_clone());
+        let mut txn = store.write().unwrap();
+        txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+        txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
+        txn.commit().unwrap();
+        let mut txn = store.write().unwrap();
+        txn.delete::<StepRecord>(&StepKey([1; 32])).unwrap();
+        txn.put(&StepKey([2; 32]), &step_record(2)).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(changes(store.journal().unwrap()), Vec::new());
+        store.close().unwrap();
+    }
+}
+
+/// Journaling changes no record's bytes and no schema version, and the inventory
+/// counts no journal entry.
+#[test]
+fn the_journal_changes_no_record_and_no_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let plain = Store::open(&dir.path().join("plain")).unwrap();
+    let clone = Store::open_clone(&cache, &cache.join(DATABASE_DIR)).unwrap();
+    for store in [&plain, &clone] {
+        let mut txn = store.write().unwrap();
+        txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+        txn.put(&task("/w/a", 0), &task_record(1)).unwrap();
+        txn.commit().unwrap();
+    }
+    for store in [&plain, &clone] {
+        let txn = store.read().unwrap();
+        assert_eq!(txn.get(&StepKey([1; 32])).unwrap(), Some(step_record(1)));
+        assert_eq!(
+            txn.get::<SchemaVersion>(&SchemaKey).unwrap(),
+            Some(SchemaVersion {
+                version: SCHEMA_VERSION,
+            })
+        );
+    }
+    assert_eq!(changes(clone.journal().unwrap()).len(), 2);
+    plain.close().unwrap();
+    clone.close().unwrap();
+
+    let inventory = Store::inventory(&cache).unwrap();
+    assert_eq!(inventory.entries.steps, 1);
+    assert_eq!(inventory.entries.task_records, 1);
+    assert_eq!(inventory.entries.tasks, 1);
+    assert_eq!(
+        inventory.entries,
+        Store::inventory(&dir.path().join("plain")).unwrap().entries
+    );
+}
+
+/// Writes `record` at `key` twice, in two transactions, and checks that it
+/// round-trips with a stamp each time, that the raw read gives the same stamp and
+/// the record's own bytes without decoding it, and that the two values differ only
+/// in their stamps, the second larger.
+fn check_stamped<R: Record + PartialEq + std::fmt::Debug>(
+    store: &Store,
+    key: &R::Key,
+    record: &R,
+) -> HelperResult {
+    let full_key = database_key::<R>(key);
+    let mut values = Vec::new();
+    for _ in 0..2 {
+        let mut txn = store.write()?;
+        txn.put(key, record)?;
+        txn.commit()?;
+        let txn = store.read()?;
+        let (stamp, read) = txn.get_stamped::<R>(key)?.ok_or("no stamped record")?;
+        assert_eq!(&read, record, "{}", R::FAMILY);
+        assert_eq!(txn.get::<R>(key)?.as_ref(), Some(record));
+        let raw = txn.get_raw(&full_key)?.ok_or("no raw value")?;
+        assert_eq!(raw.stamp, stamp, "{}", R::FAMILY);
+        assert_eq!(raw.record, minicbor::to_vec(record)?, "{}", R::FAMILY);
+        values.push(raw);
+    }
+    let [first, second] = values.as_slice() else {
+        return Err(format!("two values of a {}", R::FAMILY).into());
+    };
+    assert!(first.stamp < second.stamp, "{}", R::FAMILY);
+    assert_eq!(first.record, second.record, "{}", R::FAMILY);
+    Ok(())
+}
+
+/// Every record of every family outside `meta/` round-trips with a stamp, and two
+/// puts of the same record differ only in their stamps, except a step record,
+/// whose stamp is always the later of its `run_finished` and `last_hit`; the
+/// journal's entries carry stamps too.
+#[test]
+fn every_value_outside_meta_round_trips_with_a_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let store = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let mut step = step_record(1);
+    for hit in [None, Some(Stamp::from_millis(7))] {
+        step.last_hit = hit;
+        let mut txn = store.write().unwrap();
+        txn.put(&StepKey([1; 32]), &step).unwrap();
+        txn.commit().unwrap();
+        let txn = store.read().unwrap();
+        let (stamp, read) = txn
+            .get_stamped::<StepRecord>(&StepKey([1; 32]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, step);
+        assert_eq!(stamp, hit.unwrap_or(step.run_finished));
+        assert_eq!(stamp, step.stamp());
+    }
+    check_stamped(
+        &store,
+        &PositionKey {
+            task: task("/w/a", 0),
+            position: 0,
+        },
+        &step_position(1),
+    )
+    .unwrap();
+    check_stamped(&store, &task("/w/a", 0), &task_record(1)).unwrap();
+    check_stamped(&store, &PathKey(PathBuf::from("/w/a/out")), &LastWriter {
+        task: task("/w/a", 0),
+        by: WrittenBy::Program,
+        build: BuildId::from_millis(1),
+        written_at_nanos: 1,
+    })
+    .unwrap();
+    check_stamped(&store, &task("/w/b", 0), &LearnedOrder {
+        producers: [task("/w/a", 0)].into(),
+        ..LearnedOrder::default()
+    })
+    .unwrap();
+    check_stamped(
+        &store,
+        &SourceKey("https://example.com/a.txt".to_owned()),
+        &SourceRecord {
+            validator: Validator::none(),
+            revision: Some("v1".to_owned()),
+            checked_at_nanos: 1,
+            content: SourceContent::Tree {
+                entries: BTreeMap::new(),
+            },
+        },
+    )
+    .unwrap();
+    check_stamped(
+        &store,
+        &PathKey(PathBuf::from("/w/mirror")),
+        &DestinationRecord {
+            source: "https://example.com/a.txt".to_owned(),
+            files: BTreeMap::new(),
+            created_dirs: BTreeSet::new(),
+        },
+    )
+    .unwrap();
+    let txn = store.read().unwrap();
+    let journal = txn.scan_stamped::<JournalEntry>(b"").unwrap();
+    assert_eq!(journal.len(), 7);
+    drop(txn);
+    store.close().unwrap();
+}
+
+/// A caller's stamp is kept; the `meta/` family carries none, so asking for its
+/// stamp, or giving it one, is an error; a raw read of a missing key is `None`.
+#[test]
+fn a_given_stamp_is_kept_and_meta_values_have_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let given = Stamp::from_millis(5);
+    let mut txn = store.write().unwrap();
+    txn.put_stamped(&StepKey([1; 32]), &step_record(1), given)
+        .unwrap();
+    assert!(matches!(
+        txn.put_stamped(&SchemaKey, &SchemaVersion { version: 1 }, given),
+        Err(StoreError::NotStamped { .. })
+    ));
+    txn.commit().unwrap();
+
+    let txn = store.read().unwrap();
+    assert_eq!(
+        txn.get_stamped::<StepRecord>(&StepKey([1; 32])).unwrap(),
+        Some((given, step_record(1)))
+    );
+    assert_eq!(
+        txn.get_raw(&database_key::<StepRecord>(&StepKey([1; 32])))
+            .unwrap()
+            .map(|raw| raw.stamp),
+        Some(given)
+    );
+    assert_eq!(
+        txn.get_raw(&database_key::<StepRecord>(&StepKey([2; 32])))
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        txn.get_stamped::<SchemaVersion>(&SchemaKey),
+        Err(StoreError::NotStamped { .. })
+    ));
+    assert!(matches!(
+        txn.get_raw(&database_key::<SchemaVersion>(&SchemaKey)),
+        Err(StoreError::NotStamped { .. })
+    ));
+    assert!(matches!(
+        txn.get_raw(b"nothing/1"),
+        Err(StoreError::NotStamped { .. })
+    ));
+    assert!(matches!(
+        txn.scan_stamped::<SchemaVersion>(b""),
+        Err(StoreError::NotStamped { .. })
+    ));
+    // The schema version is still stored bare.
+    assert_eq!(
+        txn.get::<SchemaVersion>(&SchemaKey).unwrap(),
+        Some(SchemaVersion {
+            version: SCHEMA_VERSION,
+        })
+    );
+    drop(txn);
+    store.close().unwrap();
+}
+
+/// A journal entry of a write has the stamp of the value written, and one of a
+/// delete a stamp taken for the delete, later than every earlier one.
+#[test]
+fn the_journal_carries_the_stamp_of_each_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let given = Stamp::from_millis(7);
+    let mut txn = clone.write().unwrap();
+    txn.put(&StepKey([1; 32]), &step_record(1)).unwrap();
+    txn.put_stamped(&StepKey([2; 32]), &step_record(2), given)
+        .unwrap();
+    txn.commit().unwrap();
+    let written = clone
+        .read()
+        .unwrap()
+        .get_stamped::<StepRecord>(&StepKey([1; 32]))
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut txn = clone.write().unwrap();
+    txn.delete::<StepRecord>(&StepKey([3; 32])).unwrap();
+    txn.commit().unwrap();
+
+    let journal = clone.journal().unwrap();
+    let [one, two, three] = journal.as_slice() else {
+        panic!("three journal entries: {journal:?}");
+    };
+    assert_eq!(one.0, database_key::<StepRecord>(&StepKey([1; 32])));
+    assert_eq!(one.1, written);
+    assert_eq!(one.2.change, JournalChange::Written);
+    assert_eq!(two.0, database_key::<StepRecord>(&StepKey([2; 32])));
+    assert_eq!(two.1, given);
+    assert_eq!(three.0, database_key::<StepRecord>(&StepKey([3; 32])));
+    assert_eq!(three.2.change, JournalChange::Deleted);
+    assert!(three.1 > written);
+    clone.close().unwrap();
+}
+
+/// A new database has a generation, which reopening keeps; two databases created
+/// one after the other, the second after a wipe, have different generations.
+#[test]
+fn each_new_database_has_its_own_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let first = store.generation().unwrap().unwrap();
+    store.close().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.generation().unwrap(), Some(first));
+    store.close().unwrap();
+
+    Store::wipe(dir.path()).unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let second = store.generation().unwrap().unwrap();
+    store.close().unwrap();
+    assert_ne!(first, second);
+
+    let other = Store::open(&dir.path().join("other")).unwrap();
+    let third = other.generation().unwrap().unwrap();
+    other.close().unwrap();
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+}
+
+/// The schema version and the identity are checked in the database directory that
+/// was opened, not in the canonical one.
+#[test]
+fn the_schema_and_identity_checks_apply_to_the_database_directory_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    Store::open(&cache).unwrap().close().unwrap();
+
+    let other_schema = dir.path().join("schema");
+    let store = Store::open_at(&cache, &other_schema).unwrap();
+    let mut txn = store.write().unwrap();
+    let other = SCHEMA_VERSION.checked_add(1).unwrap();
+    txn.put(&SchemaKey, &SchemaVersion { version: other })
+        .unwrap();
+    txn.commit().unwrap();
+    store.close().unwrap();
+    match Store::open_at(&cache, &other_schema) {
+        Err(StoreError::SchemaMismatch { path, found, .. }) => {
+            assert_eq!(path, other_schema);
+            assert_eq!(found, other);
+        },
+        other => panic!("expected a schema mismatch, got {other:?}"),
+    }
+
+    let other_identity = dir.path().join("identity");
+    let store = Store::open_at(&cache, &other_identity).unwrap();
+    let mut txn = store.write().unwrap();
+    txn.put(
+        &IdentityKey,
+        &with_another(IdentityPart::Host, &CacheIdentity::current()),
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    store.close().unwrap();
+    match Store::open_at(&cache, &other_identity) {
+        Err(StoreError::IdentityMismatch { path, .. }) => assert_eq!(path, other_identity),
+        other => panic!("expected an identity mismatch, got {other:?}"),
+    }
+
+    Store::open(&cache).unwrap().close().unwrap();
 }
 
 /// The result of a test helper that can fail.
@@ -1031,4 +1559,372 @@ fn a_process_with_another_umask_stamps_it_and_is_refused_here() {
         },
         other => panic!("expected an identity mismatch, got {other:?}"),
     }
+}
+
+/// The stamp of the delete marker of the full database key `key`, if there is one.
+fn delete_marker(
+    store: &Store,
+    key: &[u8],
+) -> Result<Option<Stamp>, StoreError> {
+    Ok(store
+        .read()?
+        .get_stamped::<DeleteMarker>(&DeletedKey(key.to_vec()))?
+        .map(|(stamp, DeleteMarker)| stamp))
+}
+
+/// Writes the reset marker of `dir` and returns its stamp.
+fn put_reset_marker(
+    store: &Store,
+    dir: &str,
+) -> Result<Option<Stamp>, StoreError> {
+    let key = PathKey(PathBuf::from(dir));
+    let mut txn = store.write()?;
+    txn.put(&key, &ResetMarker)?;
+    txn.commit()?;
+    Ok(store
+        .read()?
+        .get_stamped::<ResetMarker>(&key)?
+        .map(|(stamp, ResetMarker)| stamp))
+}
+
+/// On the canonical store, a marked delete leaves a delete marker with a stamp later
+/// than the removed value's, in the same transaction, and a later put of the key
+/// removes it; a plain delete leaves none. The markers count as no entries.
+#[test]
+fn a_marked_delete_leaves_a_marker_that_a_later_put_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let id = task("/w/a", 0);
+    let key = database_key::<TaskRecord>(&id);
+    let mut txn = store.write().unwrap();
+    txn.put(&id, &task_record(1)).unwrap();
+    txn.put(&task("/w/b", 0), &task_record(2)).unwrap();
+    txn.commit().unwrap();
+    let (written, _) = store
+        .read()
+        .unwrap()
+        .get_stamped::<TaskRecord>(&id)
+        .unwrap()
+        .unwrap();
+
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.delete::<TaskRecord>(&task("/w/b", 0)).unwrap();
+    drop(txn);
+    assert_eq!(delete_marker(&store, &key).unwrap(), None);
+
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.delete::<TaskRecord>(&task("/w/b", 0)).unwrap();
+    txn.commit().unwrap();
+    let marked = delete_marker(&store, &key).unwrap().unwrap();
+    assert!(marked > written);
+    assert_eq!(store.marker_for(&key, None).unwrap(), Some(marked));
+    assert_eq!(
+        delete_marker(&store, &database_key::<TaskRecord>(&task("/w/b", 0))).unwrap(),
+        None
+    );
+
+    let mut txn = store.write().unwrap();
+    txn.put(&id, &task_record(3)).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(delete_marker(&store, &key).unwrap(), None);
+    assert_eq!(store.marker_for(&key, None).unwrap(), None);
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.commit().unwrap();
+    store.close().unwrap();
+    assert_eq!(
+        Store::inventory(dir.path()).unwrap().entries,
+        EntryCounts::default()
+    );
+}
+
+/// A clone writes no delete marker: its journal records the delete.
+#[test]
+fn a_clone_writes_no_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let clone = Store::open_clone(&cache, &dir.path().join("clone").join("db")).unwrap();
+    let id = task("/w/a", 0);
+    let mut txn = clone.write().unwrap();
+    txn.put(&id, &task_record(1)).unwrap();
+    txn.commit().unwrap();
+    let mut txn = clone.write().unwrap();
+    txn.delete_marked::<TaskRecord>(&id).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        delete_marker(&clone, &database_key::<TaskRecord>(&id)).unwrap(),
+        None
+    );
+    assert_eq!(changes(clone.journal().unwrap()), vec![(
+        database_key::<TaskRecord>(&id),
+        JournalChange::Deleted
+    )]);
+    clone.close().unwrap();
+}
+
+/// After a reset marker of `/a/b`, `marker_for` gives its stamp for the keys of every
+/// family keyed by paths that a path reset of `/a/b` removes, and nothing for
+/// `/a/bc`, for `/a`, or for a last writer of `/a/b` itself.
+#[test]
+fn reset_markers_cover_the_keys_under_their_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let reset = put_reset_marker(&store, "/a/b").unwrap().unwrap();
+    let position = |dir: &str| {
+        database_key::<StepPosition>(&PositionKey {
+            task: task(dir, 0),
+            position: 1,
+        })
+    };
+    let path = |path: &str| PathKey(PathBuf::from(path));
+    let covered = [
+        position("/a/b"),
+        position("/a/b/c"),
+        database_key::<TaskRecord>(&task("/a/b", 0)),
+        database_key::<LearnedOrder>(&task("/a/b/c", 2)),
+        database_key::<LastWriter>(&path("/a/b/out")),
+        database_key::<DestinationRecord>(&path("/a/b")),
+        database_key::<DestinationRecord>(&path("/a/b/docs")),
+    ];
+    for key in &covered {
+        assert_eq!(store.marker_for(key, None).unwrap(), Some(reset), "{key:?}");
+    }
+    let uncovered = [
+        position("/a/bc"),
+        position("/a"),
+        database_key::<TaskRecord>(&task("/a/bc", 0)),
+        database_key::<TaskRecord>(&task("/a", 0)),
+        database_key::<LearnedOrder>(&task("/a/bc", 0)),
+        database_key::<LastWriter>(&path("/a/b")),
+        database_key::<LastWriter>(&path("/a/bc/out")),
+        database_key::<LastWriter>(&path("/a/out")),
+        database_key::<DestinationRecord>(&path("/a/bc")),
+        database_key::<DestinationRecord>(&path("/a")),
+        database_key::<SourceRecord>(&SourceKey("https://h/a/b".to_owned())),
+    ];
+    for key in &uncovered {
+        assert_eq!(store.marker_for(key, None).unwrap(), None, "{key:?}");
+    }
+    store.close().unwrap();
+}
+
+/// A reset marker covers a step record through the owners of the value given: when
+/// it has an owner and every owner is under the directory. Without a value, only
+/// the step record's delete marker applies. The newest marker wins, and pruning
+/// removes every marker of both families.
+#[test]
+fn reset_markers_cover_step_records_through_their_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let reset = put_reset_marker(&store, "/a/b").unwrap().unwrap();
+    let step = StepKey([9; 32]);
+    let step_key = database_key::<StepRecord>(&step);
+    let value = |owners: BTreeSet<TaskId>| {
+        let mut record = step_record(9);
+        record.owners = owners;
+        let mut txn = store.write().unwrap();
+        txn.put(&step, &record).unwrap();
+        txn.commit().unwrap();
+        store
+            .read()
+            .unwrap()
+            .get_raw(&step_key)
+            .unwrap()
+            .unwrap()
+            .record
+    };
+    let inside = value([task("/a/b", 0), task("/a/b/c", 1)].into());
+    let shared = value([task("/a/b", 0), task("/a/bc", 0)].into());
+    let unowned = value(BTreeSet::new());
+    let marker = |record: Option<&Vec<u8>>| {
+        store
+            .marker_for(&step_key, record.map(Vec::as_slice))
+            .unwrap()
+    };
+    assert_eq!(marker(Some(&inside)), Some(reset));
+    assert_eq!(marker(Some(&shared)), None);
+    assert_eq!(marker(Some(&unowned)), None);
+    assert_eq!(marker(None), None);
+
+    // A later reset of `/a` covers `/a/b` too, and the newest stamp wins: a delete
+    // marker older than it does not.
+    let mut txn = store.write().unwrap();
+    txn.delete_marked::<StepRecord>(&step).unwrap();
+    txn.commit().unwrap();
+    let deleted = delete_marker(&store, &step_key).unwrap().unwrap();
+    assert_eq!(marker(None), Some(deleted));
+    let later = put_reset_marker(&store, "/a").unwrap().unwrap();
+    assert!(later > deleted);
+    assert_eq!(marker(Some(&inside)), Some(later));
+    assert_eq!(marker(Some(&unowned)), Some(deleted));
+
+    assert_eq!(store.prune_markers().unwrap(), 3);
+    assert_eq!(marker(Some(&inside)), None);
+    assert_eq!(marker(None), None);
+    let txn = store.read().unwrap();
+    assert_eq!(txn.scan::<ResetMarker>(&[]).unwrap().len(), 0);
+    assert_eq!(txn.scan::<DeleteMarker>(&[]).unwrap().len(), 0);
+    drop(txn);
+    assert_eq!(store.prune_markers().unwrap(), 0);
+    assert_eq!(Family::of_key(b"reset//a"), Some(Family::Reset));
+    store.close().unwrap();
+}
+
+/// The last writer of `/c/<n>` that [`compacted_records`] writes, with `n` as its
+/// time.
+fn compacted_writer(n: u64) -> LastWriter {
+    LastWriter {
+        task: TaskId {
+            file: PathBuf::from("/c/kizz.md"),
+            index: 0,
+        },
+        by: WrittenBy::Program,
+        build: BuildId::from_millis(1),
+        written_at_nanos: n,
+    }
+}
+
+/// The key of the last writer of `/c/<n>`.
+fn compacted_key(n: u64) -> PathKey {
+    PathKey(PathBuf::from(format!("/c/{n}")))
+}
+
+/// Writes records 1 to 200 into the canonical database of `cache` in four
+/// sessions, each closed, so each flushes a table, and deletes every third record
+/// in a fifth session.
+fn compacted_records(cache: &Path) -> Result<(), StoreError> {
+    for session in [1..=50, 51..=100, 101..=150, 151..=200_u64] {
+        let store = Store::open(cache)?;
+        let mut txn = store.write()?;
+        for n in session {
+            txn.put(&compacted_key(n), &compacted_writer(n))?;
+        }
+        txn.commit()?;
+        store.close()?;
+    }
+    let store = Store::open(cache)?;
+    let mut txn = store.write()?;
+    for n in (3..=200).step_by(3) {
+        txn.delete_marked::<LastWriter>(&compacted_key(n))?;
+    }
+    txn.commit()?;
+    store.close()
+}
+
+/// What `store` reads for records 1 to 200 of [`compacted_records`].
+fn compacted_values(store: &Store) -> Result<Vec<Option<LastWriter>>, StoreError> {
+    let txn = store.read()?;
+    (1..=200)
+        .map(|n| txn.get::<LastWriter>(&compacted_key(n)))
+        .collect()
+}
+
+/// What a store reads for records 1 to 200 after [`compacted_records`]: every
+/// record but every third one.
+fn live_compacted_values() -> Vec<Option<LastWriter>> {
+    (1..=200)
+        .map(|n| (n % 3 != 0).then(|| compacted_writer(n)))
+        .collect()
+}
+
+#[test]
+fn compact_keeps_every_live_record_and_sets_last_compacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    compacted_records(&cache).unwrap();
+
+    let store = Store::open(&cache).unwrap();
+    assert_eq!(store.last_compacted().unwrap(), None);
+    let before = store.table_counts().unwrap();
+    println!("tables before the compaction: {before:?}");
+    assert!(before.total >= 2, "{before:?}");
+    assert!(before.disk_bytes > 0, "{before:?}");
+    assert_eq!(store.level0_tables().unwrap(), before.level0);
+    assert_eq!(store.table_count().unwrap(), before.total);
+
+    let started = Stamp::now().unwrap().millis();
+    let report = store.compact().unwrap();
+    println!("compaction: {report:?}");
+    assert_eq!(report.before, before);
+    assert!(report.after.total <= report.before.total, "{report:?}");
+    assert!(report.after.total >= 1, "{report:?}");
+    assert_eq!(report.after.level0, 0, "{report:?}");
+    let last = store.last_compacted().unwrap().unwrap();
+    assert!(last >= started, "{last} {started}");
+    assert_eq!(compacted_values(&store).unwrap(), live_compacted_values());
+    store.close().unwrap();
+
+    let store = Store::open(&cache).unwrap();
+    assert_eq!(store.last_compacted().unwrap(), Some(last));
+    assert_eq!(compacted_values(&store).unwrap(), live_compacted_values());
+    store.close().unwrap();
+}
+
+#[test]
+fn compact_if_due_compacts_once_and_prunes_markers_only_without_clones() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    compacted_records(&cache).unwrap();
+    let store = Store::open(&cache).unwrap();
+    let marker = DeletedKey(database_key::<LastWriter>(&compacted_key(3)));
+    let has_marker = |store: &Store| {
+        store
+            .read()
+            .unwrap()
+            .get::<DeleteMarker>(&marker)
+            .unwrap()
+            .is_some()
+    };
+
+    // A missing stamp is due; a clone exists, so the markers stay.
+    let first = store.compact_if_due(false).unwrap();
+    assert!(first.compaction.is_some(), "{first:?}");
+    assert_eq!(first.markers_pruned, 0);
+    assert!(has_marker(&store));
+
+    // Just compacted, with few tables: not due; no clone exists, so the markers go.
+    let second = store.compact_if_due(true).unwrap();
+    assert_eq!(second.compaction, None);
+    assert_eq!(second.markers_pruned, 66);
+    assert!(!has_marker(&store));
+    assert_eq!(compacted_values(&store).unwrap(), live_compacted_values());
+    store.close().unwrap();
+}
+
+#[test]
+fn a_hard_link_clone_reads_all_its_records_after_the_canonical_store_compacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    compacted_records(&cache).unwrap();
+    let details = kizz_store::LockDetails {
+        pid: 7,
+        user: "tester".to_owned(),
+        host: "host".to_owned(),
+        working_directory: "/c".to_owned(),
+        command_line: vec!["kizz".to_owned(), "build".to_owned()],
+        start_time_nanos: 1,
+    };
+    let clone =
+        kizz_store::create_clone_with(&cache, &details, kizz_store::CloneMethod::HardLink).unwrap();
+    let copy = Store::open_clone(&cache, &clone.database_dir()).unwrap();
+    assert_eq!(compacted_values(&copy).unwrap(), live_compacted_values());
+
+    let canonical = Store::open(&cache).unwrap();
+    let report = canonical.compact().unwrap();
+    assert_eq!(report.after.level0, 0, "{report:?}");
+    assert_eq!(
+        compacted_values(&canonical).unwrap(),
+        live_compacted_values()
+    );
+    canonical.close().unwrap();
+
+    // The clone, open during the compaction and after a reopen, reads all its records.
+    assert_eq!(compacted_values(&copy).unwrap(), live_compacted_values());
+    copy.close().unwrap();
+    let copy = Store::open_clone(&cache, &clone.database_dir()).unwrap();
+    assert_eq!(compacted_values(&copy).unwrap(), live_compacted_values());
+    assert_eq!(copy.last_compacted().unwrap(), None);
+    copy.close().unwrap();
 }

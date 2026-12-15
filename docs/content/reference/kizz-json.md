@@ -24,8 +24,8 @@ a build in `crates/` uses `crates/.kizz.json`.
 A project commits the file of the directory where its CI runs.
 
 Only `kizz build` reads or writes the file.
-`kizz run` runs one task and neither reads nor writes it, and `kizz list`, `kizz why`, `kizz cache clean`,
-`kizz cache reset` and `kizz execute` never read, write or delete it.
+`kizz run` runs one task and neither reads nor writes it, and `kizz list`, `kizz why`, `kizz cache clean`, `kizz cache reset`,
+`kizz cache optimize` and `kizz execute` never read, write or delete it.
 A file named `kizz.preload.json`, an earlier name of this file, is neither read nor removed: it is an ordinary file.
 
 ## Never a dependency

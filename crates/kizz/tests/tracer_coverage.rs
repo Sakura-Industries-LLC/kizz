@@ -2882,7 +2882,7 @@ fn with_the_option_the_steps_of_unknown_numbers_are_cached() -> TestResult {
     for number in UNKNOWN_NUMBERS {
         let mode = Made::Number(number).mode();
         let ran_at = |records: &[(StepKey, StepRecord)]| {
-            incomplete_record(records, &task, &mode).map(|record| record.ran_at_nanos)
+            incomplete_record(records, &task, &mode).map(|record| record.run_finished)
         };
         if ran_at(&later).is_none() || ran_at(&later) != ran_at(&steps) {
             problems.push(format!(
@@ -4711,7 +4711,7 @@ fn incomplete_step(
             output: output.as_bytes().to_vec(),
         },
         duration_nanos: 0,
-        ran_at_nanos: 0,
+        run_started: 0,
         reason: RunReason::NeverRun,
         recorded_at_nanos: 0,
         failure: None,
@@ -4722,6 +4722,11 @@ fn incomplete_step(
         machine: MachineStateRecord::default(),
         rewritten: Vec::new(),
         outputs: None,
+        run_finished: kizz_store::Stamp::from_millis(0),
+        last_hit: None,
+        total_runs: 0,
+        cumulative_run_time: 0,
+        total_hits: 0,
     }
 }
 

@@ -162,6 +162,7 @@ The most recent build ran 1 task under `kizz.md:11`.
 kizz.md:11 (Count words) [ci]
   step 1: `wc -w notes.txt`
     exit: 0
+    cached; 1 hit, last restored at 1765707240.002000000; ran 2 times, last at 1765707300.004000000 taking 0.1s, 0.2s in total, 0.1s on average
     ran because:
       1 input changed:
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
@@ -172,6 +173,8 @@ kizz.md:11 (Count words) [ci]
       4 notes.txt
     stderr: none
 ```
+
+The line after `exit:` is the history of the step's record: how often it ran and was restored from the cache, and when.
 
 If tasks with the same name exist in subdirectories, disambiguate with `<subdir>/<name>` (for example, `kizz why crates/api/test`).
 
@@ -207,5 +210,10 @@ Kizz uses one local cache per machine and user, resolved in this order:
 2. `$XDG_CACHE_HOME/kizz`
 3. `~/.cache/kizz`
 
+Builds and runs that share the cache do not wait for each other:
+each works on a clone of the cache and merges its results back when it ends
+([the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
+
 Use `kizz cache clean` to prune entries for deleted files, or `kizz cache reset` to wipe cached entries for the current directory
-(or `--all` for the whole cache).
+(or `--all` for the whole cache); both wait for running builds.
+`kizz cache optimize` compacts the cache, which builds also do from time to time.

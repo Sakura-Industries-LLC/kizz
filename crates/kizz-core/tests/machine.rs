@@ -49,6 +49,8 @@ use kizz_trace::{
 };
 use tempfile::TempDir;
 
+mod support;
+
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -367,12 +369,14 @@ impl Fixture {
         let store = Store::open(self.cache.path())?;
         let report = why(&store, self.project.path())?;
         store.close()?;
-        Ok(Render {
-            base: self.project.path().to_path_buf(),
-            home: None,
-            verbose,
-        }
-        .why(&report))
+        Ok(support::untimed_why(
+            &Render {
+                base: self.project.path().to_path_buf(),
+                home: None,
+                verbose,
+            }
+            .why(&report),
+        ))
     }
 }
 
@@ -668,6 +672,7 @@ fn machine_state_is_explained_and_shown_by_why() -> TestResult {
 kizz.md:3 (Build) [ci]
   step 1: `tool build`
     exit: 0
+    ran 2 times, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       the machine state changed:
         kernel release from 6.12.0 to 6.13.0

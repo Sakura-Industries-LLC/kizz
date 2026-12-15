@@ -12,6 +12,8 @@
 //! | --- | --- | --- | --- |
 //! | schema version | `meta/` | `schema-version` | [`SchemaVersion`] |
 //! | cache identity | `meta/` | `identity` | [`CacheIdentity`](crate::identity::CacheIdentity) |
+//! | generation | `meta/` | `generation` | [`Generation`] |
+//! | last compaction | `meta/` | `last-compacted` | [`LastCompacted`] |
 //! | step records | `step/` | the 32 bytes of the [`StepKey`] | [`StepRecord`](crate::step::StepRecord) |
 //! | step positions | `position/` | the [`TaskId`], then the position | [`StepPosition`] |
 //! | task records | `task/` | the [`TaskId`] | [`TaskRecord`] |
@@ -19,6 +21,9 @@
 //! | learned order | `order/` | the [`TaskId`] | [`LearnedOrder`] |
 //! | fetched sources | `source/` | the canonical URL, as a [`SourceKey`](crate::fetched::SourceKey) | [`SourceRecord`](crate::fetched::SourceRecord) |
 //! | mirror destinations | `destination/` | the absolute destination directory, as a [`PathKey`] | [`DestinationRecord`](crate::fetched::DestinationRecord) |
+//! | journal, only in a clone | `journal/` | the full database key of the changed entry, as a [`JournalKey`] | [`JournalEntry`] |
+//! | delete markers | `deleted/` | the full database key of the removed entry, as a [`DeletedKey`] | [`DeleteMarker`] |
+//! | reset markers | `reset/` | the absolute directory of a path reset, as a [`PathKey`] | [`ResetMarker`] |
 //!
 //! A [`TaskId`] is the bytes of the absolute path of the task's `kizz.md`, a zero
 //! byte, which no path contains, and the task's index in the file as four big-endian
@@ -29,6 +34,10 @@
 //! Records are CBOR, encoded with `minicbor` by the rules of "Step keys": definite
 //! lengths, fields in a fixed order (struct fields are arrays, in index order), and
 //! sets and maps sorted by key, so the same record always has the same bytes.
+//!
+//! Every value outside `meta/` is stored in an envelope: a CBOR array of two items,
+//! the [`Stamp`] of when the value was written and the record, so the stamp of any
+//! value can be read without knowing its type. The `meta/` records are stored bare.
 //!
 //! Step records hold the full step specification and the observations; their
 //! contents are in [`step`](crate::step). Later phases extend the other record
@@ -46,13 +55,15 @@ use minicbor::{Decode, Decoder, Encode, Encoder, bytes::ByteArray, decode, encod
 
 use crate::{
     explanation::{BuildId, Verdict},
+    stamp::Stamp,
     step::{ContentHash, path_bytes, path_list},
 };
 
 /// The record families of the cache database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Family {
-    /// Facts about the database itself: the schema version and the cache identity.
+    /// Facts about the database itself: the schema version, the cache identity and
+    /// the generation. Their values carry no stamp.
     Meta,
     /// Step records, by step key.
     Step,
@@ -70,11 +81,21 @@ pub enum Family {
     /// Mirror destinations: the files and directories of each mirror that is not
     /// vendored, by its destination directory.
     Destination,
+    /// The journal of a clone: for each key that the clone wrote or deleted, whether
+    /// its last change was a write or a delete. Only a store opened with
+    /// [`Store::open_clone`](crate::Store::open_clone) writes it.
+    Journal,
+    /// Delete markers: for each key that `kizz cache clean`, a path reset or a merged
+    /// delete removed from the canonical database, the stamp of the removal.
+    Deleted,
+    /// Reset markers: for each directory that a path reset wiped, the stamp of the
+    /// reset.
+    Reset,
 }
 
 impl Family {
     /// Every family.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Meta,
         Self::Step,
         Self::Position,
@@ -83,6 +104,9 @@ impl Family {
         Self::Order,
         Self::Source,
         Self::Destination,
+        Self::Journal,
+        Self::Deleted,
+        Self::Reset,
     ];
 
     /// The prefix of every key of this family. No prefix is a prefix of another.
@@ -97,6 +121,9 @@ impl Family {
             Self::Order => b"order/",
             Self::Source => b"source/",
             Self::Destination => b"destination/",
+            Self::Journal => b"journal/",
+            Self::Deleted => b"deleted/",
+            Self::Reset => b"reset/",
         }
     }
 
@@ -112,7 +139,26 @@ impl Family {
             Self::Order => "learned order",
             Self::Source => "source record",
             Self::Destination => "destination record",
+            Self::Journal => "journal entry",
+            Self::Deleted => "delete marker",
+            Self::Reset => "reset marker",
         }
+    }
+
+    /// The family of the full database key `key`, by its prefix, or `None` for a key
+    /// of no family.
+    #[must_use]
+    pub fn of_key(key: &[u8]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|family| key.starts_with(family.prefix()))
+    }
+
+    /// Whether the values of this family are stored in an envelope with a stamp:
+    /// every family but [`Family::Meta`].
+    #[must_use]
+    pub const fn is_stamped(self) -> bool {
+        !matches!(self, Self::Meta)
     }
 }
 
@@ -144,6 +190,13 @@ pub trait Record: Encode<()> + for<'b> Decode<'b, ()> {
 
     /// The family of this record type.
     const FAMILY: Family;
+
+    /// The stamp that the record's envelope must carry, when the record holds it
+    /// itself, as a step record does (the later of its last execution and its last
+    /// hit); `None`, the default, takes the next stamp of the process's generator.
+    fn own_stamp(&self) -> Option<crate::stamp::Stamp> {
+        None
+    }
 }
 
 /// The full database key of the record of type `R` at `key`.
@@ -317,8 +370,8 @@ impl RecordKey for PathKey {
     }
 }
 
-/// The key of the schema version, one of the two records of its family with the
-/// cache identity.
+/// The key of the schema version, one of the records of its family with the cache
+/// identity and the generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SchemaKey;
 
@@ -352,6 +405,221 @@ impl Record for SchemaVersion {
     type Key = SchemaKey;
 
     const FAMILY: Family = Family::Meta;
+}
+
+/// The key of the generation, a record of the `meta/` family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GenerationKey;
+
+impl GenerationKey {
+    /// The bytes of the key after the family prefix.
+    const BYTES: &'static [u8] = b"generation";
+}
+
+impl RecordKey for GenerationKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(Self::BYTES);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        (bytes == Self::BYTES).then_some(Self)
+    }
+}
+
+/// The generation of the database: a stamp written in the transaction that
+/// creates it, so a database created after `kizz cache reset --all` has another
+/// generation than the one before, and a clone has the generation of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct Generation {
+    /// The stamp.
+    #[n(0)]
+    pub stamp: Stamp,
+}
+
+impl Record for Generation {
+    type Key = GenerationKey;
+
+    const FAMILY: Family = Family::Meta;
+}
+
+/// The key of the time of the last compaction, a record of the `meta/` family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LastCompactedKey;
+
+impl LastCompactedKey {
+    /// The bytes of the key after the family prefix.
+    const BYTES: &'static [u8] = b"last-compacted";
+}
+
+impl RecordKey for LastCompactedKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(Self::BYTES);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        (bytes == Self::BYTES).then_some(Self)
+    }
+}
+
+/// When kizz last compacted the database, `meta/last-compacted`: written just
+/// before each compaction, so the compaction takes its own write in. It belongs to
+/// the canonical database and is never merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct LastCompacted {
+    /// The time, in Unix milliseconds.
+    #[n(0)]
+    pub unix_millis: u64,
+}
+
+impl Record for LastCompacted {
+    type Key = LastCompactedKey;
+
+    const FAMILY: Family = Family::Meta;
+}
+
+/// The key of a journal entry: the full database key, family prefix included, of the
+/// entry that a clone wrote or deleted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JournalKey(pub Vec<u8>);
+
+impl RecordKey for JournalKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(&self.0);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.to_vec()))
+    }
+}
+
+/// How a clone last changed a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+pub enum JournalChange {
+    /// The clone wrote a value at the key; the merge reads the clone's current value.
+    #[n(0)]
+    Written,
+    /// The clone deleted the key.
+    #[n(1)]
+    Deleted,
+}
+
+/// A journal entry of a clone: how the clone last changed one key. Its envelope's
+/// stamp is the stamp of that change: the stamp of the value for a write, and a
+/// stamp taken for the delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct JournalEntry {
+    /// Whether the last change was a write or a delete.
+    #[n(0)]
+    pub change: JournalChange,
+}
+
+impl Record for JournalEntry {
+    type Key = JournalKey;
+
+    const FAMILY: Family = Family::Journal;
+}
+
+/// The key of a delete marker: the full database key, family prefix included, of the
+/// entry that was removed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeletedKey(pub Vec<u8>);
+
+impl RecordKey for DeletedKey {
+    fn encode_key(
+        &self,
+        out: &mut Vec<u8>,
+    ) {
+        out.extend_from_slice(&self.0);
+    }
+
+    fn decode_key(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.to_vec()))
+    }
+}
+
+/// Encodes a marker, which holds nothing but its envelope's stamp, as an empty
+/// array.
+fn encode_empty<W: encode::Write>(e: &mut Encoder<W>) -> Result<(), encode::Error<W::Error>> {
+    e.array(0)?.ok()
+}
+
+/// Decodes a marker, an empty array.
+fn decode_empty(d: &mut Decoder<'_>) -> Result<(), decode::Error> {
+    if d.array()? == Some(0) {
+        Ok(())
+    } else {
+        Err(decode::Error::message("a marker is an empty array"))
+    }
+}
+
+/// A delete marker: the key it is stored at was removed from the canonical database
+/// by `kizz cache clean`, a path reset or a merged delete, at the stamp of its
+/// envelope. A later write of the key removes it in the same transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DeleteMarker;
+
+impl<C> Encode<C> for DeleteMarker {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        encode_empty(e)
+    }
+}
+
+impl<'b, C> Decode<'b, C> for DeleteMarker {
+    fn decode(
+        d: &mut Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, decode::Error> {
+        decode_empty(d).map(|()| Self)
+    }
+}
+
+impl Record for DeleteMarker {
+    type Key = DeletedKey;
+
+    const FAMILY: Family = Family::Deleted;
+}
+
+/// A reset marker: a path reset wiped the tasks and paths under the directory it is
+/// stored at, at the stamp of its envelope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ResetMarker;
+
+impl<C> Encode<C> for ResetMarker {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        encode_empty(e)
+    }
+}
+
+impl<'b, C> Decode<'b, C> for ResetMarker {
+    fn decode(
+        d: &mut Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, decode::Error> {
+        decode_empty(d).map(|()| Self)
+    }
+}
+
+impl Record for ResetMarker {
+    type Key = PathKey;
+
+    const FAMILY: Family = Family::Reset;
 }
 
 /// The step key a task used last time at one step position, with what that build
@@ -717,6 +985,109 @@ mod tests {
     }
 
     #[test]
+    fn every_family_is_in_all_once() {
+        // The match has no wildcard, so a new family fails to compile until it is
+        // listed here, and the assertions then require it in `Family::ALL`.
+        let listed = |family: Family| {
+            match family {
+                Family::Meta
+                | Family::Step
+                | Family::Position
+                | Family::Task
+                | Family::Writer
+                | Family::Order
+                | Family::Source
+                | Family::Destination
+                | Family::Journal
+                | Family::Deleted
+                | Family::Reset => family,
+            }
+        };
+        let every = [
+            Family::Meta,
+            Family::Step,
+            Family::Position,
+            Family::Task,
+            Family::Writer,
+            Family::Order,
+            Family::Source,
+            Family::Destination,
+            Family::Journal,
+            Family::Deleted,
+            Family::Reset,
+        ];
+        for family in every {
+            let count = Family::ALL
+                .iter()
+                .filter(|one| **one == listed(family))
+                .count();
+            assert_eq!(count, 1, "{family}");
+        }
+        assert_eq!(Family::ALL.len(), every.len());
+    }
+
+    #[test]
+    fn every_family_but_meta_is_stamped_and_keys_name_their_family() {
+        for family in Family::ALL {
+            assert_eq!(family.is_stamped(), family != Family::Meta, "{family}");
+            let mut key = family.prefix().to_vec();
+            key.extend_from_slice(b"x");
+            assert_eq!(Family::of_key(&key), Some(family));
+        }
+        assert_eq!(Family::of_key(b"nothing/x"), None);
+        assert_eq!(
+            database_key::<Generation>(&GenerationKey),
+            b"meta/generation"
+        );
+        assert_eq!(
+            GenerationKey::decode_key(b"generation"),
+            Some(GenerationKey)
+        );
+        assert_eq!(GenerationKey::decode_key(b"identity"), None);
+        assert_eq!(
+            database_key::<LastCompacted>(&LastCompactedKey),
+            b"meta/last-compacted"
+        );
+        assert_eq!(
+            LastCompactedKey::decode_key(b"last-compacted"),
+            Some(LastCompactedKey)
+        );
+    }
+
+    #[test]
+    fn the_journal_key_is_the_full_database_key() {
+        let written = database_key::<SchemaVersion>(&SchemaKey);
+        let key = JournalKey(written.clone());
+        let mut journal = b"journal/".to_vec();
+        journal.extend_from_slice(&written);
+        assert_eq!(database_key::<JournalEntry>(&key), journal);
+        assert_eq!(JournalKey::decode_key(&written), Some(key));
+    }
+
+    #[test]
+    fn marker_keys_and_records() {
+        let removed = database_key::<TaskRecord>(&task("a", 0));
+        let mut deleted = b"deleted/".to_vec();
+        deleted.extend_from_slice(&removed);
+        assert_eq!(
+            database_key::<DeleteMarker>(&DeletedKey(removed.clone())),
+            deleted
+        );
+        assert_eq!(
+            DeletedKey::decode_key(&removed),
+            Some(DeletedKey(removed.clone()))
+        );
+        assert_eq!(Family::of_key(&deleted), Some(Family::Deleted));
+        assert_eq!(
+            database_key::<ResetMarker>(&PathKey(PathBuf::from("/a/b"))),
+            b"reset//a/b"
+        );
+        assert_eq!(encode_stably(&DeleteMarker), [0x80]);
+        assert_eq!(encode_stably(&ResetMarker), [0x80]);
+        assert!(minicbor::decode::<ResetMarker>(&[0x81, 0x01]).is_err());
+    }
+
+    #[test]
     fn keys_round_trip() {
         let step = StepKey([7; 32]);
         let mut bytes = Vec::new();
@@ -810,7 +1181,7 @@ mod tests {
 
         let position = encode_stably(&StepPosition {
             step: StepKey([1; 32]),
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             verdict: Verdict::Cached,
             carried: vec![PathBuf::from("/work/a/out")],
         });
@@ -820,7 +1191,7 @@ mod tests {
         encode_stably(&TaskRecord {
             program_hash: [2; 32],
             succeeded: true,
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             steps: 2,
             line: 3,
             heading: Some("Build".to_owned()),
@@ -872,13 +1243,13 @@ mod tests {
                 step: StepKey([3; 32]),
                 position: 1,
             },
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             written_at_nanos: 6,
         });
         let program_writer = encode_stably(&LastWriter {
             task: task("a", 0),
             by: WrittenBy::Program,
-            build: BuildId(5),
+            build: BuildId::from_millis(5),
             written_at_nanos: 6,
         });
         // A definite-length array of four items, then the task; the two records

@@ -33,15 +33,26 @@ use minicbor::{Decode, Encode};
 use crate::{
     machine::MachineChange,
     records::{ModuleName, TaskId},
+    stamp::Stamp,
     step::{AccessBits, Capture, Change, NotCachedReason, path_bytes, path_list},
 };
 
-/// The identity of one build: when it started, in nanoseconds since the Unix
-/// epoch, made larger than every earlier build of the same process. One process at
-/// a time uses a cache, so later builds have larger identities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Encode, Decode)]
+/// The identity of one build: a stamp, a `UUIDv7`, taken when the build started,
+/// from the process's generator, so it is larger than every earlier build of the
+/// same process, and two processes that build at once, each on its own clone, never
+/// share one. Later builds have larger identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
 #[cbor(transparent)]
-pub struct BuildId(#[n(0)] pub u64);
+pub struct BuildId(#[n(0)] pub Stamp);
+
+impl BuildId {
+    /// The build identity of the smallest stamp of the Unix millisecond `millis`, as
+    /// [`Stamp::from_millis`] makes it.
+    #[must_use]
+    pub fn from_millis(millis: u64) -> Self {
+        Self(Stamp::from_millis(millis))
+    }
+}
 
 /// A task as explanations name it: its identity, the line of its block, and its
 /// heading.
