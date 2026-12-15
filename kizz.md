@@ -366,8 +366,10 @@ Advisory findings are informational and do not fail the build.
 Always fetch current advisories, since network responses are not tracked file dependencies.
 The check needs the network to fetch the [RustSec advisory database](https://github.com/rustsec/advisory-db) from GitHub,
 the default since [deny.toml](deny.toml) sets no `db-urls`, and `CRATES_IO` for the crates that `CARGO_HOME` lacks.
-It allows GitHub on port 443 and on port 22, since cargo-deny fetches with Git,
-and a Git configuration such as `url."git@github.com:".insteadOf` turns the HTTPS URL into SSH.
+The database is public, so the check fetches it over HTTPS and allows GitHub on port 443 only.
+It ignores the machine's Git configuration, through `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`,
+because a setting such as `url."git@github.com:".insteadOf` would turn the HTTPS URL into SSH,
+which needs an SSH agent that the task's environment does not have.
 
 ```starlark advisories tags=[ci] runnable
 load("build/common.star", "CRATES_IO", "allow", "github", "cargo_ignores", "mise_task_env", "mise_tool")
@@ -381,13 +383,15 @@ mise_task_env(
     "ALL_PROXY",
     "NO_PROXY",
 )
+env.set("GIT_CONFIG_GLOBAL", "/dev/null")
+env.set("GIT_CONFIG_NOSYSTEM", "1")
 result = run(
     mise_tool("cargo-deny"),
     "check",
     "advisories",
     ignore=cargo_ignores(),
     always=True,
-    network=allow(github(ssh=True, https=True), CRATES_IO),
+    network=allow(github(https=True), CRATES_IO),
     stream=True,
 )
 if result.rc != 0:

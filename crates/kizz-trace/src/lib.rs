@@ -61,7 +61,9 @@
 //! a terminal's input and signals reach it as they would without kizz; nothing of
 //! its output is captured. In both ways the command starts with an empty signal
 //! mask and the default action for `SIGPIPE`, and every other disposition is
-//! inherited, so a signal that kizz ignores stays ignored in the command.
+//! inherited, except that a command of a build, which kizz interrupts with
+//! `SIGINT`, also starts with `SIGINT` at its default action. So a signal that
+//! kizz ignores stays ignored in the command, except `SIGINT` in a build.
 //!
 //! The caller can forward a termination [`Signal`] to a running request with
 //! [`Cancellation::forward`], which the tracer delivers once: to the command's first

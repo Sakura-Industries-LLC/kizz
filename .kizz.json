@@ -11,6 +11,7 @@
         "kizz.md#check-ruff",
         "kizz.md#sort-dictionary",
         "kizz.md#rustfmt",
+        "kizz.md#build-release",
         "kizz.md#advisories",
         "kizz.md#rustdoc",
         "kizz.md#site",
@@ -19,8 +20,7 @@
         "kizz.md#clippy",
         "kizz.md#test",
         "kizz.md#spelling",
-        "kizz.md#licenses",
-        "kizz.md#build-release"
+        "kizz.md#licenses"
       ],
       "fix": [
         "kizz.md#check-rumdl",
@@ -37,14 +37,14 @@
         "kizz.md#sort-dictionary",
         "kizz.md#rustfmt",
         "kizz.md#build-release",
+        "kizz.md#advisories",
+        "kizz.md#clippy",
         "kizz.md#rustdoc",
         "kizz.md#site",
         "kizz.md#format-markdown",
         "kizz.md#format-starlark",
-        "kizz.md#clippy",
         "kizz.md#test",
         "kizz.md#spelling",
-        "kizz.md#advisories",
         "kizz.md#licenses"
       ],
       "fix+ci": [

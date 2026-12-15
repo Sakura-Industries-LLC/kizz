@@ -302,17 +302,18 @@ fn helper_terminal() -> Outcome<()> {
 /// A signal handler that does nothing.
 extern "C" fn do_nothing(_signal: c_int) {}
 
-/// Ignore `SIGUSR1`, handle `SIGUSR2`, and block `SIGUSR2` and `SIGALRM` on this
-/// thread, which the tracing thread inherits; then run `cat /proc/self/status`,
-/// keeping the terminal when [`TERMINAL_VARIABLE`] is `1`, and write the captured
-/// standard output, if any, to this process's standard output, where the status
-/// that `cat` writes itself when it keeps the terminal goes too.
+/// Ignore `SIGUSR1` and `SIGINT`, handle `SIGUSR2`, and block `SIGUSR2` and
+/// `SIGALRM` on this thread, which the tracing thread inherits; then run `cat
+/// /proc/self/status`, keeping the terminal when [`TERMINAL_VARIABLE`] is `1`, and write
+/// the captured standard output, if any, to this process's standard output, where the
+/// status that `cat` writes itself when it keeps the terminal goes too.
 fn helper_dispositions() -> Outcome<()> {
     let handler: extern "C" fn(c_int) = do_nothing;
     // SAFETY: `signal` gets valid signal numbers, the ignore action, and a handler
     // that does nothing, which is async-signal-safe.
     let installed = unsafe {
         libc::signal(libc::SIGUSR1, libc::SIG_IGN) != libc::SIG_ERR
+            && libc::signal(libc::SIGINT, libc::SIG_IGN) != libc::SIG_ERR
             && libc::signal(libc::SIGUSR2, handler as libc::sighandler_t) != libc::SIG_ERR
     };
     if !installed {
@@ -377,7 +378,9 @@ fn signal_mask(
 /// Run the helper `dispositions` in the way `terminal` names, and check the masks of
 /// the status that its `cat` reports: no blocked signal, `SIGUSR1` ignored as in the
 /// helper, `SIGPIPE`, which the helper's Rust runtime ignores, at its default action,
-/// and `SIGUSR2`, which the helper handles, neither ignored nor handled.
+/// `SIGUSR2`, which the helper handles, neither ignored nor handled, and `SIGINT`,
+/// which the helper ignores, ignored when the command keeps the terminal and at its
+/// default action in a command of a build, which cancellation interrupts with it.
 fn check_dispositions(terminal: bool) -> Outcome<()> {
     let flag = Path::new(if terminal { "1" } else { "0" });
     let output = run_helper("dispositions", &[(TERMINAL_VARIABLE, flag)], b"")?;
@@ -402,6 +405,10 @@ fn check_dispositions(terminal: bool) -> Outcome<()> {
     }
     if ignored & signal_bit(libc::SIGPIPE)? != 0 {
         return Err(format!("{mode}: SIGPIPE is ignored: {ignored:x}").into());
+    }
+    let interrupt = signal_bit(libc::SIGINT)?;
+    if (ignored & interrupt != 0) != terminal || caught & interrupt != 0 {
+        return Err(format!("{mode}: SIGINT has the wrong action: {ignored:x}").into());
     }
     let usr2 = signal_bit(libc::SIGUSR2)?;
     if ignored & usr2 != 0 || caught & usr2 != 0 {
@@ -491,16 +498,18 @@ fn a_command_of_a_build_has_a_process_group_of_its_own_and_pipes() {
     }
 }
 
-/// A command of a build starts with no blocked signal and `SIGPIPE` at its default
-/// action, and a signal that the tracer's process ignores stays ignored in it, while
-/// one that the tracer's process handles is at its default action.
+/// A command of a build starts with no blocked signal and `SIGPIPE` and `SIGINT` at
+/// their default action, and every other signal that the tracer's process ignores
+/// stays ignored in it, while one that the tracer's process handles is at its
+/// default action.
 #[test]
 fn a_command_of_a_build_starts_with_the_signal_dispositions_of_the_tracer() {
     check_dispositions(false).unwrap();
 }
 
 /// A command that keeps the terminal starts with the same signal dispositions as a
-/// command of a build.
+/// command of a build, except that a `SIGINT` that the tracer's process ignores
+/// stays ignored in it.
 #[test]
 fn a_command_that_keeps_the_terminal_starts_with_the_signal_dispositions_of_the_tracer() {
     check_dispositions(true).unwrap();

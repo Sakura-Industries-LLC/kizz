@@ -478,7 +478,9 @@ impl ContentWriter<'_> {
             .map_err(failed("write the temporary file", &temporary))?;
         drop(file);
         let hashes = ContentHashes {
-            blake3: ContentHash(*self.blake3.finalize().as_bytes()),
+            // The inherent `finalize`, not the `Digest` trait's, which blake3
+            // implements too and which `self.blake3` would otherwise resolve to.
+            blake3: ContentHash(*blake3::Hasher::finalize(&self.blake3).as_bytes()),
             sha256: Sha256Hash(std::mem::take(&mut self.sha256).finalize().into()),
         };
         let path = self.files.content_path(&hashes.blake3);

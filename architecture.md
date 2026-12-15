@@ -1091,6 +1091,15 @@ and only the binary wires in `kizz-dns`.
   An [interactive command](#interactive-commands) keeps the terminal the same way, but through the untraced runner,
   because every command of an interactive task is untraced.
 * Every command starts with an empty signal mask and the default action for `SIGPIPE`, which kizz itself ignores.
+  A command of a build also starts with the default action for `SIGINT`, even when kizz inherited it ignored,
+  for example as a background job of a shell without job control: cancellation interrupts the command with `SIGINT`.
+  A command that keeps the terminal inherits an ignored `SIGINT`, as every other ignored signal.
+* Under `ptrace`, a signal that ends a process starts the process's exit only once the tracer delivers it to a thread.
+  When another thread's `exec` begins in that moment, Linux drops the signal and the new program runs.
+  So the tracer notes each signal it delivers that was sent to the whole process with `kill`,
+  whose default action ends the process and that the process neither catches nor ignores.
+  At an `exec` of that process, which proves the signal was dropped, it sends the signal again before the new program runs,
+  so cancellation's interrupt is never lost.
 * A signal that kizz forwards goes to the command's first process while it lives, and then to each process still running.
 * The tracer resumes a process that a stop signal stopped, since it cannot tell when `SIGCONT` would end the stop.
 * At each `exec` it also records what the kernel loads without another system call: the interpreter on a `#!` line,

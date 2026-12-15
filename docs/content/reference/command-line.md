@@ -662,6 +662,8 @@ build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached  0.1s
 ```
 
 On Ctrl-C, kizz starts nothing new, and the running command receives the interrupt once.
+A command of a build starts with the default action for `SIGINT`, even when kizz inherited it ignored,
+for example as a background job of a shell without job control, so the interrupt reaches it.
 For a traced command, kizz kills whatever still runs 2 seconds later, and the command's result is not cached.
 For an untraced step, the interrupt and kill target its original process group and the direct child;
 descendants that escaped the group cannot be found or killed by kizz.

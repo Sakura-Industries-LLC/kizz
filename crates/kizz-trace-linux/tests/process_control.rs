@@ -28,9 +28,13 @@ use std::{
     fs,
     io::{self, Write},
     mem,
-    os::unix::{ffi::OsStringExt as _, process::ExitStatusExt as _},
+    os::unix::{
+        ffi::OsStringExt as _,
+        process::{CommandExt as _, ExitStatusExt as _},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    ptr,
     sync::{Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
@@ -277,6 +281,7 @@ fn helper_process() {
         "tracer" => helper_tracer().unwrap(),
         "creator" => helper_creator().unwrap(),
         "thread_exec" => helper_thread_exec().unwrap(),
+        "ignored_interrupt" => helper_ignored_interrupt().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -330,6 +335,52 @@ fn helper_tracer() -> Outcome<()> {
     let request = shell(r#"echo $$ > "$1"; exec sleep 1000"#, &[&pid_file])?;
     let result = run(&request);
     Err(format!("the traced shell was not killed: {result:?}").into())
+}
+
+/// The variable that makes the helper `ignored_interrupt` run its command
+/// untraced.
+const UNTRACED_VARIABLE: &str = "KIZZ_TRACE_TEST_UNTRACED";
+
+/// In a process that its parent started with `SIGINT` ignored, run a shell that
+/// writes its process ID to the file named by [`PID_FILE_VARIABLE`] and then
+/// sleeps, traced or, with [`UNTRACED_VARIABLE`] set, untraced; cancel it once the
+/// file is written, and print how it ended.
+fn helper_ignored_interrupt() -> Outcome<()> {
+    // SAFETY: an all-zero `sigaction` is a valid value of the plain C structure.
+    let mut action: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: with a null new action, `sigaction` only writes the current action of
+    // `SIGINT` into `action`, which is valid for writing.
+    if unsafe { libc::sigaction(libc::SIGINT, ptr::null(), &raw mut action) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if action.sa_sigaction != libc::SIG_IGN {
+        return Err("the helper does not ignore SIGINT".into());
+    }
+    let pid_file = PathBuf::from(std::env::var_os(PID_FILE_VARIABLE).ok_or("no PID file")?);
+    let request = shell(r#"echo $$ > "$1"; exec sleep 1000"#, &[pid_file
+        .to_str()
+        .ok_or(
+        "the PID file is not UTF-8",
+    )?])?;
+    let untraced = std::env::var_os(UNTRACED_VARIABLE).is_some();
+    let cancel = Cancellation::new();
+    let result = thread::scope(|scope| {
+        let runner = scope.spawn(|| {
+            if untraced {
+                LinuxTracer::new().run_untraced(&request, &Recorder::default(), &cancel)
+            } else {
+                LinuxTracer::new().run(&request, &Recorder::default(), &cancel)
+            }
+        });
+        let ready = read_pid(&pid_file);
+        // Cancelled even when the file never appeared, so the run ends.
+        cancel.cancel();
+        let result = runner.join().map_err(|_| "the runner panicked")?;
+        ready?;
+        Ok::<_, Box<dyn Error>>(result?)
+    })?;
+    println!("termination {:?}", result.termination);
+    Ok(())
 }
 
 /// Suspend the calling thread for good.
@@ -937,6 +988,61 @@ fn traced_processes_are_killed_when_the_tracer_dies() {
         exits_in_time(grandchild).unwrap(),
         "process {grandchild} survived its tracer"
     );
+}
+
+/// Run the helper `ignored_interrupt`, traced or, with `untraced`, untraced, in a
+/// process started with `SIGINT` ignored, as a shell without job control starts a
+/// background job, and return how its cancelled command ended.
+fn cancel_with_the_interrupt_ignored(untraced: bool) -> Outcome<String> {
+    let dir = tempfile::tempdir()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "--exact",
+            "helper_process",
+            "--nocapture",
+            "--test-threads=1",
+            "--quiet",
+        ])
+        .env_clear()
+        .env(HELPER_VARIABLE, "ignored_interrupt")
+        .env(PID_FILE_VARIABLE, dir.path().join("pid"))
+        .stdin(Stdio::null());
+    if untraced {
+        command.env(UNTRACED_VARIABLE, "1");
+    }
+    // SAFETY: `signal` is async-signal-safe, which `pre_exec` requires.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    if !output.status.success() {
+        return Err(format!(
+            "the helper failed with {}: {stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(stdout)
+}
+
+/// A build's command starts with `SIGINT` at its default action even when the
+/// process that runs the tracer ignores it, so cancellation's interrupt ends it,
+/// well before the grace period would end in `SIGKILL`.
+#[test]
+fn a_command_receives_the_interrupt_when_the_tracer_ignores_it() {
+    for untraced in [false, true] {
+        let stdout = cancel_with_the_interrupt_ignored(untraced).unwrap();
+        let expected = format!("termination {:?}", Termination::Signaled(libc::SIGINT));
+        assert!(stdout.contains(&expected), "untraced {untraced}: {stdout}");
+    }
 }
 
 #[test]

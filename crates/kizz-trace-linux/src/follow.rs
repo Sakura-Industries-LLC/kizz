@@ -22,8 +22,9 @@
 //! When the request is cancelled, the cancellation watchdog interrupts the tree: it
 //! sends `SIGINT` once to every live process. For a grace period the loop then
 //! follows the tree as it does without cancellation: it delivers every signal,
-//! `SIGINT` included, records every access, and follows the processes and threads
-//! the tree creates, for example from a handler. When the grace period ends with
+//! `SIGINT` included, sends it again to a process whose `exec` dropped it (see
+//! "Signals"), records every access, and follows the processes and threads the
+//! tree creates, for example from a handler. When the grace period ends with
 //! some of the tree still running, the watchdog escalates: it sets the
 //! [`Escalation`] flag and sends `SIGKILL` to every live process, and from then on
 //! the loop kills each thread at its next stop and each new thread at once.
@@ -42,6 +43,36 @@
 //! at the exit of a system call hold no signal and are collected before the loop
 //! handles them: Linux refuses every request for a thread that stopped at an
 //! `exec` under an ID it took over until that stop is collected.
+//!
+//! One more race loses a signal that the loop delivers. Under `ptrace`, a signal
+//! that ends a process does not start the process's exit when it is sent, as it
+//! does untraced: a thread takes it and stops for the loop, and only once the
+//! loop resumes it with the signal does the thread start to end its process. When
+//! another thread's `exec` begins in between, after the resumed thread checked for
+//! a pending kill and before it started the exit, Linux ends the thread with the
+//! status 0 and drops the signal, the `exec` succeeds, and the new program never
+//! receives it: the interrupt that cancellation sends would be lost, and the tree
+//! killed at the end of the grace period. So when the loop delivers a signal that
+//! was sent to the whole process with `kill` by another process, as the watchdog's
+//! are, whose default action ends the process, and that the process, as its
+//! `/proc` status read at the stop says, neither catches nor ignores, it notes the
+//! signal for the process and the thread that takes it. Had the signal taken
+//! effect, no `exec` of that process could have succeeded; so at the process's
+//! next `exec` event the loop sends the noted signals to it again, by its process
+//! ID, before it resumes the thread, and the new program receives them before it
+//! runs any instruction. A copy still pending, which a thread killed in its stop
+//! queued again, merges with the one sent then, so the program receives each
+//! signal once. The notes of a process go when it ends, and when the thread that
+//! took a noted signal reaches any later stop, other than an `exec` stop that
+//! another thread's `exec` reports under the taker's ID: the thread survived the
+//! delivery, so the signal did not end the process and was not dropped, and
+//! sending it again would deliver it twice. A signal that a thread was sent alone,
+//! one that the kernel raised, which it sends either to the thread alone or, as
+//! with `SIGPIPE` and `SIGXFSZ`, as if the receiving process had sent it to
+//! itself, a real-time signal, and one that the process catches or ignores are
+//! never noted. Nor is a signal whose dispositions cannot be read: the loop sends
+//! a signal again only when it knows that the signal would have ended the
+//! process, and otherwise risks losing it rather than delivering it twice.
 //!
 //! A stop signal, such as `SIGSTOP`, or `SIGTSTP` from a terminal's Ctrl-Z, that
 //! the loop delivers puts the thread's process into a group stop, which reports
@@ -90,6 +121,9 @@
 //! The loop itself signals a thread by its own ID only when the thread cannot run
 //! `exec`: it is in a `ptrace` stop that the loop has seen and not resumed, or
 //! it was just created and has not run yet.
+//! It sends a signal that an `exec` dropped again to the process ID of the thread
+//! that ran the `exec`, which is in the live set, while that thread is in its
+//! `exec` stop, which it has seen and not resumed.
 //!
 //! # System calls
 //!
@@ -329,7 +363,6 @@ impl Live {
     }
 
     /// Whether the process `pid` is live.
-    #[cfg(test)]
     fn contains(
         &self,
         pid: pid_t,
@@ -647,6 +680,17 @@ struct Tree<'a> {
     /// loop inspected, by process ID: each is opened at the first network call
     /// that the loop checks in its process, and closed when the process ends.
     handles: BTreeMap<pid_t, OwnedFd>,
+    /// The signals that the loop delivered to a process, by process ID, that the
+    /// process neither catches nor ignores, whose default action ends it, and that
+    /// were sent to the whole process with `kill`, each as a bit set in which
+    /// signal N is the bit N - 1. An `exec` event of the process means that Linux
+    /// dropped them (see the module's "Signals"), so the loop sends them again
+    /// then. A process's entry goes when it ends, when they are sent again, or when
+    /// a thread that took one of them stops again ([`Tree::survived`]).
+    delivered: BTreeMap<pid_t, u64>,
+    /// The process of each thread that took a signal noted in
+    /// [`Tree::delivered`], by thread ID.
+    noters: BTreeMap<pid_t, pid_t>,
 }
 
 /// Whether an error means the thread no longer exists, which happens when it was
@@ -666,6 +710,78 @@ fn unless_vanished(result: io::Result<()>) -> io::Result<()> {
 /// A thread ID from a `ptrace` event message.
 fn message_pid(message: c_ulong) -> io::Result<pid_t> {
     pid_t::try_from(message).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The highest standard signal; the real-time signals come after it.
+const STANDARD_SIGNALS: c_int = 31;
+
+/// The bit of the standard signal `signal` in a set of signals from `/proc`, in
+/// which signal N is the bit N - 1, or `None` for a real-time or invalid signal.
+fn signal_bit(signal: c_int) -> Option<u64> {
+    if !(1..=STANDARD_SIGNALS).contains(&signal) {
+        return None;
+    }
+    let shift = u32::try_from(signal).ok()?.checked_sub(1)?;
+    1_u64.checked_shl(shift)
+}
+
+/// Whether the default action of the standard signal `signal` ends the process;
+/// `SIGKILL`, which never stops a tracee to be delivered, is left out.
+const fn ends_by_default(signal: c_int) -> bool {
+    matches!(
+        signal,
+        libc::SIGHUP
+            | libc::SIGINT
+            | libc::SIGQUIT
+            | libc::SIGILL
+            | libc::SIGTRAP
+            | libc::SIGABRT
+            | libc::SIGBUS
+            | libc::SIGFPE
+            | libc::SIGUSR1
+            | libc::SIGSEGV
+            | libc::SIGUSR2
+            | libc::SIGPIPE
+            | libc::SIGALRM
+            | libc::SIGTERM
+            | libc::SIGSTKFLT
+            | libc::SIGXCPU
+            | libc::SIGXFSZ
+            | libc::SIGVTALRM
+            | libc::SIGPROF
+            | libc::SIGIO
+            | libc::SIGPWR
+            | libc::SIGSYS
+    )
+}
+
+/// The bit of `signal` to note for the process `process` when the loop delivers
+/// it with the signal code `code`, sent by the process `sender`, while the
+/// process has the dispositions `dispositions`, the signals that it catches and
+/// the ones that it ignores ([`sys::signal_dispositions`]), or `None` when the
+/// signal is not noted (see the module's "Signals").
+///
+/// Only a standard signal sent with `kill` (`SI_USER`) by another process, whose
+/// default action ends the process and that the process neither catches nor
+/// ignores, is noted. A signal sent to one thread has another code, and the
+/// kernel sends `SIGPIPE` and `SIGXFSZ` with `SI_USER` and the receiving
+/// process's own ID as the sender, to the thread alone. A second copy of a
+/// real-time signal would not merge with one still pending. Dispositions that
+/// cannot be read note nothing, so a signal that the process may catch or ignore
+/// is never delivered twice.
+fn note_bit(
+    signal: c_int,
+    code: c_int,
+    sender: pid_t,
+    process: pid_t,
+    dispositions: io::Result<(u64, u64)>,
+) -> Option<u64> {
+    let bit = signal_bit(signal)?;
+    if code != libc::SI_USER || sender == process || !ends_by_default(signal) {
+        return None;
+    }
+    let (caught, ignored) = dispositions.ok()?;
+    ((caught | ignored) & bit == 0).then_some(bit)
 }
 
 /// Whether a wait status reports the end of a thread.
@@ -761,6 +877,8 @@ impl<'a> Tree<'a> {
             processes: None,
             network: NetworkAccess::AllowAll,
             handles: BTreeMap::new(),
+            delivered: BTreeMap::new(),
+            noters: BTreeMap::new(),
         })
     }
 
@@ -938,6 +1056,8 @@ impl<'a> Tree<'a> {
         // disappearance the loop could not read, and must never be signaled.
         self.tracees.clear();
         self.handles.clear();
+        self.delivered.clear();
+        self.noters.clear();
         lock(self.live)?.clear();
         Ok(())
     }
@@ -973,8 +1093,11 @@ impl<'a> Tree<'a> {
     ) {
         let tracee = self.tracees.remove(&pid);
         // The exit of the thread that leads a process, which Linux reports last,
-        // ends the process, and its descriptor goes with it.
+        // ends the process, and its descriptor and the signals noted for it go
+        // with it.
         self.handles.remove(&pid);
+        self.forget_notes(pid);
+        self.noters.remove(&pid);
         let announced = tracee.as_ref().is_some_and(|tracee| tracee.announced);
         if !announced {
             self.exited_unannounced.insert(pid);
@@ -1037,6 +1160,13 @@ impl<'a> Tree<'a> {
             }
             self.adopt(pid, Tracee::new(true, false), process == Some(pid))?;
         }
+        // The thread survived any signal that the loop delivered to it. An `exec`
+        // stop is reported under the ID of the process's leader, which another
+        // thread's `exec` may have killed, so its handling decides with the ID of
+        // the thread that ran the `exec`.
+        if !(signal == libc::SIGTRAP && event == libc::PTRACE_EVENT_EXEC) {
+            self.survived(pid);
+        }
         if signal == libc::SIGTRAP && event != 0 {
             return self.event_stop(pid, event);
         }
@@ -1059,15 +1189,104 @@ impl<'a> Tree<'a> {
         // for its process, and the request fails without losing it. A thread that
         // took over the ID in its `exec` refuses the request too, until the loop
         // collects its `exec` stop.
-        match sys::has_signal_info(pid) {
-            // A signal-delivery stop: deliver the signal.
-            Ok(true) => self.resume(pid, signal),
+        match sys::signal_info(pid) {
+            // A signal-delivery stop: deliver the signal, noting it first when an
+            // `exec` could drop it.
+            Ok(Some(info)) => {
+                self.note_delivery(pid, signal, &info)?;
+                self.resume(pid, signal)
+            },
             // A group stop: let the thread continue, since with `PTRACE_TRACEME`
             // the loop could not learn when `SIGCONT` ends the stop (see the
             // module's "Signals").
-            Ok(false) => self.resume(pid, 0),
+            Ok(None) => self.resume(pid, 0),
             Err(error) => unless_vanished(Err(error)),
         }
+    }
+
+    /// Note `signal`, which the loop is about to deliver to the thread `pid` in a
+    /// signal-delivery stop with the signal information `info`, for its process,
+    /// when the process would end at it and an `exec` by another of its threads
+    /// could drop it ([`note_bit`]).
+    ///
+    /// The thread is in a stop, so its ID still names it; when its process cannot
+    /// be read, the thread is taken to lead its process if its ID is a live process
+    /// ID, and is otherwise gone, and its stop, still in place, queued the signal
+    /// again for its process.
+    fn note_delivery(
+        &mut self,
+        pid: pid_t,
+        signal: c_int,
+        info: &libc::siginfo_t,
+    ) -> io::Result<()> {
+        if info.si_code != libc::SI_USER {
+            return Ok(());
+        }
+        let process = match sys::thread_group(pid) {
+            Ok(process) => process,
+            Err(_) if lock(self.live)?.contains(pid) => pid,
+            Err(_) => return Ok(()),
+        };
+        // SAFETY: a signal with `SI_USER` carries the sender's process ID.
+        let sender = unsafe { info.si_pid() };
+        let Some(bit) = note_bit(
+            signal,
+            info.si_code,
+            sender,
+            process,
+            sys::signal_dispositions(pid),
+        ) else {
+            return Ok(());
+        };
+        *self.delivered.entry(process).or_default() |= bit;
+        self.noters.insert(pid, process);
+        Ok(())
+    }
+
+    /// Forget the notes of the process of the thread `pid`, which reached a stop
+    /// after the loop delivered a noted signal to it: the signal did not end the
+    /// process, so no `exec` dropped it.
+    fn survived(
+        &mut self,
+        pid: pid_t,
+    ) {
+        if let Some(process) = self.noters.remove(&pid) {
+            self.forget_notes(process);
+        }
+    }
+
+    /// Forget the signals noted for the process `process`.
+    fn forget_notes(
+        &mut self,
+        process: pid_t,
+    ) {
+        self.delivered.remove(&process);
+        self.noters.retain(|_, noted| *noted != process);
+    }
+
+    /// Send again to the process `pid`, whose thread that runs under the process ID
+    /// is in its `exec` stop, the signals that the loop delivered to the process
+    /// and that the `exec` dropped ([`Tree::note_delivery`]), before the new
+    /// program runs, and forget them.
+    ///
+    /// The thread is in a stop that the loop has seen and not resumed, so the
+    /// process ID, which is in the live set, still names the process. A signal that
+    /// is still pending, because a thread killed in its stop queued it again,
+    /// merges with the one sent now, so the program receives it once.
+    fn send_again(
+        &mut self,
+        pid: pid_t,
+    ) -> io::Result<()> {
+        let Some(signals) = self.delivered.remove(&pid) else {
+            return Ok(());
+        };
+        self.forget_notes(pid);
+        for signal in 1..=STANDARD_SIGNALS {
+            if signal_bit(signal).is_some_and(|bit| signals & bit != 0) {
+                unless_vanished(sys::kill(pid, signal))?;
+            }
+        }
+        Ok(())
     }
 
     /// Handle the stop at the exit of a tracked system call: read the result,
@@ -1545,6 +1764,13 @@ impl<'a> Tree<'a> {
                     }
                 }
                 self.exec_started(pid, former);
+                // The thread that ran the `exec` survived any signal that the loop
+                // delivered to it.
+                self.survived(former);
+                // The process lived on in the new program, so Linux dropped every
+                // signal that the loop delivered to it and that would have ended
+                // it; the new program receives them before it runs.
+                self.send_again(pid)?;
             },
             libc::PTRACE_EVENT_SECCOMP if !escalated => self.seccomp_stop(pid, message),
             _ => {},
@@ -1980,6 +2206,9 @@ mod tests {
     /// once, or for a delivery that must not arrive.
     const SETTLE: Duration = Duration::from_millis(300);
 
+    /// A signal handler that does nothing.
+    extern "C" fn do_nothing(_signal: c_int) {}
+
     /// Suspend the calling thread for good.
     fn pause_forever() -> ! {
         loop {
@@ -2067,6 +2296,38 @@ mod tests {
                     mark_ready();
                 }
                 pause_forever();
+            },
+            Some(mode @ ("dropped-default" | "dropped-caught" | "dropped-ignored")) => {
+                // The process acts on `SIGINT` as the mode says, and a thread that
+                // does not lead it waits to run `exec` until the test releases it.
+                let action = match mode {
+                    "dropped-caught" => {
+                        let handler: extern "C" fn(c_int) = do_nothing;
+                        handler as libc::sighandler_t
+                    },
+                    "dropped-ignored" => libc::SIG_IGN,
+                    _ => libc::SIG_DFL,
+                };
+                // SAFETY: the action is the default or ignore action, or a handler
+                // that does nothing, which is async-signal-safe.
+                let previous = unsafe { libc::signal(libc::SIGINT, action) };
+                assert_ne!(previous, libc::SIG_ERR, "could not set the SIGINT action");
+                drop(thread::spawn(exec_when_released));
+                mark_ready();
+                pause_forever();
+            },
+            Some("broken-pipe") => {
+                // Rust starts every program with `SIGPIPE` ignored; the helper
+                // restores the default action and writes to a pipe whose read end
+                // it closed, so the kernel raises `SIGPIPE`, which ends it.
+                // SAFETY: restoring the default action has no requirements.
+                let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+                assert_ne!(previous, libc::SIG_ERR, "could not set the SIGPIPE action");
+                let (read, write) = sys::pipe().unwrap();
+                drop(read);
+                let mut write = fs::File::from(write);
+                let error = write.write_all(b"x").unwrap_err();
+                panic!("the write to a closed pipe did not end the helper: {error}");
             },
             Some("escape") => {
                 // The child leaves the session and the process group of the first
@@ -2780,6 +3041,273 @@ mod tests {
     #[test]
     fn an_interrupt_taken_by_a_thread_survives_an_exec_by_another_thread() {
         interrupt_meets_non_leader_exec(Taker::Thread);
+    }
+
+    /// How the helper of [`interrupt_dropped_by_exec`] acts on `SIGINT`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Disposition {
+        /// The default action, which ends the process.
+        Default,
+        /// A handler.
+        Caught,
+        /// The ignore action.
+        Ignored,
+    }
+
+    /// Trace a helper that acts on `SIGINT` as `disposition` says and has a thread
+    /// that does not lead its process and waits to run `exec`, interrupt it, sent
+    /// to the whole process or, with `to_thread`, to its leader alone, and follow
+    /// it by hand until a thread stops to receive the interrupt. The loop notes the
+    /// interrupt as it does before it delivers a signal, and then resumes the
+    /// thread without it, as Linux drops it when another thread's `exec` begins
+    /// just after the thread was resumed with it; the waiting thread then runs
+    /// `exec`, which succeeds, and the loop handles its `exec` stop.
+    ///
+    /// Linux cannot be made to drop the signal on purpose: the window lies between
+    /// two kernel steps of the resumed thread, with no stop in between, so the
+    /// test drops it in its place, which the process cannot tell apart.
+    ///
+    /// An interrupt sent to the whole process that it neither catches nor ignores
+    /// must reach the program that the `exec` started, which ends at it. Any other
+    /// is not noted and not sent again: the program receives no `SIGINT`, and
+    /// runs until the test kills it.
+    fn interrupt_dropped_by_exec(
+        disposition: Disposition,
+        to_thread: bool,
+    ) {
+        let mode = match disposition {
+            Disposition::Default => "dropped-default",
+            Disposition::Caught => "dropped-caught",
+            Disposition::Ignored => "dropped-ignored",
+        };
+        let traced = trace_gated_helper(mode);
+        let root = traced.root;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(root, &live, &escalation).unwrap();
+        let (ready, status) =
+            drive_until(&mut tree, &live, "sign that it is ready", |pid, status| {
+                is_event_stop(status, libc::PTRACE_EVENT_SECCOMP)
+                    && sys::registers(pid).is_ok_and(|registers| {
+                        c_long::try_from(registers.orig_rax) == Ok(libc::SYS_chdir)
+                    })
+            });
+        tree.handle(ready, status).unwrap();
+        if to_thread {
+            // SAFETY: `tgkill` has no memory-safety requirements; the leader is a
+            // live thread of the traced helper, which the loop has not collected.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_tgkill,
+                    c_long::from(root),
+                    c_long::from(root),
+                    c_long::from(libc::SIGINT),
+                )
+            };
+            assert_eq!(ret, 0, "could not interrupt the leader");
+        } else {
+            interrupt_all(&live).unwrap();
+        }
+        let (taker, _) = drive_until(&mut tree, &live, "stop for the interrupt", |_, status| {
+            libc::WIFSTOPPED(status)
+                && libc::WSTOPSIG(status) == libc::SIGINT
+                && sys::stop_event(status) == 0
+        });
+        let info = sys::signal_info(taker).unwrap().unwrap();
+        tree.note_delivery(taker, libc::SIGINT, &info).unwrap();
+        let noted = disposition == Disposition::Default && !to_thread;
+        assert_eq!(
+            tree.delivered
+                .get(&root)
+                .is_some_and(|signals| signals & INTERRUPT_BIT != 0),
+            noted,
+            "the interrupt was noted wrongly"
+        );
+        tree.resume(taker, 0).unwrap();
+        traced.gate.as_ref().unwrap().write_all(b"x").unwrap();
+        let (_, exec) = drive_until(&mut tree, &live, "exec", |pid, status| {
+            pid == root
+                && is_event_stop(status, libc::PTRACE_EVENT_EXEC)
+                && sys::event_message(pid)
+                    .and_then(message_pid)
+                    .is_ok_and(|former| former != pid)
+        });
+        tree.handle(root, exec).unwrap();
+        assert!(
+            !tree.delivered.contains_key(&root),
+            "the notes outlived the exec"
+        );
+        if noted {
+            finish_cancelled(tree, &live, &traced, &[], libc::SIGINT);
+            return;
+        }
+        // The program runs on and never stops for a `SIGINT`.
+        let settled = Instant::now().checked_add(SETTLE).unwrap();
+        while Instant::now() < settled {
+            let known: Vec<pid_t> = tree.tracees.keys().copied().collect();
+            for pid in known {
+                if let Some(status) = pending_known(&live, pid) {
+                    assert!(
+                        !(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGINT),
+                        "the interrupt was sent again"
+                    );
+                    tree.handle(pid, status).unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(shared_pending(root) & INTERRUPT_BIT, 0);
+        assert!(!has_exited(root), "the program ended without a signal");
+        escalation.escalate();
+        kill_all(&live).unwrap();
+        finish_cancelled(tree, &live, &traced, &[], libc::SIGKILL);
+    }
+
+    #[test]
+    fn an_interrupt_that_an_exec_drops_reaches_the_new_program() {
+        interrupt_dropped_by_exec(Disposition::Default, false);
+    }
+
+    #[test]
+    fn a_caught_interrupt_is_not_sent_again_after_an_exec() {
+        interrupt_dropped_by_exec(Disposition::Caught, false);
+    }
+
+    #[test]
+    fn an_ignored_interrupt_is_not_sent_again_after_an_exec() {
+        interrupt_dropped_by_exec(Disposition::Ignored, false);
+    }
+
+    #[test]
+    fn an_interrupt_sent_to_one_thread_is_not_sent_again_after_an_exec() {
+        interrupt_dropped_by_exec(Disposition::Default, true);
+    }
+
+    #[test]
+    fn only_standard_signals_that_end_a_process_have_a_bit() {
+        assert_eq!(signal_bit(libc::SIGINT), Some(INTERRUPT_BIT));
+        assert_eq!(signal_bit(STANDARD_SIGNALS), Some(1 << 30));
+        assert_eq!(signal_bit(0), None);
+        assert_eq!(signal_bit(32), None);
+        assert!(ends_by_default(libc::SIGTERM));
+        assert!(!ends_by_default(libc::SIGCHLD));
+        assert!(!ends_by_default(libc::SIGCONT));
+        assert!(!ends_by_default(libc::SIGTSTP));
+    }
+
+    #[test]
+    fn only_a_signal_known_to_end_the_process_from_another_process_is_noted() {
+        let other = 7;
+        let process = 9;
+        let none = || Ok((0, 0));
+        let int = libc::SIGINT;
+        let user = libc::SI_USER;
+        assert_eq!(
+            note_bit(int, user, other, process, none()),
+            Some(INTERRUPT_BIT)
+        );
+        // The kernel raises `SIGPIPE` and `SIGXFSZ` as the process's own `kill`.
+        assert_eq!(note_bit(int, user, process, process, none()), None);
+        assert_eq!(
+            note_bit(libc::SIGPIPE, user, process, process, none()),
+            None
+        );
+        // Sent to one thread alone.
+        assert_eq!(note_bit(int, libc::SI_TKILL, other, process, none()), None);
+        // Caught, ignored, or with dispositions that cannot be read.
+        assert_eq!(
+            note_bit(int, user, other, process, Ok((INTERRUPT_BIT, 0))),
+            None
+        );
+        assert_eq!(
+            note_bit(int, user, other, process, Ok((0, INTERRUPT_BIT))),
+            None
+        );
+        let unreadable = || Err(io::Error::from_raw_os_error(libc::ESRCH));
+        assert_eq!(note_bit(int, user, other, process, unreadable()), None);
+        // A real-time signal, and one whose default action does not end the
+        // process.
+        assert_eq!(
+            note_bit(libc::SIGRTMIN(), user, other, process, none()),
+            None
+        );
+        assert_eq!(note_bit(libc::SIGCHLD, user, other, process, none()), None);
+    }
+
+    #[test]
+    fn a_noted_signal_is_forgotten_when_its_thread_stops_again() {
+        let traced = trace_gated_helper("dropped-default");
+        let root = traced.root;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(root, &live, &escalation).unwrap();
+        let (ready, status) =
+            drive_until(&mut tree, &live, "sign that it is ready", |pid, status| {
+                is_event_stop(status, libc::PTRACE_EVENT_SECCOMP)
+                    && sys::registers(pid).is_ok_and(|registers| {
+                        c_long::try_from(registers.orig_rax) == Ok(libc::SYS_chdir)
+                    })
+            });
+        tree.handle(ready, status).unwrap();
+        interrupt_all(&live).unwrap();
+        let (taker, _) = drive_until(&mut tree, &live, "stop for the interrupt", |_, status| {
+            libc::WIFSTOPPED(status)
+                && libc::WSTOPSIG(status) == libc::SIGINT
+                && sys::stop_event(status) == 0
+        });
+        let info = sys::signal_info(taker).unwrap().unwrap();
+        tree.note_delivery(taker, libc::SIGINT, &info).unwrap();
+        assert_eq!(tree.delivered.get(&root), Some(&INTERRUPT_BIT));
+        // The taker survives the delivery, as when the process changed its action
+        // after the loop read it, and stops again for a signal of its own.
+        tree.resume(taker, 0).unwrap();
+        // SAFETY: `tgkill` has no memory-safety requirements; the taker is a live
+        // thread of the traced helper, which the loop has not collected.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                c_long::from(root),
+                c_long::from(taker),
+                c_long::from(libc::SIGWINCH),
+            )
+        };
+        assert_eq!(ret, 0, "could not signal the taker");
+        let (_, again) = drive_until(&mut tree, &live, "stop for SIGWINCH", |pid, status| {
+            pid == taker && libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGWINCH
+        });
+        assert!(
+            tree.delivered.contains_key(&root),
+            "the note went too early"
+        );
+        tree.handle(taker, again).unwrap();
+        assert!(tree.delivered.is_empty(), "the note outlived a later stop");
+        assert!(tree.noters.is_empty(), "the taker stayed noted");
+        escalation.escalate();
+        kill_all(&live).unwrap();
+        finish_cancelled(tree, &live, &traced, &[], libc::SIGKILL);
+    }
+
+    #[test]
+    fn a_broken_pipe_is_not_noted() {
+        let traced = trace_helper("broken-pipe");
+        let root = traced.root;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(root, &live, &escalation).unwrap();
+        let (taker, status) = drive_until(&mut tree, &live, "stop for SIGPIPE", |_, status| {
+            libc::WIFSTOPPED(status)
+                && libc::WSTOPSIG(status) == libc::SIGPIPE
+                && sys::stop_event(status) == 0
+        });
+        let info = sys::signal_info(taker).unwrap().unwrap();
+        // The kernel raises it as if the process had sent it to itself.
+        assert_eq!(info.si_code, libc::SI_USER);
+        // SAFETY: a signal with `SI_USER` carries the sender's process ID.
+        assert_eq!(unsafe { info.si_pid() }, root);
+        tree.note_delivery(taker, libc::SIGPIPE, &info).unwrap();
+        assert!(tree.delivered.is_empty(), "the broken pipe was noted");
+        tree.handle(taker, status).unwrap();
+        finish_cancelled(tree, &live, &traced, &[], libc::SIGPIPE);
     }
 
     #[test]

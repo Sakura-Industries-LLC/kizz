@@ -111,8 +111,10 @@
 //! would without kizz. Nothing is captured or echoed, no thread feeds or reads its
 //! streams, and the result's output is empty, in the shape of the request's capture
 //! mode. In both ways the program starts with an empty signal mask and `SIGPIPE`
-//! at its default action, and inherits every other disposition, so a signal that
-//! the tracer's process ignores stays ignored in it. The untraced runner
+//! at its default action, and inherits every other disposition but one: a
+//! build's program, which cancellation interrupts with `SIGINT`, also starts with
+//! `SIGINT` at its default action. So a signal that the tracer's process ignores
+//! stays ignored in the program, except `SIGINT` in a build. The untraced runner
 //! ([`Tracer::run_untraced`]) keeps the terminal the same way for such a request,
 //! as `kizz run` sends for an interactive command.
 //!

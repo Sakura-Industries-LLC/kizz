@@ -336,6 +336,8 @@ The direct child determines the exit status and leads a private process group,
 except a command marked [`interactive = True`](@/reference/starlark.md#interactive), which has kizz's standard streams,
 with nothing captured, and stays in kizz's process group and session.
 Forwarded signals and cancellation reach that group; cancellation escalates to a kill after the normal grace period.
+Except in a command marked interactive, the direct child starts with the default action for `SIGINT`,
+even when kizz inherited it ignored, so the interrupt of cancellation reaches it.
 Remaining group members are killed when the direct child ends.
 Commands must keep descendants in that group and wait for their work before exiting.
 Only the direct child is configured to die if kizz dies abruptly.

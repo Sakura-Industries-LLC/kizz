@@ -281,9 +281,9 @@ pub(crate) fn event_message(pid: pid_t) -> io::Result<c_ulong> {
     Ok(message)
 }
 
-/// Whether a tracee stopped with a signal is in a signal-delivery stop, which has
-/// signal information, rather than a group stop, which has none.
-pub(crate) fn has_signal_info(pid: pid_t) -> io::Result<bool> {
+/// The signal information of a tracee stopped with a signal when it is in a
+/// signal-delivery stop, which has it, and `None` in a group stop, which has none.
+pub(crate) fn signal_info(pid: pid_t) -> io::Result<Option<libc::siginfo_t>> {
     // SAFETY: `siginfo_t` is plain data, for which all zero bytes are a valid value.
     let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
     // SAFETY: `PTRACE_GETSIGINFO` writes one `siginfo_t`.
@@ -295,10 +295,30 @@ pub(crate) fn has_signal_info(pid: pid_t) -> io::Result<bool> {
         )
     };
     match result {
-        Ok(()) => Ok(true),
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        Ok(()) => Ok(Some(info)),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The signals that the process of the thread `tid` catches and the ones that it
+/// ignores, from the `SigCgt` and `SigIgn` lines of `/proc/<tid>/status`, each as
+/// a bit set in which signal N is the bit N - 1.
+pub(crate) fn signal_dispositions(tid: pid_t) -> io::Result<(u64, u64)> {
+    let status = fs::read_to_string(format!("/proc/{tid}/status"))?;
+    let set = |field: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+            .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the status of thread {tid} has no {field}"),
+                )
+            })
+    };
+    Ok((set("SigCgt")?, set("SigIgn")?))
 }
 
 /// The general-purpose registers of a tracee in a `ptrace` stop.

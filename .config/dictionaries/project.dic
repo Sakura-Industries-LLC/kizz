@@ -465,6 +465,7 @@ SIGPIPE
 sigprocmask
 SIGPROF
 SIGPWR
+SIGRTMIN
 SIGSEGV
 sigset
 SIGSTKFLT
@@ -510,6 +511,7 @@ thiserror
 timeformat
 TIOCSCTTY
 TIOCSWINSZ
+TKILL
 tmpline
 totalram
 TRACECLONE

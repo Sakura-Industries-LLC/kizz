@@ -5,13 +5,13 @@
 //! Starting a traced program.
 //!
 //! The tracer forks, and before the program runs the child of a build moves into a
-//! process group of its own and connects its standard input, output and error; then
-//! every child empties its signal mask, resets `SIGPIPE` to its default action,
-//! enters the working directory, sets `PR_SET_NO_NEW_PRIVS`, comes under `ptrace`
-//! with `PTRACE_TRACEME`, and stops itself. The tracer then sets the options that
-//! follow forks, clones and `exec` and kill the traced processes if the tracer
-//! dies, and resumes the child, which installs the seccomp-bpf filter and runs the
-//! program with `execve`.
+//! process group of its own, connects its standard input, output and error, and
+//! resets `SIGINT` to its default action; then every child empties its signal
+//! mask, resets `SIGPIPE` to its default action, enters the working directory,
+//! sets `PR_SET_NO_NEW_PRIVS`, comes under `ptrace` with `PTRACE_TRACEME`, and
+//! stops itself. The tracer then sets the options that follow forks, clones and
+//! `exec` and kill the traced processes if the tracer dies, and resumes the child,
+//! which installs the seccomp-bpf filter and runs the program with `execve`.
 //!
 //! The own process group of a build's command keeps a terminal's Ctrl-C, which the
 //! terminal sends to its foreground process group, away from the traced tree: it
@@ -20,16 +20,22 @@
 //! are pipes or `/dev/null`, never the terminal, so leaving the terminal's process
 //! group changes nothing else.
 //!
-//! A command that keeps the terminal ([`RunRequest::terminal`]) skips both steps:
+//! A command that keeps the terminal ([`RunRequest::terminal`]) skips these steps:
 //! it stays in the process group and session of the tracer's process, and keeps
 //! that process's standard input, output and error, so a terminal's input and
 //! signals reach it as they would reach the tracer's process.
 //!
 //! The empty signal mask and the default `SIGPIPE`, which the Rust runtime of the
-//! tracer's process ignores, hold in both ways. Every other disposition is
-//! inherited: a signal that the tracer's process ignores stays ignored in the
-//! program, because `execve` keeps it ignored, and one that it handles is at its
-//! default action in the program, because `execve` resets handlers.
+//! tracer's process ignores, hold in both ways. A build's command also starts with
+//! `SIGINT` at its default action, even when the tracer's process inherited it
+//! ignored, for example as a background job of a shell without job control:
+//! `SIGINT` is the signal with which cancellation interrupts the tree, so an
+//! inherited ignored `SIGINT` would leave the tree to be killed at the end of the
+//! grace period. A command that keeps the terminal inherits it, as a shell keeps a
+//! signal that was ignored when it started. Every other disposition is inherited:
+//! a signal that the tracer's process ignores stays ignored in the program, because
+//! `execve` keeps it ignored, and one that it handles is at its default action in
+//! the program, because `execve` resets handlers.
 //!
 //! Between `fork` and `execve` the child runs only async-signal-safe `libc` calls on
 //! data prepared before the fork, because other threads of the tracer's process may
@@ -73,7 +79,7 @@ const START_FAILED_EXIT_CODE: c_int = 127;
 pub(crate) enum Step {
     /// Connecting standard input, output and error.
     Stdio,
-    /// Resetting the signal mask and the `SIGPIPE` disposition.
+    /// Resetting the signal mask and the `SIGPIPE` and `SIGINT` dispositions.
     Signals,
     /// Entering the working directory.
     WorkingDirectory,
@@ -133,7 +139,7 @@ impl Step {
     const fn description(self) -> &'static str {
         match self {
             Self::Stdio => "connecting standard input, output and error",
-            Self::Signals => "resetting the signal mask",
+            Self::Signals => "resetting the signal mask and dispositions",
             Self::WorkingDirectory => "entering the working directory",
             Self::NoNewPrivileges => "setting PR_SET_NO_NEW_PRIVS",
             Self::TraceMe => "requesting tracing with PTRACE_TRACEME",
@@ -347,6 +353,11 @@ unsafe fn child(plan: &ChildPlan) -> ! {
                 || libc::dup2(streams.stderr, libc::STDERR_FILENO) == -1
             {
                 fail(plan.report, Step::Stdio);
+            }
+            // Cancellation interrupts the tree with `SIGINT`, so a build's command
+            // must not inherit it ignored.
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                fail(plan.report, Step::Signals);
             }
         }
         if libc::sigprocmask(libc::SIG_SETMASK, plan.empty_mask, ptr::null_mut()) == -1
