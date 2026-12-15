@@ -28,6 +28,11 @@ pub const TEST_FAULT: &str = "KIZZ_TEST_FAULT";
 /// it.
 pub const FAIL_MERGE: &str = "KIZZ_TEST_FAIL_MERGE";
 
+/// The variable that makes `kizz build` and `kizz run` print, on standard error,
+/// one line of timings for their clone of the cache and one for its merge, when
+/// its value is `1`.
+pub const CACHE_TIMINGS: &str = "KIZZ_CACHE_TIMINGS";
+
 /// The variable that lets the tracer's tests skip the checks of system calls that
 /// the tracer never saw; only those tests read it, never the `kizz` command.
 pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
@@ -37,11 +42,11 @@ pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 /// `PATH` in which `kizz execute` looks up its program, and in which the git fetcher
 /// finds `git`; `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, which `console`
 /// reads to decide whether to style standard output and standard error under
-/// `--color=auto`; and the names that the fetchers of remote modules read in the
-/// caller environment ([`kizz_fetch_net::VARIABLES`]): the proxies, upper- and
-/// lower-case, the trusted certificates, the GitHub token and API, and the S3 keys,
-/// region and endpoints.
-pub const VARIABLES: [&str; 28] = [
+/// `--color=auto`; the switch of the cache timings; and the names that the fetchers
+/// of remote modules read in the caller environment ([`kizz_fetch_net::VARIABLES`]):
+/// the proxies, upper- and lower-case, the trusted certificates, the GitHub token
+/// and API, and the S3 keys, region and endpoints.
+pub const VARIABLES: [&str; 29] = [
     KIZZ_CACHE_DIR,
     XDG_CACHE_HOME,
     HOME,
@@ -50,6 +55,7 @@ pub const VARIABLES: [&str; 28] = [
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "TERM",
+    CACHE_TIMINGS,
     kizz_fetch_net::HTTPS_PROXY,
     kizz_fetch_net::HTTP_PROXY,
     kizz_fetch_net::ALL_PROXY,

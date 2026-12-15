@@ -377,6 +377,7 @@ readlinkat
 readv
 reflink
 reflinked
+reflinks
 reflog
 refspecs
 regs
@@ -493,6 +494,7 @@ thiserror
 timeformat
 TIOCSCTTY
 TIOCSWINSZ
+tmpfs
 tmpline
 totalram
 TRACECLONE

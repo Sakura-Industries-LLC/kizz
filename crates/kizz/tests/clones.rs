@@ -6,12 +6,14 @@
 //! clones"): parallel builds on one cache do not wait for each other's whole run,
 //! each starts from the records that the cache held when it started, an interrupted
 //! build keeps what it finished, a killed one leaves a clone that the next build or
-//! run recovers, and a merge that fails keeps the build's own exit status.
+//! run recovers, a merge that fails keeps the build's own exit status, and
+//! `KIZZ_CACHE_TIMINGS=1` prints the clone's and the merge's line.
 //!
 //! Each test writes its projects into temporary directories and gives every run of
 //! `kizz` a temporary cache, shared by the projects of the test. Every run gets an
 //! explicit environment that holds only `KIZZ_CACHE_DIR`, `PATH`, which the tasks
-//! inherit, and, for the test of a failed merge, `KIZZ_TEST_FAIL_MERGE`.
+//! inherit, and, for the test of a failed merge, `KIZZ_TEST_FAIL_MERGE`, and for the
+//! test of the timings, `KIZZ_CACHE_TIMINGS`.
 
 #![allow(
     clippy::disallowed_macros,
@@ -573,4 +575,80 @@ fn a_build_waiting_for_a_cache_command_says_what_it_waits_for() -> TestResult {
 #[test]
 fn a_build_waiting_for_a_short_hold_says_what_it_waits_for() -> TestResult {
     a_build_says_what_it_waits_for(false)
+}
+
+/// The variable that turns the cache timings on.
+const CACHE_TIMINGS: &str = "KIZZ_CACHE_TIMINGS";
+
+/// The start of every line of the cache timings.
+const TIMINGS: &str = "kizz cache timings: ";
+
+/// Run `kizz` with `args` in `project` on `cache`, with `timings` as the value of
+/// [`CACHE_TIMINGS`] when given.
+fn run_with_timings(
+    project: &Project,
+    cache: &Cache,
+    args: &[&str],
+    timings: Option<&str>,
+) -> TestResult<Run> {
+    let mut command = project.command(cache, args);
+    if let Some(value) = timings {
+        command.env(CACHE_TIMINGS, value);
+    }
+    Project::finish(command)
+}
+
+/// Require that standard error of `run` holds exactly the two lines of the cache
+/// timings, the clone's and then the merge's, in their documented forms.
+fn assert_timings(run: &Run) {
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{run:?}");
+    let clone = lines.first().copied().unwrap_or_default();
+    let merge = lines.get(1).copied().unwrap_or_default();
+    assert!(
+        clone.starts_with("kizz cache timings: clone: method "),
+        "{run:?}"
+    );
+    assert!(clone.contains(" files ("), "{clone}");
+    assert!(clone.contains(" reflinked, "), "{clone}");
+    assert!(clone.contains(" hard-linked, "), "{clone}");
+    assert!(clone.ends_with(" ms"), "{clone}");
+    assert!(merge.starts_with("kizz cache timings: merge: "), "{run:?}");
+    assert!(merge.contains(" journal entries, "), "{merge}");
+    assert!(merge.contains(" applied, "), "{merge}");
+    assert!(merge.contains(" skipped, "), "{merge}");
+    assert!(merge.contains(" dropped, "), "{merge}");
+    assert!(merge.contains(" L0 tables, "), "{merge}");
+    assert!(merge.contains(" tables in all; compacted: "), "{merge}");
+}
+
+/// With `KIZZ_CACHE_TIMINGS=1`, `kizz build` and `kizz run` print the clone's and
+/// the merge's line once each on standard error, and the rest of their output is
+/// what it is without; unset, or set to another value, they print neither line.
+#[test]
+fn the_cache_timings_print_one_line_each_only_when_asked() -> TestResult {
+    let cache = Cache::new()?;
+    let project = Project::new(&one_task("quick", QUICK))?;
+
+    let plain = run_with_timings(&project, &cache, &["build", "ci"], None)?;
+    assert_eq!(plain.status, Some(0), "{plain:?}");
+    assert_eq!(plain.stderr, "", "{plain:?}");
+
+    let timed = run_with_timings(&project, &cache, &["build", "ci"], Some("1"))?;
+    assert_eq!(timed.status, Some(0), "{timed:?}");
+    assert_timings(&timed);
+    let off = run_with_timings(&project, &cache, &["build", "ci"], Some("0"))?;
+    assert_eq!(off.status, Some(0), "{off:?}");
+    assert_eq!(off.stderr, "", "{off:?}");
+    assert!(!off.stdout.contains(TIMINGS), "{off:?}");
+    assert_eq!(timed.stdout, off.stdout, "only standard error differs");
+
+    let run = run_with_timings(&project, &cache, &["run", "quick"], Some("1"))?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_timings(&run);
+    let untimed = run_with_timings(&project, &cache, &["run", "quick"], None)?;
+    assert_eq!(untimed.status, Some(0), "{untimed:?}");
+    assert_eq!(untimed.stderr, "", "{untimed:?}");
+    assert_eq!(run.stdout, untimed.stdout, "only standard error differs");
+    cache.assert_settled()
 }

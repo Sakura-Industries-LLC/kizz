@@ -18,6 +18,7 @@ This page covers the variables that kizz itself reads, not those that a task giv
   whether a remote `load()` or a `fetch()` names them.
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
   together with whether standard output is a terminal.
+* `KIZZ_CACHE_TIMINGS` makes `kizz build` and `kizz run` print how long their clone of the cache and its merge took.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`,
   `KIZZ_TEST_FAULT` and `KIZZ_TEST_FAIL_MERGE` are for the developers of kizz.
@@ -154,6 +155,32 @@ Standard error is styled only when standard output is, whether or not standard e
 A value that is not valid UTF-8 counts as unset for each of the four.
 The test of each variable belongs to the terminal library that kizz uses, `console`.
 `TERM` does not decide the banner or the live status line, which show whenever standard output is a terminal.
+
+## `KIZZ_CACHE_TIMINGS`
+
+Prints the timings of the cache's clone and merge: when it is `1`, `kizz build` and `kizz run` print two lines on standard error.
+Any other value, an empty one included, and an unset variable print neither line; the output is then the same as without it.
+It is unset by default, and no other command reads it.
+
+* The clone's line, printed once the run has made its clone of the cache database:
+  `kizz cache timings: clone: method <method>, <n> files (<r> reflinked, <h> hard-linked, <c> copied), <time>`.
+  The method is the one in force when the copy ended, `reflink`, `hard-link` or `copy`,
+  and the time runs from the start of the clone to its completion.
+* The merge's line, printed once the run has merged its clone back:
+  `kizz cache timings: merge: <n> journal entries, <a> applied, <s> skipped, <d> dropped, <time>; after it <l> L0 tables, <t> tables in all; compacted: no`.
+  The time is that of the merge, the sync of the cache database and the deletion of the clone.
+  The tables are those of the cache database after the merge and the compaction check, before kizz closes it,
+  and L0 is its top level.
+  A compaction shows as `compacted: yes, L0 tables <a> → <b>, tables <c> → <d>, <time>`.
+  When the clone was not merged, the first part is `not merged`, with the time when the merge was tried;
+  tables that cannot be read show as `after it the tables are unknown`, and a compaction check that failed as `compacted: unknown`.
+
+Every time is in milliseconds with three decimals, such as `12.345 ms`.
+The lines are meant for measuring a busy cache; their form may change.
+
+```sh
+KIZZ_CACHE_TIMINGS=1 kizz build ci
+```
 
 ## `HTTPS_PROXY`
 

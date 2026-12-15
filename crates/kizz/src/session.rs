@@ -33,22 +33,29 @@
 //! In builds with `debug_assertions` only, which tests use, the variable
 //! [`FAIL_MERGE`] makes the merge of the own clone stop before its first journal
 //! entry, as a temporary failure would.
+//!
+//! With [`CACHE_TIMINGS`] set to `1`, [`start`] prints one line on standard error
+//! for the clone, and [`Session::end`] one for the merge ([`clone_timing`],
+//! [`merge_timing`]); without it, neither line is printed, and the database's table
+//! counts are not read for them.
 
 use std::{
     error::Error,
     fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use kizz_store::{
-    CacheClone, CacheLock, ClonesLock, FinishFailure, FinishOutcome, Finished, LockDetails,
-    LockOptions, MAX_MERGE_ATTEMPTS, Recovery, Store, clones_dir, create_clone, finish, recover,
+    CacheClone, CacheLock, CloneCounts, CloneMethod, ClonesLock, CompactionCheck, FinishFailure,
+    FinishOutcome, Finished, LockDetails, LockOptions, MAX_MERGE_ATTEMPTS, MergeReport, Recovery,
+    Store, TableCounts, clones_dir, create_clone, finish, recover,
 };
 
 #[cfg(debug_assertions)]
 use crate::environment::FAIL_MERGE;
-use crate::{build::worse, ui};
+use crate::{build::worse, environment::CACHE_TIMINGS, ui};
 
 /// A build or a run against its clone: the locks it holds, the clone, and the
 /// clone's open store.
@@ -65,6 +72,8 @@ pub(crate) struct Session {
     clone: CacheClone,
     /// The clone's database, opened as a journaling store.
     store: Store,
+    /// Whether the cache timings are printed ([`CACHE_TIMINGS`]).
+    timings: bool,
 }
 
 /// Starts a build or a run on the cache in `cache`, as the module says, and
@@ -99,6 +108,10 @@ pub(crate) fn start(cache: &Path) -> Result<Session, String> {
     }
     closed.map_err(|error| error.to_string())?;
     let clone = create_clone(cache, &details).map_err(|error| error.to_string())?;
+    let timings = timings_on();
+    if timings {
+        ui::print_timing(&clone_timing(clone.method, clone.counts, clone.elapsed));
+    }
     if let Err(error) = lock.release() {
         // The lock is released anyway; the file is taken over by the next process.
         ui::print_error(&error.to_string());
@@ -119,6 +132,7 @@ pub(crate) fn start(cache: &Path) -> Result<Session, String> {
         clones_lock,
         clone,
         store,
+        timings,
     })
 }
 
@@ -142,6 +156,7 @@ impl Session {
             clones_lock,
             clone,
             store,
+            timings,
         } = self;
         let mut status = status;
         if let Err(error) = store.close() {
@@ -154,6 +169,9 @@ impl Session {
             Ok(lock) => lock,
             Err(error) => {
                 ui::print_cache_notice(&not_merged(&cause_text(&error), &clone.dir));
+                if timings {
+                    ui::print_timing(&merge_timing(None, None, None, None));
+                }
                 drop(clone);
                 drop(clones_lock);
                 return status;
@@ -161,16 +179,31 @@ impl Session {
         };
         match Store::open(&cache) {
             Ok(canonical) => {
+                let started = Instant::now();
                 let finished = finish_own(clone, &canonical);
+                let elapsed = started.elapsed();
                 for notice in own_notices(&finished) {
                     ui::print_cache_notice(&notice);
                 }
                 let no_clone_exists = no_clone_in(&clones_dir(&cache));
-                if let Err(error) = canonical.compact_if_due(no_clone_exists) {
-                    ui::print_cache_notice(&format!(
-                        "cannot compact the cache database: {}",
-                        cause_text(&error)
-                    ));
+                let check = match canonical.compact_if_due(no_clone_exists) {
+                    Ok(check) => Some(check),
+                    Err(error) => {
+                        ui::print_cache_notice(&format!(
+                            "cannot compact the cache database: {}",
+                            cause_text(&error)
+                        ));
+                        None
+                    },
+                };
+                if timings {
+                    let merged = if let FinishOutcome::Merged(report) = &finished.outcome {
+                        Some(report)
+                    } else {
+                        None
+                    };
+                    let tables = canonical.table_counts().ok();
+                    ui::print_timing(&merge_timing(merged, Some(elapsed), tables, check.as_ref()));
                 }
                 if let Err(error) = canonical.close() {
                     ui::print_cache_notice(&format!(
@@ -181,6 +214,9 @@ impl Session {
             },
             Err(error) => {
                 ui::print_cache_notice(&not_merged(&cause_text(&error), &clone.dir));
+                if timings {
+                    ui::print_timing(&merge_timing(None, None, None, None));
+                }
                 drop(clone);
             },
         }
@@ -191,6 +227,114 @@ impl Session {
         drop(clones_lock);
         status
     }
+}
+
+/// Whether [`CACHE_TIMINGS`] is set to `1`; any other value, or none, leaves the
+/// timings off.
+fn timings_on() -> bool {
+    std::env::var_os(CACHE_TIMINGS).is_some_and(|value| value == "1")
+}
+
+/// The start of every line of the cache timings.
+const TIMINGS_PREFIX: &str = "kizz cache timings:";
+
+/// `elapsed` in milliseconds with three decimals, such as `12.345 ms`.
+fn milliseconds_text(elapsed: Duration) -> String {
+    let micros = elapsed.as_micros();
+    format!(
+        "{}.{:03} ms",
+        micros.checked_div(1000).unwrap_or_default(),
+        micros.checked_rem(1000).unwrap_or_default()
+    )
+}
+
+/// The name of a clone method in the timings.
+const fn method_name(method: CloneMethod) -> &'static str {
+    match method {
+        CloneMethod::Reflink => "reflink",
+        CloneMethod::HardLink => "hard-link",
+        CloneMethod::Copy => "copy",
+    }
+}
+
+/// The line of the clone's timings: the method in force when the copy ended, the
+/// files and how each was made, and the time from the clone's stamp to its rename,
+/// for example `kizz cache timings: clone: method reflink, 12 files (12 reflinked,
+/// 0 hard-linked, 0 copied), 1.234 ms`.
+pub(crate) fn clone_timing(
+    method: CloneMethod,
+    counts: CloneCounts,
+    elapsed: Duration,
+) -> String {
+    let files = counts
+        .reflinked
+        .saturating_add(counts.linked)
+        .saturating_add(counts.copied);
+    format!(
+        "{TIMINGS_PREFIX} clone: method {}, {files} files ({} reflinked, {} hard-linked, {} copied), {}",
+        method_name(method),
+        counts.reflinked,
+        counts.linked,
+        counts.copied,
+        milliseconds_text(elapsed)
+    )
+}
+
+/// The line of the merge's timings, in three parts separated by `; `:
+///
+/// * the merge: `<n> journal entries, <a> applied, <s> skipped, <d> dropped, <time>` for
+///   `merged`, or `not merged` with the time when the clone was not merged, the time
+///   being that of the finish (merge, sync, deletion of the clone);
+/// * the tables of the canonical database after the merge and the compaction check,
+///   before the close: `after it <l> L0 tables, <t> tables in all`, or `after it the
+///   tables are unknown`;
+/// * the compaction check: `compacted: no`, `compacted: yes, L0 tables <a> → <b>, tables
+///   <c> → <d>, <time>`, or `compacted: unknown` when it failed or did not run.
+pub(crate) fn merge_timing(
+    merged: Option<&MergeReport>,
+    elapsed: Option<Duration>,
+    tables: Option<TableCounts>,
+    check: Option<&CompactionCheck>,
+) -> String {
+    let time = elapsed.map_or_default(|elapsed| format!(", {}", milliseconds_text(elapsed)));
+    let merge = merged.map_or_else(
+        || format!("not merged{time}"),
+        |report| {
+            format!(
+                "{} journal entries, {} applied, {} skipped, {} dropped{time}",
+                report.entries, report.applied, report.skipped, report.dropped
+            )
+        },
+    );
+    let tables = tables.map_or_else(
+        || "after it the tables are unknown".to_owned(),
+        |tables| {
+            format!(
+                "after it {} L0 tables, {} tables in all",
+                tables.level0, tables.total
+            )
+        },
+    );
+    let compacted = match check {
+        None => "compacted: unknown".to_owned(),
+        Some(CompactionCheck {
+            compaction: None, ..
+        }) => "compacted: no".to_owned(),
+        Some(CompactionCheck {
+            compaction: Some(report),
+            ..
+        }) => {
+            format!(
+                "compacted: yes, L0 tables {} → {}, tables {} → {}, {}",
+                report.before.level0,
+                report.after.level0,
+                report.before.total,
+                report.after.total,
+                milliseconds_text(report.elapsed)
+            )
+        },
+    };
+    format!("{TIMINGS_PREFIX} merge: {merge}; {tables}; {compacted}")
 }
 
 /// Finishes the run's own clone into `canonical`; in builds with
@@ -334,13 +478,15 @@ mod tests {
     use std::{
         io,
         path::{Path, PathBuf},
+        time::Duration,
     };
 
     use kizz_store::{
-        CloneError, FinishFailure, FinishOutcome, Finished, MergeReport, Mismatch, Recovery,
+        CloneCounts, CloneError, CloneMethod, CompactionCheck, CompactionReport, FinishFailure,
+        FinishOutcome, Finished, MergeReport, Mismatch, Recovery, TableCounts,
     };
 
-    use super::{no_clone_in, notice, recovery_notices};
+    use super::{clone_timing, merge_timing, no_clone_in, notice, recovery_notices};
 
     /// The directory of the clones of the tests.
     fn dir() -> PathBuf {
@@ -488,5 +634,86 @@ mod tests {
         assert!(!no_clone_in(&clones));
         assert!(!no_clone_in(Path::new("/dev/null")));
         Ok(())
+    }
+
+    /// The clone's line names the method, the files of each way, and the time in
+    /// milliseconds with three decimals.
+    #[test]
+    fn the_clone_line_has_the_method_the_files_and_the_time() {
+        let counts = CloneCounts {
+            reflinked: 0,
+            linked: 7,
+            copied: 5,
+        };
+        assert_eq!(
+            clone_timing(CloneMethod::HardLink, counts, Duration::from_micros(12_345)),
+            "kizz cache timings: clone: method hard-link, 12 files (0 reflinked, 7 hard-linked, 5 copied), \
+             12.345 ms"
+        );
+        assert_eq!(
+            clone_timing(CloneMethod::Copy, CloneCounts::default(), Duration::ZERO),
+            "kizz cache timings: clone: method copy, 0 files (0 reflinked, 0 hard-linked, 0 copied), 0.000 ms"
+        );
+    }
+
+    /// The merge's line has the journal counts and time, the tables after it and the
+    /// compaction, and says what is unknown.
+    #[test]
+    fn the_merge_line_has_the_counts_the_tables_and_the_compaction() {
+        let report = MergeReport {
+            entries: 40,
+            applied: 37,
+            skipped: 2,
+            dropped: 1,
+        };
+        let tables = TableCounts {
+            level0: 3,
+            total: 5,
+            disk_bytes: 100,
+        };
+        let none = CompactionCheck {
+            compaction: None,
+            markers_pruned: 0,
+        };
+        assert_eq!(
+            merge_timing(
+                Some(&report),
+                Some(Duration::from_millis(5)),
+                Some(tables),
+                Some(&none)
+            ),
+            "kizz cache timings: merge: 40 journal entries, 37 applied, 2 skipped, 1 dropped, 5.000 ms; \
+             after it 3 L0 tables, 5 tables in all; compacted: no"
+        );
+        let compacted = CompactionCheck {
+            compaction: Some(CompactionReport {
+                before: TableCounts {
+                    level0: 9,
+                    total: 12,
+                    disk_bytes: 0,
+                },
+                after: TableCounts {
+                    level0: 0,
+                    total: 1,
+                    disk_bytes: 0,
+                },
+                elapsed: Duration::from_micros(210_004),
+            }),
+            markers_pruned: 0,
+        };
+        assert_eq!(
+            merge_timing(
+                None,
+                Some(Duration::from_micros(999)),
+                None,
+                Some(&compacted)
+            ),
+            "kizz cache timings: merge: not merged, 0.999 ms; after it the tables are unknown; compacted: yes, \
+             L0 tables 9 → 0, tables 12 → 1, 210.004 ms"
+        );
+        assert_eq!(
+            merge_timing(None, None, None, None),
+            "kizz cache timings: merge: not merged; after it the tables are unknown; compacted: unknown"
+        );
     }
 }

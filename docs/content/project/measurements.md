@@ -8,6 +8,8 @@ This report covers phase 9 of the version 1 plan in
 [architecture.md](https://github.com/Sakura-Industries-LLC/kizz/blob/main/architecture.md): tracing overhead and cache-check time on
 real projects, discovery time on large trees, cache cleanup on a large cache, and the decision on a tracer fast path.
 It ends with the defect the measurements found and fixed, and the follow-up work.
+A later section, [Cache clones on a busy cache](#cache-clones-on-a-busy-cache),
+measures the per-run clones of the cache database that phase 26 added.
 
 ## Summary
 
@@ -349,3 +351,83 @@ one more recorded path per step that uses `/dev/fd`, was not measured again.
    re-run commands that only checked the metadata of their inputs, as `make` and `go` do.
    That follows the spec; any change to it is a decision for the user.
 7. The tracer fast path, under the condition in [The fast-path decision](#the-fast-path-decision).
+
+## Cache clones on a busy cache
+
+Phase 26 makes every `kizz build` and `kizz run` work on a private clone of the cache database and merge it back at the end.
+This section measures the clone, the merge, a fully cached build, and the build-up of top-level (L0) tables between compactions,
+with the timing lines that `KIZZ_CACHE_TIMINGS=1` prints (see [the reference](@/reference/environment.md#kizz-cache-timings)).
+
+### Method
+
+* Machine: the same host as above, 32 threads; kernel Linux 7.3.8-1-cachyos, x86_64.
+* Kizz: the release binary that `./bootstrap.sh --root` installed from the task worktree of `feat/cache-clones`,
+  at commit `bc9b4aa841db2cc543c3c837bcd704c2231c1aa7` plus the timing lines of this measurement.
+  `COMPACT_TABLE_LIMIT` is 8 and `COMPACT_INTERVAL` 6 hours.
+* Every run used `KIZZ_CACHE_DIR` set to a fresh temporary directory, never the user's cache, and ran from the agent's shell.
+  The steps only run `true`, so nothing depends on the tracer seeing writes.
+* The busy cache: one project of 50 tasks, each running `true t<task>-<i>` for `i` from 0 to 999, 50,000 step records in all,
+  in a cache on ZFS under `/tmp`.
+  After the first build, its database was 97 MB in two tables.
+* Wall times come from the clock before and after each `kizz` process; the clone and merge times come from the timing lines.
+
+### The clone and the merge
+
+| Run | Method | Files | Clone | Journal entries | Merge |
+| --- | --- | --- | --- | --- | --- |
+| First build, 50,000 steps run, ZFS | reflink | 3 | 4.9 ms | 100,100 | 738 ms |
+| Fully cached build, 20 runs, ZFS | reflink | 7 to 9 | 12 to 52 ms, median 31 ms | 100,100 | 894 to 1,162 ms, median 1,006 ms |
+| One-step build on the busy cache, 12 runs, ZFS | reflink | 7 to 10 | 8 to 13 ms | 4 | 5 ms; 82 to 160 ms in 3 of 12 runs |
+| Fully cached build of 2,000 steps, 3 runs, tmpfs | hard link | 4 to 6 | 0.19 to 0.28 ms | 4,004 | 30 to 36 ms |
+
+* The clone costs one reflink or one hard link per file, so its time follows the number of files, 7 to 10, not the 50,000 records.
+  ZFS under `/tmp` and the overlay file system under `/var/tmp` both took reflinks.
+* The hard-link method was measured on `/dev/shm`, the only file system here without reflinks.
+  It holds 64 MB, too little for the busy cache:
+  a build of 10,000 steps filled it with its clone's log and ended with "the cache database failed"
+  and its results left in the clone, as a full disk should.
+  Hence the 2,000-step cache.
+  A hard link costs about as little as a reflink; the log, the manifest and the value log are copied, and are small after a close.
+* The copy method is reached only when the file system refuses hard links, which no file system here does,
+  and the `kizz` command cannot be told to use it.
+  As an estimate only, `cp -r --reflink=never` of the busy database, 371 MB at the time, took 150 to 179 ms,
+  against 5 to 12 ms for `cp -r --reflink=always`.
+* The merge applies about 100,000 journal entries per second, all in the canonical database while `kizz.lock` is held.
+  A fully cached build writes 100,100 entries: each hit re-stamps its step record (Q13),
+  and each task writes its positions and record.
+  The occasional slow merge of a small build is SurrealKV compacting its L0 tables (below).
+
+### A fully cached build
+
+The fully cached build of the 50,000 steps took 5.7 to 6.3 seconds of wall time, median 5.8 seconds, over 20 runs.
+Of that, kizz's own build line reports 4.4 to 4.9 seconds; the merge takes about 1 second and the clone 0.03 seconds.
+The 1-second merge is the cost of the re-stamped hits in the canonical database, under `kizz.lock`;
+the re-stamp writes inside the build are part of the 4.4 seconds.
+
+The same build before this plan was not measured: no kizz from before phase 26 could be run within this measurement's rules,
+which allow only this branch's kizz (see the follow-up below).
+For scale only, phase 9 measured 9 seconds for 50,000 cached steps with a much older kizz, which is not a comparison.
+
+### L0 tables between compactions
+
+* A series of 20 fully cached builds left 0, 1, 2, 0, 1, 2, and so on, L0 tables after each merge, and 4 to 6 tables in all;
+  12 one-step builds on the same cache cycled through 0 to 3 L0 tables.
+* SurrealKV's own compaction keeps L0 there: its `level0_max_files` is 4, and once the close of a merge flushes a fourth table,
+  the next writes compact L0 into the level below.
+  So the compaction check's `COMPACT_TABLE_LIMIT` of 8 (Q1) was never reached, and no merge compacted for it.
+  The only compactions of the check were the first build's, whose `meta/last-compacted` was missing.
+* The database size swings with the L0 tables, from 279 to 464 MB under fully cached builds, for 97 MB of live data.
+  `kizz cache optimize` then reported `6 tables → 2, 194.7 MB → 97.2 MB, 0.44s`,
+  and the first build's compaction took 518 ms. The space of the replaced versions is freed by a full compaction,
+  which `COMPACT_INTERVAL` brings at most 6 hours apart.
+
+What the numbers say about Q1: the limit of 8 is a backstop that SurrealKV's own L0 compaction keeps out of reach,
+so compactions of the merge path come from `COMPACT_INTERVAL` alone; nothing measured calls for another value.
+
+### Follow-up work of the cache clones
+
+1. A fully cached build before and after phase 26 (Q13) needs a kizz from before the phase, which this measurement could not run;
+   it is reported to the planner.
+2. The merge of a fully cached build, 1 second for 100,100 entries under `kizz.lock`, is where a busy cache spends its lock time.
+   Merging only the step records whose hit adds information, or batching larger, would shorten it;
+   that touches Q13 and is reported to the planner, not applied.
