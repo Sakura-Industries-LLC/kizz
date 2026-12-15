@@ -106,4 +106,7 @@ Kizz is designed to give agents fast, complete feedback without flooding their c
 * **Pin remote fetches** with a full commit SHA (`ref=<sha>`) or `sha256="..."`, keep mirrors in `.gitignore`,
   and put `vendor=True` fetches in a `runnable` task without `tags=`.
 * **Commit `.kizz.json`** for the directory where CI runs, and pass `--no-save-preload` in CI so builds never dirty the checkout.
-* **Parallel CI jobs on one host**: give each job its own `KIZZ_CACHE_DIR=/abs/path` so they do not wait on each other's cache lock.
+* **Parallel CI jobs on one host** can share one cache:
+  each build works on its own clone of it and holds the cache lock only for moments, so the jobs do not wait for each other
+  ([the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
+  Give each job its own worktree, though: two builds in one worktree at the same time overwrite each other's files.

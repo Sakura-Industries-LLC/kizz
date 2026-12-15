@@ -144,18 +144,26 @@ kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
 ```
 
 1. Without a target, `kizz build` discovers the tasks, prints an error that lists the available targets, and exits with 2.
-2. It takes the cache lock.
+2. It takes the cache lock for a moment, not for the whole build.
    While another kizz command holds it, `kizz build` prints `waiting for the kizz cache, which is in use by` and the holder,
    and waits.
-3. It opens the cache, discovers every `kizz.md` under the current directory, and selects the tasks of the targets.
+   Under the lock it merges into the cache the results that crashed builds and runs left behind,
+   as described [below](#the-clone-and-the-merge), copies the cache database into a clone of its own under `<cache>/clones/`,
+   and releases the lock.
+3. It opens its clone, discovers every `kizz.md` under the current directory, and selects the tasks of the targets.
    It reads the [`.kizz.json`](@/reference/kizz-json.md) of the current directory, if there is one,
    for the order of the tasks that the cache does not know yet.
 4. It runs the selected tasks in passes until a pass runs no command and no task program changes a file,
    as [the kizz.md page](@/guide/kizz-md.md) explains.
    A failed task does not stop the build: every pass tries every selected task.
+   Every result goes to its clone; other builds and runs, and `kizz why`, do not see it yet.
 5. When the build succeeded, it saves the learned order in `.kizz.json` if the order differs from the file's.
 6. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
-   then releases and deletes the lock file.
+   and writes the records file that `--output` names.
+7. It takes the cache lock again, merges its clone into the cache, deletes the clone, compacts the database when that is due,
+   and releases and deletes the lock file.
+   A build interrupted with Ctrl-C merges too.
+   A notice about the merge therefore comes after the final line, on standard error.
 
 A configuration error in any `kizz.md` under the current directory stops the build before any task runs.
 A target that selects no task is a warning, printed whole before the final line, that lists the available targets,
@@ -168,6 +176,28 @@ because kizz owns it, and the listing of the current directory, recorded and com
 So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the current directory included, is an ordinary file.
+
+### The clone and the merge
+
+Builds and runs on one cache do not wait for each other while their tasks run:
+each holds the cache lock only to make its clone and to merge it back.
+Two builds in one worktree at the same time are still not safe, because their commands overwrite each other's files.
+
+* The merge takes, for each entry that the build wrote or deleted, the newer of the build's value and the cache's,
+  so the result that ran or was restored last wins, and a step record wins or loses whole.
+  An entry under a path that `kizz cache reset` reset after the clone was made is dropped.
+  A wrong pick costs only a rerun: a step record is used only when every recorded input matches the disk.
+* After the merge, the build's results are what `kizz why` shows and what later builds and runs start from.
+* A build or run that ends without merging, because it was killed or crashed, leaves its clone, and the next build or run merges it,
+  then deletes it.
+* When the merge fails, `this run's results were not merged into the cache yet:` with the reason goes to standard error,
+  and the clone stays for the next build or run to merge; after three failed attempts it is dropped with a notice.
+  The results of a clone of a cache that was since wiped by `kizz cache reset --all`,
+  or that changed its schema version or identity, are dropped, with a notice.
+  The exit status stays the build's own.
+* Recovered results that could not be merged or deleted get a notice on standard error, which names the clone's directory;
+  those merged and deleted get none.
+* With [`KIZZ_CACHE_TIMINGS=1`](@/reference/environment.md#kizz-cache-timings), the clone and the merge print how long they took.
 
 ### `TAG`
 
@@ -600,7 +630,8 @@ For a traced command, kizz kills whatever still runs 2 seconds later, and the co
 For an untraced step, the interrupt and kill target its original process group and the direct child;
 descendants that escaped the group cannot be found or killed by kizz.
 Output draining stops on cancellation, so inherited pipes cannot prevent exit.
-Kizz then closes the cache, releases and deletes the lock file, and exits with 130.
+Kizz then closes its clone, merges it into the cache as step 7 [above](#kizz-build) says, releases and deletes the lock file,
+and exits with 130.
 
 ### Exit statuses
 
@@ -722,8 +753,9 @@ its output, and what each of those tasks fetched.
 kizz why [--cached=<true|false>] [<path> | <kizz.md>:<line>]
 ```
 
-It runs no task, and it reads the cache under the cache lock, so it waits while a build runs, and says what it waits for.
-It reads only what the cache holds.
+It runs no task, and it reads the cache under the cache lock, so it waits only while another command holds that lock,
+and says what it waits for.
+It reads only what the cache holds: a build's or a run's results show once its [merge](#the-clone-and-the-merge) is done.
 
 ### `--cached`
 
@@ -959,6 +991,8 @@ kizz cache optimize
 `kizz cache clean` and `kizz cache reset` wait until no build or run is live, and then take the cache lock,
 so neither runs during a build; `kizz cache optimize` takes only the cache lock and runs while builds are live.
 Each waits and says what it waits for.
+`kizz cache clean` and `kizz cache reset` delete unread what crashed builds and runs left behind,
+and say `deleted N orphaned clones of the cache without merging`; they end with a compaction of the database.
 They change cache entries only, never project files, with one exception:
 `kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 `kizz cache` without one of them is a command-line error, with status 2.
@@ -1158,7 +1192,9 @@ kizz cache optimize
   but it does not wait for live builds or runs: compacting the database is safe while they run.
 * It first merges the results that crashed builds and runs left behind into the cache, and deletes what they left,
   as the next build would.
-* When no build or run is live, it also removes the records that kizz keeps of deleted entries while one is.
+* When no build or run is live and no crashed one left results behind,
+  it also removes the records that kizz keeps of deleted and reset entries for the merges of live builds; while any clone remains,
+  they stay.
 * It then compacts the whole database, which frees the space of deleted entries and reads faster.
   Builds compact on their own from time to time; this command does it at once.
 * A cache without a database, or whose database holds no entry, has nothing to optimize.
@@ -1339,8 +1375,9 @@ kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-
          [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
 ```
 
-1. It checks `--output`, `--compact` and `--json`, then takes the cache lock, waiting as `kizz build` does.
-2. It opens the cache and discovers every `kizz.md` under the current directory;
+1. It checks `--output`, `--compact` and `--json`, then takes the cache lock for a moment and makes its clone of the cache,
+   waiting as `kizz build` does.
+2. It opens its clone and discovers every `kizz.md` under the current directory;
    a configuration error in any of them fails the run with 2.
 3. It selects the task named `<name>` whose `kizz.md` is the fewest directory levels below the current directory.
    Two or more such tasks at that level are an error that lists each with its path,
@@ -1349,7 +1386,7 @@ kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-
    No other task runs, and no pass follows, even when the program changes a file.
    Under `kizz run`, `task.selected` is an empty list.
 5. It prints the unchecked exits, how the run ended and a summary, writes the report when `--output` is given,
-   and releases and deletes the lock file.
+   and [merges its clone](#the-clone-and-the-merge) into the cache, as `kizz build` does.
 
 A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build,
 except a command marked `interactive=True` in a task marked `interactive=true`, which has the terminal:

@@ -66,8 +66,12 @@ When it is unset or empty, kizz uses `$XDG_CACHE_HOME/kizz`, or else `~/.cache/k
 
 * `kizz build`, `kizz run`, `kizz why`, `kizz cache clean` and `kizz cache reset` read it,
   and create the directory when it does not exist.
+  `kizz cache optimize` reads it too, and creates no database: an empty cache has nothing to optimize.
 * `kizz list`, `kizz execute`, `kizz graph` and `kizz image` never use the cache, so they do not read it.
-* Two builds with different cache directories do not wait for each other, because each cache has its own lock.
+* Builds and runs on one cache do not wait for each other while their tasks run,
+  because each holds the cache's lock only to clone the cache and to merge its results back
+  ([the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
+  So parallel jobs on one host can share one cache.
 
 ```sh
 KIZZ_CACHE_DIR=/var/tmp/kizz-ci kizz build ci
