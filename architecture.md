@@ -191,7 +191,8 @@ The user agreed the design with the orchestrator on that day and then answered i
 the option and the variable that name DNS servers add to each other,
 kizz's own commands get `network = True` only where they need the network and later allow-lists,
 and the UDP probe of `getaddrinfo` may use port 0.
-On 2026-12-15 the user added blocks of addresses in CIDR form to the rules, as the row "CIDR rules" says.
+On 2026-12-15 the user added blocks of addresses in CIDR form to the rules, as the row "CIDR rules" says,
+and made the name cache TTL aware, as the row "Name cache and activation" says.
 
 | Topic | Decision |
 | --- | --- |
@@ -199,7 +200,7 @@ On 2026-12-15 the user added blocks of addresses in CIDR form to the rules, as t
 | Three modes | `network = False`, the default, denies every IPv4 and IPv6 network call, DNS included: the call is skipped, the command's process tree is killed at once, the whole build is cancelled and the denial is reported. A list of rules allows only the listed destinations, protocol and port aware, plus UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`; anything else is denied the same way. `network = True` keeps the earlier behavior exactly: no checks, any traffic, and connections only recorded and shown by `kizz why`. |
 | Rule syntax | `[PROTO:]HOST[:PORT]`, with `TCP`, `UDP` or `ANY` in any case, by default `ANY`, and port 443 by default. IPv6 needs brackets with a port. An invalid rule, a wildcard domain included, is a Starlark error with its location. A TCP rule blocks UDP to its address and the reverse; MPTCP counts as TCP, other protocols match only `ANY`, and an IPv4-mapped IPv6 address matches as IPv4. DNS servers other than those of `/etc/resolv.conf` need rules of their own. A UDP `connect`, which sends nothing, is allowed when any rule allows its address for any protocol and its port is a port that a rule allows for that address, or 0. |
 | CIDR rules | Decided on 2026-12-15. `HOST` may be a block of addresses in CIDR form: `TCP:140.82.112.0/20:22`, `ANY:192.30.252.0/22` (port 443 by default), and IPv6 in brackets, `UDP:[2a0a:a440::/29]:443`, or bare without a port. A block matches every address in it, and an IPv4-mapped IPv6 destination matches as IPv4. A block whose host bits are set, a prefix longer than 32 or 128, a prefix on a host name, and a block of IPv4-mapped IPv6 addresses are Starlark errors; wildcard names stay rejected. The matching is in `AllowList`, and the probe rule and the port 53 allowance work with blocks too. A block is never looked up and never enters the name cache. |
-| Name cache and activation | One in-memory name cache per invocation, shared by all steps, looks each name up once, and concurrent requests share the lookup in flight; it grants nothing. Only a step whose cache check missed warms its names, and an unresolved name fails that step before its command starts. The step's allow-list holds only its own rules' addresses, with their protocols and ports, and travels in its run request. A cache hit runs nothing: no lookup and no check. |
+| Name cache and activation | One in-memory name cache per invocation, shared by all steps; concurrent requests for a name share the lookup in flight, and it grants nothing. The cache is TTL aware, as the user decided on 2026-12-15: a lookup gives each address with the TTL of its record, every TTL has a floor of 30 seconds, and a step that needs a name whose latest answer is older than half its TTL looks it up again. Old addresses stay valid until their own TTL has fully expired, so a step's list holds the union of all unexpired answers, which overlap. Only a step whose cache check missed warms its names or looks them up again, and an unresolved name fails that step before its command starts. The step's allow-list holds only its own rules' addresses, with their protocols and ports, is fixed when its command starts, and travels in its run request. A cache hit runs nothing: no lookup and no check. Nothing looks a name up in the background, and the cache is never stored. |
 | DNS servers | hickory-dns, on a tokio runtime on its own thread, with the system configuration, and DoT and DoH through `aws-lc-rs`, as the fetchers use it. The interface crate is `kizz-resolve`, and `kizz-dns` holds the hickory implementation, on which only the binary depends. The system resolver is always used. `--dns-server` on `kizz build` and `kizz run`, and `KIZZ_DNS_SERVERS`, add servers: the two are additive, kizz uses the union of both, and neither replaces the other. These servers serve kizz's own lookups only and are never allowed to a command. |
 | Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination. A non-native socket call is a denial. `AllowAll` takes the earlier path unchanged. |
 | Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. |
@@ -2121,16 +2122,33 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
 ### Names and activation
 
 * One in-memory name cache serves each `kizz build` or `kizz run` invocation, shared by all its steps.
-  Each name is looked up once, and concurrent requests for the same name share the lookup in flight.
-  It is a lookup table and grants nothing.
-* Warming a set of names skips the names already cached, IP literals and blocks; a block is never looked up.
-  It asks every resolver for every missing name in parallel, A and AAAA together,
-  waits for all of them within a timeout of 5 seconds for a batch, and merges the union of their answers.
-  A name is unresolved only if no resolver returned any address, and it stays unresolved for the rest of the invocation.
-* Only when a step's cache check misses does kizz warm the names of its rules.
+  Concurrent requests for the same name, a first lookup or a refetch, share the lookup in flight.
+  It is a lookup table and grants nothing, it lives in memory only, and it is never stored.
+* A resolver gives each address with the TTL of its A or AAAA record, before any floor: for an answer from hickory's own cache,
+  the time left, and for a name of `/etc/hosts`, hickory's fixed one day.
+* The cache is TTL aware, as the user decided on 2026-12-15.
+  Every TTL has a floor of 30 seconds: a shorter TTL, zero included, counts as 30 seconds.
+  Each address expires when its TTL, after the floor, has passed since the lookup that gave it;
+  an address that a later lookup gives again takes the later of its two expiries.
+  The age limit of an answer is half the smallest TTL among its addresses, after the floor, so at least 15 seconds;
+  there is no upper limit, since the cache lives only as long as the invocation.
+  The clock is monotonic, and tests give their own.
+* Warming a set of names skips IP literals, blocks, and names whose latest answer is younger than its age limit;
+  a block is never looked up.
+  It asks every resolver for every missing or due name in parallel, A and AAAA together,
+  waits for all of them within a timeout of 5 seconds for a batch, and merges the union of their answers into what the cache holds:
+  new addresses are added and expired ones dropped, so a name's addresses are the union of all its unexpired answers.
+* A refetch that gives no address keeps the unexpired addresses, and the name stays resolved while one is left;
+  the failed refetch counts as an answer with the floor TTL, so the next refetch is at least 15 seconds later.
+  A name is unresolved when no resolver returned any address and none is left;
+  it stays unresolved for the rest of the invocation and is not asked again.
+* Only when a step's cache check misses does kizz warm, and so refetch, the names of its rules.
+  Nothing looks a name up in the background.
   An unresolved name fails that step before its command starts, naming the name and the resolvers asked.
-* The step's policy is then activated against the cache into an allow-list that holds only that step's rules' addresses,
-  each with its rule's protocol and port, one entry for each block, and the port 53 allowance.
+* The step's policy is then activated against the cache into an allow-list that holds only that step's rules' addresses unexpired at
+  that moment, each with its rule's protocol and port, one entry for each block, and the port 53 allowance.
+  The list is read once and is fixed when the command starts: a running command's list never changes.
+  A name whose addresses all expired between the warm and the activation fails the step as unresolved.
   The list travels in that command's run request, and no step gains access through the shared cache.
 * A cache hit runs nothing: no lookup and no check.
 
@@ -2963,8 +2981,9 @@ crates/
   kizz-fetch/        the fetch interface: the URL grammar and canonical form, fragment options and their expansion,
                      the fetcher trait, the scheme registry, validators, error classes and a fake fetcher
   kizz-fetch-net/    the fetchers for https and http, github, git and s3
-  kizz-resolve/      the name lookup interface: host names, the resolver trait, DNS server specs, the parser of
-                     resolv.conf nameservers and a fake resolver
+  kizz-resolve/      the name lookup interface: host names, the resolver trait with a TTL for each address, the clock
+                     of the name cache, DNS server specs, the parser of resolv.conf nameservers, a fake resolver and
+                     a fake clock
   kizz-dns/          the hickory-dns resolvers, for the system configuration and for each extra DNS server
   kizz-store/        the cache location, the lock file, the SurrealKV store of typed records,
                      and the content files of the fetch store
@@ -3766,9 +3785,11 @@ In this order:
 11. The observation report's protocol of a connection, never stored.
 12. CIDR rules, decided on 2026-12-15: blocks in the rule parser and in the allow-list's matching,
     the probe rule and the port 53 allowance with blocks, and a block never looked up.
-13. Kizz's own build with allow-lists in place of every `network = True`, as the working demonstration of the principle.
-14. The guide and reference pages of allow-lists and DNS servers, with the CDN sentence and the limits.
-15. A test for every item of the design's test list.
+13. The TTL-aware name cache, decided on 2026-12-15: each address with its record's TTL from every resolver, a floor of 30 seconds,
+    a refetch at half the TTL, the union of unexpired answers, and a list fixed when its command starts.
+14. Kizz's own build with allow-lists in place of every `network = True`, as the working demonstration of the principle.
+15. The guide and reference pages of allow-lists and DNS servers, with the CDN sentence and the limits.
+16. A test for every item of the design's test list.
 
 Acceptance:
 
@@ -3776,6 +3797,8 @@ Acceptance:
   or a `sendmmsg` with one refused destination is denied with the protocol named.
 * Two steps with different lists are each denied the other's destination, although the name cache knows both.
 * An unresolved name fails its step before the command starts; one resolver failing while another answers resolves the name.
+* A name is looked up again at half its TTL and not before,
+  a later step's list holds the old and the new addresses while both are unexpired, and a list already activated does not change.
 * DNS to the system nameserver on port 53 is allowed under a list, and to another server only with a rule.
 * The glibc probe to port 0 or to a rule's port of an allowed address is allowed.
 * Changing a list or the DNS servers leaves a cached step cached, the stored record is unchanged, and the schema version is 29.
@@ -3824,8 +3847,9 @@ Acceptance:
   the `git` helper included, an explicit environment.
 * A test binary of its own shows that the fetchers start no thread while they resolve host names, connect and transfer.
 * Tests of the network policy use loopback addresses only and never the machine's resolver configuration.
-  `kizz-core` tests use the fake resolver of `kizz-resolve`, whose call log shows each lookup,
-  and `kizz-dns` tests use DNS servers that they start on loopback.
+  `kizz-core` tests use the fake resolver of `kizz-resolve`,
+  whose call log shows each lookup and whose answers carry TTLs and can change from one lookup to the next, with the fake clock,
+  which they advance instead of waiting for a TTL; `kizz-dns` tests use DNS servers that they start on loopback.
   End-to-end tests with names replace the system resolver configuration through a developer variable of the `KIZZ_TEST_` family.
   `kizz-trace-linux` tests check each rule of [Enforcement in the tracer](#enforcement-in-the-tracer) with real processes,
   and each item of the design's test list has a test.

@@ -4,12 +4,17 @@
 
 //! The resolver contract.
 
-use std::{collections::BTreeSet, net::IpAddr, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 use crate::{HostName, LookupError};
 
 /// The time a resolver may take for one batch of names.
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The addresses of one name, each with the TTL of its record as the resolver gave
+/// it, before any floor. An address that two records of one answer give keeps the longer
+/// TTL.
+pub type Addresses = BTreeMap<IpAddr, Duration>;
 
 /// One resolver: the system resolver, or one extra DNS server.
 ///
@@ -23,10 +28,10 @@ pub trait NameLookup: Send + Sync {
     /// Look up every name of `names`, A and AAAA records together.
     ///
     /// Blocks, and returns within [`LOOKUP_TIMEOUT`]. The answer holds one entry for
-    /// each name, in the order of `names`: the addresses of the name, never empty, or
-    /// the reason the resolver has none.
+    /// each name, in the order of `names`: the addresses of the name, each with the
+    /// TTL of its record, never empty, or the reason the resolver has none.
     fn lookup(
         &self,
         names: &[HostName],
-    ) -> Vec<Result<BTreeSet<IpAddr>, LookupError>>;
+    ) -> Vec<Result<Addresses, LookupError>>;
 }

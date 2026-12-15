@@ -12,6 +12,8 @@
 //! [`Engine`] whose resolvers are fakes ([`FakeLookup`]). The fake tracer runs
 //! nothing: it keeps the argument vector and the network access of each request
 //! and reports a command that exited with status 0 and touched only its program.
+//! It can advance a fake clock after each command, so that the time of a TTL passes
+//! between two steps.
 
 #![allow(
     clippy::disallowed_macros,
@@ -31,13 +33,17 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use kizz_core::{
-    BuildOutcome, BuildReport, Engine, NameLookups, NoEvents, PrintSink, SystemNameservers,
-    TargetExpr, TaskInfo, WorkerPool, build, load,
+    BuildOutcome, BuildReport, ClockedLookups, Engine, NameLookups, NoEvents, PrintSink,
+    SystemNameservers, TargetExpr, TaskInfo, WorkerPool, build, load,
 };
-use kizz_resolve::{HostName, NameLookup, fake::FakeLookup};
+use kizz_resolve::{
+    HostName, NameLookup,
+    fake::{FakeClock, FakeLookup},
+};
 use kizz_store::Store;
 use kizz_trace::{
     AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, CallKind, Cancellation,
@@ -55,6 +61,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 struct FakeTracer {
     /// The argument vector of every run, joined with spaces, with its access.
     runs: Mutex<Vec<(String, NetworkAccess)>>,
+    /// A clock that each run advances, and by how much.
+    clock: Option<(Arc<FakeClock>, Duration)>,
 }
 
 impl FakeTracer {
@@ -95,6 +103,9 @@ impl Tracer for FakeTracer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((command.join(" "), request.network.clone()));
+        if let Some((clock, step)) = &self.clock {
+            clock.advance(*step);
+        }
         let mut accesses = Accesses::new();
         let mut first_reads = FirstReads::new();
         first_reads.note_at(&request.program, &accesses);
@@ -240,6 +251,9 @@ impl Fixture {
     }
 }
 
+/// The TTL of the fake's answers in the tests that do not look at it.
+const TTL: Duration = Duration::from_secs(300);
+
 /// The host name `text`.
 fn name(text: &str) -> TestResult<HostName> {
     Ok(HostName::new(text)?)
@@ -284,8 +298,16 @@ fn allow(entries: Vec<AllowEntry>) -> NetworkAccess {
 fn resolver() -> TestResult<Arc<FakeLookup>> {
     Ok(Arc::new(
         FakeLookup::new("fake")
-            .answer(&name("a.example")?, [ip("192.0.2.1")?, ip("2001:db8::1")?])
-            .answer(&name("b.example")?, [ip("192.0.2.2")?, ip("2001:db8::2")?]),
+            .answer(
+                &name("a.example")?,
+                [ip("192.0.2.1")?, ip("2001:db8::1")?],
+                TTL,
+            )
+            .answer(
+                &name("b.example")?,
+                [ip("192.0.2.2")?, ip("2001:db8::2")?],
+                TTL,
+            ),
     ))
 }
 
@@ -547,5 +569,63 @@ fn a_cache_hit_looks_nothing_up() -> TestResult {
     assert_eq!(report.outcome, BuildOutcome::Succeeded);
     assert_eq!(tracer.runs().len(), runs);
     assert!(second.calls().is_empty(), "{:?}", second.calls());
+    Ok(())
+}
+
+/// Two steps in one build, with the clock advanced between them past half the TTL:
+/// the second step's name is looked up again, and its list is the union of the old
+/// and the new addresses, while the first step's list, built before, holds the old
+/// address only. A third step after the old address expired gets the new one alone.
+/// The first list, read again after the build, is unchanged.
+#[test]
+fn a_refetch_between_steps_gives_the_union_and_leaves_earlier_lists() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        ("First", "run(\"tool\", \"one\", network = [\"a.example\"])"),
+        (
+            "Second",
+            "run(\"tool\", \"two\", network = [\"a.example\"])",
+        ),
+        (
+            "Third",
+            "run(\"tool\", \"three\", network = [\"a.example\"])",
+        ),
+    ])?;
+    let ttl = Duration::from_secs(100);
+    let fake = Arc::new(
+        FakeLookup::new("fake")
+            .then_answer(&name("a.example")?, [ip("192.0.2.1")?], ttl)
+            .then_answer(&name("a.example")?, [ip("192.0.2.2")?], ttl),
+    );
+    let clock = Arc::new(FakeClock::new());
+    let lookups = ClockedLookups {
+        lookups: vec![fake.clone()],
+        clock: clock.clone(),
+    };
+    let tracer = FakeTracer {
+        clock: Some((clock.clone(), Duration::from_secs(60))),
+        ..FakeTracer::default()
+    };
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    // Each run advanced the clock by 60 s: the first step's list was made at 0 s,
+    // the second's at 60 s after a refetch, the third's at 120 s after another,
+    // when the first address had expired; the fake repeats its last answer.
+    assert_eq!(
+        tracer.access("tool one")?,
+        allow(vec![entry(AllowedProtocol::Any, "192.0.2.1", 443)?])
+    );
+    assert_eq!(
+        tracer.access("tool two")?,
+        allow(vec![
+            entry(AllowedProtocol::Any, "192.0.2.1", 443)?,
+            entry(AllowedProtocol::Any, "192.0.2.2", 443)?,
+        ])
+    );
+    assert_eq!(
+        tracer.access("tool three")?,
+        allow(vec![entry(AllowedProtocol::Any, "192.0.2.2", 443)?])
+    );
+    assert_eq!(fake.calls().len(), 3);
     Ok(())
 }

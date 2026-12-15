@@ -2,22 +2,23 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Host names, DNS server specs, the `resolv.conf` parser and the fake resolver,
-//! used as another crate's tests use them: through the public API of
+//! Host names, DNS server specs, the `resolv.conf` parser, the fake resolver and the
+//! clocks, used as another crate's tests use them: through the public API of
 //! `kizz-resolve` only.
 
 #![allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     thread,
     time::Duration,
 };
 
 use kizz_resolve::{
-    DnsServer, DnsServerProblem, HostName, HostNameError, LookupError, NameLookup, Transport,
-    fake::{FakeFailure, FakeLookup},
+    Clock, DnsServer, DnsServerProblem, HostName, HostNameError, LookupError, MonotonicClock,
+    NameLookup, Transport,
+    fake::{FakeClock, FakeFailure, FakeLookup},
     nameservers,
 };
 #[cfg(test)]
@@ -257,11 +258,14 @@ options rotate
     )]);
 }
 
+/// The TTL of the fake's answers in the tests that do not look at it.
+const TTL: Duration = Duration::from_secs(300);
+
 #[test]
 fn the_fake_answers_from_its_script_and_logs_each_call() {
     let fake = FakeLookup::new("fake")
-        .answer(&host("dogs.com"), [ip("192.0.2.1"), ip("2001:db8::1")])
-        .answer(&host("empty.example"), [])
+        .answer(&host("dogs.com"), [ip("192.0.2.1"), ip("2001:db8::1")], TTL)
+        .answer(&host("empty.example"), [], TTL)
         .fail_name(&host("slow.example"), FakeFailure::TimedOut);
     assert_eq!(fake.name(), "fake");
     let names = [
@@ -272,7 +276,10 @@ fn the_fake_answers_from_its_script_and_logs_each_call() {
     ];
     let answers = fake.lookup(&names);
     assert_eq!(answers, [
-        Ok(BTreeSet::from([ip("192.0.2.1"), ip("2001:db8::1")])),
+        Ok(BTreeMap::from([
+            (ip("192.0.2.1"), TTL),
+            (ip("2001:db8::1"), TTL)
+        ])),
         Err(LookupError::NotFound {
             resolver: "fake".to_owned(),
             name: host("cats.com"),
@@ -293,7 +300,7 @@ fn the_fake_answers_from_its_script_and_logs_each_call() {
 #[test]
 fn a_failing_fake_fails_every_name() {
     let fake = FakeLookup::new("broken")
-        .answer(&host("dogs.com"), [ip("192.0.2.1")])
+        .answer(&host("dogs.com"), [ip("192.0.2.1")], TTL)
         .fail(FakeFailure::ServerFailure("refused".to_owned()));
     let answers = fake.lookup(&[host("dogs.com")]);
     let error = answers.into_iter().next().unwrap().unwrap_err();
@@ -308,7 +315,7 @@ fn a_failing_fake_fails_every_name() {
 
 #[test]
 fn the_gate_holds_lookups_until_released() {
-    let fake = FakeLookup::new("held").answer(&host("dogs.com"), [ip("192.0.2.1")]);
+    let fake = FakeLookup::new("held").answer(&host("dogs.com"), [ip("192.0.2.1")], TTL);
     fake.hold();
     thread::scope(|scope| {
         let first = kizz_threads::spawn_scoped(scope, "lookup-1", "a held lookup", || {
@@ -325,10 +332,76 @@ fn the_gate_holds_lookups_until_released() {
         fake.release();
         for handle in [first, second] {
             let answers = handle.join().unwrap();
-            assert_eq!(answers, [Ok(BTreeSet::from([ip("192.0.2.1")]))]);
+            assert_eq!(answers, [Ok(BTreeMap::from([(ip("192.0.2.1"), TTL)]))]);
         }
     });
     assert_eq!(fake.waiting(), 0);
     assert!(!fake.wait_for_waiting(1, Duration::from_millis(10)));
     assert_eq!(fake.lookup(&[host("dogs.com")]).len(), 1);
+}
+
+/// A sequence of answers gives each lookup of a name the next answer, each with its
+/// own TTL, and repeats the last one; a scripted failure in the sequence fails that
+/// lookup only; the turns of one name do not move those of another.
+#[test]
+fn the_fake_gives_a_sequence_of_answers_each_with_a_ttl() {
+    let short = Duration::from_secs(10);
+    let long = Duration::from_secs(600);
+    let fake = FakeLookup::new("rotating")
+        .then_answer(&host("dogs.com"), [ip("192.0.2.1")], short)
+        .then_fail(&host("dogs.com"), FakeFailure::TimedOut)
+        .then_answer(
+            &host("dogs.com"),
+            [ip("192.0.2.2"), ip("2001:db8::2")],
+            long,
+        )
+        .answer(&host("cats.com"), [ip("192.0.2.9")], TTL);
+    let dogs = || fake.lookup(&[host("dogs.com")]).into_iter().next().unwrap();
+    assert_eq!(dogs(), Ok(BTreeMap::from([(ip("192.0.2.1"), short)])));
+    assert_eq!(fake.lookup(&[host("cats.com"), host("dogs.com")]), [
+        Ok(BTreeMap::from([(ip("192.0.2.9"), TTL)])),
+        Err(LookupError::TimedOut {
+            resolver: "rotating".to_owned(),
+            name: host("dogs.com"),
+        }),
+    ]);
+    let last = Ok(BTreeMap::from([
+        (ip("192.0.2.2"), long),
+        (ip("2001:db8::2"), long),
+    ]));
+    assert_eq!(dogs(), last);
+    assert_eq!(dogs(), last);
+    assert_eq!(fake.lookup(&[host("cats.com")]), [Ok(BTreeMap::from([(
+        ip("192.0.2.9"),
+        TTL
+    )]))]);
+    // `answer` replaces a sequence with one answer for every lookup.
+    let fixed = FakeLookup::new("fixed")
+        .then_answer(&host("dogs.com"), [ip("192.0.2.1")], short)
+        .answer(&host("dogs.com"), [ip("192.0.2.3")], long);
+    for _ in 0..2 {
+        assert_eq!(fixed.lookup(&[host("dogs.com")]), [Ok(BTreeMap::from([(
+            ip("192.0.2.3"),
+            long
+        )]))]);
+    }
+}
+
+/// The fake clock starts at zero and moves only when the test advances it; the
+/// real clock never goes back.
+#[test]
+fn the_clocks() {
+    let fake = FakeClock::new();
+    assert_eq!(fake.now(), Duration::ZERO);
+    assert_eq!(fake.now(), Duration::ZERO);
+    fake.advance(Duration::from_secs(15));
+    fake.advance(Duration::from_millis(500));
+    assert_eq!(fake.now(), Duration::from_millis(15_500));
+    let clock: &dyn Clock = &fake;
+    assert_eq!(clock.now(), Duration::from_millis(15_500));
+
+    let real = MonotonicClock::new();
+    let first = real.now();
+    let second = real.now();
+    assert!(second >= first);
 }

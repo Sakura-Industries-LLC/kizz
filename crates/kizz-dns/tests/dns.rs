@@ -4,8 +4,8 @@
 
 //! Lookups of `kizz-dns` against DNS servers that the tests start on loopback: plain
 //! DNS over UDP and TCP, a truncated UDP answer, a server that never answers, DNS over
-//! TLS and DNS over HTTPS with a test certificate. No test sends a packet off the
-//! machine, and none reads the real system configuration.
+//! TLS and DNS over HTTPS with a test certificate, and the TTLs of the answers. No test
+//! sends a packet off the machine, and none reads the real system configuration.
 
 #![allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 
@@ -15,8 +15,8 @@ use kizz_dns::{DnsLookup, SYSTEM_RESOLVER};
 use kizz_resolve::{DnsServer, LookupError, NameLookup};
 #[cfg(test)]
 use support::{
-    certificate, expected, host, resolver, silent_udp, spec, start_https, start_tcp, start_tls,
-    start_udp, start_udp_and_tcp,
+    Plain as _, RECORD_TTL, certificate, expected, host, resolver, silent_udp, spec, start_https,
+    start_tcp, start_tls, start_udp, start_udp_and_tcp,
 };
 
 /// The timeout of the resolvers of the tests.
@@ -44,7 +44,7 @@ mod support {
         },
     };
     use kizz_dns::DnsLookup;
-    use kizz_resolve::{DnsServer, HostName};
+    use kizz_resolve::{DnsServer, HostName, LookupError, NameLookup};
     use rustls::{
         ServerConfig, ServerConnection, StreamOwned,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -58,6 +58,30 @@ mod support {
         ("four.test", &["192.0.2.4"]),
         ("many.test", &["192.0.2.10", "192.0.2.11", "2001:db8::10"]),
     ];
+
+    /// The TTL of every record of the servers, in seconds.
+    pub const RECORD_TTL: u32 = 60;
+
+    /// The answers of a resolver without their TTLs: the addresses of each name.
+    pub trait Plain {
+        /// [`NameLookup::lookup`] of `names`, each answer without its TTLs.
+        fn plain(
+            &self,
+            names: &[HostName],
+        ) -> Vec<Result<BTreeSet<IpAddr>, LookupError>>;
+    }
+
+    impl<T: NameLookup> Plain for T {
+        fn plain(
+            &self,
+            names: &[HostName],
+        ) -> Vec<Result<BTreeSet<IpAddr>, LookupError>> {
+            self.lookup(names)
+                .into_iter()
+                .map(|answer| answer.map(|addresses| addresses.into_keys().collect()))
+                .collect()
+        }
+    }
 
     /// The host name `text`.
     pub fn host(text: &str) -> HostName {
@@ -133,7 +157,11 @@ mod support {
                     (IpAddr::V6(v6), RecordType::AAAA) => RData::AAAA(AAAA(v6)),
                     _ => continue,
                 };
-                response.add_answer(Record::from_rdata(question.name().clone(), 60, data));
+                response.add_answer(Record::from_rdata(
+                    question.name().clone(),
+                    RECORD_TTL,
+                    data,
+                ));
             }
         }
         response.to_vec().ok()
@@ -421,7 +449,7 @@ mod support {
 fn a_name_with_a_and_aaaa_records_gives_both() {
     let server = start_udp(false);
     let lookup = resolver("udp:", &server, "", "");
-    let answers = lookup.lookup(&[host("both.test")]);
+    let answers = lookup.plain(&[host("both.test")]);
     assert_eq!(answers, [Ok(expected("both.test"))]);
     assert_eq!(expected("both.test").len(), 2);
     assert!(server.udp_queries() >= 2, "an A and an AAAA query");
@@ -433,7 +461,7 @@ fn a_batch_answers_every_name_in_order() {
     let server = start_udp(false);
     let lookup = resolver("", &server, "", "");
     let names = [host("many.test"), host("missing.test"), host("four.test")];
-    let answers = lookup.lookup(&names);
+    let answers = lookup.plain(&names);
     assert_eq!(answers.len(), 3);
     assert_eq!(answers[0], Ok(expected("many.test")));
     assert_eq!(
@@ -444,14 +472,14 @@ fn a_batch_answers_every_name_in_order() {
         })
     );
     assert_eq!(answers[2], Ok(expected("four.test")));
-    assert_eq!(lookup.lookup(&[]), []);
+    assert_eq!(lookup.plain(&[]), []);
 }
 
 #[test]
 fn nxdomain_is_not_found() {
     let server = start_tcp();
     let lookup = resolver("tcp:", &server, "", "");
-    let answers = lookup.lookup(&[host("nowhere.test")]);
+    let answers = lookup.plain(&[host("nowhere.test")]);
     let [Err(error)] = answers.as_slice() else {
         panic!("expected one error, got {answers:?}");
     };
@@ -464,7 +492,7 @@ fn nxdomain_is_not_found() {
 fn tcp_answers_a_and_aaaa_records() {
     let server = start_tcp();
     let lookup = resolver("tcp:", &server, "", "");
-    assert_eq!(lookup.lookup(&[host("both.test")]), [Ok(expected(
+    assert_eq!(lookup.plain(&[host("both.test")]), [Ok(expected(
         "both.test"
     ))]);
     assert!(server.stream_queries() >= 2);
@@ -474,7 +502,7 @@ fn tcp_answers_a_and_aaaa_records() {
 fn a_truncated_udp_answer_is_asked_again_over_tcp() {
     let server = start_udp_and_tcp();
     let lookup = resolver("", &server, "", "");
-    assert_eq!(lookup.lookup(&[host("both.test")]), [Ok(expected(
+    assert_eq!(lookup.plain(&[host("both.test")]), [Ok(expected(
         "both.test"
     ))]);
     assert!(server.udp_queries() >= 1, "UDP first");
@@ -489,7 +517,7 @@ fn a_server_that_never_answers_times_out_within_the_bound() {
     let lookup = DnsLookup::server_with(&server, b"", timeout).unwrap();
     assert_eq!(lookup.timeout(), timeout);
     let started = Instant::now();
-    let answers = lookup.lookup(&[host("both.test"), host("four.test")]);
+    let answers = lookup.plain(&[host("both.test"), host("four.test")]);
     let elapsed = started.elapsed();
     assert!(
         elapsed < timeout + Duration::from_secs(1),
@@ -513,10 +541,10 @@ fn the_system_resolver_asks_the_nameservers_of_its_configuration() {
     );
     let lookup = DnsLookup::system_with(&text, server.address.port(), TIMEOUT).unwrap();
     assert_eq!(lookup.name(), SYSTEM_RESOLVER);
-    assert_eq!(lookup.lookup(&[host("both.test")]), [Ok(expected(
+    assert_eq!(lookup.plain(&[host("both.test")]), [Ok(expected(
         "both.test"
     ))]);
-    let answers = lookup.lookup(&[host("nowhere.test")]);
+    let answers = lookup.plain(&[host("nowhere.test")]);
     assert!(
         matches!(answers.as_slice(), [Err(LookupError::NotFound { .. })]),
         "{answers:?}"
@@ -534,7 +562,7 @@ fn tls_verifies_the_certificate_against_the_address() {
     let certificate = certificate(&["127.0.0.1"]);
     let server = start_tls(&certificate);
     let lookup = resolver("dot:", &server, "", &certificate.pem);
-    assert_eq!(lookup.lookup(&[host("both.test")]), [Ok(expected(
+    assert_eq!(lookup.plain(&[host("both.test")]), [Ok(expected(
         "both.test"
     ))]);
     assert!(server.stream_queries() >= 2);
@@ -545,12 +573,12 @@ fn tls_verifies_the_name_of_the_spec_instead() {
     let certificate = certificate(&["dns.test"]);
     let server = start_tls(&certificate);
     let named = resolver("dot:", &server, "#dns.test", &certificate.pem);
-    assert_eq!(named.lookup(&[host("four.test")]), [Ok(expected(
+    assert_eq!(named.plain(&[host("four.test")]), [Ok(expected(
         "four.test"
     ))]);
     // Without the name, the certificate does not match the address.
     let unnamed = resolver("dot:", &server, "", &certificate.pem);
-    let answers = unnamed.lookup(&[host("four.test")]);
+    let answers = unnamed.plain(&[host("four.test")]);
     assert!(
         matches!(answers.as_slice(), [Err(LookupError::ServerFailure { .. })]),
         "{answers:?}"
@@ -564,7 +592,7 @@ fn tls_refuses_a_certificate_that_is_not_trusted() {
     let other = certificate(&["127.0.0.1"]);
     let server = start_tls(&trusted);
     let lookup = resolver("dot:", &server, "", &other.pem);
-    let answers = lookup.lookup(&[host("four.test")]);
+    let answers = lookup.plain(&[host("four.test")]);
     assert!(
         matches!(answers.as_slice(), [Err(LookupError::ServerFailure { .. })]),
         "{answers:?}"
@@ -577,12 +605,12 @@ fn https_asks_at_the_dns_query_path() {
     let certificate = certificate(&["127.0.0.1"]);
     let server = start_https(&certificate);
     let lookup = resolver("doh:", &server, "", &certificate.pem);
-    assert_eq!(lookup.lookup(&[host("both.test"), host("many.test")]), [
+    assert_eq!(lookup.plain(&[host("both.test"), host("many.test")]), [
         Ok(expected("both.test")),
         Ok(expected("many.test"))
     ]);
     assert!(server.stream_queries() >= 4);
-    let answers = lookup.lookup(&[host("nowhere.test")]);
+    let answers = lookup.plain(&[host("nowhere.test")]);
     assert!(
         matches!(answers.as_slice(), [Err(LookupError::NotFound { .. })]),
         "{answers:?}"
@@ -597,7 +625,7 @@ fn resolvers_answer_from_several_threads_at_once() {
         let handles: Vec<_> = (0..4)
             .map(|_| {
                 kizz_threads::spawn_scoped(scope, "test-dns-caller", "a test caller", || {
-                    lookup.lookup(&[host("both.test")])
+                    lookup.plain(&[host("both.test")])
                 })
                 .unwrap()
             })
@@ -606,4 +634,38 @@ fn resolvers_answer_from_several_threads_at_once() {
             assert_eq!(handle.join().unwrap(), [Ok(expected("both.test"))]);
         }
     });
+}
+
+/// Each address comes with the TTL of its record: positive and not larger than the
+/// record's, for an answer from the server and for the same answer from hickory's own
+/// cache, which asks the server nothing more.
+#[test]
+fn each_address_has_the_ttl_of_its_record() {
+    let server = start_udp(false);
+    let lookup = resolver("udp:", &server, "", "");
+    let record = Duration::from_secs(u64::from(RECORD_TTL));
+    let mut queries = Vec::new();
+    for _ in 0..2 {
+        let answers = lookup.lookup(&[host("many.test")]);
+        let [Ok(addresses)] = answers.as_slice() else {
+            panic!("expected the addresses, got {answers:?}");
+        };
+        assert_eq!(
+            addresses
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected("many.test")
+        );
+        for ttl in addresses.values() {
+            assert!(
+                *ttl > Duration::ZERO && *ttl <= record,
+                "the TTL {ttl:?} of {addresses:?}"
+            );
+        }
+        queries.push(server.udp_queries());
+    }
+    // An A and an AAAA query for the first lookup; the second came from the cache.
+    assert!(queries[0] >= 2, "{queries:?}");
+    assert_eq!(queries[0], queries[1]);
 }

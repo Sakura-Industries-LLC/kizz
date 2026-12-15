@@ -23,7 +23,9 @@
 //! [`kizz_threads::spawn`] starts: a start that fails is a [`DnsError`], never a
 //! panic, and the runtime starts no other thread. A lookup asks for A and AAAA
 //! records together and runs the names of a batch concurrently on that runtime,
-//! within [`kizz_resolve::LOOKUP_TIMEOUT`].
+//! within [`kizz_resolve::LOOKUP_TIMEOUT`]. Each address comes with the TTL of its
+//! record as hickory gives it: the time left for an answer from hickory's own cache,
+//! and one day for a name of `/etc/hosts`.
 //!
 //! The feature `testing` opens `DnsLookup::system_with` and
 //! `DnsLookup::server_with`, with which the crate's own tests give a resolver
@@ -34,14 +36,10 @@ mod config;
 mod error;
 mod worker;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 pub use error::DnsError;
-use kizz_resolve::{DnsServer, HostName, LOOKUP_TIMEOUT, LookupError, NameLookup};
+use kizz_resolve::{Addresses, DnsServer, HostName, LOOKUP_TIMEOUT, LookupError, NameLookup};
 use worker::{Setup, Worker};
 
 /// The name of the system resolver in messages.
@@ -159,7 +157,7 @@ impl NameLookup for DnsLookup {
     fn lookup(
         &self,
         names: &[HostName],
-    ) -> Vec<Result<BTreeSet<IpAddr>, LookupError>> {
+    ) -> Vec<Result<Addresses, LookupError>> {
         self.worker.lookup(&self.name, names)
     }
 }

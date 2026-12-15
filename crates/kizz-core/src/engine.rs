@@ -650,10 +650,11 @@ impl<'a> Engine<'a> {
         self
     }
 
-    /// The shared name cache, which the first call makes with the resolvers.
+    /// The shared name cache, which the first call makes with the resolvers and
+    /// their clock.
     fn name_cache(&self) -> &NameCache {
         self.names
-            .get_or_init(|| NameCache::new(self.name_lookups.lookups()))
+            .get_or_init(|| NameCache::new(self.name_lookups.lookups(), self.name_lookups.clock()))
     }
 
     /// The engine, which allows UDP and TCP port 53 of the nameservers that
@@ -678,7 +679,9 @@ impl<'a> Engine<'a> {
     /// The network access of the command of `step`, which is about to run traced.
     /// For a list of rules, the step's names are warmed in the shared cache first,
     /// and the step fails when one of them is unresolved; the allow-list then holds
-    /// this step's rules alone and port 53 of the system's nameservers.
+    /// this step's rules alone and port 53 of the system's nameservers. It is read
+    /// once, here, and never changes while the command runs: a name whose addresses
+    /// all expired between the warm and this reading fails the step too.
     fn network_access(
         &self,
         step: &StepSpec,
@@ -695,9 +698,10 @@ impl<'a> Engine<'a> {
         if !unresolved.is_empty() {
             return Err(StepError::new(unresolved_message(cache, &unresolved)));
         }
-        Ok(NetworkAccess::Allow(
-            step.network.activate(cache, self.system_nameservers()),
-        ))
+        step.network
+            .activate(cache, self.system_nameservers())
+            .map(NetworkAccess::Allow)
+            .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))
     }
 
     /// The engine, which asks `terminal` whether an interactive task can have the

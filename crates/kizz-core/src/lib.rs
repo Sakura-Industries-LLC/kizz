@@ -154,7 +154,7 @@ pub use lookup::{
     NoPathError, PATH_VARIABLE, ProgramLookup, ProgramSearch, check_path, find_program,
     search_program, search_step_program,
 };
-pub use names::{NameCache, NameCacheError, NameLookups, WARM_TIMEOUT};
+pub use names::{ClockedLookups, NameCache, NameCacheError, NameLookups, TTL_FLOOR, WARM_TIMEOUT};
 pub use network::{
     DEFAULT_PORT, DNS_PORT, NetworkPolicy, NetworkRule, RuleError, RuleHost, RuleProblem,
     RuleProtocol, SystemNameservers,

@@ -10,11 +10,15 @@
 //! to build the runtime or the resolver is reported back to [`Worker::start`] as a
 //! [`DnsError`]. Each lookup runs as a task of the runtime; a task that panicked in
 //! the library is answered as a server failure, since the runtime catches the panic.
+//!
+//! Each address comes with the TTL of its A or AAAA record as hickory gives it. For an
+//! answer that hickory serves from its own cache, that is the time left: hickory
+//! lowers the TTLs of a cached answer by the whole seconds since it was received, and
+//! serves it only until the smallest TTL of its records has passed. For a name of
+//! `/etc/hosts`, it is hickory's fixed TTL of those records, one day.
 
 use std::{
-    collections::BTreeSet,
     fmt,
-    net::IpAddr,
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -24,7 +28,7 @@ use hickory_resolver::{
     config::{ResolverConfig, ResolverOpts},
     net::{NetError, runtime::TokioRuntimeProvider},
 };
-use kizz_resolve::{DnsServer, HostName, LookupError};
+use kizz_resolve::{Addresses, DnsServer, HostName, LookupError};
 use rustls::{ClientConfig, pki_types::CertificateDer};
 use tokio::{sync::mpsc as channel, task::JoinSet};
 
@@ -35,7 +39,7 @@ use crate::{DnsError, config};
 const GRACE: Duration = Duration::from_millis(250);
 
 /// The answer for one name.
-type Answer = Result<BTreeSet<IpAddr>, LookupError>;
+type Answer = Result<Addresses, LookupError>;
 
 /// What a resolver's thread needs to build its resolver.
 pub(crate) struct Setup {
@@ -391,7 +395,14 @@ async fn lookup(
             })
         },
         Ok(Ok(found)) => {
-            let addresses: BTreeSet<IpAddr> = found.iter().collect();
+            let mut addresses = Addresses::new();
+            for record in found.as_lookup().answers() {
+                if let Some(address) = record.data.ip_addr() {
+                    let ttl = Duration::from_secs(u64::from(record.ttl));
+                    let kept = addresses.entry(address).or_insert(ttl);
+                    *kept = (*kept).max(ttl);
+                }
+            }
             if addresses.is_empty() {
                 Err(LookupError::NotFound {
                     resolver: resolver_name,

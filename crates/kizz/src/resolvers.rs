@@ -26,7 +26,7 @@
 //! ([`crate::build::EngineOptions`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -34,7 +34,7 @@ use std::{
 
 use kizz_core::{NameLookups, SystemNameservers};
 use kizz_dns::{DnsError, DnsLookup, SYSTEM_RESOLVER};
-use kizz_resolve::{DnsServer, HostName, LookupError, NameLookup, nameservers};
+use kizz_resolve::{Addresses, DnsServer, HostName, LookupError, NameLookup, nameservers};
 
 /// The resolver configuration of the system, whose nameservers the allow-lists get.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
@@ -97,7 +97,7 @@ impl NameLookup for FailedStart {
     fn lookup(
         &self,
         names: &[HostName],
-    ) -> Vec<Result<BTreeSet<IpAddr>, LookupError>> {
+    ) -> Vec<Result<Addresses, LookupError>> {
         names
             .iter()
             .map(|name| {
@@ -254,17 +254,15 @@ impl std::fmt::Debug for Resolvers {
     reason = "test code: the tests assert and unwrap"
 )]
 mod tests {
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        fs,
-        net::IpAddr,
-        sync::Arc,
-    };
+    use std::{collections::BTreeMap, fs, net::IpAddr, sync::Arc, time::Duration};
 
     use kizz_core::{NameLookups, SystemNameservers};
     use kizz_resolve::{DnsServer, HostName, LookupError, fake::FakeLookup};
 
     use super::{Member, Resolvers};
+
+    /// The TTL of the fake's answers.
+    const TTL: Duration = Duration::from_secs(300);
 
     /// The server of the valid spec `spec`.
     fn server(spec: &str) -> DnsServer {
@@ -308,9 +306,11 @@ mod tests {
             match member {
                 Member::System => Err("no thread".to_owned()),
                 Member::Server(_) => {
-                    Ok(Arc::new(
-                        FakeLookup::new("8.8.8.8:53").answer(&name, [address]),
-                    ))
+                    Ok(Arc::new(FakeLookup::new("8.8.8.8:53").answer(
+                        &name,
+                        [address],
+                        TTL,
+                    )))
                 },
             }
         });
@@ -324,7 +324,7 @@ mod tests {
             }
         )]);
         assert_eq!(started[1].lookup(std::slice::from_ref(&name)), [Ok(
-            BTreeSet::from([address])
+            BTreeMap::from([(address, TTL)])
         )]);
         assert!(resolvers.has_started());
         let shared = NameLookups::lookups(&resolvers);

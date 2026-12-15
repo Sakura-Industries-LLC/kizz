@@ -73,54 +73,70 @@ impl NetworkPolicy {
 
     /// The allow-list of this step alone, from the shared name `cache`: an IP rule
     /// gives its address, a block rule its block, and a name rule every address
-    /// that the cache holds for the name, none when it holds none; each entry has
-    /// its rule's protocol and port. A block is never looked up.
+    /// that the cache holds for the name and that has not expired, the union of
+    /// all its unexpired answers; each entry has its rule's protocol and port. A
+    /// block is never looked up. The cache is read once, now; the list never
+    /// changes afterwards.
     /// A list of rules also gets UDP and TCP port 53 of each of `nameservers`, the
     /// nameservers of the system's `resolv.conf`, and nothing more: no other port and
     /// no other DNS server, which only a rule allows.
     /// `network=False` and `network=True` give the empty list. The cache grants
     /// nothing by itself: only the names of this step's rules are read.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// The names of the rules that have no unexpired address in the cache, in order
+    /// and once each, such as a name whose addresses all expired after it was warmed.
     pub fn activate(
         &self,
         cache: &NameCache,
         nameservers: &[IpAddr],
-    ) -> Arc<AllowList> {
+    ) -> Result<Arc<AllowList>, Vec<HostName>> {
         let Self::Rules(rules) = self else {
-            return Arc::new(AllowList::default());
+            return Ok(Arc::new(AllowList::default()));
         };
-        let entries = rules.iter().flat_map(|rule| {
+        let mut entries = Vec::new();
+        let mut missing: Vec<HostName> = Vec::new();
+        for rule in rules {
             let blocks: Vec<(IpAddr, u8)> = match &rule.host {
                 RuleHost::Ip(address) => vec![(*address, full_prefix(*address))],
                 RuleHost::Block { address, prefix } => vec![(*address, *prefix)],
                 RuleHost::Name(name) => {
-                    HostName::new(name)
-                        .ok()
-                        .and_then(|name| cache.addresses(&name))
-                        .map_or_default(|addresses| {
-                            addresses
-                                .into_iter()
-                                .map(|address| (address, full_prefix(address)))
-                                .collect()
-                        })
+                    let Ok(name) = HostName::new(name) else {
+                        continue;
+                    };
+                    if let Some(addresses) = cache.addresses(&name) {
+                        addresses
+                            .into_iter()
+                            .map(|address| (address, full_prefix(address)))
+                            .collect()
+                    } else {
+                        if !missing.contains(&name) {
+                            missing.push(name);
+                        }
+                        continue;
+                    }
                 },
             };
             let protocol = rule.protocol.allowed();
             let port = rule.port;
-            blocks.into_iter().map(move |(address, prefix)| {
+            entries.extend(blocks.into_iter().map(|(address, prefix)| {
                 AllowEntry {
                     address,
                     prefix,
                     port,
                     protocol,
                 }
-            })
-        });
+            }));
+        }
+        if !missing.is_empty() {
+            return Err(missing);
+        }
         let dns = nameservers.iter().flat_map(|&address| {
             [AllowedProtocol::Udp, AllowedProtocol::Tcp]
                 .map(|protocol| AllowEntry::host(address, DNS_PORT, protocol))
         });
-        Arc::new(AllowList::new(entries.chain(dns)))
+        Ok(Arc::new(AllowList::new(entries.into_iter().chain(dns))))
     }
 }
 
