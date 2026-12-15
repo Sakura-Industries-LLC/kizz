@@ -70,9 +70,10 @@ use crate::{
 pub const MAX_MERGE_ATTEMPTS: u32 = 3;
 
 /// The most journal entries that one transaction of a merge applies. Larger
-/// transactions were measured slower (4,096, 65,536 and 1,048,576 entries against
-/// 256, on a merge of 100,100 entries): a large write set costs more to commit
-/// than the commits it saves, which take no sync each.
+/// transactions were measured against 256 with a temporary timing probe, on a
+/// merge of 100,100 entries: 4,096 entries were no faster, and 65,536 and
+/// 1,048,576 entries were slower. A large write set costs more to commit than
+/// the commits it saves, which take no sync each.
 pub const MERGE_BATCH: usize = 256;
 
 /// What a merge did with the clone's journal.
