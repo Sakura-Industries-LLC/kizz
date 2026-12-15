@@ -145,6 +145,12 @@
 //! destination of it on that protocol ([`kizz_trace::AllowList::allows`]): for
 //! `sendmmsg`, one refused message denies the whole call, and a socket that
 //! cannot be inspected is a denial too, with
+//! [`DenialReason::UninspectableSocket`]. A UDP `connect` that the list allows
+//! only as the probe of glibc's `getaddrinfo` ([`kizz_trace::AllowMatch::Probe`])
+//! must leave a socket that sends nothing, so before the call runs the loop shuts
+//! the socket down for writing through its copy. The shutdown is permanent: the
+//! socket can never send again, even after a later `connect` that a rule allows
+//! exactly. A shutdown that fails denies the call, with
 //! [`DenialReason::UninspectableSocket`]. An allowed call keeps the copy of its
 //! socket until it returns, and closes it then. When an allowed `connect`
 //! returns 0 or `EINPROGRESS`, the loop reads the socket's peer with
@@ -1272,7 +1278,10 @@ impl<'a> Tree<'a> {
     ///   be inspected is denied as [`DenialReason::UninspectableSocket`], with the first
     ///   destination; then the first destination that [`kizz_trace::AllowList::allows`]
     ///   refuses on the socket's protocol is denied as [`DenialReason::NotAllowed`]: for
-    ///   `sendmmsg`, one refused message denies the whole call.
+    ///   `sendmmsg`, one refused message denies the whole call. A UDP `connect` allowed
+    ///   only as glibc's probe ([`kizz_trace::AllowMatch::Probe`]) has its socket shut
+    ///   down for writing, for good, before it runs; a failed shutdown is denied as
+    ///   [`DenialReason::UninspectableSocket`].
     fn check_network(
         &mut self,
         pid: pid_t,

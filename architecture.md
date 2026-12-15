@@ -2135,6 +2135,8 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
   which sends nothing, is allowed when any rule allows its address for any protocol and its port is either a port
   that any rule allows for that address or 0.
   A UDP send with an address stays under the ordinary protocol and port match, and a TCP `connect` to port 0 stays denied.
+  A socket connected only by this looser match must send nothing: the tracer shuts it down for writing before the `connect` runs,
+  for good, so it cannot send even after a later `connect` that a rule allows exactly; a shutdown that fails denies the call.
 
 ### Names and activation
 

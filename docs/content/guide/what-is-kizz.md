@@ -26,7 +26,7 @@ It starts by observing *everything* a command and its entire process tree touch 
 * every `stat` / existence probe (including paths that did not exist),
 * every file written, and
 * every network or Unix socket connection; a command's IPv4 and IPv6 calls are even denied,
-  unless its `run()` sets `network = True`.
+  except those that its `run()` allows with a `network` list of rules, or all of them with `network = True`.
 
 Instead of guessing what to include, you only **carve out exclusions** with `ignore=[...]` when a tool touches disposable state
 (like a compiler's own incremental cache).

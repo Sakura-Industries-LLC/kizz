@@ -232,7 +232,8 @@ The option is off by default, and it is not part of a step's key.
 
 ### `--dns-server`
 
-`--dns-server=<spec>` adds DNS servers to the system resolver for kizz's own name lookups.
+`--dns-server=<spec>` adds DNS servers to the system resolver for kizz's own name lookups:
+the host names of the [`network`](@/reference/starlark.md#names-in-rules) rules of the steps that run.
 It is repeatable, and each value is a comma list, such as `--dns-server=doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
 A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`:
 
@@ -249,7 +250,10 @@ the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
 Neither the option nor the variable replaces anything.
 An invalid spec in either source, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names its source,
 `--dns-server` or `KIZZ_DNS_SERVERS`, before anything runs, also when the other source is valid.
-The servers serve kizz's own lookups only, never a command's: they are never added to the network access of any `run()`.
+The servers serve kizz's own lookups only, never a command's: they are never added to the network access of any `run()`,
+so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
+A name that no resolver, the system resolver included, gives an address for fails the step that names it,
+as [failures](#failures) describes.
 Starting a resolver waits until kizz first looks a name up, so a build that looks up no name starts none.
 The option is not part of a step's key, so changing the servers never runs a cached step again.
 
@@ -572,7 +576,8 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
-A command whose network call kizz denied, under [`network = False`](@/reference/starlark.md#network),
+A command whose network call kizz denied,
+under [`network = False`](@/reference/starlark.md#network) or outside the rules of its `network` list,
 has the status `denied` on its step and task lines, and its block ends with the denial, the step's network rules,
 and where the `run()` call is:
 
@@ -600,6 +605,14 @@ build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
 * The line `the build stopped at a denied network call: it started nothing new, and the denied run was not recorded` goes to
   standard error, in place of the message of an interrupt; with `--json`, the `step` and `task` records have the status `denied`,
   and the `failure` record's message is the denial.
+* The step's network rules are written in full, each `PROTO:HOST:PORT`,
+  such as `the step's network rules: network=["TCP:example.com:443", "ANY:[2001:db8::1]:443"]`, or as `network=False`.
+  They are the rules in their full form, not the addresses that their names resolved to.
+
+A step whose `network` list names a host that no resolver gave an address for fails before its command starts,
+as an ordinary failure, not a denial, so the build goes on with the other tasks: its error says that the command did not start,
+names each such host with what each resolver answered, and lists the resolvers asked,
+the system resolver and those of [`--dns-server`](@/reference/command-line.md#dns-server).
 
 A build that does not settle stops by one of two rules, and its first line says which.
 The tasks that a pass leaves unsettled are the tasks that do work in the next pass.
@@ -628,7 +641,7 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | Kind text | Warnings of the kind |
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
-| `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, and `network = True` allows it. |
+| `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, a list allows the calls its rules match and denies the others, and `network = True` allows it. Only `network = True` suppresses the Unix socket warning. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
 | `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. The reason, with the count of files, ends with `:`, then each file is on its own line, indented by two spaces. |
@@ -1573,7 +1586,7 @@ its result is not cached, and kizz exits with 130.
 While a command marked interactive runs, Ctrl-C belongs to that command instead,
 as [interactive tasks](@/reference/command-line.md#interactive-tasks) says.
 
-When kizz denies a network call of a command under [`network = False`](@/reference/starlark.md#network),
+When kizz denies a network call of a command under [`network = False`](@/reference/starlark.md#network), or outside its list,
 the run stops as a build does: kizz kills the command's process tree, starts nothing new, stores no record,
 prints the failure with the denial and the step's network rules at once, and then, on standard error,
 `the run stopped at a denied network call: it started nothing new, and the denied run was not recorded`;

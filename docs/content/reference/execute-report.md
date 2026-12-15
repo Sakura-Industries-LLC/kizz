@@ -99,13 +99,15 @@ The report still gets written, and the command that made the call holds the deni
 
 The reason has one of these kinds, which JSON names in the first form and text in the second:
 
-* `not_allowed`, `not allowed`: the destination is not allowed.
+* `not_allowed`, `not allowed`: the destination is not allowed: under `network=False` any destination,
+  and under a list one that no rule allows on the socket's protocol and the destination's port.
 * `non_native_call`, `non-native call`: the call went through a non-native interface, `int 0x80` or x32, which kizz does not check,
   with the call as its detail.
 * `unread_destination`, `destination not read`: kizz could not read the destination, with what it could not read as its detail.
 * `unspecified_family`, `unspecified address family`: a send named an address of the unspecified family,
   which kizz cannot tell apart from an IPv4 or an IPv6 address.
 * `uninspectable_socket`, `socket not inspected`: kizz could not inspect the socket of the call to learn its protocol,
+  or could not shut down for writing the socket of a UDP `connect` that a list allows only as glibc's address probe,
   with what it could not do as its detail.
 * `peer_mismatch`, `peer not the allowed destination`: after an allowed `connect` returned,
   the socket's peer was not the destination that kizz allowed, as when another thread changed the address after kizz checked it;

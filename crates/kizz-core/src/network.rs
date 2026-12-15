@@ -706,6 +706,70 @@ mod tests {
         Ok(())
     }
 
+    /// Every example rule of the `network` entry of the Starlark reference parses
+    /// to the meaning that the page gives it, and every invalid example fails.
+    #[test]
+    fn the_reference_examples_parse() -> Result<(), Box<dyn std::error::Error>> {
+        for (text, full) in [
+            ("1.2.3.4", "ANY:1.2.3.4:443"),
+            ("dogs.com", "ANY:dogs.com:443"),
+            ("UDP:1.1.2.3:1234", "UDP:1.1.2.3:1234"),
+            ("TCP:[2001:db8::1]:22", "TCP:[2001:db8::1]:22"),
+            ("2001:db8::1", "ANY:[2001:db8::1]:443"),
+            ("TCP:140.82.112.0/20:22", "TCP:140.82.112.0/20:22"),
+            ("ANY:192.30.252.0/22", "ANY:192.30.252.0/22:443"),
+            ("UDP:[2a0a:a440::/29]:443", "UDP:[2a0a:a440::/29]:443"),
+            ("2a0a:a440::/29", "ANY:[2a0a:a440::/29]:443"),
+            ("TCP:[2a0a:a440::/29]:22", "TCP:[2a0a:a440::/29]:22"),
+            ("UDP:8.8.8.8:53", "UDP:8.8.8.8:53"),
+            ("TCP:9.9.9.9:853", "TCP:9.9.9.9:853"),
+            ("index.crates.io", "ANY:index.crates.io:443"),
+            ("static.crates.io", "ANY:static.crates.io:443"),
+            ("localhost:8080", "ANY:localhost:8080"),
+            ("2001:db8::1:22", "ANY:[2001:db8::1:22]:443"),
+        ] {
+            assert_eq!(parsed(text)?.to_string(), full, "{text}");
+        }
+        for text in [
+            "",
+            "HTTP:example.com",
+            "*.example.com",
+            "2001:db8:::22",
+            "140.82.112.1/20",
+            "::ffff:0:0/96",
+            "2a0a:a440::1/29:22",
+            "localhost:abc",
+            "TCP:",
+            ":443",
+            "[1.2.3.4]:22",
+        ] {
+            assert!(parsed(text).is_err(), "{text}");
+        }
+        for text in ["TCP:", ":443"] {
+            assert_eq!(
+                parsed(text).map_err(|error| error.problem),
+                Err(RuleProblem::MissingHost),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parsed("[1.2.3.4]:22").map_err(|error| error.problem),
+            Err(RuleProblem::InvalidIpv6("1.2.3.4".to_owned()))
+        );
+        assert_eq!(
+            parsed("localhost:abc").map_err(|error| error.problem),
+            Err(RuleProblem::UnknownProtocol("localhost".to_owned()))
+        );
+        assert_eq!(
+            parsed("2a0a:a440::1/29:22").map_err(|error| error.problem),
+            Err(RuleProblem::InvalidPrefix {
+                prefix: "29:22".to_owned(),
+                max: 128,
+            })
+        );
+        Ok(())
+    }
+
     /// Each invalid form fails with its problem, and the error names the rule.
     #[test]
     fn invalid_rules_fail() {

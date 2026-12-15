@@ -87,6 +87,11 @@ The program runs from top to bottom on every build—cached `run()` calls simply
 * `run(program, *args, ...)` — execute a program directly (no shell) and return its result
   (`rc`, `signal`, `stdout`, `stderr`, `cached`).
   Lists and tuples in positional arguments expand in place, so `run("cargo", "test", task.args)` works cleanly.
+  A traced command gets no IPv4 or IPv6 network access unless its `run()` allows it with `network`:
+  prefer a list of exactly the destinations it reaches, such as `network=["index.crates.io", "static.crates.io"]`,
+  to `network=True`, and give either only to the commands that need the network.
+  [Allow the network only where it is needed](@/guide/recommended-usage.md#allow-the-network-only-where-it-is-needed) shows kizz's
+  own lists.
 * `env` — starts empty.
   Use `env.inherit("PATH", "HOME")`, `env.set(...)`, or `env.load_file(".env", required=False)`.
 * `fs` — read/write text and JSON (`fs.read`, `fs.write`, `fs.read_json`, `fs.write_json`, `fs.exists`, `fs.list`, `fs.glob`).

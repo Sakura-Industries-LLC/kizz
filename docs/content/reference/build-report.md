@@ -135,7 +135,8 @@ The command, its arguments joined with spaces, whole, neither escaped nor cut; f
 ### `step.status`
 
 The status of the step, as its step line shows it: `"cached"` for a step that came from the cache; for a fetch, what it changed;
-`"denied"` for a step whose network call kizz denied, under [`network = False`](@/reference/starlark.md#network).
+`"denied"` for a step whose network call kizz denied,
+under [`network = False`](@/reference/starlark.md#network) or outside the rules of its `network` list.
 
 ### `step.ok`
 

@@ -13,7 +13,9 @@ and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching 
 
 Kizz's own fetches, of remote modules and of `fetch()`, are never restricted by the network policy of commands:
 the [`network`](@/reference/starlark.md#network) argument of `run()` governs only the network access of the command it runs,
-which kizz denies by default.
+which kizz denies by default, and a `network` list needs no rule for what kizz itself fetches.
+The [standard library](@/guide/stdlib.md) uses `fetch()` this way to read the published address blocks of a service,
+such as GitHub's, and turn them into rules.
 
 ## Remote modules
 
@@ -129,7 +131,8 @@ kizz build --offline ci
 
 * `--offline` is about kizz's own fetches only: remote modules and `fetch()`.
   It neither blocks nor allows the network access of commands, which their `network` argument governs as in any build:
-  denied by default, and allowed and recorded with `network = True`.
+  denied by default, limited to its rules with a list, and allowed and recorded with `network = True`.
+  Nor does it stop kizz from looking up the host names of a list's rules, which a step with such a list still needs.
 * No source is checked and `ttl` is ignored: a module or a file in the cache is used as it is.
   So offline works only where the content was fetched before, on this machine, into this cache.
 * A file or a mirror that the cache does not hold is used from the project, read-only, and nothing is recorded in the cache.

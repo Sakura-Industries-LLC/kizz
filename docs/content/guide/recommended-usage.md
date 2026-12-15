@@ -55,6 +55,48 @@ env.inherit("PATH", "HOME")
 env.load_file(".env", defaults={"RUST_LOG": "info"}, required=False)
 ```
 
+## Allow the network only where it is needed
+
+Kizz denies every traced command IPv4 and IPv6 network access by default, and a denied call stops the build.
+Give `network` only to the commands that need the network,
+and prefer an [allow-list](@/reference/starlark.md#allow-lists) of exactly the destinations they reach to `network=True`,
+which allows any traffic.
+Keep the lists in a shared module, as kizz's own build does in `build/common.star`:
+
+```starlark
+# build/common.star
+load("../stdlib/service/github.star", "github_meta", "github_rules")
+
+# Cargo's sparse index and crate downloads.
+CRATES_IO = ["index.crates.io", "static.crates.io"]
+
+
+def github(ssh=False, https=False):
+    """Rules for GitHub's published address blocks: `git` on port 22, `web` on port 443."""
+    meta = github_meta("target/stdlib/github-meta.json")
+    rules = []
+    if ssh:
+        rules.extend(github_rules(meta, ["git"], port=22))
+    if https:
+        rules.extend(github_rules(meta, ["web"], port=443))
+    return rules
+```
+
+```starlark
+# a task of kizz.md
+load("build/common.star", "CRATES_IO", "github")
+
+env.inherit("PATH", "HOME")
+run("cargo", "fetch", "--locked", network=CRATES_IO, expect=[0])
+run("git", "push", "origin", "main", network=github(ssh=True), expect=[0])
+```
+
+* Name hosts whose addresses are stable, such as `index.crates.io`; kizz looks them up itself before the command starts.
+* For a service whose addresses rotate, such as `github.com`, use the blocks that it publishes:
+  the [standard library](@/guide/stdlib.md) reads GitHub's, and a service with fixed blocks just lists them.
+* A command behind a proxy connects to the proxy: add a rule for it, such as `TCP:proxy.example:3128`.
+* Enforcement is by address, protocol and port, so a host behind a shared CDN shares its allowance with its neighbors.
+
 ## Check every command's exit status
 
 Always pass `expect=[0]` (or explicitly inspect `result.rc`).

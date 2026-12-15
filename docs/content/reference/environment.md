@@ -317,6 +317,7 @@ The URL of the S3 endpoint when `AWS_ENDPOINT_URL_S3` is not set, with the same 
 ## `KIZZ_DNS_SERVERS`
 
 Extra DNS servers for kizz's own name lookups in `kizz build` and `kizz run`,
+the host names of the [`network`](@/reference/starlark.md#names-in-rules) rules of the steps that run,
 as a comma list with the syntax of [`--dns-server`](@/reference/command-line.md#dns-server),
 such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
 It is unset by default, and an empty value names no server.
@@ -326,7 +327,8 @@ and always the system resolver besides, the nameservers of `/etc/resolv.conf` an
 Neither the variable nor the option replaces anything.
 An invalid spec, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names `KIZZ_DNS_SERVERS`,
 before anything runs, also when `--dns-server` is valid; so is a value that is not valid UTF-8.
-The servers serve kizz's own lookups only and are never added to the network access of any command.
+The servers serve kizz's own lookups only and are never added to the network access of any command,
+so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
 They are not part of a step's key, so changing them never runs a cached step again.
 
 ```sh

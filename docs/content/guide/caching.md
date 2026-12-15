@@ -61,6 +61,16 @@ A change to any of these makes a new key, which has no record yet, so the step r
 `always`, `stream`, `expect` and `network` are not in the key: they change what kizz does with a step, not what the command does.
 So `network` is not a dependency: changing it never runs a cached step again, and a cache hit runs nothing and checks nothing.
 Task options are not in it either.
+Neither are the addresses that the names of a `network` list resolve to,
+nor the DNS servers of [`--dns-server`](@/reference/command-line.md#dns-server) and `KIZZ_DNS_SERVERS`:
+changing them runs nothing again, and a cache hit looks no name up.
+Kizz looks names up only for a step whose cache check missed, just before its command starts,
+into a name cache in memory that the steps of one `kizz build` or `kizz run` share and that is never stored.
+Each address keeps the TTL of its answer, at least 30 seconds;
+a name whose answer is older than half its TTL is looked up again when a step needs it,
+and old addresses stay allowed until their own TTL has passed, so a step's list is the union of the unexpired answers,
+fixed when its command starts.
+[Names in rules](@/reference/starlark.md#names-in-rules) gives the details.
 
 Keys use the absolute directory of each task, not the directory where kizz started.
 So building deep in a tree and then several directories higher reuses the results already built below.
@@ -304,12 +314,15 @@ Mark a command that breaks either assumption with `always = True`.
 
 * A traced command's IPv4 and IPv6 network calls are denied by default, because what comes back is an input kizz cannot see.
   The first one kills the command and stops the build, and the denied run stores nothing, so no result of it is ever cached.
-  A command that needs the network sets [`network = True`](@/reference/starlark.md#network): kizz then checks nothing,
-  records each connection, which `kizz why` lists, and caches the result as usual,
-  so mark it `always = True` too if what comes back changes.
+  A command that needs the network gets an allow-list, [`network = [...]`](@/reference/starlark.md#allow-lists),
+  of the destinations it reaches: kizz then denies anything else, the same way.
+  `network = True` allows any traffic and checks nothing.
+  Either way kizz records each connection, which `kizz why` lists, and caches the result as usual,
+  so mark the command `always = True` too if what comes back changes.
   An [`untraced`](@/reference/starlark.md#untraced) command is not checked at all.
 * Connections to Unix sockets are not denied: kizz warns about each one, naming the socket,
-  unless the command sets `network = True`; the result is still cached, and `kizz why` lists the step's connections.
+  unless the command sets `network = True`; a `network` list does not suppress the warning; the result is still cached,
+  and `kizz why` lists the step's connections.
 * A system call that the tracer does not know may have a meaning it cannot judge.
   Kizz warns about it by number, and the result is not cached unless `--cache-unknown-syscalls` is given.
 * Devices, FIFOs and sockets are compared by type only, never by what they deliver.
