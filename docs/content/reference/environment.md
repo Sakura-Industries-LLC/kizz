@@ -20,7 +20,8 @@ This page covers the variables that kizz itself reads, not those that a task giv
   together with whether standard output is a terminal.
 * `KIZZ_DNS_SERVERS` adds DNS servers for kizz's own name lookups in `kizz build` and `kizz run`.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
-* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
+* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`,
+  `KIZZ_TEST_FAULT` and `KIZZ_TEST_RESOLV_CONF` are for the developers of kizz.
 
 Kizz reads each variable from its own environment, which the command was started with.
 A task's commands see a variable only when the task program puts it into the task environment.
@@ -361,3 +362,14 @@ right after it installs its handler of stack overflows.
 That fault lies outside every stack guard, so the handler hands it on, and kizz dies of `SIGSEGV` without an error of its own.
 The end-to-end test of stack overflows sets it to show that kizz never swallows a real crash.
 Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+
+## `KIZZ_TEST_RESOLV_CONF`
+
+For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build` and `kizz run`,
+so that end-to-end tests can use host names in `network` rules without the machine's resolver or port 53.
+The system resolver then asks the nameservers of the `resolv.conf` file `FILE` at the port `PORT`, without `/etc/hosts`,
+and every list of rules allows UDP and TCP port 53 to the nameservers of `FILE` instead of those of `/etc/resolv.conf`.
+A file that cannot be read, or names no nameserver, leaves a system resolver that fails every name.
+Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+A value that is not a whole number from 0 to 65535, a colon and a file is ignored, and so is the variable when it is unset,
+the default.

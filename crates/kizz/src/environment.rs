@@ -31,6 +31,13 @@ pub const TEST_FAULT: &str = "KIZZ_TEST_FAULT";
 /// the tracer never saw; only those tests read it, never the `kizz` command.
 pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 
+/// The variable that replaces the system resolver configuration of `kizz build` and
+/// `kizz run`, as `PORT:FILE`: the system resolver asks the nameservers of the
+/// `resolv.conf` file `FILE` at `PORT`, without `/etc/hosts`, and the allow-lists get
+/// the nameservers of `FILE` in place of those of `/etc/resolv.conf`; only debug
+/// builds, which tests use, read it.
+pub const TEST_RESOLV_CONF: &str = "KIZZ_TEST_RESOLV_CONF";
+
 /// Every variable that the `kizz` command reads from its own environment: the three
 /// that locate the cache, `HOME` also for `~` in output and in path patterns; the
 /// `PATH` in which `kizz execute` looks up its program, and in which the git fetcher
@@ -75,7 +82,12 @@ pub const VARIABLES: [&str; 29] = [
 
 /// The variables that only the tests of kizz and its debug builds read, which the
 /// reference documents for developers.
-pub const DEVELOPER_VARIABLES: [&str; 3] = [SKIP_BLOCKED_SYSCALLS, FAIL_THREAD_STARTS, TEST_FAULT];
+pub const DEVELOPER_VARIABLES: [&str; 4] = [
+    SKIP_BLOCKED_SYSCALLS,
+    FAIL_THREAD_STARTS,
+    TEST_FAULT,
+    TEST_RESOLV_CONF,
+];
 
 /// Unit tests for the lists of variables.
 #[cfg(test)]

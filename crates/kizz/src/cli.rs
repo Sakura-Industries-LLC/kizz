@@ -22,7 +22,7 @@ use bpaf::{Args, Bpaf, ParseFailure, Parser};
 use kizz_resolve::{DnsServer, DnsServerError};
 
 #[cfg(debug_assertions)]
-use crate::environment::TEST_FAULT;
+use crate::environment::{TEST_FAULT, TEST_RESOLV_CONF};
 use crate::{
     complete,
     environment::DNS_SERVERS,
@@ -200,7 +200,13 @@ fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
             if let Ok(dir) = std::env::var(kizz_fetch_net::SSL_CERT_DIR) {
                 environment.insert(kizz_fetch_net::SSL_CERT_DIR.to_owned(), dir);
             }
-            Ok(Some(Resolvers::new(servers, environment)))
+            let resolvers = Resolvers::new(servers, environment);
+            #[cfg(debug_assertions)]
+            let resolvers = match test_resolv_conf() {
+                Some((port, file)) => resolvers.with_test_system(file, port),
+                None => resolvers,
+            };
+            Ok(Some(resolvers))
         },
         Command::Why { .. }
         | Command::List { .. }
@@ -210,6 +216,17 @@ fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
         | Command::Graph
         | Command::Image => Ok(None),
     }
+}
+
+/// The port and the file of [`TEST_RESOLV_CONF`], `PORT:FILE`, when it is set and
+/// valid (debug builds only); a value that is not a port, a colon and a file is
+/// ignored.
+#[cfg(debug_assertions)]
+fn test_resolv_conf() -> Option<(u16, PathBuf)> {
+    let value = std::env::var_os(TEST_RESOLV_CONF)?;
+    let (port, file) = value.to_str()?.split_once(':')?;
+    let port = port.parse().ok()?;
+    (!file.is_empty()).then(|| (port, PathBuf::from(file)))
 }
 
 /// The extra DNS servers of the `--dns-server` values `option` and of the value

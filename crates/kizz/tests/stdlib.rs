@@ -9,7 +9,11 @@
 //!
 //! Every run of `kizz` gets a cache in a temporary directory and an explicit
 //! environment. No test reaches the network: the server listens on `127.0.0.1`,
-//! and every test passes the server's URL as `url`.
+//! and every test passes the server's URL as `url`. Every run also gets
+//! `KIZZ_TEST_RESOLV_CONF`, naming a `resolv.conf` in its home directory that
+//! names only the loopback nameserver `127.0.0.1` at a port where nothing listens
+//! ([`UNUSED_PORT`]), so no list of rules reads the machine's resolver
+//! configuration.
 
 #![allow(
     clippy::disallowed_macros,
@@ -42,6 +46,9 @@ const PLAIN: [&str; 3] = ["--color", "never", "--no-banner"];
 
 /// The `PATH` every run of `kizz` gets, and its tasks inherit.
 const PATH: &str = "/usr/bin:/bin";
+
+/// The port of the test resolver configuration, where nothing listens.
+const UNUSED_PORT: u16 = 1;
 
 /// The longest request head that the server reads.
 const LONGEST_HEAD: usize = 64 * 1024;
@@ -225,15 +232,18 @@ struct Project {
 }
 
 impl Project {
-    /// An empty project, an empty cache and an empty home.
+    /// An empty project, an empty cache and a home that holds only the
+    /// `resolv.conf` of `KIZZ_TEST_RESOLV_CONF`.
     fn new() -> TestResult<Self> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
+        let home = tempfile::tempdir()?;
+        fs::write(home.path().join("resolv.conf"), "nameserver 127.0.0.1\n")?;
         Ok(Self {
             _dir: dir,
             root,
             cache: tempfile::tempdir()?,
-            home: tempfile::tempdir()?,
+            home,
         })
     }
 
@@ -272,11 +282,16 @@ impl Project {
     }
 
     /// Run `kizz` with `args` in the project, with an explicit environment: the
-    /// cache, a fixed `PATH` and a home of its own.
+    /// cache, a fixed `PATH`, a home of its own and the test resolver
+    /// configuration in that home.
     fn kizz(
         &self,
         args: &[&str],
     ) -> TestResult<Run> {
+        let resolv_conf = format!(
+            "{UNUSED_PORT}:{}",
+            self.home.path().join("resolv.conf").display()
+        );
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(PLAIN)
             .args(args)
@@ -284,6 +299,7 @@ impl Project {
             .env("KIZZ_CACHE_DIR", self.cache.path())
             .env("PATH", PATH)
             .env("HOME", self.home.path())
+            .env("KIZZ_TEST_RESOLV_CONF", resolv_conf)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .output()?;

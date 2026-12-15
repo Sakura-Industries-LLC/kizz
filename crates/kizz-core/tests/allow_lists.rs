@@ -488,6 +488,55 @@ fn blocks_are_entries_and_are_never_looked_up() -> TestResult {
     Ok(())
 }
 
+/// D33 with per-step scoping: two steps whose lists are different blocks each get
+/// only their own block, so the list of either step denies the other's
+/// addresses.
+#[test]
+fn each_step_gets_only_its_own_blocks() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        (
+            "First",
+            "run(\"tool\", \"first\", network = [\"TCP:10.1.0.0/16:22\"])",
+        ),
+        (
+            "Second",
+            "run(\"tool\", \"second\", network = [\"UDP:[2001:db8:2::/48]:53\"])",
+        ),
+    ])?;
+    let lookups: Vec<Arc<dyn NameLookup>> = Vec::new();
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(
+        tracer.access("tool first")?,
+        allow(vec![block(AllowedProtocol::Tcp, "10.1.0.0", 16, 22)?])
+    );
+    assert_eq!(
+        tracer.access("tool second")?,
+        allow(vec![block(AllowedProtocol::Udp, "2001:db8:2::", 48, 53)?])
+    );
+    let at = |text: &str| -> TestResult<std::net::SocketAddr> { Ok(text.parse()?) };
+    let (NetworkAccess::Allow(first), NetworkAccess::Allow(second)) =
+        (tracer.access("tool first")?, tracer.access("tool second")?)
+    else {
+        return Err("no allow-list".into());
+    };
+    assert!(first.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.1.2.3:22")?));
+    assert!(!first.allows(
+        CallKind::Send,
+        Some(Protocol::Udp),
+        at("[2001:db8:2::1]:53")?
+    ));
+    assert!(second.allows(
+        CallKind::Send,
+        Some(Protocol::Udp),
+        at("[2001:db8:2::1]:53")?
+    ));
+    assert!(!second.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.1.2.3:22")?));
+    Ok(())
+}
+
 /// A step whose name no resolver resolved fails before its command starts, with a
 /// message that names the name and the resolvers asked; one resolver that fails
 /// beside one that answers leaves the name resolved.

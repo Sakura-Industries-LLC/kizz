@@ -1141,13 +1141,20 @@ fn skipped_uninspectable(report: &Value) -> TestResult<bool> {
 /// both modes, since the tracer learned the protocol when it checked the call;
 /// `kizz execute --json` of the same command, which allows every call unchecked,
 /// shows the connection with a `null` protocol. The protocol is live data only:
-/// the report has it, the stored record never does.
+/// the report has it, the stored record never does. The runs with a list get
+/// `KIZZ_TEST_RESOLV_CONF`, naming a `resolv.conf` of the test with only the
+/// loopback nameserver `127.0.0.1` at port 1, where nothing listens, so the list
+/// never reads the machine's resolver configuration.
 #[test]
 fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let address = listener.local_addr()?;
     let port = address.port();
     let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    let resolver = tempfile::tempdir()?;
+    let resolv_conf = resolver.path().join("resolv.conf");
+    fs::write(&resolv_conf, "nameserver 127.0.0.1\n")?;
+    let resolv_conf = format!("1:{}", resolv_conf.display());
     // Each mode runs in a fresh project and cache, so its step runs instead of
     // coming from the cache, where a report has no connection.
     let connecting = || -> TestResult<Project> {
@@ -1171,7 +1178,15 @@ fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
             .chain(flags.iter().copied())
             .chain([output.as_str(), "connect"])
             .collect();
-        let run = project.run("", &args)?;
+        let output = project
+            .command("", &args)
+            .env("KIZZ_TEST_RESOLV_CONF", &resolv_conf)
+            .output()?;
+        let run = Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
         let report: Value = serde_json::from_str(&fs::read_to_string(project.root.join(name))?)?;
         if run.status != Some(0) && skipped_uninspectable(&report)? {
             return Ok(());

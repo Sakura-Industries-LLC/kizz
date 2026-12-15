@@ -191,12 +191,12 @@ fn at_port(
 }
 
 /// The configuration of the system resolver of the `resolv.conf` text `text`, with
-/// each nameserver asked at `port` in place of 53: for the crate's tests.
+/// each nameserver asked at `port` in place of 53: for tests, those of the crate and
+/// those of the `kizz` binary through its developer variable.
 ///
 /// # Errors
 ///
 /// The reason when `text` names no nameserver.
-#[cfg(feature = "testing")]
 pub(crate) fn system_text(
     text: &str,
     port: u16,

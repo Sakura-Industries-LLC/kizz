@@ -71,7 +71,6 @@ impl Setup {
     /// # Errors
     ///
     /// The reason when `text` names no nameserver.
-    #[cfg(feature = "testing")]
     pub(crate) fn system_text(
         text: &str,
         port: u16,

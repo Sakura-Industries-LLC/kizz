@@ -121,10 +121,15 @@ pub(crate) struct Resolvers {
     /// The resolvers once started.
     started: OnceLock<Vec<Arc<dyn NameLookup>>>,
     /// The resolver configuration whose nameservers the allow-lists get:
-    /// [`RESOLV_CONF`], or another file in the unit tests.
+    /// [`RESOLV_CONF`], or the file of the developer variable
+    /// [`crate::environment::TEST_RESOLV_CONF`], or another file in the unit tests.
     resolv_conf: PathBuf,
     /// The nameservers of `resolv_conf` once read.
     nameservers: OnceLock<Vec<IpAddr>>,
+    /// The port at which the system resolver asks the nameservers of `resolv_conf`,
+    /// without `/etc/hosts`, when the developer variable replaces the system
+    /// configuration; `None` for the real system resolver.
+    test_port: Option<u16>,
 }
 
 impl Resolvers {
@@ -140,6 +145,7 @@ impl Resolvers {
             started: OnceLock::new(),
             nameservers: OnceLock::new(),
             resolv_conf: PathBuf::from(RESOLV_CONF),
+            test_port: None,
         }
     }
 
@@ -152,6 +158,23 @@ impl Resolvers {
     ) -> Self {
         Self {
             resolv_conf,
+            ..self
+        }
+    }
+
+    /// The set, whose system resolver is configured by the file `resolv_conf` and asks
+    /// its nameservers at `port`, without `/etc/hosts`, and whose nameservers come
+    /// from that file: the developer variable
+    /// [`crate::environment::TEST_RESOLV_CONF`], which only debug builds read.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn with_test_system(
+        self,
+        resolv_conf: PathBuf,
+        port: u16,
+    ) -> Self {
+        Self {
+            resolv_conf,
+            test_port: Some(port),
             ..self
         }
     }
@@ -172,7 +195,7 @@ impl Resolvers {
         self.lookups_with(|member| {
             Ok(match member {
                 Member::System => {
-                    Arc::new(DnsLookup::system().map_err(|error| error_text(&error))?)
+                    Arc::new(self.start_system().map_err(|error| error_text(&error))?)
                 },
                 Member::Server(server) => {
                     Arc::new(
@@ -203,6 +226,19 @@ impl Resolvers {
                 })
                 .collect()
         })
+    }
+
+    /// The system resolver: the real one, or that of the developer variable.
+    fn start_system(&self) -> Result<DnsLookup, DnsError> {
+        match self.test_port {
+            None => DnsLookup::system(),
+            Some(port) => {
+                // A file that cannot be read names no nameserver, which `system_at`
+                // refuses with its reason.
+                let text = std::fs::read_to_string(&self.resolv_conf).unwrap_or_default();
+                DnsLookup::system_at(&text, port)
+            },
+        }
     }
 
     /// Whether the resolvers have started.
@@ -360,5 +396,27 @@ mod tests {
         fs::write(&file, "search example\noptions ndots:1\n").unwrap();
         let empty = Resolvers::new(Vec::new(), BTreeMap::new()).with_resolv_conf(file);
         assert_eq!(empty.nameservers(), Vec::<IpAddr>::new());
+    }
+
+    /// The developer variable's set takes its nameservers from its file, and its
+    /// system resolver asks them at its port: an unreadable file leaves a system
+    /// resolver that fails every name, by its name.
+    #[test]
+    fn the_test_system_replaces_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("resolv.conf");
+        fs::write(&file, "nameserver 127.0.0.9\n").unwrap();
+        let resolvers = Resolvers::new(Vec::new(), BTreeMap::new()).with_test_system(file, 5353);
+        assert_eq!(resolvers.nameservers(), vec![
+            "127.0.0.9".parse::<IpAddr>().unwrap()
+        ]);
+        assert!(!resolvers.has_started());
+        let missing = Resolvers::new(Vec::new(), BTreeMap::new())
+            .with_test_system(dir.path().join("missing"), 5353);
+        let name = HostName::new("a.example").unwrap();
+        let started = NameLookups::lookups(&missing);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].name(), "system resolver");
+        assert!(started[0].lookup(std::slice::from_ref(&name))[0].is_err());
     }
 }

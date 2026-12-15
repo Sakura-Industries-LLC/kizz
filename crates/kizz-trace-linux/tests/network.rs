@@ -420,9 +420,9 @@ fn helper_udp_probe() -> Outcome<()> {
 }
 
 /// Connect a UDP socket on the loopback address of the target's family to the
-/// target, and then try to send the datagram `kizz` on it with `send`, without
-/// an address, and with `write`: both must fail with `EPIPE`, since the tracer
-/// shut the socket down for writing.
+/// target, and then try to send the datagram `kizz` on it without an address,
+/// with `send`, `write`, `sendmsg` and `sendmmsg`: each must fail with `EPIPE`,
+/// since the tracer shut the socket down for writing.
 fn helper_udp_probe_send() -> Outcome<()> {
     let target = target()?;
     let socket = UdpSocket::bind(loopback_like(target))?;
@@ -433,9 +433,37 @@ fn helper_udp_probe_send() -> Outcome<()> {
     }
     // SAFETY: the buffer is 4 readable bytes, and the descriptor is the socket's.
     let ret = unsafe { libc::write(socket.as_raw_fd(), b"kizz".as_ptr().cast(), 4) };
+    expect_epipe("write", ret)?;
+    let mut bytes = *b"kizz";
+    let mut payload = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let header = message(ptr::null_mut::<libc::sockaddr_in>(), 0, &mut payload);
+    // SAFETY: the header points to one valid buffer and no address, which live
+    // until the call returns.
+    let ret = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const header, 0) };
+    expect_epipe("sendmsg", ret)?;
+    let mut messages = [libc::mmsghdr {
+        msg_hdr: message(ptr::null_mut::<libc::sockaddr_in>(), 0, &mut payload),
+        msg_len: 0,
+    }];
+    // SAFETY: the header points to one valid buffer and no address, which live
+    // until the call returns.
+    let ret = unsafe { libc::sendmmsg(socket.as_raw_fd(), messages.as_mut_ptr(), 1, 0) };
+    expect_epipe("sendmmsg", ret.try_into()?)?;
+    Ok(())
+}
+
+/// Check that the call `call` returned `ret`, -1, with the error `EPIPE`, which
+/// the last error of this thread holds.
+fn expect_epipe(
+    call: &str,
+    ret: isize,
+) -> Outcome<()> {
     let error = io::Error::last_os_error();
     if ret != -1 || error.raw_os_error() != Some(libc::EPIPE) {
-        return Err(format!("`write` returned {ret} ({error}), not EPIPE").into());
+        return Err(format!("`{call}` returned {ret} ({error}), not EPIPE").into());
     }
     Ok(())
 }
@@ -1257,6 +1285,42 @@ fn a_block_rule_allows_the_addresses_in_it_only() {
         return;
     }
     assert!(!accepted_nothing(&listener).unwrap());
+}
+
+/// With `UDP:127.0.0.0/8:<port>`, a UDP `sendto` to 127.0.0.1 on the port
+/// arrives; with `UDP:10.0.0.0/8:<port>`, which does not hold 127.0.0.1, it is
+/// denied and the receiver gets nothing; with the block `UDP:127.0.0.0/8` on
+/// another port, it is denied too.
+#[test]
+fn a_udp_block_rule_allows_the_addresses_in_it_only() {
+    let test = "a_udp_block_rule_allows_the_addresses_in_it_only";
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let target = address.to_string();
+    let inside = allow_block(
+        AllowedProtocol::Udp,
+        IpAddr::from([127, 0, 0, 0]),
+        8,
+        address.port(),
+    );
+    let request = helper("udp_sendto", &workspace.root, &target, inside).unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(received_kizz(&receiver));
+
+    for (ip, port) in [
+        (IpAddr::from([10, 0, 0, 0]), address.port()),
+        (IpAddr::from([127, 0, 0, 0]), address.port().wrapping_add(1)),
+    ] {
+        let outside = allow_block(AllowedProtocol::Udp, ip, 8, port);
+        let request = helper("udp_sendto", &workspace.root, &target, outside).unwrap();
+        let result = run(&request).unwrap();
+        assert_denied(&result, "sendto", Protocol::Udp, address).unwrap();
+        assert!(received_nothing(&receiver), "{ip}:{port}");
+    }
 }
 
 /// The checks of a list that holds only `UDP:<ip>:<port>`: a UDP `sendto` to the
@@ -2296,9 +2360,9 @@ fn the_probe_may_use_the_port_of_any_rule_for_the_address() {
 
 /// With `TCP:127.0.0.1:<p>` and a UDP receiver on that port, a UDP socket that
 /// the probe rule alone let connect, to `<p>` or to port 0, can send nothing
-/// afterwards: its `send` without an address and its `write` fail with `EPIPE`
-/// (which the helper checks), the run ends normally, and the receiver gets
-/// nothing.
+/// afterwards: its `send`, `write`, `sendmsg` and `sendmmsg` without an address
+/// fail with `EPIPE` (which the helper checks), the run ends normally, and the
+/// receiver gets nothing.
 #[test]
 fn a_probe_socket_cannot_send() {
     let test = "a_probe_socket_cannot_send";

@@ -27,7 +27,10 @@
 //! record as hickory gives it: the time left for an answer from hickory's own cache,
 //! and one day for a name of `/etc/hosts`.
 //!
-//! The feature `testing` opens `DnsLookup::system_with` and
+//! [`DnsLookup::system_at`] is a system resolver of a given resolver configuration
+//! and port, without `/etc/hosts`: the `kizz` binary uses it only in its debug
+//! builds, for the developer variable with which its end-to-end tests replace the
+//! system configuration. The feature `testing` opens `DnsLookup::system_with` and
 //! `DnsLookup::server_with`, with which the crate's own tests give a resolver
 //! configuration and a port, the trusted certificates and the timeout, so that no
 //! test reads the real system configuration. The `kizz` binary never enables it.
@@ -92,6 +95,23 @@ impl DnsLookup {
         let setup = Setup::server(server, roots, LOOKUP_TIMEOUT)
             .map_err(|reason| DnsError::setup(&name, reason))?;
         Self::start(name, setup)
+    }
+
+    /// A system resolver configured by the `resolv.conf` text `resolv_conf`, whose
+    /// nameservers are asked at `port`, without `/etc/hosts`: for tests, which must
+    /// not read the real system configuration nor bind port 53.
+    ///
+    /// # Errors
+    ///
+    /// A [`DnsError`] when `resolv_conf` names no nameserver, or the resolver's thread
+    /// or runtime cannot start.
+    pub fn system_at(
+        resolv_conf: &str,
+        port: u16,
+    ) -> Result<Self, DnsError> {
+        let setup = Setup::system_text(resolv_conf, port, LOOKUP_TIMEOUT)
+            .map_err(|reason| DnsError::setup(SYSTEM_RESOLVER, reason))?;
+        Self::start(SYSTEM_RESOLVER.to_owned(), setup)
     }
 
     /// A system resolver configured by the `resolv.conf` text `resolv_conf`, whose
