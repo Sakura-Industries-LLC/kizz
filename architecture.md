@@ -192,7 +192,8 @@ the option and the variable that name DNS servers add to each other,
 kizz's own commands get `network = True` only where they need the network and later allow-lists,
 and the UDP probe of `getaddrinfo` may use port 0.
 On 2026-12-15 the user added blocks of addresses in CIDR form to the rules, as the row "CIDR rules" says,
-and made the name cache TTL aware, as the row "Name cache and activation" says.
+made the name cache TTL aware, as the row "Name cache and activation" says, and decided that kizz is not service aware,
+as the row "Service knowledge" says.
 
 | Topic | Decision |
 | --- | --- |
@@ -205,6 +206,7 @@ and made the name cache TTL aware, as the row "Name cache and activation" says.
 | Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination. A non-native socket call is a denial. `AllowAll` takes the earlier path unchanged. |
 | Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. |
 | No database change | The policy is never in the step key, never stored, and in neither the step specification record nor the step record. The schema version stays 29, connection records stay address and port, and changing a step's list or the DNS servers never invalidates a cached step. |
+| Service knowledge | Decided on 2026-12-15. Kizz is not service aware: it has no builtin that knows GitHub or any other service. Knowledge of services, such as the address blocks of GitHub's Meta API, lives in Starlark scripts under the repository's `stdlib/`, built only on kizz's generic primitives (`fetch()`, `fs.read_json()`, `json`), which a project loads as a local or remote module; they are not embedded in the binary. A service whose ranges are static just lists them. See [The standard library](#the-standard-library). |
 
 ## Purpose and principles
 
@@ -978,6 +980,21 @@ got = fetch(
 * Calling `run()` while a module is being loaded, outside any task, is an error.
 * Every module a task loads, directly or indirectly, local or remote, is part of the task program hash,
   so editing a shared function re-runs the commands of every task that loads it.
+
+### The standard library
+
+The repository's `stdlib/` directory holds reusable Starlark scripts, so that kizz itself stays unaware of services
+(decision record, "Service knowledge").
+
+* Each script is built only on kizz's generic primitives and the Starlark language; none needs a builtin of its own.
+* `stdlib/service/` holds scripts for services;
+  `stdlib/service/github.star` reads GitHub's Meta API with `fetch()` and `fs.read_json()`,
+  and turns its address blocks into [CIDR rules](#decision-record) for `network`.
+  Scripts for languages and other common things come later, in directories of their own.
+* A project loads a script like any module: by local path,
+  such as `load("../stdlib/service/github.star", ...)` from a file under `build/`, or as a remote module URL.
+  Kizz does not embed it in the binary.
+* `stdlib/README.md` describes each script and its functions.
 
 ### Task information
 

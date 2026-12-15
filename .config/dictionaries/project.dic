@@ -337,6 +337,7 @@ nonblocking
 nosort
 NOSYSTEM
 NOTIF
+npmjs
 nsec
 nsswitch
 NSYNC
@@ -467,6 +468,7 @@ SIGSEGV
 sigset
 SIGSTKFLT
 SIGSTOP
+sigstore
 SIGSYS
 SIGTRAP
 SIGTSTP
@@ -488,6 +490,7 @@ statfs
 statvfs
 statx
 stdinput
+stdlib
 strncpy
 stylesheet
 subsec
