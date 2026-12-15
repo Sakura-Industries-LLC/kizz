@@ -6,14 +6,18 @@
 //! clones"): parallel builds on one cache do not wait for each other's whole run,
 //! each starts from the records that the cache held when it started, an interrupted
 //! build keeps what it finished, a killed one leaves a clone that the next build or
-//! run recovers, a merge that fails keeps the build's own exit status, and
-//! `KIZZ_CACHE_TIMINGS=1` prints the clone's and the merge's line.
+//! run recovers, a merge that fails keeps the build's own exit status,
+//! `KIZZ_CACHE_TIMINGS=1` prints the clone's and the merge's line, and a build that
+//! the network policy denies beside a running allowed one merges its clone and
+//! stores no record of the denied step.
 //!
 //! Each test writes its projects into temporary directories and gives every run of
 //! `kizz` a temporary cache, shared by the projects of the test. Every run gets an
 //! explicit environment that holds only `KIZZ_CACHE_DIR`, `PATH`, which the tasks
-//! inherit, and, for the test of a failed merge, `KIZZ_TEST_FAIL_MERGE`, and for the
-//! test of the timings, `KIZZ_CACHE_TIMINGS`.
+//! inherit, and, for the test of a failed merge, `KIZZ_TEST_FAIL_MERGE`, for the
+//! test of the timings, `KIZZ_CACHE_TIMINGS`, and for the test of the network
+//! policy, both that and `KIZZ_TEST_RESOLV_CONF`, which names a loopback
+//! nameserver where nothing listens. Every address is on the loopback interface.
 
 #![allow(
     clippy::disallowed_macros,
@@ -25,6 +29,7 @@ use std::{
     error::Error,
     fs,
     io::{self, BufRead as _, BufReader, Write as _},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -650,5 +655,182 @@ fn the_cache_timings_print_one_line_each_only_when_asked() -> TestResult {
     assert_eq!(untimed.status, Some(0), "{untimed:?}");
     assert_eq!(untimed.stderr, "", "{untimed:?}");
     assert_eq!(run.stdout, untimed.stdout, "only standard error differs");
+    cache.assert_settled()
+}
+
+/// A loopback TCP listener that never blocks, and its port.
+fn tcp_listener() -> TestResult<(TcpListener, u16)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+/// Whether `listener` has a connection waiting, which it accepts.
+fn accepted(listener: &TcpListener) -> TestResult<bool> {
+    match listener.accept() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The command of [`Project::command`] for `build ci`, with
+/// `KIZZ_TEST_RESOLV_CONF` naming the project's `resolv.conf`, which names the
+/// loopback nameserver at port 1, where nothing listens, and with
+/// [`CACHE_TIMINGS`] set to `1`.
+fn network_build(
+    project: &Project,
+    cache: &Cache,
+) -> TestResult<Command> {
+    let file = project.root.join("resolv.conf");
+    fs::write(&file, "nameserver 127.0.0.1\n")?;
+    let mut command = project.command(cache, &["build", "ci"]);
+    command
+        .env("KIZZ_TEST_RESOLV_CONF", format!("1:{}", file.display()))
+        .env(CACHE_TIMINGS, "1");
+    Ok(command)
+}
+
+/// Whether a build `run` failed only because the tracer could not inspect the
+/// socket and `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS` is `1`, which then skips the test
+/// with a notice, as the tests of `network.rs` do.
+fn skipped_uninspectable(run: &Run) -> TestResult<bool> {
+    let skip =
+        std::env::var_os("KIZZ_TEST_SKIP_BLOCKED_SYSCALLS").is_some_and(|value| value == "1");
+    if skip && run.status != Some(0) && run.stdout.contains("socket not inspected") {
+        writeln!(
+            io::stderr(),
+            "NOTICE: the tracer could not inspect the socket, as when a seccomp filter \
+             installed before kizz's own refuses `pidfd_getfd`, so \
+             KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1 skipped the test"
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Require that standard error of `run` holds the merge's line of the cache
+/// timings, so the run merged its clone.
+fn assert_merged(run: &Run) {
+    assert!(
+        run.stderr
+            .lines()
+            .any(|line| line.starts_with("kizz cache timings: merge: ")),
+        "{run:?}"
+    );
+}
+
+/// Require that `run` failed with status 1 and a denial of a TCP connect to
+/// `127.0.0.1:<port>` under the rules `rules`, as the report shows them.
+fn assert_denied_connect(
+    run: &Run,
+    port: u16,
+    rules: &str,
+) {
+    assert_eq!(run.status, Some(1), "{run:?}");
+    assert!(
+        run.stdout.contains(&format!(
+            "network call denied: connect to TCP 127.0.0.1:{port}"
+        )) && run
+            .stdout
+            .contains(&format!("the step's network rules: network={rules}")),
+        "{run:?}"
+    );
+}
+
+/// Cache clones and the network policy together: while a build on one cache holds
+/// a step that its list allowed to connect to a loopback listener, a build of
+/// another project on the same cache, whose step connects to a port its list does
+/// not name, is denied without waiting: status 1, the denial reported, the next
+/// task never runs, and that listener gets nothing. Both builds merge their clones,
+/// and the held one then succeeds. On the same cache, the first project is fully
+/// cached and connects nowhere, and the second runs the denied step again, since
+/// no record was stored for it, and is denied again.
+#[test]
+fn a_denied_build_beside_a_running_allowed_build_on_one_cache() -> TestResult {
+    let cache = Cache::new()?;
+    let (allowed, allowed_port) = tcp_listener()?;
+    let (refused, refused_port) = tcp_listener()?;
+    let rules = format!("[\"TCP:127.0.0.1:{allowed_port}\"]");
+    let holder = Project::new(&one_task(
+        "hold",
+        &format!(
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{allowed_port}; : > started; \
+             cat fifo\", network = {rules}, expect = [0])"
+        ),
+    ))?;
+    make_fifo(&holder.root.join("fifo"))?;
+    let denied = Project::new(&format!(
+        "{}\n{}",
+        one_task(
+            "connect",
+            &format!(
+                "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{refused_port}\", network = \
+                 {rules}, expect = [0])"
+            )
+        ),
+        one_task("marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")")
+    ))?;
+
+    let held = network_build(&holder, &cache)?.spawn()?;
+    // The allowed step connects before it creates `started`; a build that fails
+    // before never creates it, and its output then says why.
+    if let Err(error) = support::wait_for_file(&holder.root.join("started")) {
+        let run = finish_child(held)?;
+        if skipped_uninspectable(&run)? {
+            return Ok(());
+        }
+        return Err(format!("the held build did not start its step ({error}): {run:?}").into());
+    }
+    assert!(accepted(&allowed)?, "the allowed step did not connect");
+
+    let other = Project::finish(network_build(&denied, &cache)?)?;
+    if skipped_uninspectable(&other)? {
+        holder.release()?;
+        finish_child(held)?;
+        return Ok(());
+    }
+    assert_denied_connect(&other, refused_port, &rules);
+    assert!(!other.stderr.contains(WAITING), "{other:?}");
+    assert_merged(&other);
+    assert!(!accepted(&refused)?, "the denied step connected: {other:?}");
+    assert!(!denied.root.join("marker.txt").exists(), "{other:?}");
+    assert_eq!(cache.clones()?.len(), 1, "the held build's clone is live");
+
+    holder.release()?;
+    let held = finish_child(held)?;
+    assert_eq!(held.status, Some(0), "{held:?}");
+    assert!(!held.stderr.contains(WAITING), "{held:?}");
+    assert_merged(&held);
+    cache.assert_settled()?;
+    let refused_command = format!("/dev/tcp/127.0.0.1/{refused_port}");
+    assert!(
+        cache.step_records()?.iter().all(|record| {
+            !record
+                .spec
+                .argv
+                .iter()
+                .any(|arg| arg.contains(&refused_command))
+        }),
+        "a record of the denied step was stored"
+    );
+
+    // A cache hit runs nothing, so it neither connects nor blocks on the FIFO; a
+    // miss would block, and the deadline would fail the test.
+    let again = Project::finish(network_build(&holder, &cache)?)?;
+    assert_eq!(again.status, Some(0), "{again:?}");
+    assert_eq!(
+        support::final_line(&again.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        "{again:?}"
+    );
+    assert!(!accepted(&allowed)?, "the cache hit connected: {again:?}");
+
+    let again = Project::finish(network_build(&denied, &cache)?)?;
+    assert_denied_connect(&again, refused_port, &rules);
+    assert_merged(&again);
+    assert!(!accepted(&refused)?, "the denied step connected: {again:?}");
+    assert!(!denied.root.join("marker.txt").exists(), "{again:?}");
     cache.assert_settled()
 }
