@@ -6,8 +6,11 @@
 //! server that the tests start on loopback: answers, refusals and forwards over UDP
 //! and TCP, on `127.0.0.1` and on `[::1]` where the machine has it; the call of
 //! `forwarded` before the reply; a listener for each server; SERVFAIL for an upstream
-//! that never answers; truncation over UDP; and the ports closed after a drop. No
-//! test sends a packet off the machine.
+//! that never answers; truncation over UDP; and the ports closed after a drop. The
+//! bounds of one command: UDP queries in flight, TCP connections and the TCP write
+//! timeout; the shared queue of the deciders and a decider that panics; and the
+//! check of a forwarded response's question. No test sends a packet off the
+//! machine, and none waits for a production timeout.
 
 #![allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 
@@ -22,7 +25,10 @@ use hickory_proto::{
     op::ResponseCode,
     rr::{RData, Record, RecordType as HickoryType, rdata::A},
 };
-use kizz_dns::{DnsEndpoints, endpoint::MAX_LISTENERS};
+use kizz_dns::{
+    DnsEndpoints,
+    endpoint::{MAX_LISTENERS, MAX_TCP_CONNECTIONS, MAX_UDP_IN_FLIGHT},
+};
 use kizz_resolve::{
     AddressRecord, AnsweredAddress, EndpointFactory, Forwarded, QueryTransport, Question,
     RecordType, RefusalReason, Verdict,
@@ -30,8 +36,8 @@ use kizz_resolve::{
 };
 #[cfg(test)]
 use support::{
-    Mode, SlowForwarded, Upstream, ask_tcp, ask_udp, has_ipv6_loopback, name, parsed, query,
-    query_with_edns,
+    Gate, Mode, SlowForwarded, Upstream, ask_on, ask_tcp, ask_udp, closed_by_peer, eventually,
+    has_ipv6_loopback, name, parsed, query, query_with_edns, try_ask_tcp, udp_drained,
 };
 
 /// The forward timeout of the tests' endpoints.
@@ -44,10 +50,10 @@ const IDLE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod support {
     use std::{
-        io::{Read, Write},
+        io::{ErrorKind, Read, Write},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-        sync::{Arc, Mutex},
-        time::Duration,
+        sync::{Arc, Condvar, Mutex, PoisonError},
+        time::{Duration, Instant},
     };
 
     use hickory_proto::{
@@ -61,7 +67,8 @@ mod support {
         },
     };
     use kizz_resolve::{
-        Decider, Forwarded, QueryTransport, Question, Verdict, fake::ScriptedDecider,
+        AnsweredAddress, Decider, Forwarded, QueryTransport, Question, Verdict,
+        fake::ScriptedDecider,
     };
 
     /// How long a client of the tests waits for a reply.
@@ -77,6 +84,12 @@ mod support {
         Large,
         /// Nothing at all.
         Silent,
+        /// The query's ID, with another name in the question.
+        WrongName,
+        /// The query's ID, with another type in the question.
+        WrongType,
+        /// The answer of `Answer`, with the question's name in another case.
+        CaseChanged,
     }
 
     /// A fake upstream DNS server on loopback, over UDP and TCP on one port.
@@ -162,10 +175,49 @@ mod support {
         mode: Mode,
     ) -> Option<Vec<u8>> {
         let message = Message::from_vec(query).ok()?;
-        let owner = message.queries.first()?.name.clone();
+        let asked = message.queries.first()?.clone();
+        let owner = asked.name.clone();
         let mut response = message.into_response();
         match mode {
             Mode::Silent => return None,
+            Mode::WrongName | Mode::WrongType => {
+                let question = if matches!(mode, Mode::WrongName) {
+                    Query::query(name("other.test."), asked.query_type)
+                } else {
+                    let other = if asked.query_type == HickoryType::A {
+                        HickoryType::AAAA
+                    } else {
+                        HickoryType::A
+                    };
+                    Query::query(owner.clone(), other)
+                };
+                response.queries = vec![question];
+                response.add_answer(Record::from_rdata(
+                    owner,
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+                ));
+            },
+            Mode::CaseChanged => {
+                let swapped: String = owner
+                    .to_ascii()
+                    .chars()
+                    .map(|letter| {
+                        if letter.is_ascii_lowercase() {
+                            letter.to_ascii_uppercase()
+                        } else {
+                            letter.to_ascii_lowercase()
+                        }
+                    })
+                    .collect();
+                let swapped = name(&swapped);
+                response.queries = vec![Query::query(swapped.clone(), asked.query_type)];
+                response.add_answer(Record::from_rdata(
+                    swapped,
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 8))),
+                ));
+            },
             Mode::Answer => {
                 let edge = name("edge.example.net.");
                 response.add_answer(Record::from_rdata(
@@ -288,6 +340,212 @@ mod support {
                 read_framed(&mut stream).unwrap()
             })
             .collect()
+    }
+
+    /// The reply of `endpoint` to `query` over a new connection, or `None` when the
+    /// connection was closed or failed first.
+    pub fn try_ask_tcp(
+        endpoint: SocketAddr,
+        query: &[u8],
+    ) -> Option<Vec<u8>> {
+        let mut stream = TcpStream::connect(endpoint).ok()?;
+        stream.set_read_timeout(Some(CLIENT_WAIT)).ok()?;
+        stream.write_all(&framed(query)).ok()?;
+        read_framed(&mut stream)
+    }
+
+    /// The reply to `query` on the open connection `stream`.
+    pub fn ask_on(
+        stream: &mut TcpStream,
+        query: &[u8],
+    ) -> Vec<u8> {
+        stream.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
+        stream.write_all(&framed(query)).unwrap();
+        read_framed(stream).unwrap()
+    }
+
+    /// Whether the peer closed `stream`: reading what is left ends with end of
+    /// file or a reset, not with the client's wait running out.
+    pub fn closed_by_peer(stream: &mut TcpStream) -> bool {
+        stream.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
+        let mut buffer = vec![0_u8; 65_536];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => return true,
+                Ok(_) => {},
+                Err(error) => {
+                    return !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                },
+            }
+        }
+    }
+
+    /// Whether `check` holds within ten seconds, tried again and again: a bound
+    /// on a wait for a state, never a delay that a test needs.
+    pub fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Whether the endpoint's UDP socket on `port` of the loopback address of
+    /// IPv4 has read every datagram sent to it, as `/proc/net/udp` shows.
+    pub fn udp_drained(port: u16) -> bool {
+        let Ok(table) = std::fs::read_to_string("/proc/net/udp") else {
+            return false;
+        };
+        let local = format!("0100007F:{port:04X}");
+        table.lines().skip(1).any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.get(1) == Some(&local.as_str())
+                && fields
+                    .get(4)
+                    .and_then(|queues| queues.split(':').nth(1))
+                    .is_some_and(|received| u64::from_str_radix(received, 16) == Ok(0))
+        })
+    }
+
+    /// What [`Gate`] keeps.
+    #[derive(Debug, Default)]
+    struct GateState {
+        /// Whether the names that start with `hold` wait.
+        held: bool,
+        /// How many calls of `decide` wait now.
+        waiting: usize,
+        /// How many calls of `decide` came.
+        decided: usize,
+        /// How many calls of `forwarded` came.
+        forwarded: usize,
+    }
+
+    /// A decider that the test steers by the name asked: a name that starts with
+    /// `hold` waits while the gate is held, one that starts with `boom` panics,
+    /// one that starts with `big` gets 2000 IPv6 addresses, one that starts with
+    /// `fwd` is forwarded to the upstream, and `forwarded` panics for one that
+    /// starts with `fwd-boom`. Every other name gets 192.0.2.1.
+    #[derive(Debug, Default)]
+    pub struct Gate {
+        /// What it keeps.
+        state: Mutex<GateState>,
+        /// Notified at each change.
+        changed: Condvar,
+        /// The upstream of the `fwd` names.
+        upstream: Option<SocketAddr>,
+    }
+
+    impl Gate {
+        /// A gate whose `fwd` names are forwarded to `upstream`.
+        pub fn forwarding_to(upstream: SocketAddr) -> Self {
+            Self {
+                upstream: Some(upstream),
+                ..Self::default()
+            }
+        }
+
+        /// The state, locked.
+        fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+            kizz_threads::lock(&self.state, "the gate").unwrap()
+        }
+
+        /// Make the `hold` names wait.
+        pub fn hold(&self) {
+            self.state().held = true;
+        }
+
+        /// Let the `hold` names go.
+        pub fn release(&self) {
+            self.state().held = false;
+            self.changed.notify_all();
+        }
+
+        /// Whether `count` calls of `decide` wait, within ten seconds.
+        pub fn wait_for_waiting(
+            &self,
+            count: usize,
+        ) -> bool {
+            eventually(|| self.state().waiting >= count)
+        }
+
+        /// How many calls of `decide` came.
+        pub fn decided(&self) -> usize {
+            self.state().decided
+        }
+
+        /// How many calls of `forwarded` came.
+        pub fn forwarded_calls(&self) -> usize {
+            self.state().forwarded
+        }
+    }
+
+    impl Decider for Gate {
+        fn decide(
+            &self,
+            _server: SocketAddr,
+            _transport: QueryTransport,
+            question: &Question,
+        ) -> Verdict {
+            let name = question.name();
+            {
+                let mut state = self.state();
+                state.decided = state.decided.saturating_add(1);
+                if name.starts_with("hold") && state.held {
+                    state.waiting = state.waiting.saturating_add(1);
+                    let deadline = Instant::now().checked_add(Duration::from_secs(30)).unwrap();
+                    while state.held && Instant::now() < deadline {
+                        state = self
+                            .changed
+                            .wait_timeout(state, Duration::from_millis(100))
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                    state.waiting = state.waiting.saturating_sub(1);
+                }
+            }
+            if name.starts_with("boom") {
+                std::panic::panic_any("a test decider panics");
+            }
+            if name.starts_with("fwd") {
+                return Verdict::Forward(self.upstream.unwrap());
+            }
+            let addresses = if name.starts_with("big") {
+                (0..2000_u16)
+                    .map(|last| IpAddr::V6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, last)))
+                    .collect()
+            } else {
+                vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+            };
+            Verdict::Answer(
+                addresses
+                    .into_iter()
+                    .map(|address| {
+                        AnsweredAddress {
+                            address,
+                            ttl: Duration::from_secs(60),
+                        }
+                    })
+                    .collect(),
+            )
+        }
+
+        fn forwarded(
+            &self,
+            _server: SocketAddr,
+            question: &Question,
+            _answer: &Forwarded,
+        ) {
+            {
+                let mut state = self.state();
+                state.forwarded = state.forwarded.saturating_add(1);
+            }
+            if question.name().starts_with("fwd-boom") {
+                std::panic::panic_any("a test decider panics");
+            }
+        }
     }
 
     /// Whether the machine has the IPv6 loopback address.
@@ -693,4 +951,312 @@ fn bytes_that_are_not_a_query_do_not_stop_the_endpoint() {
     let reply = parsed(&ask_udp(udp, &query(41, "after.test.", HickoryType::A)).unwrap());
     assert_eq!(reply.metadata.id, 41);
     assert_eq!(decider.calls().len(), 1);
+}
+
+/// More decider calls than the endpoints have decider threads (8).
+const MORE_THAN_THE_THREADS: usize = 10;
+
+/// The loopback address of IPv4.
+const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// The response code of the reply bytes `reply`.
+fn code(reply: &[u8]) -> ResponseCode {
+    parsed(reply).metadata.response_code
+}
+
+/// Past [`MAX_UDP_IN_FLIGHT`] queries in flight a datagram is dropped, with no
+/// decider call, and the places are free again once the queries end.
+#[test]
+fn past_the_udp_bound_a_datagram_is_dropped() {
+    let gate = Arc::new(Gate::default());
+    gate.hold();
+    let factory = factory();
+    let endpoint = factory.open(gate.clone());
+    let udp = endpoint
+        .endpoint(QueryTransport::Udp, server_like(LOCALHOST))
+        .unwrap();
+    let client = UdpSocket::bind(SocketAddr::new(LOCALHOST, 0)).unwrap();
+    for index in 0..MAX_UDP_IN_FLIGHT + 36 {
+        let id = u16::try_from(index).unwrap();
+        client
+            .send_to(
+                &query(id, &format!("hold-{index}.test."), HickoryType::A),
+                udp,
+            )
+            .unwrap();
+    }
+    // Every datagram has been read, so none is left for a place freed later.
+    assert!(eventually(|| udp_drained(udp.port())));
+    gate.release();
+
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut buffer = vec![0_u8; 65_535];
+    let mut ids = Vec::new();
+    for _ in 0..MAX_UDP_IN_FLIGHT {
+        let (length, _) = client.recv_from(&mut buffer).unwrap();
+        let reply = parsed(&buffer[..length]);
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        ids.push(reply.metadata.id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), MAX_UDP_IN_FLIGHT);
+    // A correct endpoint sends nothing more; this wait only bounds the check.
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    assert!(client.recv_from(&mut buffer).is_err());
+    assert_eq!(gate.decided(), MAX_UDP_IN_FLIGHT);
+
+    let reply = ask_udp(udp, &query(500, "after.test.", HickoryType::A)).unwrap();
+    assert_eq!(code(&reply), ResponseCode::NoError);
+    assert_eq!(gate.decided(), MAX_UDP_IN_FLIGHT + 1);
+}
+
+/// Past [`MAX_TCP_CONNECTIONS`] a connection is closed at once, while the others
+/// are served, and a place is free again once a connection closes.
+#[test]
+fn past_the_tcp_bound_a_connection_is_closed() {
+    let gate = Arc::new(Gate::default());
+    let factory = DnsEndpoints::new().with_timeouts(FORWARD, Duration::from_secs(60));
+    let endpoint = factory.open(gate.clone());
+    let tcp = endpoint
+        .endpoint(QueryTransport::Tcp, server_like(LOCALHOST))
+        .unwrap();
+    let ask = query(51, "name.test.", HickoryType::A);
+    let mut open: Vec<TcpStream> = (0..MAX_TCP_CONNECTIONS)
+        .map(|_| {
+            let mut stream = TcpStream::connect(tcp).unwrap();
+            // Answered, so its connection holds a place.
+            assert_eq!(code(&ask_on(&mut stream, &ask)), ResponseCode::NoError);
+            stream
+        })
+        .collect();
+    let decided = gate.decided();
+
+    let mut extra = TcpStream::connect(tcp).unwrap();
+    drop(extra.write_all(&ask));
+    assert!(closed_by_peer(&mut extra));
+    assert_eq!(gate.decided(), decided);
+    assert_eq!(code(&ask_on(&mut open[0], &ask)), ResponseCode::NoError);
+
+    drop(open.pop());
+    assert!(eventually(|| try_ask_tcp(tcp, &ask).is_some()));
+}
+
+/// A client that sends queries with large answers and never reads is closed after
+/// the write timeout, which frees its place.
+#[test]
+fn a_client_that_never_reads_is_closed_after_the_write_timeout() {
+    let factory = DnsEndpoints::new()
+        .with_timeouts(FORWARD, Duration::from_secs(60))
+        .with_write_timeout(Duration::from_millis(300));
+    let endpoint = factory.open(Arc::new(Gate::default()));
+    let tcp = endpoint
+        .endpoint(QueryTransport::Tcp, server_like(LOCALHOST))
+        .unwrap();
+    let ask = query(61, "name.test.", HickoryType::A);
+    let _others: Vec<TcpStream> = (1..MAX_TCP_CONNECTIONS)
+        .map(|_| {
+            let mut stream = TcpStream::connect(tcp).unwrap();
+            assert_eq!(code(&ask_on(&mut stream, &ask)), ResponseCode::NoError);
+            stream
+        })
+        .collect();
+    // The last place: queries with large replies, sent until the client's own
+    // writes stall, so the sockets are full whatever the host's buffer sizes.
+    let mut stalled = TcpStream::connect(tcp).unwrap();
+    stalled
+        .set_write_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let big = query(62, "big.test.", HickoryType::AAAA);
+    let mut framed = u16::try_from(big.len()).unwrap().to_be_bytes().to_vec();
+    framed.extend_from_slice(&big);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    // Any write error means the client stalled (timed out) or was already closed.
+    while stalled.write_all(&framed).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "client writes never stalled"
+        );
+    }
+    // Every place is taken until the write timeout closes the stalled client.
+    assert!(eventually(|| try_ask_tcp(tcp, &ask).is_some()));
+    assert!(closed_by_peer(&mut stalled));
+}
+
+/// While one endpoint is at its UDP and TCP bounds, another endpoint of the same
+/// factory answers.
+#[test]
+fn the_bounds_are_of_one_command() {
+    let upstream = Upstream::start(LOCALHOST, Mode::Silent);
+    let busy = Arc::new(
+        ScriptedDecider::new(Verdict::Refuse(RefusalReason::Unlisted)).verdict(
+            Question::new("fwd.test", RecordType::A),
+            Verdict::Forward(upstream.address),
+        ),
+    );
+    let factory =
+        DnsEndpoints::new().with_timeouts(Duration::from_secs(60), Duration::from_secs(60));
+    let endpoint = factory.open(busy.clone());
+    let server = server_like(LOCALHOST);
+    let udp = endpoint.endpoint(QueryTransport::Udp, server).unwrap();
+    let tcp = endpoint.endpoint(QueryTransport::Tcp, server).unwrap();
+
+    // Each forward waits on the silent upstream, holding its place.
+    let client = UdpSocket::bind(SocketAddr::new(LOCALHOST, 0)).unwrap();
+    for index in 0..MAX_UDP_IN_FLIGHT + 10 {
+        let id = u16::try_from(index).unwrap();
+        client
+            .send_to(&query(id, "fwd.test.", HickoryType::A), udp)
+            .unwrap();
+    }
+    assert!(eventually(|| udp_drained(udp.port())));
+    assert!(eventually(|| busy.calls().len() == MAX_UDP_IN_FLIGHT));
+    let ask = query(71, "plain.test.", HickoryType::A);
+    let _open: Vec<TcpStream> = (0..MAX_TCP_CONNECTIONS)
+        .map(|_| {
+            let mut stream = TcpStream::connect(tcp).unwrap();
+            assert_eq!(code(&ask_on(&mut stream, &ask)), ResponseCode::Refused);
+            stream
+        })
+        .collect();
+    assert_eq!(try_ask_tcp(tcp, &ask), None);
+
+    let other = factory.open(Arc::new(Gate::default()));
+    let other_udp = other.endpoint(QueryTransport::Udp, server).unwrap();
+    let other_tcp = other.endpoint(QueryTransport::Tcp, server).unwrap();
+    assert_eq!(
+        code(&ask_udp(other_udp, &ask).unwrap()),
+        ResponseCode::NoError
+    );
+    assert_eq!(
+        code(&try_ask_tcp(other_tcp, &ask).unwrap()),
+        ResponseCode::NoError
+    );
+    assert_eq!(busy.calls().len(), MAX_UDP_IN_FLIGHT + MAX_TCP_CONNECTIONS);
+}
+
+/// While one `decide` blocks, later queries, more than twice the number of
+/// decider threads, are all answered: the threads share one queue.
+#[test]
+fn a_slow_decider_holds_one_thread_only() {
+    let gate = Arc::new(Gate::default());
+    gate.hold();
+    let factory = factory();
+    let endpoint = factory.open(gate.clone());
+    let udp = endpoint
+        .endpoint(QueryTransport::Udp, server_like(LOCALHOST))
+        .unwrap();
+    let slow = UdpSocket::bind(SocketAddr::new(LOCALHOST, 0)).unwrap();
+    slow.send_to(&query(80, "hold.test.", HickoryType::A), udp)
+        .unwrap();
+    assert!(gate.wait_for_waiting(1));
+    for index in 0..20_u16 {
+        let ask = query(index, &format!("q{index}.test."), HickoryType::A);
+        let reply = ask_udp(udp, &ask).unwrap();
+        assert_eq!(parsed(&reply).metadata.id, index);
+        assert_eq!(code(&reply), ResponseCode::NoError);
+    }
+    gate.release();
+    slow.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buffer = vec![0_u8; 65_535];
+    let (length, _) = slow.recv_from(&mut buffer).unwrap();
+    assert_eq!(parsed(&buffer[..length]).metadata.id, 80);
+}
+
+/// A decider call that panics gives SERVFAIL, over UDP and TCP, and loses no
+/// thread; a panic in `forwarded` gives SERVFAIL too.
+#[test]
+fn a_decider_that_panics_gives_servfail() {
+    let upstream = Upstream::start(LOCALHOST, Mode::Answer);
+    let gate = Arc::new(Gate::forwarding_to(upstream.address));
+    let factory = factory();
+    let endpoint = factory.open(gate.clone());
+    let server = server_like(LOCALHOST);
+    let udp = endpoint.endpoint(QueryTransport::Udp, server).unwrap();
+    let tcp = endpoint.endpoint(QueryTransport::Tcp, server).unwrap();
+    for index in 0..MORE_THAN_THE_THREADS {
+        let id = u16::try_from(index).unwrap();
+        let ask = query(id, &format!("boom{index}.test."), HickoryType::A);
+        assert_eq!(code(&ask_udp(udp, &ask).unwrap()), ResponseCode::ServFail);
+        let reply = ask_tcp(tcp, std::slice::from_ref(&ask));
+        assert_eq!(code(&reply[0]), ResponseCode::ServFail);
+    }
+    let fine = query(90, "fine.test.", HickoryType::A);
+    assert_eq!(code(&ask_udp(udp, &fine).unwrap()), ResponseCode::NoError);
+    assert_eq!(code(&ask_tcp(tcp, &[fine])[0]), ResponseCode::NoError);
+
+    let boom = query(91, "fwd-boom.test.", HickoryType::A);
+    assert_eq!(code(&ask_udp(udp, &boom).unwrap()), ResponseCode::ServFail);
+    assert_eq!(code(&ask_tcp(tcp, &[boom])[0]), ResponseCode::ServFail);
+    assert_eq!(gate.forwarded_calls(), 2);
+    let relayed = ask_udp(udp, &query(92, "fwd-ok.test.", HickoryType::A)).unwrap();
+    assert_eq!(relayed, upstream.last_sent());
+}
+
+/// A response with the query's ID and another question gives SERVFAIL, and
+/// `forwarded` is not called; one whose name differs only in case is relayed.
+#[test]
+fn a_response_to_another_question_gives_servfail() {
+    let server = server_like(LOCALHOST);
+    for mode in [Mode::WrongName, Mode::WrongType] {
+        let upstream = Upstream::start(LOCALHOST, mode);
+        let decider = Arc::new(ScriptedDecider::new(Verdict::Forward(upstream.address)));
+        let factory = factory();
+        let endpoint = factory.open(decider.clone());
+        let ask = query(101, "asked.test.", HickoryType::A);
+        for transport in [QueryTransport::Udp, QueryTransport::Tcp] {
+            let address = endpoint.endpoint(transport, server).unwrap();
+            let reply = match transport {
+                QueryTransport::Udp => ask_udp(address, &ask).unwrap(),
+                QueryTransport::Tcp => {
+                    ask_tcp(address, std::slice::from_ref(&ask))
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                },
+            };
+            let reply = parsed(&reply);
+            assert_eq!(reply.metadata.id, 101);
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            assert_eq!(reply.answers, Vec::<Record>::new());
+        }
+        assert!(
+            decider
+                .calls()
+                .iter()
+                .all(|call| matches!(call, DeciderCall::Decide { .. }))
+        );
+    }
+
+    let upstream = Upstream::start(LOCALHOST, Mode::CaseChanged);
+    let decider = Arc::new(ScriptedDecider::new(Verdict::Forward(upstream.address)));
+    let factory = factory();
+    let endpoint = factory.open(decider.clone());
+    let ask = query(102, "Mixed.Test.", HickoryType::A);
+    for transport in [QueryTransport::Udp, QueryTransport::Tcp] {
+        let address = endpoint.endpoint(transport, server).unwrap();
+        let reply = match transport {
+            QueryTransport::Udp => ask_udp(address, &ask).unwrap(),
+            QueryTransport::Tcp => {
+                ask_tcp(address, std::slice::from_ref(&ask))
+                    .into_iter()
+                    .next()
+                    .unwrap()
+            },
+        };
+        assert_eq!(reply, upstream.last_sent());
+        assert_eq!(parsed(&reply).queries[0].name.to_ascii(), "mIXED.tEST.");
+    }
+    assert_eq!(
+        decider
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, DeciderCall::Forwarded { .. }))
+            .count(),
+        2
+    );
 }

@@ -26,21 +26,27 @@
 //! most [`MAX_UDP_REPLY`]. A TCP connection carries any number of queries, each
 //! with its length, and closes after [`IDLE_TIMEOUT`] without one.
 //!
+//! A traced command is untrusted, so each endpoint is bounded: at most
+//! [`MAX_UDP_IN_FLIGHT`] UDP queries in flight and [`MAX_TCP_CONNECTIONS`] TCP
+//! connections at once, over all its listeners, and every TCP reply written within
+//! [`WRITE_TIMEOUT`]. The deciders' threads take their calls from one shared
+//! queue, so a slow decider holds one thread only, and a decider call that panics
+//! gives SERVFAIL. A forwarded response is relayed only when its ID and its
+//! question are the query's.
+//!
 //! Dropping the endpoint ends its tasks, which closes every socket of it. Nothing
 //! panics on any input or socket error.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    panic::AssertUnwindSafe,
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc},
     time::Duration,
 };
 
+use hickory_proto::{op::Message, rr::DNSClass};
 use kizz_resolve::{
     Decider, Endpoint, EndpointFactory, Forwarded, QueryTransport, Question, Verdict,
 };
@@ -48,10 +54,13 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream, UdpSocket},
     runtime::Handle,
-    sync::{oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
 };
 
-use crate::{DnsError, wire};
+use crate::{
+    DnsError,
+    wire::{self, ParsedQuery},
+};
 
 /// The most listeners, pairs of transport and original server, of one endpoint
 /// (Q1). Past it the endpoint gives no address.
@@ -62,6 +71,22 @@ pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a TCP connection may send nothing before the endpoint closes it.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most UDP queries of one endpoint in flight at once, over all its
+/// listeners: 64. A query is in flight from the receipt of its datagram until its
+/// task ends. A datagram past it is read and dropped, with no reply and no task,
+/// and the client retries.
+pub const MAX_UDP_IN_FLIGHT: usize = 64;
+
+/// The most TCP connections of one endpoint at once, over all its listeners: 16.
+/// A connection past it is accepted and closed at once, with no task and no read.
+/// A place is free again when its connection's task ends.
+pub const MAX_TCP_CONNECTIONS: usize = 16;
+
+/// How long the endpoint waits for each TCP reply to be written to the command:
+/// 5 seconds. A write that does not complete in that time closes the connection,
+/// which frees its place.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The largest UDP reply of the endpoint, whatever size a query advertises.
 pub const MAX_UDP_REPLY: u16 = 4096;
@@ -91,6 +116,8 @@ struct Settings {
     forward_timeout: Duration,
     /// How long a TCP connection may send nothing.
     idle_timeout: Duration,
+    /// How long a TCP reply may take to be written.
+    write_timeout: Duration,
 }
 
 /// The [`EndpointFactory`] of an invocation, over real sockets.
@@ -111,8 +138,8 @@ impl Default for DnsEndpoints {
 
 impl DnsEndpoints {
     /// A factory that forwards to the port that each verdict names, with
-    /// [`FORWARD_TIMEOUT`] and [`IDLE_TIMEOUT`]. It starts nothing until the
-    /// first open.
+    /// [`FORWARD_TIMEOUT`], [`IDLE_TIMEOUT`] and [`WRITE_TIMEOUT`]. It starts nothing
+    /// until the first open.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -120,6 +147,7 @@ impl DnsEndpoints {
                 upstream_port: None,
                 forward_timeout: FORWARD_TIMEOUT,
                 idle_timeout: IDLE_TIMEOUT,
+                write_timeout: WRITE_TIMEOUT,
             },
             shared: OnceLock::new(),
         }
@@ -147,6 +175,17 @@ impl DnsEndpoints {
     ) -> Self {
         self.settings.forward_timeout = forward;
         self.settings.idle_timeout = idle;
+        self
+    }
+
+    /// The factory with a TCP write timeout of `write`, for tests.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub const fn with_write_timeout(
+        mut self,
+        write: Duration,
+    ) -> Self {
+        self.settings.write_timeout = write;
         self
     }
 
@@ -234,7 +273,7 @@ impl Shared {
             stop: Some(stop),
             thread: Some(thread),
         };
-        if shared.deciders.workers.is_empty() {
+        if shared.deciders.threads == 0 {
             shared.stop_runtime();
             return Err(DnsError::setup(
                 ENDPOINTS,
@@ -290,41 +329,125 @@ fn run(
 /// A call of a decider, run on a thread of the pool.
 type Job = Box<dyn FnOnce() + Send>;
 
-/// The threads that call the deciders, which may block on a lookup.
+/// The jobs that wait for a thread of the deciders.
+#[derive(Default)]
+struct Jobs {
+    /// The jobs, oldest first.
+    waiting: VecDeque<Job>,
+    /// Set when the pool is dropped: every thread then ends.
+    closed: bool,
+}
+
+/// The queue that every thread of the deciders takes its jobs from.
+#[derive(Default)]
+struct JobQueue {
+    /// The jobs.
+    jobs: Mutex<Jobs>,
+    /// Notified when a job is added or the pool closes.
+    changed: Condvar,
+}
+
+impl std::fmt::Debug for JobQueue {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("JobQueue").finish_non_exhaustive()
+    }
+}
+
+impl JobQueue {
+    /// The next job, waiting for one; `None` once the pool is closed.
+    fn next(&self) -> Option<Job> {
+        loop {
+            // A lock that stays held is tried again; it is never held during a
+            // job.
+            let Ok(mut jobs) = kizz_threads::lock(&self.jobs, "the jobs of the DNS deciders")
+            else {
+                continue;
+            };
+            loop {
+                if jobs.closed {
+                    return None;
+                }
+                if let Some(job) = jobs.waiting.pop_front() {
+                    return Some(job);
+                }
+                jobs = self
+                    .changed
+                    .wait(jobs)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    /// Add `job`; `None` when the queue could not take it.
+    fn push(
+        &self,
+        job: Job,
+    ) -> Option<()> {
+        let mut jobs = kizz_threads::lock(&self.jobs, "the jobs of the DNS deciders").ok()?;
+        if jobs.closed {
+            return None;
+        }
+        jobs.waiting.push_back(job);
+        drop(jobs);
+        self.changed.notify_one();
+        Some(())
+    }
+
+    /// Close the queue, which ends every thread and drops the waiting jobs.
+    fn close(&self) {
+        // The lock is never held during a job, so it is free in time.
+        let waiting = kizz_threads::lock(&self.jobs, "the jobs of the DNS deciders")
+            .ok()
+            .map(|mut jobs| {
+                jobs.closed = true;
+                std::mem::take(&mut jobs.waiting)
+            });
+        self.changed.notify_all();
+        // Dropped after the lock is released.
+        drop(waiting);
+    }
+}
+
+/// The threads that call the deciders, which may block on a lookup. Every thread
+/// takes the next job from one shared queue, so a slow call holds one thread
+/// only.
 #[derive(Debug)]
 struct DeciderPool {
-    /// The queue of each thread; a thread ends when its queue is dropped.
-    workers: Vec<mpsc::Sender<Job>>,
-    /// The thread of the next call, in turn.
-    next: AtomicUsize,
+    /// The queue of the jobs.
+    queue: Arc<JobQueue>,
+    /// The number of threads that started.
+    threads: usize,
 }
 
 impl DeciderPool {
     /// Start up to [`DECIDER_THREADS`] threads, as many as the system allows.
     fn start() -> Self {
-        let mut workers = Vec::with_capacity(DECIDER_THREADS);
+        let queue = Arc::new(JobQueue::default());
+        let mut threads = 0_usize;
         for _ in 0..DECIDER_THREADS {
-            let (queue, jobs) = mpsc::channel::<Job>();
+            let jobs = Arc::clone(&queue);
             let started = kizz_threads::spawn(
                 "kizz-dns-decider",
                 "a thread of the DNS deciders",
                 move || {
-                    while let Ok(job) = jobs.recv() {
-                        job();
+                    while let Some(job) = jobs.next() {
+                        // A call that panics gives no result, and the thread goes
+                        // on.
+                        drop(std::panic::catch_unwind(AssertUnwindSafe(job)));
                     }
                 },
             );
             match started {
-                // The thread ends by itself when its queue is dropped.
+                // The thread ends by itself when the queue is closed.
                 Ok(thread) => drop(thread),
                 Err(_) => break,
             }
-            workers.push(queue);
+            threads = threads.saturating_add(1);
         }
-        Self {
-            workers,
-            next: AtomicUsize::new(0),
-        }
+        Self { queue, threads }
     }
 
     /// The result of `work` on a thread of the pool, or `None` when the thread did
@@ -335,12 +458,14 @@ impl DeciderPool {
     ) -> Option<T> {
         let (result, received) = oneshot::channel();
         let job: Job = Box::new(move || drop(result.send(work())));
-        let index = self
-            .next
-            .fetch_add(1, Ordering::Relaxed)
-            .checked_rem(self.workers.len())?;
-        self.workers.get(index)?.send(job).ok()?;
+        self.queue.push(job)?;
         received.await.ok()
+    }
+}
+
+impl Drop for DeciderPool {
+    fn drop(&mut self) {
+        self.queue.close();
     }
 }
 
@@ -353,6 +478,10 @@ struct Context {
     deciders: Arc<DeciderPool>,
     /// The times and the forward port.
     settings: Settings,
+    /// The places of the UDP queries in flight, [`MAX_UDP_IN_FLIGHT`].
+    udp_places: Arc<Semaphore>,
+    /// The places of the TCP connections, [`MAX_TCP_CONNECTIONS`].
+    tcp_places: Arc<Semaphore>,
 }
 
 impl Context {
@@ -394,30 +523,57 @@ impl Context {
             .map_or(server, |port| SocketAddr::new(server.ip(), port))
     }
 
-    /// Forward the bytes `query` of `question` to `upstream` over `transport`,
-    /// read the response, tell the decider, and give the response's bytes; `None`
-    /// when no usable response came in time.
+    /// Forward the bytes `bytes` of `query` to `upstream` over `transport`, read
+    /// the response, tell the decider, and give the response's bytes; `None` when
+    /// no usable response came in time, or the response's ID or question is not
+    /// the query's.
     async fn relay(
         &self,
         upstream: SocketAddr,
         transport: QueryTransport,
-        question: &Question,
-        query: &[u8],
+        query: &ParsedQuery,
+        bytes: &[u8],
     ) -> Option<Vec<u8>> {
         let upstream = self.upstream(upstream);
         let exchange = async {
             match transport {
-                QueryTransport::Udp => forward_udp(upstream, query).await,
-                QueryTransport::Tcp => forward_tcp(upstream, query).await,
+                QueryTransport::Udp => forward_udp(upstream, bytes).await,
+                QueryTransport::Tcp => forward_tcp(upstream, bytes).await,
             }
         };
         let response = tokio::time::timeout(self.settings.forward_timeout, exchange)
             .await
             .ok()??;
+        if !answers(&response, query) {
+            return None;
+        }
         let answer = wire::read_response(&response).ok()?;
-        self.forwarded(upstream, question.clone(), answer).await?;
+        self.forwarded(upstream, query.question().clone(), answer)
+            .await?;
         Some(response)
     }
+}
+
+/// Whether the bytes `response` answer `query`: the same ID, and one question
+/// with the same name, without regard to ASCII case, the same type and the same
+/// class.
+fn answers(
+    response: &[u8],
+    query: &ParsedQuery,
+) -> bool {
+    let Ok(message) = Message::from_vec(response) else {
+        return false;
+    };
+    let [asked] = message.queries.as_slice() else {
+        return false;
+    };
+    message.metadata.id == query.id()
+        // A query that kizz answers has class IN.
+        && asked.query_class == DNSClass::IN
+        && Question::new(
+            &asked.name.to_ascii(),
+            kizz_resolve::RecordType(u16::from(asked.query_type)),
+        ) == *query.question()
 }
 
 /// The endpoint of one command, over real sockets.
@@ -467,6 +623,8 @@ impl Live {
             decider,
             deciders: Arc::clone(&shared.deciders),
             settings,
+            udp_places: Arc::new(Semaphore::new(MAX_UDP_IN_FLIGHT)),
+            tcp_places: Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS)),
         });
         Self {
             shared,
@@ -584,12 +742,17 @@ async fn serve_udp(
         let Some(query) = buffer.get(..length) else {
             continue;
         };
+        // Past the bound the datagram is dropped; the client retries.
+        let Ok(place) = Arc::clone(&context.udp_places).try_acquire_owned() else {
+            continue;
+        };
         let reply = answer_udp(
             Arc::clone(&socket),
             client,
             query.to_vec(),
             server,
             Arc::clone(&context),
+            place,
         );
         drop(tokio::spawn(until_closed(
             shutdown.clone(),
@@ -606,14 +769,16 @@ async fn answer_udp(
     query: Vec<u8>,
     server: SocketAddr,
     context: Arc<Context>,
+    place: OwnedSemaphorePermit,
 ) {
-    let Some((reply, limit)) = respond(&context, server, QueryTransport::Udp, &query).await else {
-        return;
-    };
-    if let Some(reply) = wire::fit_udp(&reply, limit) {
+    if let Some((reply, limit)) = respond(&context, server, QueryTransport::Udp, &query).await
+        && let Some(reply) = wire::fit_udp(&reply, limit)
+    {
         // A client that went away gets nothing.
         drop(socket.send_to(&reply, client).await);
     }
+    // The query is no longer in flight.
+    drop(place);
 }
 
 /// Serve each connection of `listener`, which listens for the original `server`.
@@ -629,7 +794,12 @@ async fn serve_tcp(
             tokio::time::sleep(ERROR_PAUSE).await;
             continue;
         };
-        let connection = serve_connection(stream, server, Arc::clone(&context));
+        // Past the bound the connection is closed at once.
+        let Ok(place) = Arc::clone(&context.tcp_places).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let connection = serve_connection(stream, server, Arc::clone(&context), place);
         drop(tokio::spawn(until_closed(
             shutdown.clone(),
             done.clone(),
@@ -638,26 +808,41 @@ async fn serve_tcp(
     }
 }
 
-/// Answer each query of `stream` in turn, until it closes, fails, or sends
-/// nothing for the idle timeout.
+/// Answer each query of `stream` in turn, until it closes, fails, sends nothing
+/// for the idle timeout, or does not take a reply within the write timeout. Its
+/// `place` is freed when it ends.
 async fn serve_connection(
     mut stream: TcpStream,
     server: SocketAddr,
     context: Arc<Context>,
+    place: OwnedSemaphorePermit,
+) {
+    serve_queries(&mut stream, server, &context).await;
+    drop(stream);
+    drop(place);
+}
+
+/// Answer each query of `stream` in turn, until it ends.
+async fn serve_queries(
+    stream: &mut TcpStream,
+    server: SocketAddr,
+    context: &Context,
 ) {
     loop {
         let Ok(Some(query)) =
-            tokio::time::timeout(context.settings.idle_timeout, read_message(&mut stream)).await
+            tokio::time::timeout(context.settings.idle_timeout, read_message(stream)).await
         else {
             return;
         };
-        let Some((reply, _)) = respond(&context, server, QueryTransport::Tcp, &query).await else {
+        let Some((reply, _)) = respond(context, server, QueryTransport::Tcp, &query).await else {
             continue;
         };
         let Some(framed) = wire::frame(&reply) else {
             return;
         };
-        if stream.write_all(&framed).await.is_err() {
+        let written =
+            tokio::time::timeout(context.settings.write_timeout, stream.write_all(&framed)).await;
+        if !matches!(written, Ok(Ok(()))) {
             return;
         }
     }
@@ -692,11 +877,11 @@ async fn respond(
     };
     let limit = query.udp_size().min(MAX_UDP_REPLY);
     let question = query.question().clone();
-    let reply = match context.decide(server, transport, question.clone()).await {
+    let reply = match context.decide(server, transport, question).await {
         Some(Verdict::Answer(addresses)) => wire::answer(&query, &addresses),
         Some(Verdict::Refuse(_)) => wire::refused(&query),
         Some(Verdict::Forward(upstream)) => {
-            match context.relay(upstream, transport, &question, bytes).await {
+            match context.relay(upstream, transport, &query, bytes).await {
                 Some(response) => Ok(response),
                 None => wire::server_failure(&query),
             }

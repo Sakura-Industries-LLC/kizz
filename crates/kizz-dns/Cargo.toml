@@ -14,7 +14,9 @@ workspace = true
 [features]
 # Opens `DnsLookup::system_with` and `DnsLookup::server_with`, through which the
 # crate's own tests give a `resolv.conf` text and a port, trusted certificates and
-# the timeout. The `kizz` binary never enables it.
+# the timeout, and `DnsEndpoints::with_timeouts` and
+# `DnsEndpoints::with_write_timeout`, through which they shorten the forward, idle
+# and write timeouts of the DNS endpoint. The `kizz` binary never enables it.
 testing = []
 
 [dependencies]
