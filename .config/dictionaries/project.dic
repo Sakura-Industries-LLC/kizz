@@ -6,6 +6,7 @@ alpn
 amazonaws
 apos
 arrayref
+asciinema
 ASKPASS
 bavail
 bindv6only
@@ -25,6 +26,7 @@ CLICOLOR
 CLOEXEC
 cmark
 cmdline
+CNAME
 codegen
 compdef
 Condvar
@@ -45,6 +47,7 @@ dntls
 docstrings
 DOCTYPE
 DONT
+DoQ
 dotenv
 DUPFD
 EACCES
@@ -275,6 +278,8 @@ interp
 iovec
 iovlen
 IPPROTO
+ipv4hint
+ipv6hint
 isdigit
 isinstance
 isnt
@@ -303,6 +308,7 @@ lsetxattr
 MAXINSNS
 MAXIOV
 MAXSYMLINKS
+mDNS
 memlock
 memtable
 metaschema
@@ -326,6 +332,7 @@ msghdr
 msgqueue
 mtimes
 munmap
+myhostname
 namelen
 ndots
 nenv
@@ -349,6 +356,7 @@ nosort
 NOSYSTEM
 NOTIF
 npmjs
+nscd
 nsec
 nsswitch
 NSYNC
@@ -403,6 +411,9 @@ RDWR
 readlink
 readlinkat
 readv
+recvfrom
+recvmmsg
+recvmsg
 reflink
 reflinked
 reflinks
@@ -448,6 +459,7 @@ SEGV
 sendmmsg
 sendmsg
 sendto
+SERVFAIL
 setattr
 setext
 SETFL
@@ -517,6 +529,7 @@ stylesheet
 subsec
 subshell
 SurrealKV
+SVCB
 swapoff
 swapon
 symlinkat
@@ -574,6 +587,7 @@ utimensat
 utimes
 utsname
 vararg
+varlink
 vfork
 vforked
 vforks
