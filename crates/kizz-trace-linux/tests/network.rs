@@ -318,6 +318,13 @@ fn helper_process() {
             helper_dns_connect(libc::SOCK_STREAM, Memory::ReadOnly, true).unwrap();
         },
         "dns_refused" => helper_dns_refused().unwrap(),
+        "dns_sendto" => helper_dns_send(SendCall::To).unwrap(),
+        "dns_sendmsg" => helper_dns_send(SendCall::Msg).unwrap(),
+        "dns_sendmmsg" => helper_dns_send(SendCall::Mmsg).unwrap(),
+        "dns_two_servers" => helper_dns_two_servers().unwrap(),
+        "dns_shared" => helper_dns_shared().unwrap(),
+        "dns_overlap" => helper_dns_overlap().unwrap(),
+        "dns_partial" => helper_dns_partial().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -2953,7 +2960,7 @@ fn serve_udp(socket: &UdpSocket) -> Result<Vec<u8>, String> {
     Ok(query.get(..received).unwrap_or_default().to_vec())
 }
 
-/// Run the DNS helper `mode`, which connects a socket of `protocol` to
+/// Run the DNS helper `mode`, which connects or sends on a socket of `protocol` to
 /// [`DNS_SERVER`], under `network`, whose name is `name`, with the
 /// [`TestRedirect`] of a TCP listener and a UDP socket of this test on
 /// 127.0.0.1: the call reaches the endpoint of its protocol, which exchanges
@@ -3128,4 +3135,682 @@ fn a_connect_to_another_port_is_denied_as_before() {
     assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
     assert!(result.refusals.is_empty());
     assert!(accepted_nothing(&listener).unwrap());
+}
+
+/// The call with which a DNS helper sends a datagram.
+#[derive(Debug, Clone, Copy)]
+enum SendCall {
+    /// `sendto`, with the socket address as its argument.
+    To,
+    /// `sendmsg`, with the socket address as the `msg_name` of its header.
+    Msg,
+    /// `sendmmsg` of one message, with the socket address as its `msg_name`.
+    Mmsg,
+}
+
+/// Send the datagram `kizz` on `socket` with `call` to the socket address of
+/// `length` bytes at `name`.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes, which live until the call
+/// returns.
+unsafe fn send_kizz(
+    socket: &UdpSocket,
+    call: SendCall,
+    name: *const u8,
+    length: libc::socklen_t,
+) -> Outcome<()> {
+    let mut bytes = *b"kizz";
+    let mut payload = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let fd = socket.as_raw_fd();
+    let sent = match call {
+        SendCall::To => {
+            // SAFETY: `payload` holds `bytes`, and the caller promises the
+            // address; both live until the call returns.
+            unsafe {
+                libc::sendto(
+                    fd,
+                    payload.iov_base.cast_const(),
+                    payload.iov_len,
+                    0,
+                    name.cast(),
+                    length,
+                )
+            }
+        },
+        SendCall::Msg => {
+            let header = message(name.cast_mut(), length, &mut payload);
+            // SAFETY: the header points to the caller's address and to one
+            // valid buffer, which live until the call returns.
+            unsafe { libc::sendmsg(fd, &raw const header, 0) }
+        },
+        SendCall::Mmsg => {
+            let mut messages = [libc::mmsghdr {
+                msg_hdr: message(name.cast_mut(), length, &mut payload),
+                msg_len: 0,
+            }];
+            // SAFETY: the one header points to the caller's address and to one
+            // valid buffer, which live until the call returns.
+            let sent = unsafe { libc::sendmmsg(fd, messages.as_mut_ptr(), 1, 0) };
+            isize::try_from(sent)?
+        },
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Wait for the datagram `ok` on `socket`, from any sender.
+fn receive_ok(socket: &UdpSocket) -> Outcome<()> {
+    socket.set_read_timeout(Some(EXCHANGE))?;
+    let mut answer = [0_u8; 8];
+    let (received, _) = socket.recv_from(&mut answer)?;
+    if answer.get(..received) != Some(&b"ok"[..]) {
+        return Err("the endpoint did not answer `ok`".into());
+    }
+    Ok(())
+}
+
+/// Send the datagram `kizz` with `call` from an unconnected UDP socket to the
+/// target, from a socket address on the stack, which must hold its original
+/// bytes after the call, and wait for `ok` back.
+fn helper_dns_send(call: SendCall) -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    let (mut name, length) = sockaddr_of(target)?;
+    let size = usize::try_from(length)?;
+    let address = (&raw mut name).cast::<u8>().cast_const();
+    // SAFETY: `name` holds `size` bytes, at most the size of a
+    // `sockaddr_storage`.
+    let original = unsafe { bytes_at(address, size) };
+    // SAFETY: `name` holds `length` bytes and lives until the call returns.
+    unsafe { send_kizz(&socket, call, address, length)? };
+    // SAFETY: `address` still points to `size` readable bytes.
+    if unsafe { bytes_at(address, size) } != original {
+        return Err("the socket address does not hold its original bytes".into());
+    }
+    receive_ok(&socket)
+}
+
+/// Send the datagram `kizz` with `sendto` from one unconnected UDP socket to
+/// the target and then to the address that [`SECOND_TARGET_VARIABLE`] gives,
+/// and wait for `ok` back after each.
+fn helper_dns_two_servers() -> Outcome<()> {
+    let first = target()?;
+    let second: SocketAddr = std::env::var(SECOND_TARGET_VARIABLE)?.parse()?;
+    let socket = UdpSocket::bind(loopback_like(first))?;
+    for server in [first, second] {
+        let (mut name, length) = sockaddr_of(server)?;
+        let address = (&raw mut name).cast::<u8>().cast_const();
+        // SAFETY: `name` holds `length` bytes and lives until the call returns.
+        unsafe { send_kizz(&socket, SendCall::To, address, length)? };
+        receive_ok(&socket)?;
+    }
+    Ok(())
+}
+
+/// How many datagrams each thread of [`helper_dns_shared`] sends.
+const SHARED_ROUNDS: usize = 20;
+
+/// A socket address that the threads of [`helper_dns_shared`] share.
+#[derive(Debug, Clone, Copy)]
+struct SharedName(*const u8);
+
+// SAFETY: the bytes outlive the threads, which only read them.
+unsafe impl Send for SharedName {}
+
+impl SharedName {
+    /// The address of the bytes.
+    const fn get(self) -> *const u8 {
+        self.0
+    }
+}
+
+/// Send the datagram `kizz` with `sendto` to the target from two threads at
+/// once, each from its own unconnected UDP socket but from one shared socket
+/// address, [`SHARED_ROUNDS`] times each, waiting for `ok` back after each;
+/// the socket address must hold its original bytes once both threads are done.
+fn helper_dns_shared() -> Outcome<()> {
+    let target = target()?;
+    let (name, length) = sockaddr_of(target)?;
+    let size = usize::try_from(length)?;
+    let name = Box::new(name);
+    let shared = SharedName((&raw const *name).cast::<u8>());
+    // SAFETY: `name` holds `size` bytes.
+    let original = unsafe { bytes_at(shared.get(), size) };
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Outcome<()> {
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let start = &start;
+                scope.spawn(move || -> Result<(), String> {
+                    let socket = UdpSocket::bind(loopback_like(target))
+                        .map_err(|error| error.to_string())?;
+                    start.wait();
+                    for _ in 0..SHARED_ROUNDS {
+                        // SAFETY: `name` holds `length` bytes and outlives the
+                        // threads of this scope.
+                        unsafe { send_kizz(&socket, SendCall::To, shared.get(), length) }
+                            .map_err(|error| error.to_string())?;
+                        receive_ok(&socket).map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().map_err(|_| "a thread panicked")??;
+        }
+        Ok(())
+    })?;
+    // SAFETY: `name` still holds `size` bytes.
+    if unsafe { bytes_at(shared.get(), size) } != original {
+        return Err("the shared socket address does not hold its original bytes".into());
+    }
+    drop(name);
+    Ok(())
+}
+
+/// Send the datagram `kizz` twice with one `sendmmsg` from an unconnected UDP
+/// socket of the target's family, to the socket addresses `names`, each its
+/// pointer and length, which the call must refuse with `ECONNREFUSED`.
+///
+/// # Safety
+///
+/// Each name must point to its length of readable bytes, which live until the
+/// call returns.
+unsafe fn sendmmsg_refused(names: [(*mut u8, libc::socklen_t); 2]) -> Outcome<()> {
+    let socket = UdpSocket::bind(loopback_like(target()?))?;
+    let mut first = *b"kizz";
+    let mut second = *b"kizz";
+    let mut payloads = [&mut first, &mut second].map(|bytes| {
+        libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        }
+    });
+    let [first_payload, second_payload] = &mut payloads;
+    let [(first_name, first_length), (second_name, second_length)] = names;
+    let mut messages = [
+        libc::mmsghdr {
+            msg_hdr: message(first_name, first_length, first_payload),
+            msg_len: 0,
+        },
+        libc::mmsghdr {
+            msg_hdr: message(second_name, second_length, second_payload),
+            msg_len: 0,
+        },
+    ];
+    // SAFETY: both headers point to the caller's addresses and to valid
+    // buffers, which live until the call returns.
+    let sent = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            u32::try_from(messages.len())?,
+            0,
+        )
+    };
+    let error = io::Error::last_os_error();
+    if sent >= 0 || error.raw_os_error() != Some(libc::ECONNREFUSED) {
+        return Err(format!("the sendmmsg was not refused: {sent}, {error}").into());
+    }
+    Ok(())
+}
+
+/// The size of the buffer of [`helper_dns_overlap`], the most bytes of a
+/// `msg_name` that the kernel reads.
+const OVERLAP_SIZE: usize = 128;
+
+/// Where the second socket address of [`helper_dns_overlap`] starts in its
+/// buffer.
+const OVERLAP_OFFSET: usize = 32;
+
+/// Send the datagram `kizz` twice with one `sendmmsg`, whose two socket
+/// addresses overlap in one buffer of [`OVERLAP_SIZE`] bytes: the first message
+/// goes to the address that [`SECOND_TARGET_VARIABLE`] gives, as a
+/// `sockaddr_in` of 16 bytes at [`OVERLAP_OFFSET`], and the second to the
+/// target, as a name of the whole buffer, whose first bytes are its
+/// `sockaddr_in`. The call must be refused with `ECONNREFUSED`, the buffer must
+/// hold its original bytes after it, and the helper then goes on.
+fn helper_dns_overlap() -> Outcome<()> {
+    let first = sockaddr_in(target()?)?;
+    let second = sockaddr_in(std::env::var(SECOND_TARGET_VARIABLE)?.parse()?)?;
+    let mut buffer = [0_u64; OVERLAP_SIZE / 8];
+    let base = (&raw mut buffer).cast::<u8>();
+    // SAFETY: the buffer holds `OVERLAP_SIZE` bytes, aligned for a
+    // `sockaddr_in`, which fits at both offsets.
+    let inner = unsafe {
+        ptr::write(base.cast::<libc::sockaddr_in>(), first);
+        let inner = base.add(OVERLAP_OFFSET);
+        ptr::write(inner.cast::<libc::sockaddr_in>(), second);
+        inner
+    };
+    // SAFETY: the buffer holds `OVERLAP_SIZE` bytes.
+    let original = unsafe { bytes_at(base.cast_const(), OVERLAP_SIZE) };
+    // SAFETY: both names lie inside the buffer, which lives until the call
+    // returns.
+    unsafe {
+        sendmmsg_refused([
+            (inner, sockaddr_in_length()?),
+            (base, libc::socklen_t::try_from(OVERLAP_SIZE)?),
+        ])?;
+    }
+    // SAFETY: the buffer still holds `OVERLAP_SIZE` bytes.
+    if unsafe { bytes_at(base.cast_const(), OVERLAP_SIZE) } != original {
+        return Err("the buffer of the socket addresses does not hold its original bytes".into());
+    }
+    println!("went on after the refusal");
+    Ok(())
+}
+
+/// Send the datagram `kizz` twice with one `sendmmsg`, to the target and then
+/// to the address that [`SECOND_TARGET_VARIABLE`] gives, each from its own
+/// socket address on the stack. The call must be refused with `ECONNREFUSED`,
+/// both socket addresses must hold their original bytes after it, and the
+/// helper then goes on.
+fn helper_dns_partial() -> Outcome<()> {
+    let (mut first, first_length) = sockaddr_of(target()?)?;
+    let (mut second, second_length) = sockaddr_of(std::env::var(SECOND_TARGET_VARIABLE)?.parse()?)?;
+    let first_address = (&raw mut first).cast::<u8>();
+    let second_address = (&raw mut second).cast::<u8>();
+    let sizes = [
+        usize::try_from(first_length)?,
+        usize::try_from(second_length)?,
+    ];
+    // SAFETY: each name holds its size of bytes, at most the size of a
+    // `sockaddr_storage`.
+    let original = unsafe {
+        [
+            bytes_at(first_address.cast_const(), sizes[0]),
+            bytes_at(second_address.cast_const(), sizes[1]),
+        ]
+    };
+    // SAFETY: both names hold their lengths of bytes and live until the call
+    // returns.
+    unsafe {
+        sendmmsg_refused([
+            (first_address, first_length),
+            (second_address, second_length),
+        ])?;
+    }
+    // SAFETY: both names still hold their sizes of bytes.
+    let present = unsafe {
+        [
+            bytes_at(first_address.cast_const(), sizes[0]),
+            bytes_at(second_address.cast_const(), sizes[1]),
+        ]
+    };
+    if present != original {
+        return Err("the socket addresses do not hold their original bytes".into());
+    }
+    println!("went on after the refusal");
+    Ok(())
+}
+
+/// Serve `count` exchanges on the UDP endpoint `socket`: receive each datagram
+/// within [`EXCHANGE`], answer `ok` to its sender, and return them.
+fn serve_udp_many(
+    socket: &UdpSocket,
+    count: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    (0..count).map(|_| serve_udp(socket)).collect()
+}
+
+/// The text of the output of `result`, for the messages of failed checks.
+fn output_of(result: &RunResult) -> String {
+    match &result.output {
+        CapturedOutput::Split { stdout, stderr } => {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(stdout),
+                String::from_utf8_lossy(stderr)
+            )
+        },
+        CapturedOutput::Merged { output } => String::from_utf8_lossy(output).into_owned(),
+    }
+}
+
+/// Check that `result` is a run of `case` that ended normally, with no denial
+/// and no refusal, whose connections are exactly `servers` over UDP.
+fn assert_redirected_sends(
+    case: &str,
+    result: &RunResult,
+    servers: &[SocketAddr],
+) {
+    assert_eq!(
+        result.termination,
+        Termination::Exited(0),
+        "{case}: {}\n{result:?}",
+        output_of(result)
+    );
+    assert_eq!(result.denial, None, "{case}");
+    assert!(result.refusals.is_empty(), "{case}: {result:?}");
+    assert_eq!(
+        result.connections,
+        servers
+            .iter()
+            .map(|server| Connection::Ip(*server, Some(Protocol::Udp)))
+            .collect::<BTreeSet<_>>(),
+        "{case}"
+    );
+}
+
+/// Whether `test` skips the case of `name` with `network`: with
+/// `network=True`, a process that cannot copy a descriptor with
+/// `pidfd_getfd` would send without its redirect, so the case is skipped with
+/// a notice when [`SKIP_VARIABLE`] is `1`.
+fn skips_allow_all(
+    test: &str,
+    name: &str,
+    network: &NetworkAccess,
+) -> io::Result<bool> {
+    if matches!(network, NetworkAccess::AllowAll) && !descriptors_copyable() && skip_mode() {
+        write_notice(&format!(
+            "NOTICE: {test}: this process cannot copy a descriptor with `pidfd_getfd`, as when \
+             a seccomp filter installed before kizz's own refuses it, so {SKIP_VARIABLE}=1 \
+             skipped the case of {name}"
+        ))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Under `network=False`, under an empty list and under `network=True`, with a
+/// DNS redirect whose UDP endpoint is a socket of the test: a datagram sent
+/// with `sendto`, with `sendmsg` and with `sendmmsg` from an unconnected UDP
+/// socket to `192.0.2.1:53` reaches the test's endpoint, which answers it; the
+/// socket address holds its original bytes after the call; each run ends
+/// normally, its connection names `192.0.2.1:53` over UDP, and nothing is
+/// denied or refused; nothing leaves the machine.
+#[test]
+fn a_send_to_port_53_is_redirected_in_every_mode() {
+    let test = "a_send_to_port_53_is_redirected_in_every_mode";
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        for mode in ["dns_sendto", "dns_sendmsg", "dns_sendmmsg"] {
+            let checked =
+                check_a_redirected_connect(test, (mode, Protocol::Udp), (name, network.clone()));
+            if !checked.unwrap() {
+                return;
+            }
+        }
+    }
+}
+
+/// With a DNS redirect whose UDP endpoint is a socket of the test, a
+/// `sendmmsg` with one message to `192.0.2.1:53` and one to a loopback
+/// receiver delivers both, to the endpoint and to the receiver, under a list
+/// that allows the receiver and under `network=True`, and its connections name
+/// both; the same call is denied as before, on the receiver, under
+/// `network=False` and under an empty list, and delivers neither message.
+#[test]
+fn a_sendmmsg_to_port_53_and_another_destination_is_checked_as_before() {
+    let test = "a_sendmmsg_to_port_53_and_another_destination_is_checked_as_before";
+    let workspace = Workspace::new().unwrap();
+    let server: SocketAddr = DNS_SERVER.parse().unwrap();
+    let receiver = receiver().unwrap();
+    let receiver_address = receiver.local_addr().unwrap();
+    let [deny, empty, allow_all] = every_mode();
+    let listed = (
+        "a list of the receiver",
+        allow(AllowedProtocol::Udp, receiver_address),
+    );
+    for ((name, network), delivers) in [
+        (listed, true),
+        (allow_all, true),
+        (deny, false),
+        (empty, false),
+    ] {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        let endpoint = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let redirect = TestRedirect {
+            tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            udp: endpoint.local_addr().unwrap(),
+        };
+        let mut request =
+            helper("udp_sendmmsg_pair", &workspace.root, DNS_SERVER, network).unwrap();
+        request.env.insert(
+            OsString::from(SECOND_TARGET_VARIABLE),
+            OsString::from(receiver_address.to_string()),
+        );
+        request.dns = Some(Arc::new(redirect));
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        if delivers {
+            assert_redirected_sends(name, &result, &[server, receiver_address]);
+            endpoint.set_read_timeout(Some(EXCHANGE)).unwrap();
+            assert!(received_kizz(&endpoint), "{name}: the endpoint got nothing");
+            assert!(received_kizz(&receiver), "{name}: the receiver got nothing");
+        } else {
+            assert_denied(&result, "sendmmsg", Protocol::Udp, receiver_address).unwrap();
+            assert!(result.refusals.is_empty(), "{name}: {result:?}");
+            endpoint.set_read_timeout(Some(QUIET)).unwrap();
+            assert!(
+                received_nothing(&endpoint),
+                "{name}: the endpoint got a datagram"
+            );
+            assert!(
+                received_nothing(&receiver),
+                "{name}: the receiver got a datagram"
+            );
+        }
+    }
+}
+
+/// The DNS redirect of a test whose UDP servers each have their own endpoint:
+/// a UDP call to a server of the map goes to its endpoint, and every other
+/// call has none.
+#[derive(Debug)]
+struct ServerRedirect {
+    /// The UDP endpoint of each server.
+    udp: BTreeMap<SocketAddr, SocketAddr>,
+}
+
+impl DnsRedirect for ServerRedirect {
+    fn endpoint(
+        &self,
+        protocol: Protocol,
+        server: SocketAddr,
+    ) -> Option<SocketAddr> {
+        match protocol {
+            Protocol::Udp => self.udp.get(&server).copied(),
+            Protocol::Tcp | Protocol::Other(_) => None,
+        }
+    }
+}
+
+/// Under every mode, one unconnected UDP socket that sends with `sendto` to
+/// `192.0.2.1:53` and then to `192.0.2.2:53`, with a DNS redirect that gives
+/// each server an endpoint of its own, reaches the two endpoints, one datagram
+/// each, and the run's connections name both servers.
+#[test]
+fn sends_to_two_servers_reach_two_endpoints() {
+    let test = "sends_to_two_servers_reach_two_endpoints";
+    let workspace = Workspace::new().unwrap();
+    let first: SocketAddr = DNS_SERVER.parse().unwrap();
+    let second: SocketAddr = "192.0.2.2:53".parse().unwrap();
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        let endpoints = [first, second]
+            .map(|_| UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap());
+        let [first_endpoint, second_endpoint] = endpoints
+            .each_ref()
+            .map(|endpoint| endpoint.local_addr().unwrap());
+        assert_ne!(first_endpoint, second_endpoint);
+        let redirect = ServerRedirect {
+            udp: BTreeMap::from([(first, first_endpoint), (second, second_endpoint)]),
+        };
+        let server = std::thread::spawn(move || {
+            endpoints
+                .iter()
+                .map(serve_udp)
+                .collect::<Result<Vec<_>, _>>()
+        });
+        let mut request = helper("dns_two_servers", &workspace.root, DNS_SERVER, network).unwrap();
+        request.env.insert(
+            OsString::from(SECOND_TARGET_VARIABLE),
+            OsString::from(second.to_string()),
+        );
+        request.dns = Some(Arc::new(redirect));
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        assert_redirected_sends(name, &result, &[first, second]);
+        let queries = server.join().unwrap().unwrap();
+        assert_eq!(queries, [b"kizz".to_vec(), b"kizz".to_vec()], "{name}");
+    }
+}
+
+/// Under every mode, two threads that send to `192.0.2.1:53` at the same time
+/// from one shared socket address, each from its own UDP socket, all reach the
+/// test's endpoint, the socket address holds its original bytes afterwards,
+/// and the run's connection names `192.0.2.1:53` over UDP, with nothing
+/// denied or refused.
+#[test]
+fn two_threads_that_share_a_socket_address_share_its_patch() {
+    let test = "two_threads_that_share_a_socket_address_share_its_patch";
+    let workspace = Workspace::new().unwrap();
+    let server: SocketAddr = DNS_SERVER.parse().unwrap();
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        let endpoint = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let redirect = TestRedirect {
+            tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            udp: endpoint.local_addr().unwrap(),
+        };
+        let count = SHARED_ROUNDS.saturating_mul(2);
+        let answered = std::thread::spawn(move || serve_udp_many(&endpoint, count));
+        let mut request = helper("dns_shared", &workspace.root, DNS_SERVER, network).unwrap();
+        request.dns = Some(Arc::new(redirect));
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        assert_redirected_sends(name, &result, &[server]);
+        let queries = answered.join().unwrap().unwrap();
+        assert_eq!(queries.len(), count, "{name}");
+        assert!(queries.iter().all(|query| query == b"kizz"), "{name}");
+    }
+}
+
+/// Run the helper `mode`, which sends one `sendmmsg` to `192.0.2.1:53` and to
+/// `192.0.2.2:53` that must be refused softly, under every mode, with a DNS
+/// redirect that gives `192.0.2.1:53` an endpoint, and `192.0.2.2:53` one too
+/// when `both`. Each run must end normally after the refusal, with no denial and
+/// no connection, and with one soft refusal of `kind` on one of the servers,
+/// on `192.0.2.2:53` unless `both`; neither endpoint receives anything.
+fn check_a_refused_sendmmsg(
+    test: &str,
+    mode: &str,
+    both: bool,
+    kind: RefusalKind,
+) -> Outcome<()> {
+    let workspace = Workspace::new()?;
+    let first: SocketAddr = DNS_SERVER.parse()?;
+    let second: SocketAddr = "192.0.2.2:53".parse()?;
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network)? {
+            continue;
+        }
+        let endpoints = [
+            UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?,
+            UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?,
+        ];
+        let [first_endpoint, second_endpoint] = &endpoints;
+        let mut udp = BTreeMap::from([(first, first_endpoint.local_addr()?)]);
+        if both {
+            udp.insert(second, second_endpoint.local_addr()?);
+        }
+        let mut request = helper(mode, &workspace.root, DNS_SERVER, network)?;
+        request.env.insert(
+            OsString::from(SECOND_TARGET_VARIABLE),
+            OsString::from(second.to_string()),
+        );
+        request.dns = Some(Arc::new(ServerRedirect { udp }));
+        let result = run(&request)?;
+        if skipped_uninspectable(test, &result)? {
+            return Ok(());
+        }
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{name}: {}\n{result:?}",
+            output_of(&result)
+        );
+        assert_eq!(result.denial, None, "{name}");
+        assert!(result.connections.is_empty(), "{name}: {result:?}");
+        let refused: Vec<_> = result.refusals.iter().collect();
+        let servers: &[SocketAddr] = if both { &[first, second] } else { &[second] };
+        assert!(
+            matches!(
+                refused.as_slice(),
+                [SoftRefusal {
+                    kind: refused_kind,
+                    target: Connection::Ip(server, Some(Protocol::Udp)),
+                }] if *refused_kind == kind && servers.contains(server)
+            ),
+            "{name}: {result:?}"
+        );
+        assert!(
+            output_of(&result).contains("went on after the refusal"),
+            "{name}: {result:?}"
+        );
+        for endpoint in &endpoints {
+            endpoint.set_read_timeout(Some(QUIET))?;
+            assert!(
+                received_nothing(endpoint),
+                "{name}: an endpoint got a datagram"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Under every mode, one `sendmmsg` whose two socket addresses to port 53
+/// overlap in one buffer, the first a `sockaddr_in` of `192.0.2.2:53` inside
+/// the second, a name of 128 bytes that starts with `192.0.2.1:53`, is refused
+/// softly as memory not written, since its two patches would overlap; nothing
+/// reaches either endpoint or leaves for a server, and the buffer holds its
+/// original bytes after the call.
+#[test]
+fn a_sendmmsg_whose_socket_addresses_overlap_is_refused_softly() {
+    check_a_refused_sendmmsg(
+        "a_sendmmsg_whose_socket_addresses_overlap_is_refused_softly",
+        "dns_overlap",
+        true,
+        RefusalKind::MemoryNotWritten,
+    )
+    .unwrap();
+}
+
+/// Under every mode, one `sendmmsg` to `192.0.2.1:53`, which has an endpoint,
+/// and then to `192.0.2.2:53`, which has none, is refused softly on the second
+/// server; the patch of the first is released, so nothing reaches its endpoint
+/// and both socket addresses hold their original bytes after the call.
+#[test]
+fn a_sendmmsg_with_a_server_without_an_endpoint_releases_its_patches() {
+    check_a_refused_sendmmsg(
+        "a_sendmmsg_with_a_server_without_an_endpoint_releases_its_patches",
+        "dns_partial",
+        false,
+        RefusalKind::NoEndpoint,
+    )
+    .unwrap();
 }

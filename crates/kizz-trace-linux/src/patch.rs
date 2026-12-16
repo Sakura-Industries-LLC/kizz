@@ -121,8 +121,10 @@ impl Patches {
     ///
     /// The error of reading the original bytes or of writing the new ones, after
     /// which the table is unchanged and the original bytes are written back as
-    /// far as possible; `EBUSY` when the address is patched with other bytes; and
-    /// `EOVERFLOW` when the count of users cannot grow.
+    /// far as possible; `EBUSY` when the address is patched with other bytes, or
+    /// when the range overlaps another patch of the process at another address,
+    /// whose original and restore the new patch would corrupt; and `EOVERFLOW`
+    /// when the count of users cannot grow.
     pub(crate) fn apply(
         &mut self,
         process: pid_t,
@@ -140,6 +142,9 @@ impl Patches {
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
             return Ok(());
         }
+        if self.overlaps(process, address, bytes.len()) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         let mut original = vec![0_u8; bytes.len()];
         memory.read(address, &mut original)?;
         if let Err(error) = memory.write(address, bytes) {
@@ -154,6 +159,24 @@ impl Patches {
             users: 1,
         });
         Ok(())
+    }
+
+    /// Whether a patch of the process `process` at another address than
+    /// `address` covers any of the `length` bytes from `address` on.
+    fn overlaps(
+        &self,
+        process: pid_t,
+        address: u64,
+        length: usize,
+    ) -> bool {
+        let end = address.saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
+        self.patches
+            .range((process, 0)..=(process, u64::MAX))
+            .any(|(&(_, patched), patch)| {
+                let patched_end =
+                    patched.saturating_add(u64::try_from(patch.written.len()).unwrap_or(u64::MAX));
+                patched != address && patched < end && address < patched_end
+            })
     }
 
     /// Count one user less of the patch at `address` in the process `process`,
@@ -200,6 +223,32 @@ impl Patches {
         process: pid_t,
     ) {
         self.patches.retain(|&(owner, _), _| owner != process);
+    }
+
+    /// Whether a patch of the process `process` at `address` is in flight and
+    /// wrote exactly `bytes`: a call that names those bytes there shares it.
+    pub(crate) fn holds(
+        &self,
+        process: pid_t,
+        address: u64,
+        bytes: &[u8],
+    ) -> bool {
+        self.patches
+            .get(&(process, address))
+            .is_some_and(|patch| patch.written == bytes)
+    }
+
+    /// Whether a patch of any process at `address` is in flight and wrote
+    /// exactly `bytes`, which tells, without asking the kernel which process a
+    /// thread belongs to, that a call may share it (see [`Patches::holds`]).
+    pub(crate) fn holds_anywhere(
+        &self,
+        address: u64,
+        bytes: &[u8],
+    ) -> bool {
+        self.patches
+            .iter()
+            .any(|(&(_, patched), patch)| patched == address && patch.written == bytes)
     }
 
     /// Whether no patch is in flight.
@@ -372,6 +421,56 @@ mod tests {
         assert!(patches.is_empty());
         let missing = patches.release(8, &other, 0x1010).unwrap_err();
         assert_eq!(missing.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    /// A patch whose range overlaps another patch of the same process at another
+    /// address, from either side, is refused and changes nothing; adjacent
+    /// ranges and overlaps in another process are patched.
+    #[test]
+    fn overlapping_patches_of_one_process_are_refused() {
+        let memory = FakeMemory::new();
+        let mut patches = Patches::default();
+        patches.apply(7, &memory, 0x1010, &[1; 8]).unwrap();
+        for (address, length) in [(0x1014, 4), (0x100C, 8), (0x1008, 32), (0x1017, 1)] {
+            let busy = patches
+                .apply(7, &memory, address, &vec![2; length])
+                .unwrap_err();
+            assert_eq!(busy.raw_os_error(), Some(libc::EBUSY), "{address:#x}");
+        }
+        assert_eq!(memory.at(0x1008), [8, 9, 10, 11]);
+        assert_eq!(memory.at(0x100C), [12, 13, 14, 15]);
+        assert_eq!(memory.at(0x1018), [24, 25, 26, 27]);
+        patches.apply(7, &memory, 0x1018, &[3; 4]).unwrap();
+        patches.apply(7, &memory, 0x100C, &[4; 4]).unwrap();
+        let other = FakeMemory::new();
+        patches.apply(8, &other, 0x1014, &[5; 4]).unwrap();
+        for address in [0x1010, 0x1018, 0x100C] {
+            assert_eq!(
+                patches.release(7, &memory, address).unwrap(),
+                Release::Restored { changed: false }
+            );
+        }
+        assert_eq!(*memory.bytes.borrow(), (0..64).collect::<Vec<u8>>());
+    }
+
+    /// A patch in flight is held at its process and address with the bytes that
+    /// it wrote, and anywhere at that address, but not with other bytes, at
+    /// another address or in another process, nor after its release.
+    #[test]
+    fn a_patch_in_flight_is_held_with_its_written_bytes() {
+        let memory = FakeMemory::new();
+        let mut patches = Patches::default();
+        patches.apply(7, &memory, 0x1010, &[1; 4]).unwrap();
+        assert!(patches.holds(7, 0x1010, &[1; 4]));
+        assert!(patches.holds_anywhere(0x1010, &[1; 4]));
+        assert!(!patches.holds(7, 0x1010, &[2; 4]));
+        assert!(!patches.holds(8, 0x1010, &[1; 4]));
+        assert!(!patches.holds(7, 0x1014, &[1; 4]));
+        assert!(!patches.holds_anywhere(0x1010, &[2; 4]));
+        assert!(!patches.holds_anywhere(0x1014, &[1; 4]));
+        patches.release(7, &memory, 0x1010).unwrap();
+        assert!(!patches.holds(7, 0x1010, &[1; 4]));
+        assert!(!patches.holds_anywhere(0x1010, &[1; 4]));
     }
 
     /// A patch that cannot be read or written fails and leaves the table empty.

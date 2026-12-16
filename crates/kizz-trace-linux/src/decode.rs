@@ -5877,6 +5877,73 @@ mod tests {
         );
     }
 
+    /// The destination bytes of a socket call at its entry: each IP destination,
+    /// the address of its socket address, and the bytes of that address.
+    fn bytes_of(
+        name: &str,
+        arguments: &[u64],
+    ) -> Vec<(String, u64, Vec<u8>)> {
+        decode(&socket_thread(), name, arguments)
+            .destination_bytes()
+            .iter()
+            .map(|bytes| {
+                (
+                    bytes.destination.to_string(),
+                    bytes.address,
+                    bytes.bytes.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// `connect`, `sendto`, `sendmsg` and `sendmmsg` give, for each IP
+    /// destination, where its socket address sits and its bytes as long as the
+    /// call gives them, with `msg_namelen` cut to 128 bytes; the `msg_name` of
+    /// `sendmsg` and of each message of `sendmmsg` is the address in its header,
+    /// and a Unix socket, a missing address and `bind` give none.
+    #[test]
+    fn send_calls_give_the_addresses_of_their_destination_bytes() {
+        let v4 = sockaddr_in([127, 0, 0, 1], 80, 128);
+        let v6 = sockaddr_in6(LINK_LOCAL, 443, 2);
+        let first = |bytes: &[u8], length: usize| -> Vec<u8> {
+            bytes.iter().take(length).copied().collect()
+        };
+        let v4_named = ("127.0.0.1:80".to_owned(), SOCK_V4, first(&v4, 16));
+        assert_eq!(
+            bytes_of("connect", &[3, SOCK_V4, 16]),
+            std::slice::from_ref(&v4_named)
+        );
+        assert_eq!(
+            bytes_of("sendto", &[3, REL, 1, 0, SOCK_V4, 16]),
+            std::slice::from_ref(&v4_named)
+        );
+        assert_eq!(bytes_of("sendto", &[3, REL, 1, 0, SOCK_V4, 20]), [(
+            "127.0.0.1:80".to_owned(),
+            SOCK_V4,
+            first(&v4, 20)
+        )]);
+        assert_eq!(bytes_of("sendmsg", &[3, MSG_V4, 0]), [v4_named]);
+        assert_eq!(bytes_of("sendmsg", &[3, MSG_LONG, 0]), [(
+            "127.0.0.1:80".to_owned(),
+            SOCK_V4,
+            v4
+        )]);
+        assert_eq!(bytes_of("sendmmsg", &[3, MMSG, 2, 0]), [(
+            "[fe80::1%2]:443".to_owned(),
+            SOCK_V6,
+            v6
+        )]);
+        for (name, arguments) in [
+            ("sendmmsg", vec![3, MMSG, 1, 0]),
+            ("sendmsg", vec![3, MSG_NULL, 0]),
+            ("sendto", vec![3, REL, 1, 0, 0, 0]),
+            ("sendto", vec![3, REL, 1, 0, SOCK_ABSTRACT, 6]),
+            ("bind", vec![3, SOCK_V4, 16]),
+        ] {
+            assert_eq!(bytes_of(name, &arguments), Vec::new(), "{name}");
+        }
+    }
+
     /// Whether the socket call `name` with `arguments` has a destination that
     /// could not be read at its entry.
     fn unread(
