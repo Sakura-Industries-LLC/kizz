@@ -12,10 +12,10 @@
 //!
 //! Programs use the extended Starlark dialect, so top-level `if` and `for` work.
 //! The globals are the standard ones with `json.encode` and `json.decode`, plus
-//! `run`, `fetch`, `env`, `fs`, `print`, and `fail`; `load` is a statement, and
-//! `task` describes the running task. Functions from modules act on the task that
-//! calls them, and calling `run()` while a module is being loaded, outside any task,
-//! is an error.
+//! `run`, `fetch`, `gethostname`, `env`, `fs`, `print`, and `fail`; `load` is a
+//! statement, and `task` describes the running task. Functions from modules act
+//! on the task that calls them, and calling `run()` while a module is being
+//! loaded, outside any task, is an error.
 //!
 //! `fetch()` writes one file of a remote source to a destination, in a task and
 //! while a module loads, through the build's fetch cache: the source is checked as
@@ -1894,6 +1894,21 @@ fn printer_of<'e>(eval: &'e Evaluator<'_, '_, '_>) -> Option<&'e TaskPrinter<'e>
 /// The globals of task programs and modules.
 #[starlark_module]
 fn kizz_globals(builder: &mut GlobalsBuilder) {
+    /// Return the local machine's hostname from `/proc/sys/kernel/hostname`,
+    /// with trailing whitespace trimmed.
+    ///
+    /// Tracks no files and has no side effects. Useful for explicitly allowing
+    /// the local host in a `run(..., network=[...])` allow-list.
+    fn gethostname() -> starlark::Result<String> {
+        let host = fs::read_to_string("/proc/sys/kernel/hostname").map_err(|error| {
+            starlark::Error::new_other(io::Error::new(
+                error.kind(),
+                format!("gethostname(): could not read /proc/sys/kernel/hostname: {error}"),
+            ))
+        })?;
+        Ok(host.trim().to_owned())
+    }
+
     /// Print the values, each as `str()` shows it, separated by spaces.
     ///
     /// A plain `print()` line is held with the task's run: `kizz build` shows it
@@ -4354,7 +4369,14 @@ mod names_tests {
         ]);
         let globals: Vec<String> = names.globals.iter().map(ProgramName::written).collect();
         assert_eq!(globals, [
-            "env", "fetch()", "fs", "json", "print()", "run()", "task"
+            "env",
+            "fetch()",
+            "fs",
+            "gethostname()",
+            "json",
+            "print()",
+            "run()",
+            "task",
         ]);
         let members: Vec<String> = names.members.iter().map(ProgramName::written).collect();
         assert!(members.contains(&"env.inherit()".to_owned()), "{members:?}");

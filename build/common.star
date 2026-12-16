@@ -6,7 +6,7 @@
 
 load("../stdlib/service/github.star", "github_meta", "github_network")
 
-# Where `github()` keeps GitHub's Meta API answer; `/target` is ignored by Git. Relative to the task directory.
+# Cache path for GitHub's Meta API response (relative to the task directory, inside Git-ignored `target/`).
 GITHUB_META = "target/stdlib/github-meta.json"
 
 
@@ -67,9 +67,9 @@ def release_env():
     )
 
 
-# What `mise install` reaches for the tools of mise.toml, besides GitHub (`github(https=True)`): mise's version
-# index, the download host of GitHub releases, the Sigstore trust root for release attestations, and, for cspell's
-# npm backend, the npm registry, JSR and the OSV vulnerability database.
+# Hosts contacted by `mise install` for tools in `mise.toml` (in addition to `github(https=True)`):
+# mise's version index, GitHub release assets, the Sigstore trust root for release attestations,
+# and (for cspell's npm backend) the npm registry, JSR, and the OSV vulnerability database.
 MISE_INSTALL = [
     "mise-versions.jdx.dev",
     "release-assets.githubusercontent.com",
@@ -81,19 +81,19 @@ MISE_INSTALL = [
 
 
 def github(ssh=False, https=False):
-    """Return the stdlib's `github_network` rules, with GitHub's Meta API answer kept in `GITHUB_META`.
+    """Return `github_network()` allow-list rules using the cached Meta API response in `GITHUB_META`.
 
-    The answer is refreshed at most once a day; an offline build uses the stored copy.
+    Refreshes at most once a day; offline builds reuse the cached file.
     """
     return github_network(github_meta(GITHUB_META), ssh=ssh, https=https)
 
 
 def proxy_rules():
-    """Allow the proxies named by the task's proxy variables, which the command connects to instead.
+    """Return `network` rules for any proxy configured via `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY`.
 
-    A variable holds a URL such as `http://user:secret@proxy:3128`; the rule is `TCP:proxy:3128`.
-    Without a port, the clients' defaults differ by scheme: `https://` gives 443, a SOCKS scheme gives 1080, and
-    `http://` or no scheme gives both 80 (reqwest clients, such as mise) and 1080 (libcurl: Cargo and Git).
+    Parses proxy URLs such as `http://user:secret@proxy:3128` into `TCP:proxy:3128`.
+    When no port is specified, defaults depend on scheme: `https://` uses 443, SOCKS schemes use 1080,
+    and `http://` or bare hostnames allow both 80 (reqwest clients like mise) and 1080 (libcurl clients like Cargo and Git).
     """
     rules = []
     for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]:

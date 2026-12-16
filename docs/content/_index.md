@@ -64,12 +64,14 @@ kizz execute --output=report.txt -- sh -c 'cat notes.txt | wc -w'
   (including the positive-space mental model)
   and [Getting started](@/guide/getting-started.md), then explore [Writing `kizz.md` files](@/guide/kizz-md.md),
   [Caching](@/guide/caching.md), [Running one task](@/guide/run.md), [Observing commands](@/guide/execute.md),
-  [Fetching and vendoring](@/guide/fetching.md), and [Recommended usage](@/guide/recommended-usage.md).
+  [Fetching and vendoring](@/guide/fetching.md), [The standard library](@/guide/stdlib.md),
+  and [Recommended usage](@/guide/recommended-usage.md).
 * **Reference**: Look up the [Command line](@/reference/command-line.md), [`kizz.md` format](@/reference/kizz-md.md),
   [Starlark API](@/reference/starlark.md), [Environment variables](@/reference/environment.md),
   [`.kizz.json`](@/reference/kizz-json.md), [Build records](@/reference/build-report.md),
   and [Observation reports](@/reference/execute-report.md).
-* **Project**: Read [Measurements](@/project/measurements.md), [Planned features](@/guide/planned.md),
-  and the generated [Rust API appendix](@/appendix/_index.md).
+* **Appendices & Project**: Browse the generated [Standard library appendix](@/stdlib/_index.md)
+  and [Rust API appendix](@/appendix/_index.md),
+  or read [Measurements](@/project/measurements.md) and [Planned features](@/guide/planned.md).
 
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"

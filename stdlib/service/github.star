@@ -2,44 +2,87 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Helpers for GitHub, built only on kizz's generic primitives.
+"""Helpers for GitHub network allow-lists and release tags.
 
-`github_meta` fetches GitHub's Meta API with `fetch()` and reads it with
-`fs.read_json()`; `github_cidrs` and `github_rules` turn its address blocks into
-CIDR strings and `network` rules, and `github_network` gives the rules for
-reaching GitHub over SSH and HTTPS. `github_release` and `github_unrelease`
-push and remove the Git tag of a release with `git`. Kizz itself knows nothing
-about GitHub.
+Kizz itself has no built-in knowledge of GitHub. This module builds on kizz's
+generic primitives (`fetch()`, `fs.read_json()`, and `run()`) to fetch GitHub's
+published IP address ranges from the Meta API, convert them into `network`
+allow-list rules, and manage Git release tags.
+
+Because `github.com` rotates across many IP addresses, a hostname rule like
+`"github.com"` can fail when a command resolves a different IP than kizz did.
+Use `github_meta()` with `github_network()` or `github_rules()` to allow
+GitHub's published CIDR blocks instead.
+
+Example:
+    ```starlark
+    load("github://Sakura-Industries-LLC/kizz//stdlib/service/github.star?ref=<tag>", "github_meta", "github_network")
+
+    env.inherit("PATH", "HOME")
+    meta = github_meta("target/stdlib/github-meta.json")
+    run("git", "fetch", "origin", network=github_network(meta, ssh=True), expect=[0])
+    ```
 """
 
+# Default GitHub Meta API endpoint used by `github_meta()`.
 META_URL = "https://api.github.com/meta"
 
-# The ports of GitHub's SSH service: 22, and 443 for SSH over the HTTPS port
-# (`ssh.github.com`), which an SSH configuration may select where port 22 is blocked.
+# Ports used by GitHub's SSH service: 22 for standard SSH, and 443 for SSH over
+# HTTPS (`ssh.github.com`), which is often used when port 22 is blocked.
 SSH_PORTS = [22, 443]
 
-# The port of GitHub's HTTPS service.
+# Port used by GitHub's HTTPS service.
 HTTPS_PORT = 443
 
 
 def github_meta(to, url=META_URL, ttl=86400, on_failure="warn", headers=None):
-    """Fetch GitHub's Meta API to the file `to` and return its JSON value.
+    """Fetch GitHub's Meta API JSON to a local file and return the parsed dict.
 
-    `to` is a file path that the caller chooses, in a directory that the
-    project's Git ignores. `url` names another server, such as a GitHub
-    Enterprise server or a test's. `ttl` and `on_failure` are those of
-    `fetch()`: the defaults ask GitHub at most once a day and use the stored
-    copy, with a warning, when GitHub gives no answer.
+    Downloads the Meta API document with `fetch()` and parses it with
+    `fs.read_json()`. Because task programs evaluate on every build (even when
+    every command is cached), the default 24-hour TTL avoids hitting GitHub's
+    anonymous rate limit on repeated builds.
+
+    Under `kizz build --offline`, the cached copy is reused without contacting
+    GitHub.
+
+    Args:
+        to: Destination file path, relative to the task directory unless
+            absolute. Choose a path inside a Git-ignored directory such as
+            `target/stdlib/github-meta.json`.
+        url: Meta API endpoint URL. Override for GitHub Enterprise Server or a
+            local test server. Defaults to `META_URL`.
+        ttl: Seconds before re-checking upstream, passed to `fetch()`. Defaults
+            to `86400` (one day).
+        on_failure: Failure handling mode passed to `fetch()`. Defaults to
+            `"warn"`, which falls back to the cached copy with a warning if
+            GitHub is unreachable (and fails if no cached copy exists).
+        headers: Optional dict of HTTP request headers passed to `fetch()`,
+            such as an `Authorization` header to raise rate limits.
+
+    Returns:
+        The decoded JSON object (`dict`) returned by the Meta API.
     """
     got = fetch(url, to, ttl=ttl, on_failure=on_failure, headers=headers)
     return fs.read_json(got.path)
 
 
 def github_cidrs(meta, keys):
-    """Return the CIDR blocks under `keys` of `meta`, in order, without duplicates.
+    """Extract deduplicated CIDR strings from one or more keys of a Meta API dict.
 
-    A key that is missing, or that does not hold a list of strings, fails the task
-    and names the key.
+    Preserves the order in which keys and CIDR blocks appear.
+
+    Args:
+        meta: Decoded Meta API dictionary, as returned by `github_meta()`.
+        keys: List of top-level keys to read from `meta` (for example,
+            `["git"]` or `["web", "api"]`).
+
+    Returns:
+        A list of unique CIDR strings in order of first appearance.
+
+    Fails:
+        If `meta` is not a dict, any requested key is missing, or a key's value
+        is not a list of strings.
     """
     seen = {}
     blocks = []
@@ -59,10 +102,24 @@ def github_cidrs(meta, keys):
 
 
 def github_rules(meta, keys, port=443, protocol="TCP"):
-    """Return the `network` rules of the blocks under `keys` of `meta`.
+    """Build kizz `network` allow-list rules from GitHub Meta API CIDR blocks.
 
-    An IPv4 block is written `PROTOCOL:a.b.c.d/n:PORT`, and an IPv6 block
-    `PROTOCOL:[x::/n]:PORT`.
+    Formats IPv4 blocks as `PROTOCOL:a.b.c.d/n:PORT` and IPv6 blocks as
+    `PROTOCOL:[x::/n]:PORT`. Because a step's `network` list is not part of its
+    cache key, upstream CIDR updates do not invalidate cached steps.
+
+    Args:
+        meta: Decoded Meta API dictionary, as returned by `github_meta()`.
+        keys: List of Meta API keys to include (for example, `["git"]` or
+            `["web", "api"]`).
+        port: Destination port number. Defaults to `443`.
+        protocol: Transport protocol (`"TCP"` or `"UDP"`). Defaults to `"TCP"`.
+
+    Returns:
+        A list of `network` rule strings suitable for `run(..., network=...)`.
+
+    Fails:
+        If any key is missing or invalid in `meta` (see `github_cidrs()`).
     """
     rules = []
     for block in github_cidrs(meta, keys):
@@ -74,11 +131,23 @@ def github_rules(meta, keys, port=443, protocol="TCP"):
 
 
 def github_network(meta, ssh=False, https=False):
-    """Return the `network` rules for reaching GitHub, from the Meta API answer `meta`.
+    """Build kizz `network` rules for reaching GitHub over SSH and/or HTTPS.
 
-    `github.com` rotates its addresses, so no rule names it: `ssh` allows the
-    `git` blocks on each of `SSH_PORTS`, and `https` the `web` blocks on
-    `HTTPS_PORT`, all over TCP. Neither gives no rules.
+    Uses GitHub's published CIDR blocks rather than `github.com` so rotating DNS
+    addresses do not cause spurious denials. When `ssh=True`, allows the `git`
+    blocks on every port in `SSH_PORTS` (22 and 443). When `https=True`, allows
+    the `web` blocks on `HTTPS_PORT` (443).
+
+    Args:
+        meta: Decoded Meta API dictionary, as returned by `github_meta()`.
+        ssh: Include TCP rules for Git over SSH (`git` blocks on `SSH_PORTS`).
+            Defaults to `False`.
+        https: Include TCP rules for HTTPS (`web` blocks on `HTTPS_PORT`).
+            Defaults to `False`.
+
+    Returns:
+        A list of `network` rule strings. Returns an empty list if both `ssh`
+        and `https` are `False`.
     """
     rules = []
     if ssh:
@@ -103,13 +172,32 @@ def _local_oid(ref):
 
 
 def github_release(version, meta=None, remote="origin", prefix="v", network=None):
-    """Tag the committed `HEAD` as `prefix + version` and push exactly that tag to `remote`; return the tag.
+    """Tag the current `HEAD` commit as `prefix + version` and push it to `remote`.
 
-    It fails when tracked files have changes, or when the local tag exists on
-    another commit; an existing tag on `HEAD` is kept, so a rerun retries the
-    push. The push uses `--no-follow-tags`. `network` is the push's rules; by
-    default `github_network(meta, ssh=True, https=True)` when `meta` is given,
-    and no network otherwise. Every other `git` command is local.
+    Creates a lightweight tag on `HEAD` if it does not already exist, or keeps
+    it if it already points to `HEAD` (so rerunning after a failed push retries
+    cleanly). Pushes only `refs/tags/<tag>` with `--no-follow-tags`. All other
+    `git` commands run locally without network access.
+
+    Args:
+        version: Version string (for example, from `crate_version()` or
+            `pyproject_version()`).
+        meta: Optional decoded Meta API dictionary from `github_meta()`. Used to
+            allow both SSH and HTTPS access to GitHub when `network` is `None`.
+        remote: Git remote name or URL to push to. Defaults to `"origin"`.
+        prefix: Prefix prepended to `version` to form the tag name. Defaults to
+            `"v"`.
+        network: Explicit `network` policy for `git push`. If `None`, defaults
+            to `github_network(meta, ssh=True, https=True)` when `meta` is
+            provided, or `False` (no network, suitable for local path or
+            `file://` remotes) otherwise.
+
+    Returns:
+        The created or pushed tag name (`prefix + version`).
+
+    Fails:
+        If tracked files have uncommitted changes, if the local tag already
+        exists on a different commit, or if any `git` command fails.
     """
     tag = prefix + version
     ref = "refs/tags/" + tag
@@ -136,13 +224,29 @@ def github_release(version, meta=None, remote="origin", prefix="v", network=None
 
 
 def github_unrelease(version, meta=None, remote="origin", prefix="v", network=None):
-    """Remove the tag `prefix + version` from `remote` and from the local repository; return the tag.
+    """Delete the release tag `prefix + version` from `remote` and locally.
 
-    It fails, and changes nothing, when the local and remote tags name
-    different objects. The remote deletion uses `--force-with-lease` on the
-    object that `git ls-remote` saw. A tag that exists in neither place is no
-    error. `meta` and `network` are as in `github_release`, for both commands
-    that reach `remote`.
+    Checks the remote tag with `git ls-remote`, deletes it with
+    `--force-with-lease` against the observed object ID, and then removes the
+    local tag with `git update-ref -d`. Succeeds without error if the tag does
+    not exist in either location.
+
+    Args:
+        version: Version string matching the tag to remove.
+        meta: Optional decoded Meta API dictionary from `github_meta()`. Used to
+            allow both SSH and HTTPS access to GitHub when `network` is `None`.
+        remote: Git remote name or URL. Defaults to `"origin"`.
+        prefix: Prefix prepended to `version` to form the tag name. Defaults to
+            `"v"`.
+        network: Explicit `network` policy for `git ls-remote` and `git push`.
+            Follows the same default rules as `github_release()`.
+
+    Returns:
+        The removed tag name (`prefix + version`).
+
+    Fails:
+        If both the local and remote tags exist and point to different Git
+        objects (making no changes in that case), or if a `git` command fails.
     """
     tag = prefix + version
     ref = "refs/tags/" + tag

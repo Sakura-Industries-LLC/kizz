@@ -26,8 +26,8 @@ The records of a build come in this order:
 
 So every selected task has a `task` record, whatever `--verbose` says, except in an interrupted build,
 where a task that the build never reached has none.
-A build that ends because kizz cannot use its cache writes no record, so `--json` then leaves standard output empty,
-and kizz's error is on standard error.
+A build that ends because kizz cannot use its cache writes no records,
+so `--json` leaves standard output empty and writes the error to standard error.
 Every record holds every field of its type, in the order this page lists them; a field without a value is `null`.
 A field that holds objects, such as `input.fields`, lists their members as `input.fields[].name`.
 Times are in seconds, with three decimals, such as `41.200`.
@@ -51,7 +51,7 @@ The version of the format: `1`.
 
 ### `build.targets`
 
-The target expression, as given on the command line, such as `"ci+check"`.
+The selected tag expression (for example, `"ci"` or `"fix+ci"`).
 
 ## `task` records
 
@@ -63,7 +63,7 @@ One run of a task that ran, as its task line shows it, or a fully cached task.
 
 ### `task.task`
 
-The task's name: its `name=`, else its heading, else its `kizz.md` and line.
+The task's name.
 
 ### `task.file`
 

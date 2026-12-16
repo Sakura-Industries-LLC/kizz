@@ -2,38 +2,40 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The error of a lookup of one name.
+//! Error type for single-hostname lookups.
 
 use crate::HostName;
 
-/// Why one resolver gave no address for one name. Each variant names the resolver,
-/// by [`crate::NameLookup::name`], for the messages.
+/// Failure returned when a resolver cannot resolve a hostname.
+///
+/// Each variant carries the resolver's display name (from
+/// [`crate::NameLookup::name`]) for diagnostic messages.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LookupError {
-    /// The resolver answered that the name has no address.
+    /// The resolver reported that the hostname has no address records.
     #[error("{resolver}: {name} has no address")]
     NotFound {
-        /// The name of the resolver.
+        /// Display name of the resolver.
         resolver: String,
-        /// The name that was looked up.
+        /// Hostname that was queried.
         name: HostName,
     },
-    /// The resolver gave no answer within its timeout.
+    /// The resolver did not respond before timing out.
     #[error("{resolver}: the lookup of {name} timed out")]
     TimedOut {
-        /// The name of the resolver.
+        /// Display name of the resolver.
         resolver: String,
-        /// The name that was looked up.
+        /// Hostname that was queried.
         name: HostName,
     },
-    /// The resolver failed, or could not be reached.
+    /// The resolver returned an error or could not be reached.
     #[error("{resolver}: the lookup of {name} failed: {reason}")]
     ServerFailure {
-        /// The name of the resolver.
+        /// Display name of the resolver.
         resolver: String,
-        /// The name that was looked up.
+        /// Hostname that was queried.
         name: HostName,
-        /// What went wrong.
+        /// Underlying failure details.
         reason: String,
     },
 }

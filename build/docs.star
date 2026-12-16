@@ -2,13 +2,15 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Build the workspace Rust API reference and make it available to Zola."""
+"""Build the workspace Rust API reference and the Starlark standard library appendix for Zola."""
 
 load("common.star", "allow", "task_env")
+load("../stdlib/language/python.star", "PYTHON_IGNORES")
 load("../stdlib/language/rust.star", "CRATES_IO", "cargo_rustdoc")
 
 
 def build_rustdoc():
+    """Generate workspace Rustdoc HTML and symlink it into `docs/static/rustdoc`."""
     task_env(
         "PATH",
         "HOME",
@@ -34,4 +36,18 @@ def build_rustdoc():
         static_dir="docs/static/rustdoc",
         index_crate="kizz_core",
         network=allow(CRATES_IO),
+    )
+
+
+def build_stdlib_docs():
+    """Generate the Standard Library Appendix pages under `docs/content/stdlib/`."""
+    task_env("PATH")
+    run(
+        "python3",
+        "-I",
+        "build/gen_stdlib_docs.py",
+        ignore=PYTHON_IGNORES,
+        always=not fs.exists("docs/content/stdlib/_index.md"),
+        stream=True,
+        expect=[0],
     )

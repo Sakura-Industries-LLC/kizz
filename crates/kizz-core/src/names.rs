@@ -2,35 +2,33 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The shared name cache of one invocation.
+//! Per-invocation in-memory DNS name cache.
 //!
-//! One [`NameCache`] serves every step of a `kizz build` or a `kizz run`. It is a
-//! lookup table and grants nothing: it holds, for each host name that a step's
-//! `network` list named, the addresses that the resolvers gave, each with its own
-//! expiry, or that the name is unresolved, and the reasons each resolver gave none.
+//! A single [`NameCache`] is shared across every step of a `kizz build` or
+//! `kizz run`. It acts purely as a lookup table (it does not grant network
+//! access by itself): for each hostname referenced in a step's `network`
+//! allow-list, it stores either the resolved IP addresses with individual
+//! expiry timestamps, or an unresolved marker along with each resolver's error.
 //!
-//! The cache is TTL aware. Every TTL has a floor, [`TTL_FLOOR`]. An address expires
-//! when the TTL of its record, after the floor, has passed since the lookup that gave
-//! it; an address that a later lookup gives again takes the later of its two
-//! expiries. The age limit of an answer is half the smallest TTL among its addresses,
-//! after the floor. The times come from a [`Clock`], which tests control.
+//! Entries are TTL-aware with a minimum floor of [`TTL_FLOOR`]. Each address
+//! expires after `max(record_ttl, TTL_FLOOR)` from the lookup that returned it;
+//! repeated lookups extend an address's expiry to the later timestamp. A cached
+//! answer is considered fresh until half of its shortest floored TTL has
+//! elapsed, measured by an injectable [`Clock`].
 //!
-//! [`NameCache::warm`] skips IP literals and names whose latest answer is within its
-//! age limit, asks every resolver for the other names at once, one thread for each
-//! resolver, waits for all of them, at most [`WARM_TIMEOUT`], and merges the union
-//! of their answers into what the cache holds. Old addresses stay until their own
-//! expiry, so the addresses of a name are the union of all its unexpired answers. A
-//! refetch that gives no address keeps the unexpired addresses, and counts as an
-//! answer with the floor TTL. A name is unresolved only when it has no unexpired
-//! address and its latest lookup gave none; it stays so for the rest of the
-//! invocation and is not asked again. A resolver whose thread cannot start, or that
-//! gives no answer in time, counts as a resolver that answered nothing for each of
-//! its names, and its reason is kept with the name.
+//! [`NameCache::warm`] skips IP literals and fresh entries, queries all
+//! configured resolvers concurrently (one thread per resolver, bounded by
+//! [`WARM_TIMEOUT`]), and merges the union of their responses. Previously
+//! resolved addresses remain valid until their own expiry, so a refetch that
+//! returns no addresses preserves unexpired entries (with a [`TTL_FLOOR`]
+//! refresh interval). A hostname becomes unresolved only when it has no
+//! unexpired addresses and the latest lookup fails across all resolvers; it
+//! remains unresolved for the rest of the invocation.
 //!
-//! A caller that asks for a name whose lookup or refetch another caller started waits
-//! for that lookup and asks nothing itself. Nothing looks a name up in the
-//! background: only [`NameCache::warm`] does. No lock is held across a lookup, and
-//! nothing is stored: the cache lives in memory only.
+//! Concurrent callers requesting a hostname whose lookup is already in flight
+//! wait for the existing request rather than issuing duplicate queries. Lookups
+//! are triggered strictly on demand via [`NameCache::warm`] with no background
+//! threads, no locks held across network I/O, and no on-disk persistence.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

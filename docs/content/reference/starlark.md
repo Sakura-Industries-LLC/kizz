@@ -265,32 +265,28 @@ Give this one command the terminal, in a task marked [`interactive`](@/reference
   It stays in kizz's process group and session, so the terminal's signals reach it, as the program of `kizz execute`.
   Only `kizz run` runs an interactive task, and before any of its program runs it checks that kizz's standard input is a terminal;
   without one, the task fails at once.
-* Errors: in a task that is not marked `interactive=true`, the call fails the task, names the call,
-  and says that the task is not marked `interactive=true`, such as
-  ``run(): interactive=True is allowed only in a task marked `interactive=true`, and the task `check` is not marked `interactive=true` ``;
-  nothing runs.
-  Together with `stdin`, it fails the task with
+* Errors: in a task that is not marked `interactive`, the call fails the task and refuses to run.
+  Together with `stdin`, it fails with
   `run(): interactive=True and stdin cannot be used together: an interactive command reads the terminal`.
-  `stream`, `always` and `untraced` together with it are no error and change nothing.
-  `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
-  `ignore` and `track` as for any [`untraced`](@/reference/starlark.md#untraced) command.
-* Result: `stdout` and `stderr` with `capture = "split"`, or `output` with `capture = "merged"`, are each the empty string.
-  `rc`, `signal` and `expect` work as for any command, and `cached` is `False`.
-* Step key: part of it, so the same command with and without the mark has two step keys.
+  `stream`, `always`, and `untraced` are accepted alongside `interactive=True` with no effect.
+  `env`, `cwd`, `expect`, `timestamps`, and `machine` work as usual; `network`, `ignore`,
+  and `track` behave as they do for [`untraced`](@/reference/starlark.md#untraced) commands.
+* Result: `stdout` and `stderr` (with `capture="split"`), or `output` (with `capture="merged"`), are empty strings.
+  `rc`, `signal`, and `expect` work as usual, and `cached` is `False`.
+* Step key: included, so the same command with and without `interactive=True` has distinct step keys.
 * Tracks: nothing.
-  The command is untraced and never cached, and its record holds no observed path and no output.
+  The command is untraced and never cached, and its record stores no observed paths or output.
 * Side effects: those of the command, every time its `run()` is reached.
 
-Every command of a task marked `interactive=true`, marked or not, is untraced and never cached,
-as if its `run()` had `untraced = True` and `always = True`: no cache check is made, no record is reused,
-also not that of an identical command earlier in the same run, and each runs every time the program reaches it,
-with `cached` always `False`.
-A command without the mark has `/dev/null`, or the text of `stdin`, as its standard input, never the terminal,
-and is captured as usual.
-`kizz why` shows each of them as untraced because the task is interactive.
-Being untraced, none of them has its network calls checked, by definition, and none needs `network = True`.
+Every command in a task marked `interactive` runs untraced and uncached
+(as if `untraced=True` and `always=True`):
+no cache check is performed, no prior record is reused
+(even for identical commands earlier in the same run), and `cached` is always `False`.
+Commands in an interactive task without `interactive=True` still receive `/dev/null`
+(or `stdin`) instead of the terminal and capture output normally.
+Because they are untraced, their network calls are not filtered and they do not need `network=True`.
 [Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
-and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check and the signals.
+and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) covers terminal checks and signal handling.
 
 ### `always`
 
@@ -735,42 +731,35 @@ Reading an attribute that the mode does not have is a Starlark error.
   such as `{"rc":0,"signal":null,"stdout":"out\n","stderr":"err\n","cached":false}`.
 * A result exists only while its task runs.
 
-Reading an attribute tracks nothing.
-Reading `rc` or `signal` checks the result, which is its one side effect.
+Reading any attribute tracks nothing.
+Reading `rc` or `signal` (directly or via `getattr`) marks the result as checked; reading `stdout`, `stderr`, `output`,
+or `cached` has no side effects and does not mark the result as checked.
 
 #### `rc`
 
-The exit code, an integer, or `None` when a signal killed the command.
-It takes no parameters and tracks nothing.
-Reading it, as an attribute or with `getattr`, checks the result, which is its one side effect.
+The exit code (`int`), or `None` if the command was killed by a signal.
 
 #### `signal`
 
-The number of the signal that killed the command, an integer, or `None` when it exited.
-It takes no parameters and tracks nothing.
-Reading it, as an attribute or with `getattr`, checks the result, which is its one side effect.
+The terminating signal number (`int`), or `None` if the command exited normally.
 
 #### `stdout`
 
-The command's standard output, a string, with `capture = "split"`.
-The bytes are decoded as UTF-8, with invalid bytes replaced by U+FFFD; the cache keeps the raw bytes.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+The command's standard output (`str`, available with `capture="split"`).
+Decoded as UTF-8 with invalid bytes replaced by U+FFFD; the cache keeps the raw bytes.
 
 #### `stderr`
 
-The command's standard error, a string, with `capture = "split"`, decoded as `stdout` is.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+The command's standard error (`str`, available with `capture="split"`), decoded like `stdout`.
 
 #### `output`
 
-Both output streams in the order they were written, a string, with `capture = "merged"`, decoded as `stdout` is.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+Merged standard output and standard error in write order (`str`, available with `capture="merged"`), decoded like `stdout`.
 
 #### `cached`
 
-Whether kizz returned a recorded result instead of running the command for this call: a bool.
-It is `True` for a cache hit, and for a result that the same build returns again, such as that of an `always` step in a later pass.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+`True` if kizz returned a stored result instead of executing the command
+(either a cache hit or a repeated result within the same build, such as an `always` step on a later pass); `False` otherwise.
 
 ### Checking a result
 
@@ -1104,53 +1093,43 @@ None of them is part of the task program's hash: a value reaches a step key only
 
 ### `task.dir`
 
-The task directory, the absolute directory of the task's `kizz.md`, as a string.
-It is the directory that relative paths of `run()`, `env` and `fs` are resolved against.
-It takes no parameters, tracks nothing and has no side effect.
+Absolute directory containing the task's `kizz.md` (`str`), used as the base for relative paths in `run()`, `env`, and `fs`.
+All `task.*` attributes are read-only, track nothing, and have no side effects.
 
 ### `task.file`
 
-The absolute path of the task's `kizz.md`, as a string.
-It takes no parameters, tracks nothing and has no side effect.
+Absolute path to the task's `kizz.md` (`str`).
 
 ### `task.line`
 
-The line of the block's opening fence in its `kizz.md`, counting from 1, as an int.
-It takes no parameters, tracks nothing and has no side effect.
+1-based line number of the block's opening fence in `kizz.md` (`int`).
 
 ### `task.name`
 
-The task's required name from its opening fence, as a string.
-It takes no parameters, tracks nothing, and has no side effect.
+The task's required name from its opening fence (`str`).
 
 ### `task.heading`
 
 The task's matched Markdown heading above the block
-(from `doc="..."`, name matching, or the nearest heading above), as plain text, or `None` when no heading is above it.
-It takes no parameters, tracks nothing, and has no side effect.
+(from `doc="..."`, name matching, or the nearest heading above) as plain text, or `None` if there is no heading above it.
 
 ### `task.tags`
 
-The canonical lowercase build tags on the block (`tags=[...]`), as a list of strings, in the order written and without repeats.
-Empty for a task without `tags=`.
-It takes no parameters, tracks nothing, and has no side effect.
+Canonical lowercase build tags on the block (`tags=[...]`) as a list of strings, in written order without duplicates
+(empty if `tags=` is omitted).
 
 ### `task.selected`
 
-The requested build tags that selected the task, as a list of canonical lowercase strings, in the order given to `kizz build`.
-This is the intersection of the requested tags and `task.tags`.
+Requested build tags that selected this task, as a list of canonical lowercase strings in the order passed to `kizz build`
+(the intersection of requested tags and `task.tags`).
 For `kizz build fix check ci`, a task with `tags=[fix,ci]` sees `["fix", "ci"]` and a task with `tags=[ci]` sees `["ci"]`.
-A task that supports both modes can branch on `"fix" in task.selected`.
-Under `kizz run`, it is an empty list.
-It takes no parameters, tracks nothing, and has no side effect.
+A shared task can branch on `"fix" in task.selected`.
+Empty under `kizz run`.
 
 ### `task.args`
 
-The task's arguments, the words after `--` of `kizz run`, as a list of strings.
-Under `kizz build` it is an empty list.
-The arguments are not part of the task program's hash: they reach commands only through what the program does with them.
-An argument that the program passes to a command is part of that command's step key, so a new value gives it another step key.
-It takes no parameters, tracks nothing and has no side effect.
+Arguments passed after `--` to `kizz run`, as a list of strings (empty under `kizz build`).
+`task.args` is not part of the task program's hash; arguments affect step keys only when passed to a command.
 
 ```starlark
 who = task.args[0] if task.args else "world"
@@ -1235,6 +1214,22 @@ print(len(files), "sources", debug=True)
 ```text
 lint  kizz.md:42  pass 1: 17 sources
 lint  kizz.md:42  pass 2: 17 sources
+```
+
+## `gethostname()`
+
+`gethostname()` returns the local machine's hostname
+(from `/proc/sys/kernel/hostname`, with trailing whitespace trimmed) as a string.
+
+* Parameters: none.
+* Works both inside a task body and while loading a Starlark module.
+* Useful for explicitly allowing the local host in a [`network`](@/reference/starlark.md#network) allow-list
+  (for example, `network=[gethostname()]` or `network=["TCP:" + gethostname() + ":8080"]`).
+* Tracks: nothing.
+* Side effects: none.
+
+```starlark
+run("curl", "https://" + gethostname() + "/health", network=[gethostname()], expect=[0])
 ```
 
 ## `fail()`

@@ -2,28 +2,53 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Helpers for Rust projects built with Cargo, built only on kizz's generic primitives.
+"""Helpers for Rust projects built with Cargo.
 
-Every helper runs Cargo, or a Cargo subcommand, with `run()` and passes
-`ignore=cargo_ignores()` plus the caller's own patterns. The caller chooses the
-task environment, the arguments, the `network` rules and every other option of
-`run()`; the helpers only default `expect` to `[0]` and `stream` to `True`.
+Every command helper wraps `run()` with `ignore=cargo_ignores()` merged with any
+caller-supplied `ignore` patterns, and defaults to `expect=[0]` and
+`stream=True` (except `cargo_metadata()` and `crate_version()`, which default to
+`stream=False`).
+
+Callers remain in control of the task environment (`env.inherit()` / `env.set()`),
+CLI arguments, `network` rules, and all other `run()` keyword options.
+
+Example:
+    ```starlark
+    load("github://Sakura-Industries-LLC/kizz//stdlib/language/rust.star?ref=<tag>", "CRATES_IO", "cargo_clippy", "crate_version")
+
+    env.inherit("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME")
+    cargo_clippy("--workspace", "--all-targets", lints=["-D", "warnings"], network=CRATES_IO)
+    print(crate_version("my-crate"))
+    ```
 """
 
-# Cargo's sparse index and crate downloads, for a project whose `.cargo/config`
-# replaces no crates.io source.
+# Network allow-list hosts for crates.io's sparse index and crate downloads.
+# Suitable for projects that do not replace the default crates.io source in
+# `.cargo/config.toml`.
 CRATES_IO = ["index.crates.io", "static.crates.io"]
 
 
 def cargo_ignores(target_dir=None, cargo_home=None):
-    """Return the patterns of Cargo's mutable bookkeeping and compiler intermediates.
+    """Return `ignore` patterns for Cargo's internal bookkeeping and build intermediates.
 
-    They cover, for every profile and target triple under `target_dir`, what
-    Cargo writes and reads again within one command, and Cargo's global cache
-    database under `cargo_home`. `target_dir` defaults to the task's
-    `CARGO_TARGET_DIR`, else `target`; `cargo_home` to the task's `CARGO_HOME`,
-    else `$HOME/.cargo` when the task has a `HOME`. Final binaries in a profile
-    directory, such as `target/release/<name>`, match no pattern and stay tracked.
+    Covers Cargo's compiler probe files, lock markers, `deps/`, `.fingerprint/`,
+    `incremental/`, build-script bookkeeping and `out/` directories, and
+    `*.rlib`/`*.rmeta`/`*.d` intermediates across all profiles and target
+    triples under `target_dir`, plus Cargo's `.global-cache` SQLite files under
+    `cargo_home`.
+
+    Final binaries in profile directories (such as `target/release/<name>`) do
+    not match any ignore pattern and remain tracked as dependencies and outputs.
+
+    Args:
+        target_dir: Path to Cargo's target directory. Defaults to the task's
+            `CARGO_TARGET_DIR` environment variable, or `"target"` if unset.
+        cargo_home: Path to Cargo's home directory. Defaults to the task's
+            `CARGO_HOME` environment variable, or `"$HOME/.cargo"` when `HOME`
+            is set.
+
+    Returns:
+        A list of glob patterns to pass to `run(..., ignore=...)`.
     """
     if target_dir == None:
         target_dir = env.get("CARGO_TARGET_DIR", "target")
@@ -55,18 +80,41 @@ def cargo_ignores(target_dir=None, cargo_home=None):
 
 
 def cargo(*args, program="cargo", ignore=[], expect=[0], stream=True, **options):
-    """Run `program` (Cargo by default) with `args`, ignoring `cargo_ignores()` and `ignore`.
+    """Run Cargo (or a Cargo-adjacent tool) with `cargo_ignores()` applied.
 
-    Every other keyword argument goes to `run()`, whose result it returns.
+    This is the base helper used by all other command wrappers in this module.
+
+    Args:
+        *args: Positional arguments passed to `program` (lists are flattened by
+            `run()`).
+        program: Executable name or path to invoke. Defaults to `"cargo"`.
+        ignore: Additional ignore patterns appended to `cargo_ignores()`.
+            Defaults to `[]`.
+        expect: Accepted exit codes passed to `run()`. Defaults to `[0]`.
+        stream: Whether to stream command output live. Defaults to `True`.
+        **options: Additional keyword arguments forwarded directly to `run()`
+            (such as `network`, `env`, `always`, or `untraced`).
+
+    Returns:
+        The `run_result` returned by `run()`.
     """
     return run(program, args, ignore=cargo_ignores() + ignore, expect=expect, stream=stream, **options)
 
 
 def cargo_metadata(locked=False, stream=False, **options):
-    """Return the decoded output of `cargo metadata --no-deps --format-version 1`, with `--locked` when asked.
+    """Run `cargo metadata --no-deps --format-version 1` and return the parsed JSON.
 
-    It resolves no dependency and needs no network. It does not stream unless `stream=True`; every other keyword
-    argument goes to `cargo()`.
+    Because `--no-deps` does not resolve external dependencies, this command
+    does not require network access.
+
+    Args:
+        locked: Pass `--locked` to require an up-to-date `Cargo.lock`. Defaults
+            to `False`.
+        stream: Whether to stream stdout/stderr live. Defaults to `False`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The decoded metadata dictionary (`dict`).
     """
     locked_args = ["--locked"] if locked else []
     result = cargo("metadata", "--no-deps", "--format-version", "1", locked_args, stream=stream, **options)
@@ -74,9 +122,18 @@ def cargo_metadata(locked=False, stream=False, **options):
 
 
 def crate_version(package, locked=False, **options):
-    """Return the version of the workspace package `package`, from `cargo_metadata()`.
+    """Look up the version string of a workspace package via `cargo_metadata()`.
 
-    A workspace without that package fails the task and names it.
+    Args:
+        package: Name of the Cargo package in the current workspace.
+        locked: Pass `--locked` to `cargo metadata`. Defaults to `False`.
+        **options: Additional keyword arguments forwarded to `cargo_metadata()`.
+
+    Returns:
+        The package's version string (for example, `"0.1.0"`).
+
+    Fails:
+        If `package` is not found in the workspace's Cargo metadata.
     """
     for entry in cargo_metadata(locked=locked, **options)["packages"]:
         if entry["name"] == package:
@@ -85,40 +142,110 @@ def crate_version(package, locked=False, **options):
 
 
 def cargo_fmt(check=False, toolchain=None, **options):
-    """Run `cargo fmt --all`, with `-- --check` when `check`, on `+toolchain` when given."""
+    """Run `cargo fmt --all` to format or check Rust source files.
+
+    Does not require network access.
+
+    Args:
+        check: If `True`, pass `-- --check` to verify formatting without
+            modifying files. Defaults to `False`.
+        toolchain: Optional rustup toolchain name (such as `"nightly"`), passed
+            as `+<toolchain>` before `fmt`. Defaults to `None`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The `run_result` returned by `cargo()`.
+    """
     toolchain_args = ["+" + toolchain] if toolchain else []
     check_args = ["--", "--check"] if check else []
     return cargo(toolchain_args, "fmt", "--all", check_args, **options)
 
 
 def cargo_clippy(*args, lints=[], **options):
-    """Run `cargo clippy` with `args`, then `--` and `lints` when there are any, such as `["-D", "warnings"]`."""
+    """Run `cargo clippy` with optional rustc/clippy lint flags.
+
+    Args:
+        *args: Positional arguments passed to `cargo clippy` (such as
+            `"--workspace"`, `"--all-targets"`).
+        lints: Extra lint arguments appended after `--` (for example,
+            `["-D", "warnings"]`). Defaults to `[]`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The `run_result` returned by `cargo()`.
+    """
     lint_args = ["--"] + lints if lints else []
     return cargo("clippy", args, lint_args, **options)
 
 
 def cargo_test(*args, **options):
-    """Run `cargo test` with `args`."""
+    """Run `cargo test` with `cargo_ignores()` applied.
+
+    Args:
+        *args: Positional arguments passed to `cargo test`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The `run_result` returned by `cargo()`.
+    """
     return cargo("test", args, **options)
 
 
 def cargo_build(*args, **options):
-    """Run `cargo build` with `args`."""
+    """Run `cargo build` with `cargo_ignores()` applied.
+
+    Args:
+        *args: Positional arguments passed to `cargo build`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The `run_result` returned by `cargo()`.
+    """
     return cargo("build", args, **options)
 
 
 def cargo_doc(*args, **options):
-    """Run `cargo doc` with `args`; pass `env={"RUSTDOCFLAGS": ...}` for rustdoc flags."""
+    """Run `cargo doc` with `cargo_ignores()` applied.
+
+    Pass `env={"RUSTDOCFLAGS": "..."}` in `**options` to set rustdoc flags, or
+    use `cargo_rustdoc()` for automatic `RUSTDOCFLAGS`, missing-output guards,
+    and static-directory symlinking.
+
+    Args:
+        *args: Positional arguments passed to `cargo doc`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The `run_result` returned by `cargo()`.
+    """
     return cargo("doc", args, **options)
 
 
 def cargo_rustdoc(*args, static_dir=None, index_crate=None, rustdocflags="-D warnings", env=None, **options):
-    """Run `cargo doc` with `args` and return Cargo's doc directory, `<target_directory>/doc`.
+    """Build Rustdoc HTML with `cargo doc` and optionally symlink it for a site generator.
 
-    `rustdocflags`, unless `None`, is set as `RUSTDOCFLAGS` over the caller's `env`.
-    With `index_crate`, the command runs with `always = True` while `<doc_dir>/<index_crate>/index.html` is missing,
-    else with the caller's `always`.
-    With `static_dir`, the path `static_dir` becomes a symbolic link to the doc directory, replaced only when it points elsewhere.
+    Determines Cargo's output directory (`<target_directory>/doc`) from
+    `cargo_metadata()`, runs `cargo doc`, and optionally creates or updates a
+    symlink at `static_dir` pointing to that directory.
+
+    Args:
+        *args: Positional arguments passed to `cargo doc` (such as
+            `"--workspace"`, `"--no-deps"`).
+        static_dir: Optional path to create as a symlink to `<target_directory>/doc`
+            (for example, `"docs/static/rustdoc"`). Replaced only if it does not
+            already point to the doc directory. Defaults to `None`.
+        index_crate: Optional crate module name (with underscores, such as
+            `"kizz_core"`). If `<doc_dir>/<index_crate>/index.html` is missing,
+            forces `always=True` so a stale cache hit cannot leave the generated
+            docs absent. Defaults to `None`.
+        rustdocflags: Value for `RUSTDOCFLAGS` merged over `env`, or `None` to
+            leave `RUSTDOCFLAGS` unset. Defaults to `"-D warnings"`.
+        env: Optional dict of per-command environment overrides. Defaults to
+            `None`.
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The path to Cargo's generated doc directory (`<target_directory>/doc`).
     """
     doc_dir = cargo_metadata()["target_directory"] + "/doc"
     doc_env = dict(env or {})
@@ -135,8 +262,16 @@ def cargo_rustdoc(*args, static_dir=None, index_crate=None, rustdocflags="-D war
 
 
 def cargo_deny(program, *checks, **options):
-    """Run cargo-deny's `program check` with `checks`, such as `"bans"` or `"advisories"`.
+    """Run `cargo-deny` checks with `cargo_ignores()` applied.
 
-    The caller resolves `program`, an executable path or name, as its own tooling dictates.
+    Args:
+        program: Path or executable name of `cargo-deny` (resolved by the caller,
+            for example via mise or `PATH`).
+        *checks: One or more check names passed to `program check` (such as
+            `"advisories"`, `"bans"`, `"licenses"`, `"sources"`).
+        **options: Additional keyword arguments forwarded to `cargo()`.
+
+    Returns:
+        The `run_result` returned by `cargo()`.
     """
     return cargo("check", checks, program=program, **options)

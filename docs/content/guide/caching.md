@@ -57,20 +57,15 @@ Each step's record is stored under a *step key*, a hash of everything that is kn
 * the capture mode, the `ignore` and `track` patterns, whether `timestamps` is set, and the `machine` names;
 * the occurrence number, which counts identical commands earlier in the same task run.
 
-A change to any of these makes a new key, which has no record yet, so the step runs.
-`always`, `stream`, `expect` and `network` are not in the key: they change what kizz does with a step, not what the command does.
-So `network` is not a dependency: changing it never runs a cached step again, and a cache hit runs nothing and checks nothing.
-Task options are not in it either.
-Neither are the addresses that the names of a `network` list resolve to,
-nor the DNS servers of [`--dns-server`](@/reference/command-line.md#dns-server) and `KIZZ_DNS_SERVERS`:
-changing them runs nothing again, and a cache hit looks no name up.
-Kizz looks names up only for a step whose cache check missed, just before its command starts,
-into a name cache in memory that the steps of one `kizz build` or `kizz run` share and that is never stored.
-Each address keeps the TTL of its answer, at least 30 seconds;
-a name whose answer is older than half its TTL is looked up again when a step needs it,
-and old addresses stay allowed until their own TTL has passed, so a step's list is the union of the unexpired answers,
-fixed when its command starts.
-[Names in rules](@/reference/starlark.md#names-in-rules) gives the details.
+A change to any of these produces a new key with no existing record, so the step runs.
+`always`, `stream`, `expect`, and `network` are not part of the key:
+they control how kizz runs or checks a step rather than what the command does.
+Because `network` is not in the key, changing allow-lists, resolved DNS addresses, or DNS servers
+([`--dns-server`](@/reference/command-line.md#dns-server) and `KIZZ_DNS_SERVERS`)
+never invalidates a cached step, and cache hits perform no DNS lookups.
+Kizz resolves hostnames only on a cache miss, right before starting the command, using an in-memory per-invocation name cache
+(see [Names in rules](@/reference/starlark.md#names-in-rules)).
+Task options are not part of the step key either.
 
 Keys use the absolute directory of each task, not the directory where kizz started.
 So building deep in a tree and then several directories higher reuses the results already built below.
@@ -117,7 +112,7 @@ Each of these runs a command, and its explanation says which one did:
 * the machine state that the step names changed, with each old and new value;
 * the command is marked `always`;
 * its task is marked `cache=never`;
-* its task is marked `interactive=true`, so it is untraced and runs every time;
+* its task is marked `interactive`, so it is untraced and runs every time;
 * `kizz run --no-cache` was given;
 * the previous run could not be cached, and why.
 
@@ -151,7 +146,7 @@ The kinds are those that kizz [recorded](#what-kizz-records) for the path, with 
 * `missing` means the command looked for the path and did not find it, and now it appeared.
 * `write` is listed only for a path that the command also wrote, so that its change is the build's own doing,
   or for one that it only wrote.
-* `unknown` means the record holds no kind for the path.
+* `unknown` means the record does not include an access kind for the path.
 
 A path used several ways lists every kind, strongest first, such as `read+probe` or `read+write`, and the first is its summary kind,
 which the status counts.
@@ -168,10 +163,9 @@ what a change can mean for the command's result and what an ignore pattern for i
 
 ## Results that are not cached
 
-Some results are never a cache hit in a later build: their commands run again in the next build that reaches them.
-The reason is that the previous run could not be cached, and why, except for a command marked `always`,
-a task marked `cache=never` or `interactive=true` and a step under `kizz run --no-cache`, whose reason is that marking or option,
-because kizz checks it first.
+Some results are never reused as cache hits in later builds and will re-run the next time they are reached.
+The explanation reports why the previous run could not be cached
+(unless `always`, `cache=never`, `interactive`, or `kizz run --no-cache` takes precedence because kizz checks those first).
 Within one build, a later pass runs such a command again only if a path that it touched changed:
 
 * a command that a signal killed, including an interrupted one;
@@ -185,7 +179,7 @@ Until such a path changes, a later pass of the build returns the same result, wi
 and a command that could not start fails its task again with the same error.
 A run in which something other than the command changed a file it read gets a loud warning.
 A command whose program is missing or not executable fails its task, and runs again once the program appears.
-A tracer failure fails its task and leaves no record, and no later pass of the same build runs that command again.
+A tracer failure fails its task without writing a record, and later passes of the same build do not re-run that command.
 The next build that reaches it decides as if that run had not happened: an older record of the step stays,
 and is used again if its inputs match.
 
@@ -197,7 +191,7 @@ Kizz decides whether such a file changed by its content alone,
 comparing the hash before the command's first write of it with the hash after the run,
 never by an open for writing or a touched timestamp.
 
-* When every such file has the same content, nothing changed: the result is cached, and no pass follows because of it.
+* When every such file has the same content, nothing changed: the result is cached and triggers no extra pass.
 * When the content of one changed, the result is recorded with the new state,
   and the step runs once more when a pass next reaches it, normally the next pass of the same build.
   If the second run leaves the file alone, or rewrites it with the same content, the build settles.

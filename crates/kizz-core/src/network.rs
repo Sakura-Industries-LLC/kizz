@@ -2,27 +2,26 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The network policy of a step: the `network` argument of `run()`.
+//! Per-step network policy (`run(..., network=...)`).
 //!
-//! `network=False`, the default, is [`NetworkPolicy::Deny`]; `network=True` is
-//! [`NetworkPolicy::AllowAll`]; a list of rules is [`NetworkPolicy::Rules`]. A rule
-//! is written `[PROTO:]HOST[:PORT]` ("Network policy of commands" in
-//! `architecture.md`):
+//! `network=False` (the default) maps to [`NetworkPolicy::Deny`],
+//! `network=True` maps to [`NetworkPolicy::AllowAll`], and a list of rule
+//! strings maps to [`NetworkPolicy::Rules`]. Each rule has the form
+//! `[PROTO:]HOST[:PORT]` (see "Network policy of commands" in `architecture.md`):
 //!
-//! * PROTO is `TCP`, `UDP` or `ANY`, in any case, and defaults to `ANY`;
-//! * HOST is an IPv4 address, an IPv6 address, a block of addresses in CIDR form
-//!   (`140.82.112.0/20`, `2a0a:a440::/29`), or a host name; an IPv6 address or block with
-//!   a port is written in brackets, `[2001:db8::1]:22`, `[2a0a:a440::/29]:22`, and a bare
-//!   IPv6 address or block takes no port;
-//! * PORT is 1 to 65535 and defaults to 443.
+//! * `PROTO` is `TCP`, `UDP`, or `ANY` (case-insensitive; defaults to `ANY`).
+//! * `HOST` is an IPv4 address, an IPv6 address, a CIDR block (`140.82.112.0/20`,
+//!   `2a0a:a440::/29`), or a hostname. IPv6 addresses and blocks with a port must be
+//!   bracketed (`[2001:db8::1]:22`, `[2a0a:a440::/29]:22`); bare IPv6 literals cannot
+//!   include a port.
+//! * `PORT` is `1..=65535` (defaults to `443`).
 //!
-//! A host name is lower-cased and kept without a trailing dot. A wildcard, such as
-//! `*.example.com`, is not a host name. A block's prefix is 0 to 32 for IPv4 and 0
-//! to 128 for IPv6, its host bits are clear, and it is not a block of IPv4-mapped
-//! IPv6 addresses. [`NetworkRule::parse`] rejects every
-//! invalid rule with a [`RuleError`] that names the rule and the problem.
+//! Hostnames are lower-cased with any trailing dot stripped; wildcards such as
+//! `*.example.com` are rejected. CIDR prefix lengths must be `0..=32` (IPv4) or
+//! `0..=128` (IPv6) with host bits cleared, and IPv4-mapped IPv6 ranges are
+//! rejected. [`NetworkRule::parse`] reports invalid rules via [`RuleError`].
 //!
-//! The policy is never part of a step's key and is never stored.
+//! Network policy is excluded from step keys and is never persisted.
 
 use std::{
     fmt,
@@ -35,7 +34,7 @@ use kizz_trace::{AllowEntry, AllowList, AllowedProtocol, full_prefix, network_ad
 
 use crate::names::NameCache;
 
-/// The port of a rule that names none.
+/// Default port when a network rule omits `:PORT`.
 pub const DEFAULT_PORT: u16 = 443;
 
 /// The longest host name, without a trailing dot, in characters.

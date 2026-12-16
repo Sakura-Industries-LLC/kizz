@@ -12,6 +12,6 @@ The reference describes each part of kizz that a user can name: commands, option
 * [Environment variables](@/reference/environment.md): every environment variable that kizz reads.
 * [The kizz execute report](@/reference/execute-report.md): the report formats and every JSON field.
 * [The kizz build records](@/reference/build-report.md): the records of `kizz build --json` and `--output`, and every field.
-* [The kizz.md format](@/reference/kizz-md.md): task blocks, targets and task options.
+* [The kizz.md format](@/reference/kizz-md.md): task blocks, tags, and task options.
 * [Starlark API](@/reference/starlark.md): every function and member that kizz adds to Starlark.
 * [The .kizz.json file](@/reference/kizz-json.md): the learned build order kept with the project, and its JSON Schema.

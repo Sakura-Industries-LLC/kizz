@@ -8,42 +8,42 @@ This page lists every command of `kizz` and every option, with what each does, i
 ## Overview
 
 ```text
-kizz [--color=<auto|always|never>] [--quiet] [--no-banner] [-v] <command> ...
+kizz [--color=<auto|always|never>] [--banner] [-v] <command> ...
 ```
 
 These are the commands:
 
-* [`kizz build`](#kizz-build) runs the tasks of one or more targets.
-* [`kizz why`](#kizz-why) prints why each command of the most recent build ran or was cached.
-* [`kizz list`](#kizz-list) lists the tasks that kizz discovers.
+* [`kizz build`](#kizz-build) runs tasks matching one or more build tags.
+* [`kizz why`](#kizz-why) explains why each command in the most recent build ran or was cached.
+* [`kizz list`](#kizz-list) lists runnable tasks and build tags discovered under the current directory.
 * [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset) clean up the cache,
   and [`kizz cache optimize`](#kizz-cache-optimize) compacts it.
 * [`kizz execute`](#kizz-execute) runs any program under the tracer and writes a report of what it touched.
-* [`kizz run`](#kizz-run) runs one task by its name.
+* [`kizz run`](#kizz-run) runs one runnable task by name.
+* [`kizz completions`](#kizz-completions) prints shell tab-completion scripts for bash, zsh, and fish.
 * [`kizz graph`](#kizz-graph) and [`kizz image`](#kizz-image) are planned: they are parsed, but not implemented yet.
 
-Each section below gives a command's synopsis, each option and positional argument with its default, the command's output,
-its exit statuses and examples.
-The examples use the `kizz.md` below, in the directory `/tmp/ref/demo`, beside a file `notes.txt` that holds `one two three`.
-They pass `--no-banner`, so they show only what the command itself prints, and process IDs are those of one machine.
+Each section below gives a command's synopsis, options, positional arguments, output, exit statuses, and examples.
+The examples use the `kizz.md` below in `/tmp/ref/demo`, alongside a `notes.txt` file containing `one two three`.
+Process IDs shown are illustrative.
 
 ````markdown
 # Hello
 
 ## Count the words
 
-```starlark ci name=count
+```starlark count tags=[ci] runnable
 env.inherit("PATH")
-count = run("wc", "-w", "notes.txt", expect = [0])
+count = run("wc", "-w", "notes.txt", expect=[0])
 fs.write("out/count.txt", count.stdout)
 ```
 
 ## Greet
 
-```starlark name=greet
+```starlark greet runnable
 env.inherit("PATH")
 who = task.args[0] if task.args else "world"
-run("echo", "hello,", who, expect = [0])
+run("echo", "hello,", who, expect=[0])
 ```
 ````
 
@@ -69,7 +69,7 @@ The global options work with every command.
 They may come before the command or among the command's own options and arguments, but not after `--`.
 
 ```text
-kizz [--color=<auto|always|never>] [--quiet] [--no-banner] [-v] <command> ...
+kizz [--color=<auto|always|never>] [--banner] [-v] <command> ...
 kizz --help
 kizz --version
 ```
@@ -989,61 +989,57 @@ Prints the help of `kizz list` and exits with 0.
 
 ### Output
 
-* One line for each task, in discovery order: its `kizz.md` and line, its heading in parentheses when a heading is above it,
-  its targets in brackets, and its task options, such as `name=count`, `cache=never` or `interactive=true`.
-* At the end of the line of every task that has a name, which [`kizz run`](#kizz-run) can run,
-  `; runnable, interactive` for a task marked `interactive=true`, or `; runnable, not interactive`.
-  The line of a task without a name has no addition.
-  An interactive task has no target, so a target expression never lists it.
-* A summary: the number of tasks and of `kizz.md` files, or, with targets, how many of the tasks they select.
-* Discovery warnings, such as the one for a block with neither a target nor a name, on standard error.
+By default, `kizz list` prints a grouped overview of runnable tasks
+and build tags with one-line summaries from their Markdown documentation.
+With `--raw`, it prints one line per discovered task in discovery order: its `kizz.md` path and line number, heading in parentheses,
+tags in brackets, and options (`runnable`, `cache=never`, `interactive`), followed by a summary count.
+Discovery warnings are written to standard error.
 
 ### Exit statuses
 
 * 0 when the tasks are listed.
-* 2 for an invalid target expression and for a configuration error in any `kizz.md`, which kizz prints with every warning,
-  and for kizz's own errors, such as a current directory that it cannot read.
+* 2 for a configuration error in any `kizz.md` or an I/O error reading the current directory.
 
 ### Examples
 
 ```sh
-kizz --no-banner list
+kizz list --raw
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
-kizz.md:13 (Greet) [] name=greet; runnable, not interactive
+kizz.md:5 (Count the words) [ci] count runnable
+kizz.md:13 (Greet) [] greet runnable
 2 tasks in 1 kizz.md file.
 ```
 
 ```sh
-kizz --no-banner list ci
+kizz list --raw ci
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:5 (Count the words) [ci] count runnable
 1 of 2 tasks selected by `ci`.
 ```
 
-With an interactive task added at the end of the `kizz.md`:
+With an interactive task added at the end of `kizz.md`:
 
 ````markdown
 ## Shell
 
-```starlark name=shell interactive=true
+```starlark shell runnable interactive
 env.inherit("PATH")
-run("sh", interactive = True)
+run("sh", interactive=True)
 ```
 ````
 
 ```sh
-kizz --no-banner list
+kizz list --raw
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
-kizz.md:13 (Greet) [] name=greet; runnable, not interactive
-kizz.md:21 (Shell) [] name=shell interactive=true; runnable, interactive
+kizz.md:5 (Count the words) [ci] count runnable
+kizz.md:13 (Greet) [] greet runnable
+kizz.md:21 (Shell) [] shell runnable interactive
 3 tasks in 1 kizz.md file.
 ```
 

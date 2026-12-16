@@ -2,38 +2,32 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The kizz name lookup through DNS, with `hickory-resolver`.
+//! DNS hostname resolution backed by `hickory-resolver`.
 //!
-//! [`DnsLookup`] implements [`kizz_resolve::NameLookup`] for one resolver:
+//! [`DnsLookup`] implements [`kizz_resolve::NameLookup`] for a single resolver:
 //!
-//! * [`DnsLookup::system`] is the system resolver: the nameservers and options of
-//!   `/etc/resolv.conf`, and the names of `/etc/hosts`.
-//! * [`DnsLookup::server`] is one extra server that `--dns-server` names, plain DNS (UDP,
-//!   and TCP when an answer is truncated), UDP only, TCP only, DNS over TLS or DNS over
-//!   HTTPS at `/dns-query`.
+//! * [`DnsLookup::system`] uses `/etc/resolv.conf` and `/etc/hosts`.
+//! * [`DnsLookup::server`] queries an extra `--dns-server` over plain DNS (UDP with TCP
+//!   fallback), UDP-only, TCP-only, DNS over TLS (`DoT`), or DNS over HTTPS (`DoH` at
+//!   `/dns-query`).
 //!
-//! TLS goes through `rustls` with the cryptography of `aws-lc-rs`, which the HTTP
-//! fetcher uses too; `ring` is not built. The trusted certificates are those of
-//! `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set in the environment that
-//! kizz was given, and otherwise those of the system trust store. A server's
-//! certificate is verified against its IP address unless the spec names a host with
-//! `#tls-name`.
+//! TLS uses `rustls` with `aws-lc-rs` (matching the HTTP fetcher; `ring` is not
+//! built). Trusted roots come from `SSL_CERT_FILE` / `SSL_CERT_DIR` when set in
+//! the caller's environment, or the system trust store otherwise. Server
+//! certificates are verified against the server IP unless `#tls-name` is given.
 //!
-//! Each resolver runs a tokio runtime with one thread, its own, which
-//! [`kizz_threads::spawn`] starts: a start that fails is a [`DnsError`], never a
-//! panic, and the runtime starts no other thread. A lookup asks for A and AAAA
-//! records together and runs the names of a batch concurrently on that runtime,
-//! within [`kizz_resolve::LOOKUP_TIMEOUT`]. Each address comes with the TTL of its
-//! record as hickory gives it: the time left for an answer from hickory's own cache,
-//! and one day for a name of `/etc/hosts`.
+//! Each resolver owns a single-threaded Tokio runtime spawned via
+//! [`kizz_threads::spawn`], returning [`DnsError`] rather than panicking if
+//! thread creation fails, without spawning additional worker threads. A batch
+//! lookup resolves A and AAAA records concurrently within
+//! [`kizz_resolve::LOOKUP_TIMEOUT`], returning remaining TTLs from hickory's
+//! cache (or 24 hours for `/etc/hosts` entries).
 //!
-//! [`DnsLookup::system_at`] is a system resolver of a given resolver configuration
-//! and port, without `/etc/hosts`: the `kizz` binary uses it only in its debug
-//! builds, for the developer variable with which its end-to-end tests replace the
-//! system configuration. The feature `testing` opens `DnsLookup::system_with` and
-//! `DnsLookup::server_with`, with which the crate's own tests give a resolver
-//! configuration and a port, the trusted certificates and the timeout, so that no
-//! test reads the real system configuration. The `kizz` binary never enables it.
+//! [`DnsLookup::system_at`] creates a system resolver from explicit
+//! `resolv.conf` text and a custom port without reading `/etc/hosts` (used by
+//! debug builds for test overrides). The `testing` feature additionally exposes
+//! `DnsLookup::system_with` and `DnsLookup::server_with` for unit tests with
+//! custom certificates and timeouts; the `kizz` binary does not enable it.
 
 mod config;
 mod error;
@@ -61,15 +55,14 @@ pub struct DnsLookup {
 }
 
 impl DnsLookup {
-    /// The system resolver: the nameservers and options of `/etc/resolv.conf` and the
-    /// names of `/etc/hosts`.
+    /// Create the system resolver from `/etc/resolv.conf` and `/etc/hosts`.
     ///
-    /// A `resolv.conf` that is missing, unreadable or names no nameserver leaves a
-    /// resolver that answers from `/etc/hosts` only, and fails every other name.
+    /// If `/etc/resolv.conf` is missing, unreadable, or contains no nameservers,
+    /// the resolver answers only from `/etc/hosts` and fails all other lookups.
     ///
     /// # Errors
     ///
-    /// A [`DnsError`] when the resolver's thread or runtime cannot start.
+    /// Returns [`DnsError`] if the worker thread or runtime fails to start.
     pub fn system() -> Result<Self, DnsError> {
         Self::start(SYSTEM_RESOLVER.to_owned(), Setup::system(LOOKUP_TIMEOUT))
     }
@@ -153,7 +146,7 @@ impl DnsLookup {
         Self::start(name, setup)
     }
 
-    /// Start the resolver `name` of `setup` on its own thread.
+    /// Spawn the resolver worker thread for `name` with `setup`.
     fn start(
         name: String,
         setup: Setup,
@@ -162,7 +155,7 @@ impl DnsLookup {
         Ok(Self { name, worker })
     }
 
-    /// The time that the resolver takes at most for a batch of names.
+    /// Maximum duration allowed for a single lookup batch.
     #[must_use]
     pub fn timeout(&self) -> Duration {
         self.worker.timeout()

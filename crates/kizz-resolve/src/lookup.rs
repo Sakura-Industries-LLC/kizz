@@ -8,28 +8,27 @@ use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 
 use crate::{HostName, LookupError};
 
-/// The time a resolver may take for one batch of names.
+/// Maximum time a resolver may spend on a single batch of hostnames.
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The addresses of one name, each with the TTL of its record as the resolver gave
-/// it, before any floor. An address that two records of one answer give keeps the longer
-/// TTL.
+/// Resolved IP addresses for one hostname, mapped to each record's raw TTL
+/// (before any minimum-TTL floor). Duplicate addresses keep the longer TTL.
 pub type Addresses = BTreeMap<IpAddr, Duration>;
 
-/// One resolver: the system resolver, or one extra DNS server.
+/// A single DNS resolver (either the system resolver or an extra `--dns-server`).
 ///
-/// The shared name cache asks every resolver in parallel, each on a thread of its
-/// own, and merges the union of their answers.
+/// The shared name cache queries all configured resolvers concurrently on
+/// separate threads and merges the union of their results.
 pub trait NameLookup: Send + Sync {
-    /// The name of the resolver in messages, such as `system resolver` or
-    /// `doh:1.1.1.1`.
+    /// Display name of this resolver for diagnostics (for example,
+    /// `system resolver` or `doh:1.1.1.1`).
     fn name(&self) -> &str;
 
-    /// Look up every name of `names`, A and AAAA records together.
+    /// Resolve both A and AAAA records for every hostname in `names`.
     ///
-    /// Blocks, and returns within [`LOOKUP_TIMEOUT`]. The answer holds one entry for
-    /// each name, in the order of `names`: the addresses of the name, each with the
-    /// TTL of its record, never empty, or the reason the resolver has none.
+    /// Blocks until complete or [`LOOKUP_TIMEOUT`] elapses. Returns one entry
+    /// per input hostname in the same order: either a non-empty [`Addresses`]
+    /// map or the [`LookupError`] explaining why resolution failed.
     fn lookup(
         &self,
         names: &[HostName],

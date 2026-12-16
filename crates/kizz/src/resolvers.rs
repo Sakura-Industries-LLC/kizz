@@ -2,28 +2,24 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The resolvers of kizz's own name lookups ("DNS servers" in `architecture.md`):
-//! the binary builds the set for `kizz build` and `kizz run` from the extra servers
-//! of `--dns-server` and `KIZZ_DNS_SERVERS`.
+//! Resolver set for kizz's own hostname lookups (see "DNS servers" in
+//! `architecture.md`).
 //!
-//! The system resolver is always in the set, first, and each extra server adds one
-//! resolver beside it; no server replaces another. The set starts nothing when it is
-//! made: the resolvers of `kizz_dns`, each with its own thread, start together the
-//! first time the engine asks for them, so a build that looks up no name starts no
-//! resolver thread and reads no resolver configuration. A resolver that cannot start
-//! stays in the set as one that answers every name with its failure, so the others
-//! still serve: a name is unresolved only when no resolver gives an address for it.
-//! The servers serve kizz's own lookups only and are never added to the allow-list of
-//! any command.
+//! `kizz build` and `kizz run` assemble a resolver set from `--dns-server` and
+//! `KIZZ_DNS_SERVERS`, always placing the system resolver first and appending
+//! any extra servers without replacing it. Initialization is lazy: no resolver
+//! threads are spawned and `/etc/resolv.conf` is not read until the engine
+//! actually performs a hostname lookup. If an individual resolver fails to
+//! start, it remains in the set as a failing resolver so other resolvers can
+//! still succeed. Extra DNS servers are used only for kizz's own lookups and
+//! are never automatically added to command allow-lists.
 //!
-//! The set also gives the engine the nameservers of `/etc/resolv.conf`, which every
-//! list of rules allows on UDP and TCP port 53: the file is read once, the first time
-//! the engine asks, and a file that is missing, unreadable or names no server gives
-//! none.
+//! The set also supplies `/etc/resolv.conf` nameserver addresses (read once on
+//! demand) so command allow-lists automatically permit DNS traffic on UDP and
+//! TCP port 53 to the system nameservers.
 //!
-//! `kizz build` and `kizz run` make their set once, right after parsing, and pass it
-//! to the engine of the command through its options
-//! ([`crate::build::EngineOptions`]).
+//! `kizz build` and `kizz run` construct the set once after CLI parsing and
+//! pass it via [`crate::build::EngineOptions`].
 
 use std::{
     collections::BTreeMap,
@@ -45,7 +41,7 @@ pub trait ResolverSet: NameLookups + SystemNameservers + Send {}
 
 impl<T: NameLookups + SystemNameservers + Send> ResolverSet for T {}
 
-/// The set of a command that looks no name up: no resolver and no nameserver.
+/// Empty resolver set used by commands that never resolve hostnames.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NoResolvers;
 

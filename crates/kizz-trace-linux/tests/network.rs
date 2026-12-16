@@ -2252,12 +2252,12 @@ fn probe(
     helper("udp_probe", cwd, &destination.to_string(), network)
 }
 
-/// The checks of the probe of glibc's `getaddrinfo` under `TCP:<ip>:<port>`,
-/// with `unnamed` an address of the same family that no rule names: a UDP
-/// `connect`, which sends nothing, to the port and to port 0 of `ip` is allowed;
-/// a UDP `sendto` to the port is denied; a UDP `connect` to another non-zero
-/// port of `ip`, and one to port 0 or to the port of `unnamed`, is denied; and
-/// a TCP `connect` to port 0 of `ip` is denied.
+/// Checks glibc's `getaddrinfo` probe under `TCP:<ip>:<port>`, with `unnamed`
+/// an address of the same family not in the allow-list: a UDP `connect`
+/// (which cannot send) to `<ip>:<port>`, `<ip>:0`, or `<unnamed>:0` is
+/// allowed; a UDP `sendto` to `<ip>:<port>` is denied; a UDP `connect` to
+/// another non-zero port of `ip` or to `<unnamed>:<port>` is denied; and a
+/// TCP `connect` to `<ip>:0` is denied.
 fn check_the_probe_under_a_tcp_rule(
     test: &str,
     ip: IpAddr,
@@ -2270,7 +2270,7 @@ fn check_the_probe_under_a_tcp_rule(
     let workspace = Workspace::new()?;
     let address = listener.local_addr()?;
     let network = allow(AllowedProtocol::Tcp, address);
-    for destination in [address, SocketAddr::new(ip, 0)] {
+    for destination in [address, SocketAddr::new(ip, 0), SocketAddr::new(unnamed, 0)] {
         let result = run(&probe(&workspace.root, destination, network.clone())?)?;
         if !assert_allowed(test, &result, destination)? {
             return Ok(());
@@ -2289,11 +2289,7 @@ fn check_the_probe_under_a_tcp_rule(
 
     let other = UdpSocket::bind(SocketAddr::new(ip, 0))?;
     let other_address = other.local_addr()?;
-    for destination in [
-        other_address,
-        SocketAddr::new(unnamed, 0),
-        SocketAddr::new(unnamed, address.port()),
-    ] {
+    for destination in [other_address, SocketAddr::new(unnamed, address.port())] {
         let result = run(&probe(&workspace.root, destination, network.clone())?)?;
         assert_denied(&result, "connect", Protocol::Udp, destination)?;
     }

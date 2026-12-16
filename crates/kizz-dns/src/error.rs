@@ -2,34 +2,33 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The error of a resolver that cannot start.
+//! Error type for DNS resolver initialization failures.
 
 use kizz_threads::StartError;
 
-/// Why a resolver could not start. Each variant names the resolver.
+/// Failure returned when a DNS resolver cannot be started.
 #[derive(Debug, thiserror::Error)]
 pub enum DnsError {
-    /// The system refused the resolver's thread. The message holds the system's
-    /// error, so the error has no source of its own.
+    /// Spawning the resolver's worker thread failed.
     #[error("{resolver}: {error}")]
     Thread {
-        /// The name of the resolver.
+        /// Display name of the resolver.
         resolver: String,
-        /// The error of the start.
+        /// Underlying thread-spawn error.
         error: StartError,
     },
-    /// The resolver's runtime, configuration or TLS could not be set up.
+    /// Initializing the runtime, resolver config, or TLS store failed.
     #[error("{resolver}: {reason}")]
     Setup {
-        /// The name of the resolver.
+        /// Display name of the resolver.
         resolver: String,
-        /// What went wrong.
+        /// Description of the setup failure.
         reason: String,
     },
 }
 
 impl DnsError {
-    /// The setup error of the resolver `resolver`.
+    /// Construct a [`DnsError::Setup`] for `resolver`.
     pub(crate) fn setup(
         resolver: &str,
         reason: String,
@@ -40,7 +39,7 @@ impl DnsError {
         }
     }
 
-    /// The name of the resolver that could not start.
+    /// Display name of the resolver that failed to start.
     #[must_use]
     pub fn resolver(&self) -> &str {
         match self {

@@ -29,6 +29,7 @@
         ".rumdl_cache/**",
         "docs/public/**",
         "docs/static/rustdoc/**",
+        "docs/content/stdlib/**",
         "target/**",
         "Cargo.lock",
         "vendor/**"

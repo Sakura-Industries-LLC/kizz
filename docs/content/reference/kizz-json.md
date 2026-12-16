@@ -30,32 +30,24 @@ A file named `kizz.preload.json`, an earlier name of this file, is neither read 
 
 ## Never a dependency
 
-The `.kizz.json` of the directory where kizz runs is never a dependency of any step or task, in every target.
-A build writes it, so a task that lists that directory or probes for files in it would otherwise run again after every such write.
+The `.kizz.json` in the directory where kizz runs is never a dependency of any step or task.
+Because `kizz build` rewrites it, a task that lists or probes the build directory would otherwise re-run on every update.
 
-* Every access to it, whether a read, a probe, a write or an access to its extended attributes,
-  is left out of the step's record and counted with the step's ignored accesses, which `kizz why` reports.
-* A task program may not write it: kizz owns it.
-  A write, creation or removal of it by `fs.write()`, `fs.write_json()`,
-  `fetch()` or a mirror fails the task at that call with an error that names the file and says that kizz owns it,
-  and nothing is written.
-  That holds by every spelling of the path, `./` and `..` parts, the absolute path and a symbolic link to it included,
-  and also when the file already holds exactly the text.
-* A command's write of it is not blocked and not reported, because kizz cannot stop a command from opening a file for writing.
-  A build whose command writes it is a pathological build, not a kizz bug.
-  The write stays ignored: it makes no last writer and no edge of the learned order.
-* The listing of the directory where kizz runs leaves out its entry,
-  both the listing that a step records and the one that a later cache check compares with it.
+* Every access to it (read, probe, write, or xattr) is excluded from step records and counted as an ignored access in `kizz why`.
+* Task programs may not write to it: kizz owns it.
+  Attempting to write, create, or remove it via `fs.write()`, `fs.write_json()`, `fetch()`,
+  or a mirror fails the task without modifying the file—regardless of how the path is spelled
+  (relative, `./`, `..`, absolute, or symlink), and even if the written content matches what is already on disk.
+* Command writes to it are neither blocked nor recorded, and do not create a last-writer entry or ordering edge.
+* Directory listings of the build directory omit `.kizz.json` both when recording and when checking the cache.
 
-So its appearing, changing or disappearing never makes a step or a task run again.
-The rule holds in `kizz build` and `kizz run`, the commands that record accesses.
-`kizz execute` records no dependencies, and its report shows every path that its program touched, that file included.
+As a result, creating, modifying, or deleting `.kizz.json` never invalidates a step or task.
+This applies to `kizz build` and `kizz run`; `kizz execute` does not record dependencies and reports every path touched,
+including `.kizz.json`.
 
-The rule is not configurable: no option,
-no `kizz.md` setting and no [`ignore`](@/reference/starlark.md#ignore) pattern turns it on or off.
-It is separate from the ignore patterns, which can neither undo it nor widen it.
-A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file:
-a task that reads it depends on it, and a task that lists its directory sees its entry.
+This behavior is built in and cannot be toggled by CLI flags, `kizz.md` options,
+or [`ignore`](@/reference/starlark.md#ignore) patterns.
+A `.kizz.json` in any other directory (including subdirectories) is treated as an ordinary file.
 
 A task that explicitly tracks timestamps can still observe changes to the run directory's own timestamps
 when kizz replaces the file.
@@ -63,7 +55,8 @@ when kizz replaces the file.
 ## Format
 
 The top-level format is 1.
-The order section uses format 2 and stores a list for each target expression.
+The `order` section uses format 2 and stores a task list for each tag combination
+(joined with `+` in the JSON key, matching the order passed to `kizz build`):
 
 ```json
 {
@@ -79,18 +72,16 @@ The order section uses format 2 and stores a list for each target expression.
 }
 ```
 
-`ci`, `fix` and `fix+ci` each have their own list.
-Kizz removes repeated targets and keeps their original order, so `ci+fix` is a separate expression.
+`ci`, `fix`, and `fix+ci` (from `kizz build fix ci`) each have their own entry.
+Kizz deduplicates repeated tags while preserving their order, so `ci+fix` is stored separately from `fix+ci`.
 
 ## Task identity
 
-An identity consists of the path to the task's `kizz.md`, relative to the build directory, followed by `#` and the task's name.
-Kizz uses the heading if the task has no name.
-Use a unique `name=` when two tasks share a heading.
+An identity is the path to the task's `kizz.md` (relative to the build directory), followed by `#` and the task's name.
 
 ## Reading
 
-Kizz reads the list for the current target expression.
+Kizz reads the list for the current tag combination.
 It skips missing or ambiguous identities and uses the first occurrence when an identity repeats.
 An invalid file or section gives a warning.
 An older order section containing unscoped edges is replaced when kizz next saves a learned list.

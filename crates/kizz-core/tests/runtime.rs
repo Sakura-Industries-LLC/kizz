@@ -1619,3 +1619,19 @@ fn print_debug_is_in_no_step_key() -> TestResult {
     }
     Ok(())
 }
+
+/// `gethostname()` returns the trimmed hostname from `/proc/sys/kernel/hostname`
+/// and works both at module load time and inside a task.
+#[test]
+fn gethostname_returns_local_hostname() -> TestResult {
+    let expected = fs::read_to_string("/proc/sys/kernel/hostname")?
+        .trim()
+        .to_owned();
+    let fixture = Fixture::new()?;
+    fixture.write("lib.star", "HOST = gethostname()\n")?;
+    let task = fixture.block("load(\"lib.star\", \"HOST\")\nprint(HOST, gethostname())\n")?;
+    let (result, printed) = run(task, &FakeExecutor::new())?;
+    result?;
+    assert_eq!(printed, vec![format!("build-it: {expected} {expected}")]);
+    Ok(())
+}

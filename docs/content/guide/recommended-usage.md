@@ -44,6 +44,9 @@ PYTHON_IGNORES = ["**/__pycache__/**", ".ruff_cache/**"]
 ```
 
 Only ignore disposable caches that the tool can regenerate on its own—never ignore source files, manifests, or lockfiles.
+For Rust and Python projects, the [Standard library appendix](@/stdlib/_index.md) already ships maintained ignore lists
+(`cargo_ignores()` in [`stdlib/language/rust.star`](@/stdlib/language-rust.md) and `PYTHON_IGNORES` in
+[`stdlib/language/python.star`](@/stdlib/language-python.md)).
 
 ## Inherit only the environment variables you need
 
@@ -57,12 +60,12 @@ env.load_file(".env", defaults={"RUST_LOG": "info"}, required=False)
 
 ## Allow the network only where it is needed
 
-Kizz denies every traced command IPv4 and IPv6 network access by default, and a denied call stops the build.
-Give `network` only to the commands that need the network,
-and prefer an [allow-list](@/reference/starlark.md#allow-lists) of exactly the destinations they reach to `network=True`,
-which allows any traffic.
-Keep the lists in shared modules, as kizz's own build does: `stdlib/language/rust.star` defines `CRATES_IO`,
-and `build/common.star` wraps the standard library's `github_network`:
+Kizz denies IPv4 and IPv6 network access to every traced command by default, and a denied call fails the build.
+Pass `network` only to commands that actually need network access,
+and prefer a tight [allow-list](@/reference/starlark.md#allow-lists) over `network=True`.
+Keep reusable lists in shared modules, as kizz's own build does:
+[`stdlib/language/rust.star`](@/stdlib/language-rust.md) defines `CRATES_IO`,
+and `build/common.star` wraps [`github_network()`](@/stdlib/service-github.md#github-network):
 
 ```starlark
 # build/common.star
@@ -70,12 +73,12 @@ load("../stdlib/service/github.star", "github_meta", "github_network")
 
 
 def github(ssh=False, https=False):
-    """GitHub's published blocks: `git` on ports 22 and 443 for SSH, `web` on port 443 for HTTPS."""
+    """GitHub's published CIDR blocks: `git` on ports 22 and 443 for SSH, `web` on port 443 for HTTPS."""
     return github_network(github_meta("target/stdlib/github-meta.json"), ssh=ssh, https=https)
 ```
 
 ```starlark
-# a task of kizz.md
+# a task in kizz.md
 load("build/common.star", "github")
 load("stdlib/language/rust.star", "CRATES_IO", "crate_version")
 load("stdlib/service/github.star", "github_release")
@@ -85,11 +88,13 @@ run("cargo", "fetch", "--locked", network=CRATES_IO, expect=[0])
 github_release(crate_version("kizz"), network=github(ssh=True))
 ```
 
-* Name hosts whose addresses are stable, such as `index.crates.io`; kizz looks them up itself before the command starts.
-* For a service whose addresses rotate, such as `github.com`, use the blocks that it publishes:
-  the [standard library](@/guide/stdlib.md) reads GitHub's, and a service with fixed blocks just lists them.
-* A command behind a proxy connects to the proxy: add a rule for it, such as `TCP:proxy.example:3128`.
-* Enforcement is by address, protocol and port, so a host behind a shared CDN shares its allowance with its neighbors.
+* Use hostnames when their IP addresses are stable (such as `index.crates.io`); kizz resolves them before starting the command.
+* For services with rotating IPs (such as `github.com`),
+  allow their published CIDR blocks instead—the [standard library](@/guide/stdlib.md) fetches GitHub's automatically,
+  and services with fixed ranges can be listed directly.
+* Commands behind an HTTP or SOCKS proxy connect to the proxy itself, so include a rule for it (such as `TCP:proxy.example:3128`).
+* Rules are enforced by IP address, protocol, and port,
+  so allowing a host behind a shared CDN also permits other hosts sharing those IP addresses.
 
 ## Check every command's exit status
 

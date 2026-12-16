@@ -4,15 +4,13 @@
 
 //! The kizz tracer interface.
 //!
-//! The engine never starts a process itself and knows nothing about system calls.
-//! It describes one command in a [`RunRequest`]: the exact program, the argument
-//! vector, the exact environment, the absolute working directory, the `stdin`
-//! content, the capture mode, and whether output is echoed live. A [`Tracer`] runs
-//! the command and returns a [`RunResult`]: how the command ended, its raw captured
-//! output, every path its process tree touched with the combined [`AccessKinds`]
-//! for each path, the [`FirstReads`] of the run, the system calls of the run that
-//! the tracer does not know, the [`Connection`]s of the run, and a report when the
-//! trace is incomplete.
+//! The build engine does not spawn processes directly or handle Linux system calls.
+//! Instead, it describes a command in a [`RunRequest`] (program, arguments,
+//! environment, working directory, `stdin`, capture mode, and live echoing). A
+//! [`Tracer`] executes the command and returns a [`RunResult`] containing its exit
+//! status, raw captured output, every path touched by its process tree with
+//! combined [`AccessKinds`], [`FirstReads`] for race detection, unknown system
+//! call numbers, observed [`Connection`]s, and any incomplete-trace diagnostics.
 //!
 //! The first reads hold, for each path whose first read or run of a regular file
 //! came before any write of that path in the run, the file's [`FileMetadata`] at
@@ -31,12 +29,12 @@
 //! [`RunResult::connections`], and the engine records it, warns about it and still
 //! caches the result.
 //!
-//! A request says with [`RunRequest::network`] which IPv4 and IPv6 network calls
-//! its command may make, in one of three modes: none ([`NetworkAccess::Deny`]),
-//! the destinations of a list of rules (an allow-list, which a later version adds),
-//! or all of them ([`NetworkAccess::AllowAll`]), which only records them as before.
-//! When a call is not allowed, the tracer skips it, kills the command's process
-//! tree and reports a [`NetworkDenial`] in [`RunResult::denial`].
+//! [`RunRequest::network`] controls which IPv4 and IPv6 network calls a command
+//! may make: none ([`NetworkAccess::Deny`]), an explicit allow-list
+//! ([`NetworkAccess::Allow`]), or unrestricted ([`NetworkAccess::AllowAll`]),
+//! which still records connections. When a call is denied, the tracer blocks it,
+//! terminates the command's process tree, and reports a [`NetworkDenial`] in
+//! [`RunResult::denial`].
 //!
 //! A request can also ask, with [`RunRequest::tree`], for the [`ProcessTree`] of the
 //! run, which the result then holds besides the combined accesses: each traced
@@ -46,10 +44,10 @@
 //! its [`Observations`], each path with its access kinds and each kind with its
 //! [`Outcome`]s, `ok`, the name of an error such as `ENOENT`, or `unknown`, and its
 //! connections, unknown system calls and every reason that the trace is incomplete.
-//! The kinds of each path in the tree, combined over every program, are exactly
-//! that path's kinds in the combined accesses. The request flag is off by default,
-//! and builds never set it, so a build's tracer does no more work than before, and
-//! a failed start carries the tree in its [`TraceError`] only when it is set.
+//! That path's kinds in the combined accesses match the union across all programs
+//! in the tree. Tree collection is disabled by default so regular builds pay no
+//! extra overhead, and a failed start attaches the tree to [`TraceError`] only
+//! when requested.
 //!
 //! A request runs in one of two ways. A command of a build runs in a process
 //! group of its own, with pipes or `/dev/null` as its standard streams, so its
@@ -1485,13 +1483,13 @@ impl AllowList {
     /// its IPv4 address, and the scope of an IPv6 destination is ignored.
     ///
     /// [`AllowMatch::Probe`]: a UDP `connect` that no entry matches exactly is
-    /// matched more loosely, for the probe that glibc's `getaddrinfo` makes to
-    /// sort the addresses it found: it is allowed when some entry, of any
-    /// protocol, has the destination's address or a block that holds it, and the
-    /// port is either a port that such an entry allows or 0. Port 0 is allowed for a UDP
-    /// `connect` only; a send, and a connect of any other protocol, needs an
-    /// exact match. A socket connected only as a probe must send nothing: the
-    /// tracer shuts it down for writing before the `connect` runs.
+    /// matched more loosely, for the route-lookup probe that glibc's
+    /// `getaddrinfo` makes to sort addresses (RFC 6724). Port 0 is allowed for
+    /// any destination address, and a non-zero port is allowed when some entry
+    /// of any protocol covers the address and port. A send, or a `connect` of
+    /// any other protocol, always requires an exact match. A socket connected
+    /// only as a probe must never send data: the tracer shuts it down for
+    /// writing before `connect` runs.
     #[must_use]
     pub fn matches(
         &self,
@@ -1508,10 +1506,11 @@ impl AllowList {
         }
         let probe = call == CallKind::Connect && protocol == Some(Protocol::Udp);
         (probe
-            && self
-                .entries
-                .iter()
-                .any(|entry| entry.covers(address) && (port == 0 || entry.port == port)))
+            && (port == 0
+                || self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.covers(address) && entry.port == port)))
         .then_some(AllowMatch::Probe)
     }
 }
@@ -3293,15 +3292,16 @@ mod tests {
         // The port of another rule for the same address.
         assert!(connects(&list, udp, "127.0.0.1:9090"));
         assert!(connects(&list, udp, "[::ffff:127.0.0.1]:8080"));
-        // Port 0.
+        // Port 0 is allowed as a probe for any address (the tracer shuts the
+        // socket down for writing before `connect`).
         assert!(connects(&list, udp, "127.0.0.1:0"));
         assert!(connects(&list, udp, "[::1]:0"));
+        assert!(connects(&list, udp, "127.0.0.2:0"));
         assert!(connects(&list, udp, "[::1]:22"));
-        // A port no rule names.
+        // A non-zero port no rule names.
         assert!(!connects(&list, udp, "127.0.0.1:7070"));
         assert!(!connects(&list, udp, "[::1]:23"));
-        // An address no rule names, with port 0 or a named port.
-        assert!(!connects(&list, udp, "127.0.0.2:0"));
+        // An address no rule names, with a non-zero port.
         assert!(!connects(&list, udp, "127.0.0.2:8080"));
         // A TCP connect to port 0, or to the UDP rule's port.
         assert!(!connects(&list, tcp, "127.0.0.1:0"));
@@ -3313,6 +3313,7 @@ mod tests {
         // Sends stay under the exact match.
         assert!(!sends(&list, udp, "127.0.0.1:8080"));
         assert!(!sends(&list, udp, "127.0.0.1:0"));
+        assert!(!sends(&list, udp, "127.0.0.2:0"));
         assert!(sends(&list, udp, "127.0.0.1:9090"));
         // Only an exact match lets the socket send afterwards.
         let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
@@ -3320,6 +3321,7 @@ mod tests {
         assert_eq!(connect(udp, "127.0.0.1:9090"), Some(AllowMatch::Exact));
         assert_eq!(connect(udp, "127.0.0.1:8080"), Some(AllowMatch::Probe));
         assert_eq!(connect(udp, "127.0.0.1:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect(udp, "127.0.0.2:0"), Some(AllowMatch::Probe));
         assert_eq!(connect(tcp, "127.0.0.1:8080"), Some(AllowMatch::Exact));
         assert_eq!(connect(udp, "127.0.0.1:7070"), None);
     }
@@ -3423,8 +3425,10 @@ mod tests {
         assert_eq!(connect("[2001:db8::1]:0"), Some(AllowMatch::Probe));
         assert_eq!(connect("[2001:db8::1]:22"), Some(AllowMatch::Probe));
         assert_eq!(connect("127.9.9.9:22"), None);
-        assert_eq!(connect("128.0.0.1:0"), None);
+        assert_eq!(connect("128.0.0.1:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("128.0.0.1:8080"), None);
         assert!(!sends(&list, udp, "127.9.9.9:0"));
+        assert!(!sends(&list, udp, "128.0.0.1:0"));
         assert!(!sends(&list, udp, "127.9.9.9:8080"));
         assert!(!connects(&list, Some(Protocol::Tcp), "127.9.9.9:0"));
         assert!(connects(&list, Some(Protocol::Tcp), "127.9.9.9:8080"));

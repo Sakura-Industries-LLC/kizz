@@ -19,6 +19,7 @@ cachyos
 CBOR
 cbork
 CDATA
+CGNAT
 chdir
 CLICOLOR
 CLOEXEC
@@ -35,11 +36,13 @@ cret
 dashmap
 datagram
 debugserver
+dedented
 dedup
 Deque
 dirfd
 dlsym
 dntls
+docstrings
 DOCTYPE
 DONT
 dotenv
@@ -261,6 +264,7 @@ hasattr
 hermeticity
 hexdigit
 HMAC
+hostnames
 ICASE
 idents
 idtype
@@ -282,6 +286,7 @@ jsonschema
 kibibytes
 kizz
 kwargs
+kwonlyargs
 lchown
 ldflags
 lgetxattr
@@ -374,6 +379,7 @@ pointee
 pollfd
 POLLIN
 POLLOUT
+posonlyargs
 prctl
 preloadable
 PRIVS
@@ -383,6 +389,7 @@ pthread
 ptrace
 ptsname
 pycache
+pydoc
 pyproject
 QCMD
 quic
@@ -566,6 +573,7 @@ utime
 utimensat
 utimes
 utsname
+vararg
 vfork
 vforked
 vforks
