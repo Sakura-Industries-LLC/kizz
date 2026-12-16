@@ -9,7 +9,7 @@
 //! nothing is checked or denied. Lists of rules: blocks, an allowed step and a
 //! later denied one in one build, two steps that are each denied the other's
 //! destination, and, through `KIZZ_TEST_RESOLV_CONF`, host names that a DNS
-//! server of the test resolves and the port 53 allowance of its nameservers. DNS
+//! server of the test resolves. DNS
 //! interception: a helper's glibc `getaddrinfo` of a listed name is answered by
 //! the command's endpoint, and a cache hit opens none; under `network=False` the
 //! lookup fails without stopping the build; under `network=True` a query is
@@ -20,7 +20,7 @@
 //! `KIZZ_CACHE_DIR`, `PATH` and `KIZZ_TEST_RESOLV_CONF`. That variable names the
 //! project's `resolv.conf`, which by default names only the loopback nameserver
 //! `127.0.0.1` at a port where nothing listens ([`UNUSED_PORT`]), and which a test
-//! of names or of the port 53 allowance rewrites. Every address that a packet
+//! of names or of DNS rewrites. Every address that a packet
 //! reaches is on the loopback interface: a query to another server goes to the
 //! command's endpoint on loopback instead. No test reads the machine's resolver
 //! configuration: the `getaddrinfo` helper binds the project's `resolv.conf` and
@@ -574,13 +574,13 @@ fn names_resolve_through_the_test_resolver_configuration() -> TestResult {
     Ok(())
 }
 
-/// Q5 and D6 through the binary, as DNS interception changed them: with
-/// `KIZZ_TEST_RESOLV_CONF` naming the nameserver 127.0.0.3, an empty list lets a
-/// step send a UDP datagram to 127.0.0.3:53, which needs no listener; a datagram
-/// to 127.0.0.4:53, which the file does not name, is no longer denied either,
-/// since every datagram to port 53 now goes to the command's own DNS endpoint.
+/// Q5 and D6 through the binary, under DNS interception, which replaced the port
+/// 53 allowance: with `KIZZ_TEST_RESOLV_CONF` naming the nameserver 127.0.0.3, an
+/// empty list gives no port 53 to any server, yet a step's UDP datagram to
+/// 127.0.0.3:53, and one to 127.0.0.4:53, which the file does not name, are not
+/// denied: every datagram to port 53 goes to the command's own DNS endpoint.
 #[test]
-fn the_port_53_allowance_follows_the_test_resolver_configuration() -> TestResult {
+fn a_send_to_port_53_goes_to_the_endpoint_for_any_server() -> TestResult {
     let send = |address: &str| -> TestResult<Run> {
         let project = Project::new()?;
         let resolv_conf = project.resolv_conf(&["127.0.0.3"], 53)?;

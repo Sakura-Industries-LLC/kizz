@@ -221,7 +221,8 @@ pub(crate) struct EngineOptions {
     /// The resolvers of the engine's name lookups, from `--dns-server` and
     /// `KIZZ_DNS_SERVERS` ([`crate::resolvers`]); none starts until the engine
     /// asks for them. The set also gives the nameservers of `/etc/resolv.conf`,
-    /// whose port 53 every list of rules allows.
+    /// the system's DNS servers of each traced command's DNS endpoint, which no
+    /// allow-list holds.
     pub resolvers: Arc<dyn ResolverSet>,
 }
 

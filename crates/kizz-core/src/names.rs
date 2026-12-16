@@ -1162,16 +1162,14 @@ mod tests {
             NetworkRule::parse("10.0.0.9").unwrap(),
         ]);
         assert!(cache.warm(&[host("dogs.com")]).unwrap().is_empty());
-        let list = policy.activate(&cache, &[]).unwrap();
+        let list = policy.activate(&cache).unwrap();
         let before = format!("{list:?}");
         assert!(before.contains("10.0.0.1"), "{before}");
         clock.advance(secs(100));
         assert_eq!(format!("{list:?}"), before);
-        assert_eq!(policy.activate(&cache, &[]).unwrap_err(), vec![name(
-            "dogs.com"
-        )]);
+        assert_eq!(policy.activate(&cache).unwrap_err(), vec![name("dogs.com")]);
         assert!(cache.warm(&[host("dogs.com")]).unwrap().is_empty());
         assert_eq!(asked(&one, "dogs.com"), 2);
-        assert!(policy.activate(&cache, &[]).is_ok());
+        assert!(policy.activate(&cache).is_ok());
     }
 }

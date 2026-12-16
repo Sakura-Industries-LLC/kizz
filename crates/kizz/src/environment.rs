@@ -44,8 +44,7 @@ pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 /// The variable that replaces the system resolver configuration of `kizz build`,
 /// `kizz run` and `kizz execute`, as `PORT:FILE`: the system resolver asks the
 /// nameservers of the `resolv.conf` file `FILE` at `PORT`, without `/etc/hosts`, the
-/// allow-lists get the nameservers of `FILE` in place of those of
-/// `/etc/resolv.conf`, the intercepted DNS of traced commands takes them as the
+/// intercepted DNS of traced commands takes the nameservers of `FILE` as the
 /// system's, and every query that kizz forwards goes to `PORT` instead of port 53;
 /// only debug builds, which tests use, read it.
 pub const TEST_RESOLV_CONF: &str = "KIZZ_TEST_RESOLV_CONF";

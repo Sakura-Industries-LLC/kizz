@@ -36,7 +36,8 @@ use kizz_resolve::{
     Addresses, DnsServer, EndpointFactory, HostName, LookupError, NameLookup, nameservers,
 };
 
-/// The resolver configuration of the system, whose nameservers the allow-lists get.
+/// The resolver configuration of the system, whose nameservers are the system's
+/// DNS servers of each command's DNS endpoint.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// What the engine of `kizz build` and `kizz run` gets from the binary: the
@@ -147,7 +148,8 @@ pub(crate) struct Resolvers {
     environment: BTreeMap<String, String>,
     /// The resolvers once started.
     started: OnceLock<Vec<Arc<dyn NameLookup>>>,
-    /// The resolver configuration whose nameservers the allow-lists get:
+    /// The resolver configuration whose nameservers the DNS endpoints take as the
+    /// system's:
     /// [`RESOLV_CONF`], or the file of the developer variable
     /// [`crate::environment::TEST_RESOLV_CONF`], or another file in the unit tests.
     resolv_conf: PathBuf,

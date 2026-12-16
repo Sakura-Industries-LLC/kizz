@@ -126,7 +126,7 @@ impl Command {
                     .is_empty()
             );
         }
-        let live = policy.activate(&cache, &[]).unwrap();
+        let live = policy.activate(&cache).unwrap();
         let decider = CommandDecider::new(policy, Arc::clone(&cache), Arc::clone(&live), servers);
         Self {
             decider,

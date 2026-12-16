@@ -79,9 +79,9 @@ impl NetworkPolicy {
     /// each has its rule's protocol and port. A block is never looked up. The cache
     /// is read once, now; grants may be added to the list later, while its command
     /// runs, and nothing is ever removed.
-    /// A list of rules also gets UDP and TCP port 53 of each of `nameservers`, the
-    /// nameservers of the system's `resolv.conf`, and nothing more: no other port and
-    /// no other DNS server, which only a rule allows.
+    /// A list of rules allows no DNS server by itself: port 53 of an address is
+    /// allowed only by a rule that names it, and the command's DNS goes to its
+    /// endpoint ("DNS interception" in `architecture.md`).
     /// `network=False` and `network=True` give the empty list. The cache grants
     /// nothing by itself: only the names of this step's rules are read.
     ///
@@ -92,7 +92,6 @@ impl NetworkPolicy {
     pub fn activate(
         &self,
         cache: &NameCache,
-        nameservers: &[IpAddr],
     ) -> Result<Arc<LiveAllowList>, Vec<HostName>> {
         let Self::Rules(rules) = self else {
             return Ok(Arc::new(LiveAllowList::default()));
@@ -132,11 +131,7 @@ impl NetworkPolicy {
         if !missing.is_empty() {
             return Err(missing);
         }
-        let dns = nameservers.iter().flat_map(|&address| {
-            [AllowedProtocol::Udp, AllowedProtocol::Tcp]
-                .map(|protocol| AllowEntry::host(address, DNS_PORT, protocol))
-        });
-        let list = LiveAllowList::new(AllowList::new(entries.into_iter().chain(dns)));
+        let list = LiveAllowList::new(AllowList::new(entries));
         for (address, protocol, port, name) in grants {
             list.allow(address, protocol, port, name.as_str());
         }
@@ -191,13 +186,15 @@ impl NetworkPolicy {
     }
 }
 
-/// The port of DNS, which a list of rules allows on the system's nameservers.
+/// The port of DNS: a rule that allows an address on it makes the address an
+/// allowed DNS server.
 pub const DNS_PORT: u16 = 53;
 
-/// The nameservers of the system's `resolv.conf`, which every list of rules allows
-/// on UDP and TCP port 53 ("Network policy of commands" in `architecture.md`).
-/// The engine asks for them the first time a step with a list of rules runs, and
-/// once only.
+/// The nameservers of the system's `resolv.conf`: the allowed DNS servers of a
+/// command's endpoint, besides the extra servers, and the server that a query to a
+/// server that is not allowed goes to ("DNS interception" in `architecture.md`).
+/// No allow-list holds them. The engine asks for them the first time a traced
+/// command gets its endpoint, and once only.
 pub trait SystemNameservers: Sync {
     /// The nameservers, none when the file is missing, unreadable or names none.
     fn nameservers(&self) -> Vec<IpAddr>;

@@ -384,11 +384,12 @@ impl SystemNameservers for CountedNameservers {
     }
 }
 
-/// Every list of rules, the empty one too, gets UDP and TCP port 53 of each system
-/// nameserver, IPv4 and IPv6, after its own rules and nothing else; `network=False`
-/// and `network=True` get no allowance; the nameservers are asked for once.
+/// Every list of rules, the empty one too, holds its own rules and nothing else:
+/// no system nameserver gets port 53 unless a rule gives it, and a rule for port 53
+/// keeps its entry; `network=False` and `network=True` are unchanged. Without DNS
+/// endpoints the nameservers are never asked for, since only an endpoint uses them.
 #[test]
-fn every_list_gets_port_53_of_the_system_nameservers() -> TestResult {
+fn no_list_gets_port_53_of_the_system_nameservers() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz(&[
         ("Empty", "run(\"tool\", \"empty\", network = [])"),
@@ -407,31 +408,35 @@ fn every_list_gets_port_53_of_the_system_nameservers() -> TestResult {
     let tracer = FakeTracer::default();
     let report = fixture.build_with_nameservers(&tracer, &lookups, &nameservers)?;
     assert_eq!(report.outcome, BuildOutcome::Succeeded);
-    let dns = |extra: Vec<AllowEntry>| -> TestResult<NetworkAccess> {
-        let mut entries = extra;
-        entries.extend([
-            entry(AllowedProtocol::Udp, "127.0.0.1", 53)?,
-            entry(AllowedProtocol::Tcp, "127.0.0.1", 53)?,
-            entry(AllowedProtocol::Udp, "::1", 53)?,
-            entry(AllowedProtocol::Tcp, "::1", 53)?,
-        ]);
-        Ok(allow(entries))
-    };
-    assert_eq!(tracer.access("tool empty")?, dns(Vec::new())?);
+    assert_eq!(tracer.access("tool empty")?, allow(Vec::new()));
     assert_eq!(
         tracer.access("tool other")?,
-        dns(vec![entry(AllowedProtocol::Udp, "10.0.0.9", 53)?])?
+        allow(vec![entry(AllowedProtocol::Udp, "10.0.0.9", 53)?])
     );
     assert_eq!(tracer.access("tool denied")?, NetworkAccess::Deny);
     assert_eq!(tracer.access("tool open")?, NetworkAccess::AllowAll);
-    assert_eq!(nameservers.asked.load(Ordering::SeqCst), 1);
+    let NetworkAccess::Allow(list) = tracer.access("tool empty")? else {
+        return Err("no allow-list".into());
+    };
+    for server in ["127.0.0.1:53", "[::1]:53"] {
+        let at: std::net::SocketAddr = server.parse()?;
+        assert!(
+            !list.allows(CallKind::Send, Some(Protocol::Udp), at),
+            "{server}"
+        );
+        assert!(
+            !list.allows(CallKind::Connect, Some(Protocol::Tcp), at),
+            "{server}"
+        );
+    }
+    assert_eq!(nameservers.asked.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
-/// Without system nameservers, a list of rules gets only its own rules: no other
+/// Without system nameservers, a list of rules gets only its own rules too: no
 /// DNS server is allowed unless a rule names it.
 #[test]
-fn no_nameserver_gives_no_allowance() -> TestResult {
+fn without_nameservers_a_list_holds_only_its_rules() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz(&[("Empty", "run(\"tool\", \"empty\", network = [])")])?;
     let lookups: Vec<Arc<dyn NameLookup>> = Vec::new();
@@ -443,8 +448,8 @@ fn no_nameserver_gives_no_allowance() -> TestResult {
 }
 
 /// A step whose rules are only blocks and IP literals gets one entry for each
-/// block, with its rule's protocol and port, beside the port 53 allowance of the
-/// system nameservers, and asks no resolver: a block is never looked up.
+/// block, with its rule's protocol and port, and nothing for the system
+/// nameservers, and asks no resolver: a block is never looked up.
 #[test]
 fn blocks_are_entries_and_are_never_looked_up() -> TestResult {
     let fixture = Fixture::new()?;
@@ -466,18 +471,15 @@ fn blocks_are_entries_and_are_never_looked_up() -> TestResult {
             block(AllowedProtocol::Udp, "2a0a:a440::", 29, 443)?,
             block(AllowedProtocol::Any, "192.30.252.0", 22, 443)?,
             entry(AllowedProtocol::Any, "10.0.0.1", 443)?,
-            entry(AllowedProtocol::Udp, "127.0.0.53", 53)?,
-            entry(AllowedProtocol::Tcp, "127.0.0.53", 53)?,
         ])
     );
     assert_eq!(fake.calls(), Vec::<Vec<HostName>>::new());
     let NetworkAccess::Allow(list) = tracer.access("tool blocks")? else {
         return Err("no allow-list".into());
     };
-    // The nameserver keeps port 53 beside the blocks, and a block allows only its
-    // own port.
+    // The nameserver gets no port 53, and a block allows only its own port.
     let at = |text: &str| -> TestResult<std::net::SocketAddr> { Ok(text.parse()?) };
-    assert!(list.allows(CallKind::Send, Some(Protocol::Udp), at("127.0.0.53:53")?));
+    assert!(!list.allows(CallKind::Send, Some(Protocol::Udp), at("127.0.0.53:53")?));
     assert!(list.allows(
         CallKind::Connect,
         Some(Protocol::Tcp),

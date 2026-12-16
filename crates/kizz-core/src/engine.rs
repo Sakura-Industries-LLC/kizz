@@ -459,9 +459,9 @@ pub struct Engine<'a> {
     /// The shared name cache of the invocation, made on first use; the miss hook
     /// of each command's live list holds it too.
     names: OnceLock<Arc<NameCache>>,
-    /// The nameservers of the system's `resolv.conf`, asked for the first time a
-    /// step with a list of rules runs: none unless
-    /// [`Engine::with_system_nameservers`] gives them.
+    /// The nameservers of the system's `resolv.conf`, the allowed DNS servers of
+    /// each command's endpoint, asked for the first time a traced command gets its
+    /// endpoint: none unless [`Engine::with_system_nameservers`] gives them.
     system_nameservers: &'a dyn SystemNameservers,
     /// The nameservers once asked for.
     nameservers: OnceLock<Vec<IpAddr>>,
@@ -664,10 +664,10 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// The engine, which allows UDP and TCP port 53 of the nameservers that
-    /// `nameservers` gives to every step with a list of rules. They are asked for
-    /// once, when the first such step is about to run. Without it, no nameserver is
-    /// allowed.
+    /// The engine, whose DNS endpoints allow the nameservers that `nameservers`
+    /// gives, as DNS servers of the system. They are asked for once, when the first
+    /// traced command gets its endpoint. No allow-list holds them: port 53 is
+    /// allowed only by a rule. Without it, no nameserver is a DNS server.
     #[must_use]
     pub fn with_system_nameservers(
         mut self,
@@ -725,7 +725,7 @@ impl<'a> Engine<'a> {
     /// The network access of the command of `step`, which is about to run traced.
     /// For a list of rules, the step's names are warmed in the shared cache first,
     /// and the step fails when one of them is unresolved; the allow-list then holds
-    /// this step's rules alone and port 53 of the system's nameservers. The cache
+    /// this step's rules alone, with no port 53 unless a rule gives it. The cache
     /// is read here into the command's own live list, which grants may only
     /// extend while the command runs: a name whose addresses all expired between
     /// the warm and this reading fails the step too. A check of the list that
@@ -749,7 +749,7 @@ impl<'a> Engine<'a> {
         }
         let list = step
             .network
-            .activate(cache, self.system_nameservers())
+            .activate(cache)
             .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))?;
         step.network.follow_cache(Arc::clone(cache), &list);
         Ok(NetworkAccess::Allow(list))
