@@ -176,7 +176,9 @@
 //! `SO_PROTOCOL`, so every denial of the call names the protocol when the loop
 //! learned it. Then with [`NetworkAccess::Deny`] it denies the call; with
 //! [`NetworkAccess::Allow`] it denies the call unless the allow-list allows every
-//! destination of it on that protocol ([`kizz_trace::LiveAllowList::allows`]): for
+//! destination of it on that protocol ([`kizz_trace::LiveAllowList::allows`],
+//! which re-checks once through the list's miss hook, such as the engine's
+//! re-read of its warm name cache, before it refuses): for
 //! `sendmmsg`, one refused message denies the whole call, and a socket that
 //! cannot be inspected is a denial too, with
 //! [`DenialReason::UninspectableSocket`]. A UDP `connect` that the list allows

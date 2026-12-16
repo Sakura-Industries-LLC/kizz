@@ -5,7 +5,9 @@
 //! Tests of the allow-lists of steps with a list of network rules: the engine
 //! looks the names of a step's rules up in the shared name cache only when the
 //! step's cache check missed, fails a step whose name no resolver resolved before
-//! its command starts, and gives each command only its own rules' addresses.
+//! its command starts, and gives each command only its own rules' addresses; a
+//! check of a command's list that misses re-reads the cache for the step's names,
+//! with no lookup.
 //!
 //! Each test writes a `kizz.md` into a temporary project directory, opens the store
 //! in a temporary cache directory, and builds the tasks of target `ci` with one
@@ -46,9 +48,9 @@ use kizz_resolve::{
 };
 use kizz_store::Store;
 use kizz_trace::{
-    AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, CallKind, Cancellation,
-    CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, LiveAllowList, MachineState,
-    NetworkAccess, Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
+    AccessKind, Accesses, AllowEntry, AllowList, AllowMatch, AllowedProtocol, CallKind,
+    Cancellation, CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, LiveAllowList,
+    MachineState, NetworkAccess, Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -677,5 +679,134 @@ fn a_refetch_between_steps_gives_the_union_and_leaves_earlier_lists() -> TestRes
         allow(vec![entry(AllowedProtocol::Any, "192.0.2.2", 443)?])
     );
     assert_eq!(fake.calls().len(), 3);
+    Ok(())
+}
+
+/// The live list of the run whose arguments are `command`.
+fn live_list(
+    tracer: &FakeTracer,
+    command: &str,
+) -> TestResult<Arc<LiveAllowList>> {
+    match tracer.access(command)? {
+        NetworkAccess::Allow(list) => Ok(list),
+        other => Err(format!("`{command}` ran with {other:?}").into()),
+    }
+}
+
+/// The socket address `text`.
+fn at(text: &str) -> TestResult<std::net::SocketAddr> {
+    Ok(text.parse()?)
+}
+
+/// A name that never goes through DNS: the list of a step whose rule names it
+/// holds the loopback address that the resolver gave when the engine warmed it,
+/// so the command connects to it without any lookup of its own.
+#[test]
+fn a_warmed_name_allows_its_address_without_a_query() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[(
+        "Local",
+        "run(\"tool\", \"local\", network = [\"TCP:name.test:8080\"])",
+    )])?;
+    let fake =
+        Arc::new(FakeLookup::new("fake").answer(&name("name.test")?, [ip("127.0.0.1")?], TTL));
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![fake.clone()];
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    let asked = fake.calls().len();
+    assert_eq!(asked, 1);
+    let list = live_list(&tracer, "tool local")?;
+    assert_eq!(
+        list.matches(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("127.0.0.1:8080")?
+        ),
+        Some(AllowMatch::Exact)
+    );
+    assert_eq!(list.names(ip("127.0.0.1")?), [Arc::from("name.test")]);
+    assert_eq!(fake.calls().len(), asked);
+    Ok(())
+}
+
+/// The fallback through the warm cache: an address that a later step's lookup of
+/// a name that this step lists put into the cache after this step's command
+/// started is allowed at the command's next call, with this step's protocol and
+/// port and the name; an address of a name that this step does not list is not;
+/// and a miss asks no resolver.
+#[test]
+fn a_miss_re_reads_the_cache_for_the_listed_names_only() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        (
+            "First",
+            "run(\"tool\", \"one\", network = [\"TCP:a.example:8443\"])",
+        ),
+        (
+            "Second",
+            "run(\"tool\", \"two\", network = [\"a.example\", \"b.example\"])",
+        ),
+    ])?;
+    let ttl = Duration::from_secs(100);
+    let fake = Arc::new(
+        FakeLookup::new("fake")
+            .then_answer(&name("a.example")?, [ip("192.0.2.1")?], ttl)
+            .then_answer(&name("a.example")?, [ip("192.0.2.2")?], ttl)
+            .answer(&name("b.example")?, [ip("198.51.100.1")?], ttl),
+    );
+    let clock = Arc::new(FakeClock::new());
+    let lookups = ClockedLookups {
+        lookups: vec![fake.clone()],
+        clock: clock.clone(),
+    };
+    let tracer = FakeTracer {
+        clock: Some((clock.clone(), Duration::from_secs(60))),
+        ..FakeTracer::default()
+    };
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    // The first list was made at 0 s with the first address; the second step
+    // fetched `a.example` again at 60 s and looked `b.example` up. The clock is now
+    // at 120 s: the first address has expired and the second has not.
+    let first = live_list(&tracer, "tool one")?;
+    assert_eq!(
+        first.entries(),
+        BTreeSet::from([entry(AllowedProtocol::Tcp, "192.0.2.1", 8443)?])
+    );
+    let asked = fake.calls();
+    assert_eq!(
+        first.matches(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("192.0.2.2:8443")?
+        ),
+        Some(AllowMatch::Exact)
+    );
+    assert_eq!(first.names(ip("192.0.2.2")?), [Arc::from("a.example")]);
+    assert_eq!(
+        first.matches(CallKind::Send, Some(Protocol::Udp), at("192.0.2.2:8443")?),
+        None
+    );
+    assert_eq!(
+        first.matches(CallKind::Connect, Some(Protocol::Tcp), at("192.0.2.2:443")?),
+        None
+    );
+    assert_eq!(
+        first.matches(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("198.51.100.1:8443")?
+        ),
+        None
+    );
+    assert_eq!(
+        first.entries(),
+        BTreeSet::from([
+            entry(AllowedProtocol::Tcp, "192.0.2.1", 8443)?,
+            entry(AllowedProtocol::Tcp, "192.0.2.2", 8443)?,
+        ])
+    );
+    assert_eq!(fake.calls(), asked);
     Ok(())
 }

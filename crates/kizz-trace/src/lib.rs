@@ -108,7 +108,7 @@ use std::{
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
@@ -1585,14 +1585,23 @@ pub struct AllowGrant {
 ///
 /// Two lists are equal when their contents are now the same
 /// ([`Self::entries`]), whatever part holds an entry and whatever names the
-/// grants have.
+/// grants have; their miss hooks are not compared.
 #[derive(Default)]
 pub struct LiveAllowList {
     /// The entries of the IP and block rules, and any other fixed entry.
     fixed: AllowList,
     /// The grants of each canonical address ([`IpAddr::to_canonical`]).
     grants: dashmap::DashMap<IpAddr, BTreeSet<AllowGrant>>,
+    /// The hook that a check which finds nothing calls once, if any
+    /// ([`Self::set_miss`]).
+    miss: OnceLock<AllowMiss>,
 }
+
+/// The miss hook of a [`LiveAllowList`]: called with the list when a check finds
+/// nothing, it may add grants ([`LiveAllowList::allow`]) before the list matches
+/// again. It is called on the tracer's thread, so it must not wait: the engine's
+/// hook only re-reads its warm name cache.
+pub type AllowMiss = Box<dyn Fn(&LiveAllowList) + Send + Sync>;
 
 impl LiveAllowList {
     /// The list of the fixed entries `fixed`, with no grant yet.
@@ -1601,7 +1610,18 @@ impl LiveAllowList {
         Self {
             fixed,
             grants: dashmap::DashMap::new(),
+            miss: OnceLock::new(),
         }
+    }
+
+    /// Sets the hook that a check which finds nothing calls once before it
+    /// matches again ([`Self::matches`]). A list has one hook at most: a second
+    /// call leaves the first in place and returns `false`.
+    pub fn set_miss(
+        &self,
+        hook: AllowMiss,
+    ) -> bool {
+        self.miss.set(hook).is_ok()
     }
 
     /// The fixed entries.
@@ -1688,8 +1708,28 @@ impl LiveAllowList {
     /// semantics of [`AllowList::matches`] over the fixed entries and the grants
     /// together: a grant counts as the host entry of its address, port and
     /// protocol, for the exact match and for the probe rule alike.
+    ///
+    /// When nothing matches and the list has a miss hook ([`Self::set_miss`]),
+    /// the hook is called once, for this check, and the list matches again. A
+    /// check that matches calls no hook.
     #[must_use]
     pub fn matches(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> Option<AllowMatch> {
+        let found = self.matches_now(call, protocol, destination);
+        if found.is_some() {
+            return found;
+        }
+        let hook = self.miss.get()?;
+        hook(self);
+        self.matches_now(call, protocol, destination)
+    }
+
+    /// [`Self::matches`] without the miss hook.
+    fn matches_now(
         &self,
         call: CallKind,
         protocol: Option<Protocol>,
@@ -1739,7 +1779,8 @@ impl PartialEq for LiveAllowList {
 impl Eq for LiveAllowList {}
 
 impl fmt::Debug for LiveAllowList {
-    /// The fixed entries and the grants of each address, sorted.
+    /// The fixed entries and the grants of each address, sorted, and whether
+    /// the list has a miss hook.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -1752,6 +1793,7 @@ impl fmt::Debug for LiveAllowList {
         f.debug_struct("LiveAllowList")
             .field("fixed", &self.fixed)
             .field("grants", &grants)
+            .field("miss", &self.miss.get().map(|_| "hook"))
             .finish()
     }
 }
@@ -3688,6 +3730,48 @@ mod tests {
             }
         });
         assert_eq!(list.entries().len(), 200);
+    }
+
+    /// A check that finds nothing calls the miss hook once and matches again,
+    /// so a grant that the hook adds allows the call; a check that the list
+    /// answers calls no hook; and a list has one hook at most.
+    #[test]
+    fn a_miss_calls_the_hook_once_and_matches_again() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let calls = Arc::new(AtomicU8::new(0));
+        let list = live([entry(AllowedProtocol::Tcp, "10.0.0.9", 443)], &[]);
+        let counted = Arc::clone(&calls);
+        assert!(list.set_miss(Box::new(move |list: &LiveAllowList| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            list.allow(
+                "10.0.0.1".parse().unwrap(),
+                AllowedProtocol::Tcp,
+                443,
+                "a.example",
+            );
+        })));
+        assert!(!list.set_miss(Box::new(|_: &LiveAllowList| {})));
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.9:443")),
+            Some(AllowMatch::Exact)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:443")),
+            Some(AllowMatch::Exact)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(list.names("10.0.0.1".parse().unwrap()).len(), 1);
+        assert!(list.allows(CallKind::Send, Some(Protocol::Tcp), at("10.0.0.1:443")));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.2:443")),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!list.allows(CallKind::Send, Some(Protocol::Udp), at("10.0.0.2:53")));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     /// A `Tcp` entry allows TCP (MPTCP included) and no other protocol, a `Udp`

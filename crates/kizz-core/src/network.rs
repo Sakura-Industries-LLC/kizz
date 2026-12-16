@@ -142,6 +142,53 @@ impl NetworkPolicy {
         }
         Ok(Arc::new(list))
     }
+
+    /// Gives `list`, the live list of this step that [`Self::activate`] made, a
+    /// miss hook ([`LiveAllowList::set_miss`]) that re-reads the shared name
+    /// `cache` for the names of this step's rules, the fallback through the warm
+    /// cache: when a check finds nothing, every address that the cache holds for
+    /// one of these names and that has not expired is granted, with its rule's
+    /// protocol and port and the name, so an address that another step's lookup
+    /// put into the cache after the command started is allowed. The hook looks
+    /// nothing up and waits for no lookup, and it grants nothing for a name that
+    /// this step does not list. A step without a name rule gets no hook.
+    pub fn follow_cache(
+        &self,
+        cache: Arc<NameCache>,
+        list: &LiveAllowList,
+    ) {
+        let names = self.name_rules();
+        if names.is_empty() {
+            return;
+        }
+        list.set_miss(Box::new(move |list: &LiveAllowList| {
+            for (name, protocol, port) in &names {
+                for address in cache.addresses(name).into_iter().flatten() {
+                    list.allow(address, *protocol, *port, name.as_str());
+                }
+            }
+        }));
+    }
+
+    /// The name rules of a list of rules, each name with its rule's protocol and
+    /// port, in order and once each; none for `network=False` or `network=True`.
+    fn name_rules(&self) -> Vec<(HostName, AllowedProtocol, u16)> {
+        let Self::Rules(rules) = self else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for rule in rules {
+            if let RuleHost::Name(name) = &rule.host
+                && let Ok(name) = HostName::new(name)
+            {
+                let grant = (name, rule.protocol.allowed(), rule.port);
+                if !names.contains(&grant) {
+                    names.push(grant);
+                }
+            }
+        }
+        names
+    }
 }
 
 /// The port of DNS, which a list of rules allows on the system's nameservers.

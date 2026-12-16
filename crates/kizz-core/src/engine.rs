@@ -455,8 +455,9 @@ pub struct Engine<'a> {
     /// The resolvers of the invocation, asked for the first time a step with a
     /// list of rules runs: none unless [`Engine::with_name_lookups`] gives them.
     name_lookups: &'a dyn NameLookups,
-    /// The shared name cache of the invocation, made on first use.
-    names: OnceLock<NameCache>,
+    /// The shared name cache of the invocation, made on first use; the miss hook
+    /// of each command's live list holds it too.
+    names: OnceLock<Arc<NameCache>>,
     /// The nameservers of the system's `resolv.conf`, asked for the first time a
     /// step with a list of rules runs: none unless
     /// [`Engine::with_system_nameservers`] gives them.
@@ -648,9 +649,13 @@ impl<'a> Engine<'a> {
 
     /// The shared name cache, which the first call makes with the resolvers and
     /// their clock.
-    fn name_cache(&self) -> &NameCache {
-        self.names
-            .get_or_init(|| NameCache::new(self.name_lookups.lookups(), self.name_lookups.clock()))
+    fn name_cache(&self) -> &Arc<NameCache> {
+        self.names.get_or_init(|| {
+            Arc::new(NameCache::new(
+                self.name_lookups.lookups(),
+                self.name_lookups.clock(),
+            ))
+        })
     }
 
     /// The engine, which allows UDP and TCP port 53 of the nameservers that
@@ -676,9 +681,11 @@ impl<'a> Engine<'a> {
     /// For a list of rules, the step's names are warmed in the shared cache first,
     /// and the step fails when one of them is unresolved; the allow-list then holds
     /// this step's rules alone and port 53 of the system's nameservers. The cache
-    /// is read once, here, into the command's own live list, which grants may only
+    /// is read here into the command's own live list, which grants may only
     /// extend while the command runs: a name whose addresses all expired between
-    /// the warm and this reading fails the step too.
+    /// the warm and this reading fails the step too. A check of the list that
+    /// finds nothing re-reads the cache for the step's names, with no lookup
+    /// ([`NetworkPolicy::follow_cache`]).
     fn network_access(
         &self,
         step: &StepSpec,
@@ -695,10 +702,12 @@ impl<'a> Engine<'a> {
         if !unresolved.is_empty() {
             return Err(StepError::new(unresolved_message(cache, &unresolved)));
         }
-        step.network
+        let list = step
+            .network
             .activate(cache, self.system_nameservers())
-            .map(NetworkAccess::Allow)
-            .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))
+            .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))?;
+        step.network.follow_cache(Arc::clone(cache), &list);
+        Ok(NetworkAccess::Allow(list))
     }
 
     /// The engine, which asks `terminal` whether an interactive task can have the
