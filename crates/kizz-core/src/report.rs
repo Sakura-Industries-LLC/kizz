@@ -41,16 +41,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
-use kizz_store::{FetchDecision, FetchExplanation};
+use kizz_store::{FetchDecision, FetchExplanation, LookupRefusal, LookupsRecord, NameLookup};
 use kizz_trace::{
     AbsolutePath, AccessKind, Connection, DenialReason, IncompleteReason, NetworkDenial,
-    Observations, Outcome, ProcessTree, Program, Protocol, Termination, TraceError,
+    Observations, Outcome, ProcessTree, Program, Protocol, RefusalKind, SoftRefusal, Termination,
+    TraceError,
 };
 
-use crate::render::InputFacts;
+use crate::{render::InputFacts, why::omitted_text};
 
 /// The name of the JSON format, its `format` field.
 pub const FORMAT: &str = "kizz-execute";
@@ -162,9 +164,9 @@ impl JsonField {
 ///
 /// An object holds only some of its fields when its kind says so: an outcome has
 /// `code`, `signal` or `error`, a process's `exit` has `code` or `signal`, and a
-/// connection has `address` and `protocol`, `path` or `name`. Every other field
-/// is always present, `null` when it has no value; so is a command's `denial`,
-/// whose object always holds all of its fields.
+/// connection has `address`, `protocol` and `hosts`, `path` or `name`. Every
+/// other field is always present, `null` when it has no value; so is a
+/// command's `denial`, whose object always holds all of its fields.
 pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("format"),
     JsonField::both("version"),
@@ -200,6 +202,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("commands[].denial.protocol"),
     JsonField::both("commands[].denial.address"),
     JsonField::both("commands[].denial.port"),
+    JsonField::both("commands[].denial.hosts"),
     JsonField::both("commands[].denial.peer_address"),
     JsonField::both("commands[].denial.peer_port"),
     JsonField::both("commands[].denial.program"),
@@ -227,6 +230,16 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("commands[].changed_inputs[].retyped"),
     JsonField::both("commands[].changed_inputs[].writer"),
     JsonField::both("commands[].changed_inputs[].self_inflicted"),
+    JsonField::both("commands[].lookups"),
+    JsonField::both("commands[].lookups[].name"),
+    JsonField::both("commands[].lookups[].count"),
+    JsonField::both("commands[].lookups[].addresses"),
+    JsonField::both("commands[].lookups[].result"),
+    JsonField::both("commands[].lookups[].reason"),
+    JsonField::both("commands[].lookups_omitted"),
+    JsonField::both("commands[].refusals"),
+    JsonField::both("commands[].refusals[].kind"),
+    JsonField::both("commands[].refusals[].target"),
     JsonField::hierarchical("commands[].processes"),
     JsonField::hierarchical("commands[].processes[].id"),
     JsonField::hierarchical("commands[].processes[].pid"),
@@ -252,6 +265,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::hierarchical("commands[].processes[].programs[].connections[].kind"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].address"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].protocol"),
+    JsonField::hierarchical("commands[].processes[].programs[].connections[].hosts"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].path"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].name"),
     JsonField::both("task_program"),
@@ -290,6 +304,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::compact("connections[].kind"),
     JsonField::compact("connections[].address"),
     JsonField::compact("connections[].protocol"),
+    JsonField::compact("connections[].hosts"),
     JsonField::compact("connections[].path"),
     JsonField::compact("connections[].name"),
 ];
@@ -381,6 +396,10 @@ pub enum Execution {
         tree: Option<ProcessTree>,
         /// Every location that the program lookup checked, with its outcome.
         lookup: Observations,
+        /// The names that the command looked up through its intercepted DNS, as
+        /// its decider recorded them, or `None` when it looked nothing up or
+        /// none was intercepted: live from the run, like the step record's.
+        lookups: Option<LookupsRecord>,
     },
 }
 
@@ -556,23 +575,91 @@ pub struct ReportProcess {
 
 /// The network call of a command that the tracer denied, as the report shows it.
 ///
-/// The data is live: it comes from the run's process tree and is never read
-/// from or written to the store.
+/// The data is live: it comes from the run's process tree and the names that
+/// the command looked up, and is never read from or written to the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportDenial {
     /// The process that made the call, by its number in the report.
     pub process: u32,
     /// The denial, as the tracer reported it.
     pub denial: NetworkDenial,
+    /// The names that the command looked up and that answered the address of
+    /// the destination, sorted; empty when none did or the destination is
+    /// unknown.
+    pub hosts: Vec<String>,
 }
 
 impl ReportDenial {
     /// The denial as text shows it, on one line, such as `connect to
     /// 127.0.0.1:9 by /usr/bin/curl (process 42): not allowed`, as
-    /// [`NetworkDenial`] displays it, escaped as [`escape_text`] escapes it.
+    /// [`denial_text`] writes it with its names, escaped as [`escape_text`]
+    /// escapes it.
     #[must_use]
     pub fn text(&self) -> String {
-        escape_text(&self.denial.to_string())
+        escape_text(&denial_text(&self.denial, &self.hosts))
+    }
+}
+
+/// `denial` on one line, as [`NetworkDenial`] displays it, with `hosts`, the
+/// names looked up that answered the address of its destination, in
+/// parentheses after the destination when there are any, such as `connect to
+/// TCP 140.82.112.3:22 (github.com) by /usr/bin/ssh (process 42): not
+/// allowed`, as `kizz why` names a connection.
+#[must_use]
+pub fn denial_text(
+    denial: &NetworkDenial,
+    hosts: &[String],
+) -> String {
+    let text = denial.to_string();
+    match denial.destination {
+        Some(destination) if !hosts.is_empty() => {
+            let address = destination.to_string();
+            text.replacen(&address, &format!("{address} ({})", hosts.join(", ")), 1)
+        },
+        _ => text,
+    }
+}
+
+/// The names of `lookups` that answered `address`, in the order of the
+/// record, which is sorted by name, each once; an IPv4 address and the same
+/// address mapped into IPv6 are one. A name past the cap of the record is not
+/// kept, so an address that only such a name answered has none.
+#[must_use]
+pub fn looked_up_hosts(
+    lookups: &[NameLookup],
+    address: IpAddr,
+) -> Vec<String> {
+    let mut hosts: Vec<String> = lookups
+        .iter()
+        .filter(|looked_up| {
+            looked_up
+                .addresses
+                .iter()
+                .any(|answered| answered.0.to_canonical() == address.to_canonical())
+        })
+        .map(|looked_up| looked_up.name.clone())
+        .collect();
+    hosts.dedup();
+    hosts
+}
+
+/// The name of the soft refusal `kind` in JSON, such as `encrypted_dns`.
+const fn refusal_kind_name(kind: RefusalKind) -> &'static str {
+    match kind {
+        RefusalKind::ResolverSocket => "resolver_socket",
+        RefusalKind::EncryptedDns => "encrypted_dns",
+        RefusalKind::NoEndpoint => "no_endpoint",
+        RefusalKind::MemoryNotWritten => "memory_not_written",
+    }
+}
+
+/// The name of the refusal reason of a looked-up name in JSON, such as
+/// `network_false`.
+const fn lookup_reason_name(reason: LookupRefusal) -> &'static str {
+    match reason {
+        LookupRefusal::Unlisted => "unlisted",
+        LookupRefusal::NetworkFalse => "network_false",
+        LookupRefusal::NotAnAllowedDnsServer => "not_an_allowed_dns_server",
     }
 }
 
@@ -626,6 +713,15 @@ pub struct ReportCommand {
     /// a cached command, for one that ran for another reason, and under
     /// `kizz execute`, which has no cache.
     pub changed_inputs: Vec<InputFacts>,
+    /// The names that it looked up through its intercepted DNS, sorted by name,
+    /// up to the cap of its record; none for a cached command. Live data.
+    pub lookups: Vec<NameLookup>,
+    /// The lookups of names past the cap, which the record does not keep; 0
+    /// for a command under the cap and for a cached command.
+    pub lookups_omitted: u64,
+    /// The calls of its programs that the tracer refused softly, sorted, each
+    /// once; none for a cached command. Live data, never stored.
+    pub refusals: BTreeSet<SoftRefusal>,
 }
 
 impl ReportCommand {
@@ -652,7 +748,7 @@ impl ReportCommand {
             cwd,
             execution,
         } = input;
-        let (outcome, tree, lookup) = match execution {
+        let (outcome, tree, lookup, lookups) = match execution {
             Execution::Cached { outcome } => {
                 return Self {
                     argv,
@@ -664,15 +760,32 @@ impl ReportCommand {
                     incomplete: Vec::new(),
                     processes: Vec::new(),
                     changed_inputs: Vec::new(),
+                    lookups: Vec::new(),
+                    lookups_omitted: 0,
+                    refusals: BTreeSet::new(),
                 };
             },
             Execution::Ran {
                 outcome,
                 tree,
                 lookup,
-            } => (outcome, tree, lookup),
+                lookups,
+            } => (outcome, tree, lookup, lookups),
         };
-        let (mut processes, mut incomplete, denial) = renumber(tree.unwrap_or_default(), next_id);
+        let LookupsRecord {
+            names: mut lookups,
+            omitted: lookups_omitted,
+        } = lookups.unwrap_or_default();
+        lookups.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut refusals = BTreeSet::new();
+        let (mut processes, mut incomplete, mut denial) =
+            renumber(tree.unwrap_or_default(), next_id, &mut refusals);
+        if let Some(denial) = &mut denial {
+            denial.hosts = denial
+                .denial
+                .destination
+                .map_or_default(|destination| looked_up_hosts(&lookups, destination.ip()));
+        }
         if processes.is_empty() {
             processes.push(ReportProcess {
                 id: take_id(next_id),
@@ -711,7 +824,22 @@ impl ReportCommand {
             incomplete,
             processes,
             changed_inputs: Vec::new(),
+            lookups,
+            lookups_omitted,
+            refusals,
         }
+    }
+}
+
+/// The names of `lookups` that answered the address of `connection`, an IP
+/// connection, as [`looked_up_hosts`] gives them; none for a Unix socket.
+fn connection_hosts(
+    lookups: &[NameLookup],
+    connection: &Connection,
+) -> Vec<String> {
+    match connection {
+        Connection::Ip(address, _) => looked_up_hosts(lookups, address.ip()),
+        Connection::UnixPath(_) | Connection::UnixAbstract(_) => Vec::new(),
     }
 }
 
@@ -725,10 +853,12 @@ fn take_id(next_id: &mut u32) -> u32 {
 /// The processes of `tree` in their start order, the order of the tracer's
 /// numbers, numbered from `next_id`, with their parents renumbered, every
 /// reason that their programs made the trace incomplete, and the first network
-/// denial of their programs in that order, if any.
+/// denial of their programs in that order, if any, adding the soft refusals of
+/// their programs to `refusals`.
 fn renumber(
     tree: ProcessTree,
     next_id: &mut u32,
+    refusals: &mut BTreeSet<SoftRefusal>,
 ) -> (Vec<ReportProcess>, Vec<Reason>, Option<ReportDenial>) {
     let mut processes = tree.processes;
     processes.sort_by_key(|process| process.number);
@@ -749,7 +879,10 @@ fn renumber(
             let programs = process
                 .programs
                 .into_iter()
-                .map(|program| report_program(program, id, &mut reasons, &mut denial))
+                .map(|program| {
+                    refusals.extend(program.refusals.iter().cloned());
+                    report_program(program, id, &mut reasons, &mut denial)
+                })
                 .collect();
             ReportProcess {
                 id,
@@ -788,6 +921,7 @@ fn report_program(
             ReportDenial {
                 process,
                 denial: denied,
+                hosts: Vec::new(),
             }
         });
     }
@@ -887,6 +1021,39 @@ impl Totals {
     }
 }
 
+/// The names that answered the address of each IP connection that has any,
+/// sorted, each once.
+pub type Hosts = BTreeMap<Connection, Vec<String>>;
+
+/// The names of `lookups` that answered each connection of `connections` that
+/// any of them answered.
+fn program_hosts(
+    lookups: &[NameLookup],
+    connections: &BTreeSet<Connection>,
+) -> Hosts {
+    connections
+        .iter()
+        .filter_map(|connection| {
+            let hosts = connection_hosts(lookups, connection);
+            (!hosts.is_empty()).then(|| (connection.clone(), hosts))
+        })
+        .collect()
+}
+
+/// Add the names of `more` to those of `hosts`, keeping each list sorted and
+/// each name once.
+fn merge_hosts(
+    hosts: &mut Hosts,
+    more: Hosts,
+) {
+    for (connection, names) in more {
+        let list = hosts.entry(connection).or_default();
+        list.extend(names);
+        list.sort();
+        list.dedup();
+    }
+}
+
 /// An observation report: its commands in the order they ran, the task program,
 /// every observation and connection combined, and the totals.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -903,6 +1070,11 @@ pub struct Report {
     pub observations: Observations,
     /// Every connection of every program, combined.
     pub connections: BTreeSet<Connection>,
+    /// The names that answered the address of each IP connection of
+    /// `connections`, combined over the commands that made it, each looked up
+    /// by the command that made the connection; a connection that no name
+    /// answered is not listed.
+    pub hosts: Hosts,
     /// The totals.
     pub totals: Totals,
 }
@@ -928,11 +1100,16 @@ impl Report {
         });
         let mut observations = Observations::new();
         let mut connections = BTreeSet::new();
+        let mut hosts = Hosts::new();
         for command in &commands {
             for process in &command.processes {
                 for program in &process.programs {
                     observations.merge(&program.observations);
                     connections.extend(program.connections.iter().cloned());
+                    merge_hosts(
+                        &mut hosts,
+                        program_hosts(&command.lookups, &program.connections),
+                    );
                 }
             }
         }
@@ -946,6 +1123,7 @@ impl Report {
             fetches: None,
             observations,
             connections,
+            hosts,
             totals,
         }
     }
@@ -1023,7 +1201,12 @@ impl Report {
         }
         if mode == ReportMode::Compact {
             let mut block = String::new();
-            text_groups(&mut block, &self.observations, Some(&self.connections), 0);
+            text_groups(
+                &mut block,
+                &self.observations,
+                Some((&self.connections, &self.hosts)),
+                0,
+            );
             if !block.is_empty() {
                 blocks.push(block);
             }
@@ -1122,7 +1305,10 @@ impl Report {
         ];
         if mode == ReportMode::Compact {
             members.push(("observations", json_observations(&self.observations)));
-            members.push(("connections", json_connections(&self.connections)));
+            members.push((
+                "connections",
+                json_connections(&self.connections, &self.hosts),
+            ));
         }
         let mut text = String::new();
         Json::Object(members).write(&mut text, 0);
@@ -1259,13 +1445,33 @@ fn connection_text(connection: &Connection) -> String {
     }
 }
 
+/// A connection as text shows it, as [`connection_text`] writes it, followed by
+/// `hosts`, the names looked up that answered its address, in parentheses and
+/// separated by `, ` when there are any, each escaped as [`escape_text`]
+/// escapes it, such as `ip TCP 140.82.112.3:443 (github.com)`, as `kizz why`
+/// names a connection.
+fn connection_line(
+    connection: &Connection,
+    hosts: Option<&Vec<String>>,
+) -> String {
+    let text = connection_text(connection);
+    match hosts.filter(|hosts| !hosts.is_empty()) {
+        Some(hosts) => {
+            let names: Vec<String> = hosts.iter().map(|host| escape_text(host)).collect();
+            format!("{text} ({})", names.join(", "))
+        },
+        None => text,
+    }
+}
+
 /// Append to `text`, at `depth`, each access kind of `observations` that has
 /// paths, with its paths as `PATH: OUTCOMES`, then the `connections` group when
-/// `connections` has any.
+/// `connections` has any, each connection with the names of `hosts` that
+/// answered its address.
 fn text_groups(
     text: &mut String,
     observations: &Observations,
-    connections: Option<&BTreeSet<Connection>>,
+    connections: Option<(&BTreeSet<Connection>, &Hosts)>,
     depth: usize,
 ) {
     let inner = depth.saturating_add(1);
@@ -1290,10 +1496,16 @@ fn text_groups(
             );
         }
     }
-    if let Some(connections) = connections.filter(|connections| !connections.is_empty()) {
+    if let Some((connections, hosts)) =
+        connections.filter(|(connections, _)| !connections.is_empty())
+    {
         line(text, depth, "connections:");
         for connection in connections {
-            line(text, inner, &connection_text(connection));
+            line(
+                text,
+                inner,
+                &connection_line(connection, hosts.get(connection)),
+            );
         }
     }
 }
@@ -1391,10 +1603,85 @@ fn text_command(
         line(&mut text, 2, &reason_line(reason, mode));
     }
     text_changed_inputs(&mut text, &command.changed_inputs);
+    text_lookups(&mut text, &command.lookups, command.lookups_omitted);
+    text_refusals(&mut text, &command.refusals);
     if mode == ReportMode::Hierarchical {
-        text_processes(&mut text, &command.processes);
+        text_processes(&mut text, &command.processes, &command.lookups);
     }
     text
+}
+
+/// What a text report shows for the looked-up name `looked_up`, as `kizz why`
+/// shows it: its addresses, separated by `, `, `no address`, or `refused, ` and
+/// the reason, followed by the count of its lookups in parentheses when it is
+/// more than 1, such as `refused, unlisted (2 lookups)`.
+fn lookup_note(looked_up: &NameLookup) -> String {
+    let answer = match looked_up.refused {
+        Some(reason) => format!("refused, {reason}"),
+        None if looked_up.addresses.is_empty() => "no address".to_owned(),
+        None => {
+            looked_up
+                .addresses
+                .iter()
+                .map(|answered| answered.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    };
+    if looked_up.count > 1 {
+        format!("{answer} ({} lookups)", looked_up.count)
+    } else {
+        answer
+    }
+}
+
+/// Append the names that a command looked up to `text`, when it looked any up:
+/// `names looked up:`, then each name, escaped as [`escape_text`] escapes it,
+/// with its note as [`lookup_note`] writes it, then, when `omitted` is not 0,
+/// the line of the lookups past the cap of the record, as `kizz why` shows it.
+fn text_lookups(
+    text: &mut String,
+    lookups: &[NameLookup],
+    omitted: u64,
+) {
+    if lookups.is_empty() && omitted == 0 {
+        return;
+    }
+    line(text, 1, "names looked up:");
+    for looked_up in lookups {
+        line(
+            text,
+            2,
+            &format!(
+                "{}: {}",
+                escape_text(&looked_up.name),
+                lookup_note(looked_up)
+            ),
+        );
+    }
+    if omitted != 0 {
+        line(text, 2, &omitted_text(omitted));
+    }
+}
+
+/// Append the calls that the tracer refused softly to `text`, when there are
+/// any: `refused softly:`, then each refusal as its target, as a connection
+/// shows it, `: ` and its kind, such as `ip TCP 192.0.2.1:853: encrypted DNS`.
+fn text_refusals(
+    text: &mut String,
+    refusals: &BTreeSet<SoftRefusal>,
+) {
+    if refusals.is_empty() {
+        return;
+    }
+    line(text, 1, "refused softly:");
+    for refusal in refusals {
+        line(
+            text,
+            2,
+            &format!("{}: {}", connection_text(&refusal.target), refusal.kind),
+        );
+    }
 }
 
 /// Append the changed inputs `inputs` of a command to `text`, when it has any:
@@ -1520,13 +1807,15 @@ fn json_fetch(fetch: &FetchExplanation) -> Json {
 }
 
 /// Append the processes of one command to `text`, each nested under the process
-/// that created it, in the order they started.
+/// that created it, in the order they started, each connection with the names
+/// of the command's `lookups` that answered its address.
 ///
 /// A process is nested under its parent only when the parent started before it,
 /// so every process appears once, whatever the parents say.
 fn text_processes(
     text: &mut String,
     processes: &[ReportProcess],
+    lookups: &[NameLookup],
 ) {
     let positions: BTreeMap<u32, usize> = processes
         .iter()
@@ -1564,7 +1853,10 @@ fn text_processes(
             text_groups(
                 text,
                 &program.observations,
-                Some(&program.connections),
+                Some((
+                    &program.connections,
+                    &program_hosts(lookups, &program.connections),
+                )),
                 inner.saturating_add(1),
             );
         }
@@ -1770,10 +2062,18 @@ fn json_observations(observations: &Observations) -> Json {
     )
 }
 
+/// The JSON of an array of `names`, as strings.
+fn json_names(names: &[String]) -> Json {
+    Json::Array(names.iter().map(|name| Json::text(name)).collect())
+}
+
 /// The JSON of `connections`: each with its `kind`, `ip`, `unix` or `abstract`,
-/// and its `address` and `protocol`, `null` when it is unknown, its `path` or its
-/// `name`.
-fn json_connections(connections: &BTreeSet<Connection>) -> Json {
+/// and its `address`, `protocol`, `null` when it is unknown, and `hosts`, the
+/// names of `hosts` that answered its address, its `path` or its `name`.
+fn json_connections(
+    connections: &BTreeSet<Connection>,
+    hosts: &Hosts,
+) -> Json {
     Json::Array(
         connections
             .iter()
@@ -1787,6 +2087,10 @@ fn json_connections(connections: &BTreeSet<Connection>) -> Json {
                                 protocol.map_or(Json::Null, |protocol| {
                                     Json::String(protocol_name(protocol))
                                 }),
+                            ),
+                            (
+                                "hosts",
+                                json_names(hosts.get(connection).map_or(&[][..], Vec::as_slice)),
                             ),
                         ])
                     },
@@ -1811,19 +2115,32 @@ fn json_connections(connections: &BTreeSet<Connection>) -> Json {
     )
 }
 
-/// The JSON of `program`.
-fn json_program(program: &ReportProgram) -> Json {
+/// The JSON of `program`, each connection with the names of the command's
+/// `lookups` that answered its address.
+fn json_program(
+    program: &ReportProgram,
+    lookups: &[NameLookup],
+) -> Json {
     Json::Object(vec![
         ("path", Json::String(lossy_path(&program.path))),
         ("args", json_args(&program.args)),
         ("inherited", Json::Bool(program.inherited)),
         ("observations", json_observations(&program.observations)),
-        ("connections", json_connections(&program.connections)),
+        (
+            "connections",
+            json_connections(
+                &program.connections,
+                &program_hosts(lookups, &program.connections),
+            ),
+        ),
     ])
 }
 
-/// The JSON of `process`.
-fn json_process(process: &ReportProcess) -> Json {
+/// The JSON of `process`, a process of a command that looked up `lookups`.
+fn json_process(
+    process: &ReportProcess,
+    lookups: &[NameLookup],
+) -> Json {
     Json::Object(vec![
         ("id", Json::Number(process.id.to_string())),
         ("pid", Json::optional(process.pid)),
@@ -1831,8 +2148,62 @@ fn json_process(process: &ReportProcess) -> Json {
         ("exit", process.exit.map_or(Json::Null, json_exit)),
         (
             "programs",
-            Json::Array(process.programs.iter().map(json_program).collect()),
+            Json::Array(
+                process
+                    .programs
+                    .iter()
+                    .map(|program| json_program(program, lookups))
+                    .collect(),
+            ),
         ),
+    ])
+}
+
+/// The JSON of the looked-up name `looked_up`, with the members of
+/// `commands[].lookups[]`.
+fn json_lookup(looked_up: &NameLookup) -> Json {
+    Json::Object(vec![
+        ("name", Json::text(&looked_up.name)),
+        ("count", Json::Number(looked_up.count.to_string())),
+        (
+            "addresses",
+            Json::Array(
+                looked_up
+                    .addresses
+                    .iter()
+                    .map(|answered| Json::String(answered.0.to_string()))
+                    .collect(),
+            ),
+        ),
+        (
+            "result",
+            Json::text(if looked_up.refused.is_some() {
+                "refused"
+            } else {
+                "answered"
+            }),
+        ),
+        (
+            "reason",
+            looked_up
+                .refused
+                .map_or(Json::Null, |reason| Json::text(lookup_reason_name(reason))),
+        ),
+    ])
+}
+
+/// The JSON of the soft refusal `refusal`, with the members of
+/// `commands[].refusals[]`: its kind, and its target as a string: the address
+/// and port, the path of a Unix socket, or the name of an abstract one.
+fn json_refusal(refusal: &SoftRefusal) -> Json {
+    let target = match &refusal.target {
+        Connection::Ip(address, _) => address.to_string(),
+        Connection::UnixPath(path) => lossy_path(path.as_path()),
+        Connection::UnixAbstract(name) => String::from_utf8_lossy(name).into_owned(),
+    };
+    Json::Object(vec![
+        ("kind", Json::text(refusal_kind_name(refusal.kind))),
+        ("target", Json::String(target)),
     ])
 }
 
@@ -1860,6 +2231,7 @@ fn json_denial(
             "port",
             Json::optional(call.destination.map(|address| address.port())),
         ),
+        ("hosts", json_names(&denial.hosts)),
         (
             "peer_address",
             call.peer
@@ -1926,11 +2298,29 @@ fn json_command(
             "changed_inputs",
             Json::Array(command.changed_inputs.iter().map(json_input).collect()),
         ),
+        (
+            "lookups",
+            Json::Array(command.lookups.iter().map(json_lookup).collect()),
+        ),
+        (
+            "lookups_omitted",
+            Json::Number(command.lookups_omitted.to_string()),
+        ),
+        (
+            "refusals",
+            Json::Array(command.refusals.iter().map(json_refusal).collect()),
+        ),
     ];
     if mode == ReportMode::Hierarchical {
         members.push((
             "processes",
-            Json::Array(command.processes.iter().map(json_process).collect()),
+            Json::Array(
+                command
+                    .processes
+                    .iter()
+                    .map(|process| json_process(process, &command.lookups))
+                    .collect(),
+            ),
         ));
     }
     Json::Object(members)

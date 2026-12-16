@@ -95,6 +95,7 @@ The report still gets written, and the command that made the call holds the deni
 * the address and port that the socket reached instead, when they differ from the destination;
 * the program that made the call, when kizz could tell, and its process ID;
 * in a hierarchical report, the process, by its number in the report;
+* the names that the command looked up and that answered the address of the destination, when any did;
 * the reason, with its detail when it has one.
 
 The reason has one of these kinds, which JSON names in the first form and text in the second:
@@ -112,9 +113,50 @@ The reason has one of these kinds, which JSON names in the first form and text i
 * `peer_mismatch`, `peer not the allowed destination`: after an allowed `connect` returned,
   the socket's peer was not the destination that kizz allowed, as when another thread changed the address after kizz checked it;
   the denial names both the destination and the peer.
+* `redirect_changed`, `redirected destination changed during the call`:
+  kizz had rewritten the destination of a call to port 53 to the command's own DNS endpoint, and when the call returned,
+  the destination in the command's memory was no longer what kizz wrote, as when another thread changed it during the call.
 
 The denial is what the run reported; kizz neither stores it nor reads it back, and a cached command never holds one.
 `kizz execute` checks no network call, so its reports hold no denial.
+
+## Names looked up
+
+Kizz answers the DNS lookups of each traced command itself, and the report lists the names that each command looked up, each once,
+sorted by name:
+
+* the name, as the question asked it;
+* how many questions asked for it;
+* the addresses answered for it, whether kizz answered from its own resolvers or forwarded the question;
+* whether it was answered, or refused and why.
+
+A refused name has one of these reasons, which JSON names in the first form and text in the second:
+
+* `unlisted`, `unlisted`: the step's list does not name it.
+* `network_false`, `network=False`: the step runs under `network=False`, which refuses every lookup.
+* `not_an_allowed_dns_server`, `not an allowed DNS server`: the command asked a server that is not an allowed DNS server.
+
+A command keeps at most 1024 distinct names.
+Past them, a lookup of a name that is not kept only adds 1 to the count of omitted lookups, so each lookup of such a name counts,
+and the count can exceed the number of names left out.
+An IP connection and a denial name each kept name that answered their address.
+The names are live data from the run: a cached command has none, and they never enter a step's key or its cache check.
+
+## Soft refusals
+
+Some calls of a traced command are refused softly: kizz skips the call with `ECONNREFUSED`, so that the command moves on,
+as a resolver moves to its next server or to plain DNS, and neither denies it nor stops the command.
+The report lists each such call of a command once, with its target and its kind,
+which JSON names in the first form and text in the second:
+
+* `resolver_socket`, `resolver socket`: a `connect` to a Unix socket of a resolver service, such as `systemd-resolved` or `nscd`,
+  which would look names up outside kizz.
+* `encrypted_dns`, `encrypted DNS`: a call to port 853, of DNS over TLS or QUIC, so that the command falls back to plain DNS.
+* `no_endpoint`, `no DNS endpoint`: a call to port 53 for which kizz had no DNS endpoint.
+* `memory_not_written`, `memory not written`: a call to port 53 whose destination kizz could not rewrite in the command's memory,
+  so that it never runs without going to the command's own DNS endpoint.
+
+Refusals are live data from the run: a cached command has none, and kizz never stores them.
 
 ## Text
 
@@ -143,13 +185,21 @@ Each command block starts with `command`, the command's number from 1, and its a
   with its process in a hierarchical report,
   such as `denied, process 2: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed`; the protocol,
   the address that the socket reached and the program appear only when known,
-  and the detail of the reason follows it in parentheses;
+  the names looked up that answered the destination follow its address in parentheses,
+  such as `connect to TCP 140.82.112.3:22 (github.com)`, and the detail of the reason follows it in parentheses;
 * `trace:` and `complete`, `incomplete` or `cached, not traced`, with each reason on a line of its own below it: its kind,
   in a hierarchical report its process, and its detail;
 * under `kizz run`, for a command that ran because inputs changed, `1 input changed:` or `N inputs changed:`,
   then each changed input on a line of its own, as an explanation shows it: its kinds,
   joined with `+` and padded to the longest of the list, two spaces, the path in backticks, `:`,
-  the change and `; last written by` and the writer, and under a self-inflicted input the line that says why.
+  the change and `; last written by` and the writer, and under a self-inflicted input the line that says why;
+* for a command that looked names up, `names looked up:`, then each name on a line of its own, as `kizz why` shows it: the name,
+  `:` and its addresses, `no address`, or `refused,` and the reason, `unlisted`, `network=False` or `not an allowed DNS server`,
+  followed by the count of its lookups in parentheses when it is more than 1,
+  such as `other.example: refused, unlisted (2 lookups)`; then, when the command looked up more than 1024 distinct names,
+  a last line such as `+3 more lookups of names past the first 1024`;
+* for a command whose calls kizz refused softly, `refused softly:`, then each call on a line of its own:
+  its target as a connection shows it, `:` and the kind, such as `ip TCP 192.0.2.1:853: encrypted DNS`.
 
 Arguments are separated by spaces and quoted as a POSIX shell would read them: an argument that is empty,
 or holds a character other than a letter, a digit or one of `-_./=:,+@%^`, is put in single quotes,
@@ -169,6 +219,8 @@ in the order they started:
 * Under each program, its paths grouped by access kind: a line with the kind, then each path with its outcomes,
   and last a `connections:` group with each connection: `ip`, the protocol when kizz knows it, and the address,
   such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path; or `abstract` and the name.
+  An IP connection whose address a name that the command looked up answered is followed by the names in parentheses,
+  such as `ip TCP 140.82.112.3:443 (github.com)`.
   Kizz knows the protocol of a connection only when it inspected the socket to check the call,
   so `kizz execute` and a step with `network=True`, whose calls kizz does not check, do not show it.
   The protocol is live data: the record of a step never keeps it,
@@ -372,7 +424,8 @@ every other character below U+0020 as `\u00` and two lowercase hexadecimal digit
 
 `format` is `kizz-execute`, and `version` is 1.
 A new field may appear without a new version, but a field that changes its meaning or disappears raises the version.
-The `denial` of a command and its members, for example, came without a new version, and so did a connection's `protocol`.
+The `denial` of a command and its members, for example, came without a new version, and so did a connection's `protocol`,
+and the names looked up and the soft refusals of a command.
 So a program that reads a report should check `format` and `version`, and ignore fields that it does not know.
 
 ### Fields that some objects lack
@@ -381,7 +434,7 @@ Every field below is always present in the mode that holds it, `null` when it ha
 
 * an outcome has `code`, `signal` or `error`, as its `kind` says;
 * a process's `exit` has `code` or `signal`, as its `kind` says;
-* a connection has `address` and `protocol`, `path` or `name`, as its `kind` says.
+* a connection has `address`, `protocol` and `hosts`, `path` or `name`, as its `kind` says.
 
 An observation's `access` object holds only the access kinds that its path had.
 Some fields are in hierarchical reports only, and some in compact reports only, as each entry below says.
@@ -912,6 +965,12 @@ A string: the IP address of the destination, such as `127.0.0.1` or `::1`, or `n
 
 A number: the port of the destination, or `null` when kizz could not read the destination; both modes.
 
+### `commands[].denial.hosts`
+
+An array of strings: the names that the command looked up through kizz and that answered the address of the destination, sorted,
+each once; both modes.
+It is empty when no such name answered it, or when kizz could not read the destination.
+
 ### `commands[].denial.peer_address`
 
 A string: the IP address that the socket reached instead of the destination, or `null` when there is no such peer; both modes.
@@ -934,8 +993,8 @@ A number: the process that made the call, as `commands[].processes[].id` gives i
 
 ### `commands[].denial.reason`
 
-A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family`, `uninspectable_socket` or `peer_mismatch`;
-both modes.
+A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family`, `uninspectable_socket`,
+`peer_mismatch` or `redirect_changed`; both modes.
 [Denials](#denials) explains each.
 
 ### `commands[].denial.detail`
@@ -1042,6 +1101,59 @@ both modes.
 
 A boolean, `true` when the change is self-inflicted: the command writes the input and also reads it,
 or another step writes it on every build; both modes.
+
+### `commands[].lookups`
+
+An array of the names that the command looked up through kizz, as [Names looked up](#names-looked-up) explains, sorted by name,
+each once; both modes.
+It holds at most 1024 names; `lookups_omitted` counts the lookups past them.
+It is empty for a command that looked nothing up, for a cached command, and for a command whose DNS kizz did not intercept.
+
+### `commands[].lookups[].name`
+
+A string: the name, as the question asked it; both modes.
+
+### `commands[].lookups[].count`
+
+A number: how many questions asked for the name; both modes.
+
+### `commands[].lookups[].addresses`
+
+An array of strings: the IP addresses answered for the name, such as `140.82.112.3`, sorted, each once,
+whether kizz answered from its own resolvers or forwarded the question; both modes.
+It is empty for a refused name and for a name that had no address.
+
+### `commands[].lookups[].result`
+
+A string: `answered` when at least one question for the name was answered or forwarded,
+and `refused` when every question was refused; both modes.
+
+### `commands[].lookups[].reason`
+
+A string, why the questions were refused, when `result` is `refused`: `unlisted`, `network_false` or `not_an_allowed_dns_server`,
+as [Names looked up](#names-looked-up) explains; `null` when `result` is `answered`; both modes.
+
+### `commands[].lookups_omitted`
+
+A number: the lookups of names that `lookups` does not hold, because the command had already looked up 1024 distinct names;
+0 for a command under that cap; both modes.
+A name past the cap is not kept, so each of its lookups counts, and the number can exceed the number of names left out.
+
+### `commands[].refusals`
+
+An array of the calls of the command that kizz refused softly, as [Soft refusals](#soft-refusals) explains, sorted by kind,
+then by target, each once; both modes.
+It is empty for a cached command.
+
+### `commands[].refusals[].kind`
+
+A string: `resolver_socket`, `encrypted_dns`, `no_endpoint` or `memory_not_written`; both modes.
+[Soft refusals](#soft-refusals) explains each.
+
+### `commands[].refusals[].target`
+
+A string: what the call named: an address and port, such as `192.0.2.1:853` or `[::1]:53`, the path of a Unix socket,
+or the name of an abstract Unix socket; both modes.
 
 ### `commands[].processes`
 
@@ -1159,6 +1271,14 @@ or `null` when kizz did not learn it.
 Kizz learns it only when it inspects the socket to check the call,
 so it is `null` for `kizz execute` and for a step with `network=True`; hierarchical reports only.
 The protocol is live data and is never stored.
+
+### `commands[].processes[].programs[].connections[].hosts`
+
+An array of strings: the names that the command looked up through kizz and that answered the address, sorted, each once,
+only when `kind` is `ip`; hierarchical reports only.
+It is empty when no name that the command looked up answered the address,
+as for a connection to an address that the command had without a lookup.
+A name past the cap of `commands[].lookups` is not kept, so it names no connection.
 
 ### `commands[].processes[].programs[].connections[].path`
 
@@ -1334,6 +1454,11 @@ A string, the address and port, only when `kind` is `ip`; compact reports only.
 
 A string, the protocol of the socket, or `null` when kizz did not learn it, only when `kind` is `ip`,
 as for a program's connections; compact reports only.
+
+### `connections[].hosts`
+
+An array of strings: the names that a command which made the connection looked up and that answered its address, sorted, each once,
+only when `kind` is `ip`, as for a program's connections; compact reports only.
 
 ### `connections[].path`
 

@@ -15,7 +15,9 @@
 //! lookup fails without stopping the build; under `network=True` a query is
 //! forwarded only to the nameserver of `resolv.conf`; and `kizz why` shows the
 //! names that a step looked up, the name of each connection, and the count of
-//! the lookups past the cap.
+//! the lookups past the cap. The observation reports of `kizz run --output` and
+//! `kizz execute --output` show the same names, the name of a connection and of
+//! a denial, the count past the cap, and the soft refusal of port 853.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
 //! `kizz` a cache in another, with an environment that holds only
@@ -131,10 +133,22 @@ impl Project {
         &self,
         variables: &[(&str, &str)],
     ) -> TestResult<Run> {
+        self.kizz(&["build", "ci"], variables)
+    }
+
+    /// Run `kizz --color never --no-banner` with `args` in the project, with the
+    /// variables `variables` besides `KIZZ_CACHE_DIR`, `PATH` and the default
+    /// `KIZZ_TEST_RESOLV_CONF`, which `variables` may replace.
+    fn kizz(
+        &self,
+        args: &[&str],
+        variables: &[(&str, &str)],
+    ) -> TestResult<Run> {
         let default_resolv_conf =
             format!("{UNUSED_PORT}:{}", self.root.join("resolv.conf").display());
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
-            .args(["--color", "never", "--no-banner", "build", "ci"])
+            .args(["--color", "never", "--no-banner"])
+            .args(args)
             .env_clear()
             .env("KIZZ_CACHE_DIR", self.cache.path())
             .env("PATH", PATH)
@@ -881,10 +895,11 @@ fn first_a_address(reply: &[u8]) -> Option<Ipv4Addr> {
 
 /// The `lookups` helper: send an A query over UDP to `127.0.0.1:53`, which the
 /// tracer redirects to the command's endpoint, for each name of the
-/// comma-separated [`NAME_VARIABLE`], then for each of the
-/// [`COUNT_VARIABLE`] names `nN.many.kizz.test`, each waiting for its reply;
-/// then, when [`TARGET_VARIABLE`] gives a port, connect over TCP to the first
-/// answered address at that port.
+/// comma-separated [`NAME_VARIABLE`], or to port 53 of the address after its
+/// `@`, as in `name@192.0.2.1`; then for each of the [`COUNT_VARIABLE`] names
+/// `nN.many.kizz.test`, each waiting for its reply; then, when
+/// [`TARGET_VARIABLE`] gives a port, connect over TCP to the first answered
+/// address at that port.
 fn helper_lookups() -> TestResult {
     let names = std::env::var(NAME_VARIABLE).unwrap_or_default();
     let count: usize = std::env::var(COUNT_VARIABLE).map_or(Ok(0), |count| count.parse())?;
@@ -898,9 +913,13 @@ fn helper_lookups() -> TestResult {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .chain(many);
-    for (index, name) in all.enumerate() {
+    for (index, entry) in all.enumerate() {
         let id = u16::try_from(index % 0xFFFF).unwrap_or(0);
-        socket.send_to(&a_query(&name, id), (Ipv4Addr::LOCALHOST, 53))?;
+        let (name, server) = match entry.split_once('@') {
+            Some((name, server)) => (name.to_owned(), server.parse()?),
+            None => (entry.clone(), Ipv4Addr::LOCALHOST),
+        };
+        socket.send_to(&a_query(&name, id), (server, 53))?;
         let (length, _) = socket.recv_from(&mut buffer)?;
         if answered.is_none() {
             answered = buffer.get(..length).and_then(first_a_address);
@@ -1243,5 +1262,484 @@ fn why_shows_the_lookups_past_the_cap() -> TestResult {
             .contains("      +3 more lookups of names past the first 1024\n"),
         "{shown:?}"
     );
+    Ok(())
+}
+
+/// The value at the JSON pointer `pointer` of `value`, or `null` when there is
+/// none.
+fn at<'a>(
+    value: &'a serde_json::Value,
+    pointer: &str,
+) -> &'a serde_json::Value {
+    static NULL: serde_json::Value = serde_json::Value::Null;
+    value.pointer(pointer).unwrap_or(&NULL)
+}
+
+/// Write the `kizz.md` of `project` with one runnable task, `named`, whose body
+/// `body` follows `env.inherit("PATH")`.
+fn runnable(
+    project: &Project,
+    body: &str,
+) -> TestResult {
+    fs::write(
+        project.root.join("kizz.md"),
+        format!("# Named\n\n```starlark named runnable\nenv.inherit(\"PATH\")\n{body}\n```\n"),
+    )?;
+    Ok(())
+}
+
+/// Run `kizz run` with `flags` and `--output=` `output` of the task `named` in
+/// `project`, with the variables `variables`; give the run and the report that
+/// it wrote.
+fn run_report(
+    project: &Project,
+    flags: &[&str],
+    output: &str,
+    variables: &[(&str, &str)],
+) -> TestResult<(Run, String)> {
+    let option = format!("--output={output}");
+    let args: Vec<&str> = ["run"]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .chain([option.as_str(), "named"])
+        .collect();
+    let run = project.kizz(&args, variables)?;
+    let report = fs::read_to_string(project.root.join(output))?;
+    Ok((run, report))
+}
+
+/// Run `kizz execute` with `flags` and `--output=` `output` of the `lookups`
+/// helper in `project`, with the variables `variables`, which the helper
+/// inherits; give the run and the report that it wrote.
+fn execute_report(
+    project: &Project,
+    flags: &[&str],
+    output: &str,
+    variables: &[(&str, &str)],
+) -> TestResult<(Run, String)> {
+    let helper = std::env::current_exe()?;
+    let helper = helper
+        .to_str()
+        .ok_or("the test executable's path is not UTF-8")?;
+    let option = format!("--output={output}");
+    let args: Vec<&str> = ["execute"]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .chain([
+            option.as_str(),
+            "--",
+            helper,
+            "helper_process",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .collect();
+    let mut variables = variables.to_vec();
+    variables.push((HELPER_VARIABLE, "lookups"));
+    let run = project.kizz(&args, &variables)?;
+    let report = fs::read_to_string(project.root.join(output))?;
+    Ok((run, report))
+}
+
+/// Whether a run that wrote `report` failed only because the tracer could not
+/// inspect a socket, which skips the test as [`skipped_uninspectable`] says.
+fn skipped_report(
+    run: &Run,
+    report: &str,
+) -> TestResult<bool> {
+    let failed = Run {
+        status: run.status,
+        stdout: if report.contains("uninspectable_socket") {
+            format!("{}\nsocket not inspected", run.stdout)
+        } else {
+            format!("{}\n{report}", run.stdout)
+        },
+        stderr: String::new(),
+    };
+    skipped_uninspectable(&failed)
+}
+
+/// The connections of the JSON report `report`: in a hierarchical report those
+/// of every program of every process of every command, in a compact one its
+/// top-level `connections`.
+fn report_connections(report: &serde_json::Value) -> Vec<serde_json::Value> {
+    let elements = |value: &serde_json::Value, key: &str| -> Vec<serde_json::Value> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    if report.get("mode").and_then(serde_json::Value::as_str) == Some("compact") {
+        return elements(report, "connections");
+    }
+    elements(report, "commands")
+        .iter()
+        .flat_map(|command| elements(command, "processes"))
+        .flat_map(|process| elements(&process, "programs"))
+        .flat_map(|program| elements(&program, "connections"))
+        .collect()
+}
+
+/// The renderings of a report, by their flags and the file that each writes.
+const RENDERINGS: [(&[&str], &str); 4] = [
+    (&["--json"], "report.json"),
+    (&["--json", "--compact"], "report.json"),
+    (&[], "report.txt"),
+    (&["--compact"], "report.txt"),
+];
+
+/// D8 through the report of `kizz run --output`: a step whose list names
+/// `svc.kizz.test` looks it up once and `other.kizz.test` twice, then connects
+/// to the answered address. In every rendering, the command shows both names,
+/// with the address, the reason and the count, and the connection shows its
+/// name; under the cap, `lookups_omitted` is 0 and text has no overflow line.
+#[test]
+fn run_reports_show_the_names_looked_up_and_the_connection_name() -> TestResult {
+    let dns_port = dns_server()?;
+    let (listener, port) = tcp_listener()?;
+    let port_text = port.to_string();
+    let step = helper_step(
+        "lookups",
+        &[
+            (
+                NAME_VARIABLE,
+                "svc.kizz.test,other.kizz.test,other.kizz.test",
+            ),
+            (TARGET_VARIABLE, &port_text),
+        ],
+        &format!("[\"TCP:svc.kizz.test:{port}\"]"),
+        "[0]",
+    )?;
+    for (flags, output) in RENDERINGS {
+        // Each rendering runs in a fresh project and cache, so that its step runs.
+        let project = Project::new()?;
+        let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+        runnable(&project, &step)?;
+        let (run, report) = run_report(&project, flags, output, &[(
+            "KIZZ_TEST_RESOLV_CONF",
+            &resolv_conf,
+        )])?;
+        if skipped_report(&run, &report)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(0), "{flags:?}: {run:?}");
+        assert!(accepted(&listener)?, "no connection: {run:?}");
+        if output == "report.json" {
+            let report: serde_json::Value = serde_json::from_str(&report)?;
+            assert_eq!(
+                at(&report, "/commands/0/lookups"),
+                &serde_json::json!([
+                    {
+                        "name": "other.kizz.test",
+                        "count": 2,
+                        "addresses": [],
+                        "result": "refused",
+                        "reason": "unlisted",
+                    },
+                    {
+                        "name": "svc.kizz.test",
+                        "count": 1,
+                        "addresses": ["127.0.0.1"],
+                        "result": "answered",
+                        "reason": null,
+                    },
+                ]),
+                "{flags:?}: {report}"
+            );
+            assert_eq!(
+                at(&report, "/commands/0/lookups_omitted"),
+                &serde_json::json!(0),
+                "{flags:?}: {report}"
+            );
+            let expected = serde_json::json!({
+                "kind": "ip",
+                "address": format!("127.0.0.1:{port}"),
+                "protocol": "tcp",
+                "hosts": ["svc.kizz.test"],
+            });
+            assert!(
+                report_connections(&report).contains(&expected),
+                "{flags:?}: {expected} in {report}"
+            );
+        } else {
+            assert!(
+                report.contains(
+                    "\n  names looked up:\n    other.kizz.test: refused, unlisted (2 lookups)\n    \
+                     svc.kizz.test: 127.0.0.1\n"
+                ),
+                "{flags:?}: {report}"
+            );
+            assert!(
+                report.contains(&format!("ip TCP 127.0.0.1:{port} (svc.kizz.test)\n")),
+                "{flags:?}: {report}"
+            );
+            assert!(!report.contains("more lookup"), "{flags:?}: {report}");
+        }
+    }
+    Ok(())
+}
+
+/// D8 through the report of `kizz execute --output`, whose command runs under
+/// `network=True`: the helper looks `svc.kizz.test` up at the nameserver of
+/// `resolv.conf`, which answers it, and `other.kizz.test` at `192.0.2.1`, which
+/// is no allowed DNS server, then connects to the answered address. In every
+/// rendering, the command shows both names, with the address and the reason,
+/// and the connection shows its name.
+#[test]
+fn execute_reports_show_the_names_looked_up_and_the_connection_name() -> TestResult {
+    let dns_port = dns_server()?;
+    let (listener, port) = tcp_listener()?;
+    let port_text = port.to_string();
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    for (flags, output) in RENDERINGS {
+        let (run, report) = execute_report(&project, flags, output, &[
+            ("KIZZ_TEST_RESOLV_CONF", &resolv_conf),
+            (NAME_VARIABLE, "svc.kizz.test,other.kizz.test@192.0.2.1"),
+            (TARGET_VARIABLE, &port_text),
+        ])?;
+        assert_eq!(run.status, Some(0), "{flags:?}: {run:?}");
+        assert!(accepted(&listener)?, "no connection: {run:?}");
+        if output == "report.json" {
+            let report: serde_json::Value = serde_json::from_str(&report)?;
+            assert_eq!(
+                at(&report, "/commands/0/lookups"),
+                &serde_json::json!([
+                    {
+                        "name": "other.kizz.test",
+                        "count": 1,
+                        "addresses": [],
+                        "result": "refused",
+                        "reason": "not_an_allowed_dns_server",
+                    },
+                    {
+                        "name": "svc.kizz.test",
+                        "count": 1,
+                        "addresses": ["127.0.0.1"],
+                        "result": "answered",
+                        "reason": null,
+                    },
+                ]),
+                "{flags:?}: {report}"
+            );
+            assert_eq!(
+                at(&report, "/commands/0/lookups_omitted"),
+                &serde_json::json!(0),
+                "{flags:?}: {report}"
+            );
+            let expected = serde_json::json!({
+                "kind": "ip",
+                "address": format!("127.0.0.1:{port}"),
+                "protocol": null,
+                "hosts": ["svc.kizz.test"],
+            });
+            assert!(
+                report_connections(&report).contains(&expected),
+                "{flags:?}: {expected} in {report}"
+            );
+        } else {
+            assert!(
+                report.contains(
+                    "\n  names looked up:\n    other.kizz.test: refused, not an allowed DNS \
+                     server\n    svc.kizz.test: 127.0.0.1\n"
+                ),
+                "{flags:?}: {report}"
+            );
+            assert!(
+                report.contains(&format!("ip 127.0.0.1:{port} (svc.kizz.test)\n")),
+                "{flags:?}: {report}"
+            );
+            assert!(!report.contains("more lookup"), "{flags:?}: {report}");
+        }
+    }
+    Ok(())
+}
+
+/// A step whose list allows `svc.kizz.test` only at port 9 looks the name up
+/// and connects to the answered address at another port, which is denied: the
+/// denial of the report of `kizz run --output`, as JSON and as text, and the
+/// failure block of the build name `svc.kizz.test` after the address.
+#[test]
+fn a_denial_names_the_name_that_answered_its_address() -> TestResult {
+    let dns_port = dns_server()?;
+    let (listener, port) = tcp_listener()?;
+    let port_text = port.to_string();
+    let step = helper_step(
+        "lookups",
+        &[
+            (NAME_VARIABLE, "svc.kizz.test"),
+            (TARGET_VARIABLE, &port_text),
+        ],
+        "[\"TCP:svc.kizz.test:9\"]",
+        "[0]",
+    )?;
+    let named = format!("127.0.0.1:{port} (svc.kizz.test) by /");
+    for (flags, output) in RENDERINGS {
+        let project = Project::new()?;
+        let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+        runnable(&project, &step)?;
+        let (run, report) = run_report(&project, flags, output, &[(
+            "KIZZ_TEST_RESOLV_CONF",
+            &resolv_conf,
+        )])?;
+        if skipped_report(&run, &report)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(1), "{flags:?}: {run:?}");
+        if output == "report.json" {
+            let report: serde_json::Value = serde_json::from_str(&report)?;
+            assert_eq!(
+                at(&report, "/commands/0/denial/port"),
+                &serde_json::json!(port),
+                "{report}"
+            );
+            assert_eq!(
+                at(&report, "/commands/0/denial/hosts"),
+                &serde_json::json!(["svc.kizz.test"]),
+                "{report}"
+            );
+        } else {
+            let lines: Vec<&str> = report
+                .lines()
+                .filter(|line| line.starts_with("  denied"))
+                .collect();
+            let [line] = lines.as_slice() else {
+                return Err(format!("expected one denial line in {report}").into());
+            };
+            assert!(
+                line.contains(&format!(": connect to TCP {named}")),
+                "{report}"
+            );
+        }
+    }
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    project.kizz_md(&[("Named", &step)])?;
+    let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(1), "{run:?}");
+    assert!(
+        run.stdout
+            .contains(&format!("network call denied: connect to TCP {named}")),
+        "{run:?}"
+    );
+    assert!(!accepted(&listener)?, "a denied step connected: {run:?}");
+    Ok(())
+}
+
+/// A `connect` to port 853, of encrypted DNS, is refused softly, and the report
+/// of `kizz execute --output` lists it among the command's refusals, as JSON with
+/// its kind and target, and as text.
+#[test]
+fn a_refused_call_to_port_853_is_in_the_report() -> TestResult {
+    let project = Project::new()?;
+    let script = "(exec 3<>/dev/tcp/127.0.0.1/853) 2>/dev/null; true";
+    for (flags, output) in RENDERINGS {
+        let option = format!("--output={output}");
+        let args: Vec<&str> = ["execute"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain([option.as_str(), "--", "bash", "-c", script])
+            .collect();
+        let run = project.kizz(&args, &[])?;
+        assert_eq!(run.status, Some(0), "{flags:?}: {run:?}");
+        let report = fs::read_to_string(project.root.join(output))?;
+        if output == "report.json" {
+            let report: serde_json::Value = serde_json::from_str(&report)?;
+            let refusals = at(&report, "/commands/0/refusals")
+                .as_array()
+                .ok_or("no refusals")?;
+            assert!(
+                refusals.contains(&serde_json::json!({
+                    "kind": "encrypted_dns",
+                    "target": "127.0.0.1:853",
+                })),
+                "{flags:?}: {report}"
+            );
+        } else {
+            assert!(
+                report.contains("\n  refused softly:\n    "),
+                "{flags:?}: {report}"
+            );
+            assert!(
+                report.contains("127.0.0.1:853: encrypted DNS\n"),
+                "{flags:?}: {report}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check that the report `report` of one command that looked up 1027 distinct
+/// names, in the rendering of `output`, shows exactly 1024 names, each ending
+/// as `ending` says in text, and the 3 lookups past the cap: as
+/// `lookups_omitted` in JSON, and as the overflow line of `kizz why` in text.
+fn assert_capped(
+    output: &str,
+    report: &str,
+    ending: &str,
+) -> TestResult {
+    if output == "report.json" {
+        let report: serde_json::Value = serde_json::from_str(report)?;
+        let lookups = at(&report, "/commands/0/lookups")
+            .as_array()
+            .ok_or("no lookups")?;
+        assert_eq!(lookups.len(), 1024, "{report}");
+        assert_eq!(
+            at(&report, "/commands/0/lookups_omitted"),
+            &serde_json::json!(3),
+            "{report}"
+        );
+    } else {
+        let names = report
+            .lines()
+            .filter(|line| line.starts_with("    ") && line.ends_with(ending))
+            .count();
+        assert_eq!(names, 1024, "{report}");
+        assert!(
+            report.contains("\n    +3 more lookups of names past the first 1024\n"),
+            "{report}"
+        );
+    }
+    Ok(())
+}
+
+/// The names of a command's report are capped as its record is: a command that
+/// looks up 1027 distinct names shows 1024 of them and the 3 lookups past the
+/// cap, from `kizz run --output`, under `network=False`, and from
+/// `kizz execute --output`, whose lookups are forwarded, as JSON and as text.
+#[test]
+fn reports_show_the_lookups_past_the_cap() -> TestResult {
+    let step = helper_step(
+        "lookups",
+        &[(NAME_VARIABLE, "first.kizz.test"), (COUNT_VARIABLE, "1026")],
+        "False",
+        "[0]",
+    )?;
+    for (flags, output) in RENDERINGS {
+        let project = Project::new()?;
+        runnable(&project, &step)?;
+        let (run, report) = run_report(&project, flags, output, &[])?;
+        if skipped_report(&run, &report)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(0), "{flags:?}: {run:?}");
+        assert_capped(output, &report, ": refused, network=False")?;
+    }
+    let dns_port = dns_server()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    for (flags, output) in RENDERINGS {
+        let (run, report) = execute_report(&project, flags, output, &[
+            ("KIZZ_TEST_RESOLV_CONF", &resolv_conf),
+            (NAME_VARIABLE, "first.kizz.test"),
+            (COUNT_VARIABLE, "1026"),
+        ])?;
+        assert_eq!(run.status, Some(0), "{flags:?}: {run:?}");
+        assert_capped(output, &report, ": no address")?;
+    }
     Ok(())
 }

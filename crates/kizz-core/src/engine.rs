@@ -218,7 +218,7 @@ use crate::{
     outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
     patterns::PathPatterns,
     pool::WorkerPool,
-    report::{CommandInput, CommandOutcome, Execution},
+    report::{CommandInput, CommandOutcome, Execution, denial_text, looked_up_hosts},
     runtime::ProgramHash,
     states::FileStates,
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
@@ -368,11 +368,16 @@ pub struct StepDenial {
     pub rules: String,
     /// The denied call, as the tracer reported it.
     pub denial: NetworkDenial,
+    /// The names that the command looked up and that answered the address of
+    /// the denied call's destination, sorted; empty when none did. Live data,
+    /// never stored.
+    pub hosts: Vec<String>,
 }
 
 impl fmt::Display for StepDenial {
-    /// Two lines: `network call denied: ` and the denied call, then `the step's
-    /// network rules: ` and the rules.
+    /// Two lines: `network call denied: ` and the denied call, with the names
+    /// looked up that answered its destination as [`denial_text`] writes them,
+    /// then `the step's network rules: ` and the rules.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -380,7 +385,8 @@ impl fmt::Display for StepDenial {
         write!(
             f,
             "network call denied: {}\nthe step's network rules: {}",
-            self.denial, self.rules
+            denial_text(&self.denial, &self.hosts),
+            self.rules
         )
     }
 }
@@ -1599,7 +1605,7 @@ fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Con
 /// The names that `decider` recorded for its command, as a record keeps them:
 /// sorted by name, with the lookups past the cap; `None` when the command looked
 /// nothing up. They are never read by the cache check or hashed into a step key.
-fn stored_lookups(decider: &CommandDecider) -> Option<LookupsRecord> {
+pub(crate) fn stored_lookups(decider: &CommandDecider) -> Option<LookupsRecord> {
     let names: Vec<StoredLookup> = decider
         .lookups()
         .into_iter()
@@ -1827,14 +1833,16 @@ fn step_argv(step: &StepSpec) -> Vec<OsString> {
 
 /// The command of `step`, which ran, or whose program kizz did not find, for the
 /// observation report: with the found program `program`, if any, how it ended,
-/// the tracer's `tree`, or `None` when kizz started no process, and the lookup's
-/// observations `lookup`.
+/// the tracer's `tree`, or `None` when kizz started no process, the lookup's
+/// observations `lookup`, and the names that it looked up through its
+/// intercepted DNS, `lookups`.
 fn ran_command(
     step: &StepSpec,
     program: Option<AbsolutePath>,
     outcome: CommandOutcome,
     tree: Option<ProcessTree>,
     lookup: Observations,
+    lookups: Option<LookupsRecord>,
 ) -> CommandInput {
     CommandInput {
         argv: step_argv(step),
@@ -1844,6 +1852,7 @@ fn ran_command(
             outcome,
             tree,
             lookup,
+            lookups,
         },
     }
 }
@@ -2917,6 +2926,7 @@ impl TaskSteps<'_> {
             &result,
             lookup_checked.as_deref(),
             lookup,
+            lookups.clone(),
         );
         let mut accesses = self.recorded_lookup(checked);
         match result {
@@ -2927,7 +2937,7 @@ impl TaskSteps<'_> {
             }) => {
                 accesses.merge(touched);
                 self.engine.states.forget_written(&accesses);
-                Err(self.denied(step, pending, denial))
+                Err(self.denied(step, pending, denial, lookups.as_ref()))
             },
             Ok(result) => {
                 let why = self.not_cached_reason(&result);
@@ -3010,15 +3020,23 @@ impl TaskSteps<'_> {
     }
 
     /// The failure of the step `step` of `pending`, whose command's network call
-    /// `denial` the tracer denied. The run stores no record and leaves an older
-    /// record of its key as it is; the step's decision is marked denied, and the
-    /// engine keeps the denial and cancels the build.
+    /// `denial` the tracer denied, after it looked up `lookups`. The run stores no
+    /// record and leaves an older record of its key as it is; the step's decision
+    /// is marked denied, and the engine keeps the denial, with the names looked
+    /// up that answered its destination, and cancels the build.
     fn denied(
         &self,
         step: &StepSpec,
         pending: &Pending,
         denial: NetworkDenial,
+        lookups: Option<&LookupsRecord>,
     ) -> StepError {
+        let hosts = denial
+            .destination
+            .zip(lookups)
+            .map_or_default(|(destination, lookups)| {
+                looked_up_hosts(&lookups.names, destination.ip())
+            });
         let kept = StepDenial {
             key: pending.key,
             task: self.identity.as_ref().map(TaskIdentity::label),
@@ -3026,6 +3044,7 @@ impl TaskSteps<'_> {
             command: step.command(),
             rules: network_rules(step),
             denial,
+            hosts,
         };
         let failure = StepError::new(&kept);
         cells::update(&self.decisions, |decisions| {
@@ -3058,9 +3077,14 @@ impl TaskSteps<'_> {
     /// Keep the command of `step`, which ran as `request` and gave `result`, for
     /// the observation report, when the engine writes one: with how it ended, its
     /// process tree, which [`run_tree`] completes with everything that the run
-    /// reports, or the tree of the tracer's error, and the lookup's observations
-    /// `lookup`. A missing or non-executable program's message names the
-    /// locations `checked`, as the step's failure does.
+    /// reports, or the tree of the tracer's error, the lookup's observations
+    /// `lookup`, and the names that it looked up, `lookups`. A missing or
+    /// non-executable program's message names the locations `checked`, as the
+    /// step's failure does.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the parts of one run that the report keeps"
+    )]
     fn keep_run(
         &self,
         step: &StepSpec,
@@ -3069,6 +3093,7 @@ impl TaskSteps<'_> {
         result: &Result<RunResult, TraceError>,
         checked: Option<&str>,
         lookup: Observations,
+        lookups: Option<LookupsRecord>,
     ) {
         self.keep_ran(pending, || {
             let (outcome, tree) = match result {
@@ -3094,7 +3119,14 @@ impl TaskSteps<'_> {
                     (outcome, error.tree().cloned())
                 },
             };
-            ran_command(step, Some(request.program.clone()), outcome, tree, lookup)
+            ran_command(
+                step,
+                Some(request.program.clone()),
+                outcome,
+                tree,
+                lookup,
+                lookups,
+            )
         });
     }
 
@@ -3347,6 +3379,7 @@ impl TaskSteps<'_> {
                 CommandOutcome::NotFound(error.to_string()),
                 None,
                 Observations::new(),
+                None,
             )
         });
     }
@@ -3443,7 +3476,7 @@ impl TaskSteps<'_> {
                     (None, CommandOutcome::NotFound(message.clone()))
                 },
             };
-            ran_command(step, program, outcome, None, observed)
+            ran_command(step, program, outcome, None, observed, None)
         });
         self.note_duration(pending.position, Duration::ZERO);
         let stored = self.store(step, pending, Finished {
