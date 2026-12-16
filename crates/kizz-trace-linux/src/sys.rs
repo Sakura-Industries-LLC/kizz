@@ -116,7 +116,8 @@ pub(crate) fn resume_to_exit(
 }
 
 /// A traced thread in a `ptrace` stop, whose memory, working directory and
-/// descriptors the decoding of a system call reads. Nothing in it is changed.
+/// descriptors the decoding of a system call reads. Only
+/// [`Thread::write_memory`] changes anything in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Thread(pub pid_t);
 
@@ -131,6 +132,141 @@ impl Thread {
             format!("/proc/{}/cwd", self.0)
         } else {
             format!("/proc/{}/fd/{fd}", self.0)
+        }
+    }
+}
+
+/// The number of bytes of a word that `PTRACE_PEEKDATA` and `PTRACE_POKEDATA`
+/// move.
+const WORD_BYTES: usize = mem::size_of::<c_long>();
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the DNS redirect of a later step is the first caller"
+    )
+)]
+impl Thread {
+    /// Write `bytes` to the memory of the thread, which is in a `ptrace` stop, at
+    /// `address`, and change nothing else.
+    ///
+    /// The write goes through `/proc/<tid>/mem` with a positioned write, which the
+    /// kernel lets a tracer make also to pages that the tracee maps read-only. When
+    /// the file cannot be opened or written, the write falls back to
+    /// `PTRACE_POKEDATA`, one word at a time, each word read first with
+    /// `PTRACE_PEEKDATA` so that only the bytes of the range change.
+    ///
+    /// # Errors
+    ///
+    /// The error of the fallback, such as `EIO` or `EFAULT` for an unmapped address
+    /// and `ESRCH` for a thread that is gone or not stopped, or `EINVAL` for a range
+    /// that does not fit the address space. Part of the range may have been written.
+    pub(crate) fn write_memory(
+        self,
+        address: u64,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let through_file = fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{}/mem", self.0))
+            .and_then(|file| file.write_all_at(bytes, address));
+        match through_file {
+            Ok(()) => Ok(()),
+            Err(_) => self.poke_memory(address, bytes),
+        }
+    }
+
+    /// Write `bytes` at `address` with `PTRACE_POKEDATA`, word by word, keeping
+    /// the bytes of each word outside the range as `PTRACE_PEEKDATA` reads them.
+    pub(crate) fn poke_memory(
+        self,
+        address: u64,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let invalid = || io::Error::from_raw_os_error(libc::EINVAL);
+        let word_size = u64::try_from(WORD_BYTES).map_err(|_| invalid())?;
+        let length = u64::try_from(bytes.len()).map_err(|_| invalid())?;
+        let end = address.checked_add(length).ok_or_else(invalid)?;
+        let misalignment = address.checked_rem(word_size).ok_or_else(invalid)?;
+        let mut word_start = address.checked_sub(misalignment).ok_or_else(invalid)?;
+        while word_start < end {
+            let word_end = word_start.checked_add(word_size).ok_or_else(invalid)?;
+            let mut word = if word_start >= address && word_end <= end {
+                [0_u8; WORD_BYTES]
+            } else {
+                self.peek_word(word_start)?
+            };
+            for (offset, byte) in (word_start..word_end).zip(word.iter_mut()) {
+                if (address..end).contains(&offset) {
+                    let index = usize::try_from(offset.checked_sub(address).ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?;
+                    *byte = *bytes.get(index).ok_or_else(invalid)?;
+                }
+            }
+            self.poke_word(word_start, c_long::from_ne_bytes(word))?;
+            word_start = word_end;
+        }
+        Ok(())
+    }
+
+    /// The word of the thread's memory at `address`, read with `PTRACE_PEEKDATA`.
+    fn peek_word(
+        self,
+        address: u64,
+    ) -> io::Result<[u8; mem::size_of::<c_long>()]> {
+        let address = usize::try_from(address)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        // SAFETY: `__errno_location` gives the calling thread's `errno`, which is
+        // cleared so that a word of -1 can be told from a failure.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: `PTRACE_PEEKDATA` returns the word and dereferences neither
+        // argument in this process; the address is only checked by the kernel in
+        // the traced thread.
+        let word = unsafe {
+            libc::ptrace(
+                libc::PTRACE_PEEKDATA,
+                self.0,
+                ptr::without_provenance_mut::<c_void>(address),
+                ptr::null_mut::<c_void>(),
+            )
+        };
+        if word == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                return Err(error);
+            }
+        }
+        Ok(word.to_ne_bytes())
+    }
+
+    /// Write the word `word` to the thread's memory at `address` with
+    /// `PTRACE_POKEDATA`.
+    fn poke_word(
+        self,
+        address: u64,
+        word: c_long,
+    ) -> io::Result<()> {
+        let address = usize::try_from(address)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        // SAFETY: `PTRACE_POKEDATA` takes the word itself as its data argument and
+        // dereferences nothing in this process; the address is only checked by the
+        // kernel in the traced thread.
+        let ret = unsafe {
+            libc::ptrace(
+                libc::PTRACE_POKEDATA,
+                self.0,
+                ptr::without_provenance_mut::<c_void>(address),
+                word,
+            )
+        };
+        if ret == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 }

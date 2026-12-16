@@ -376,6 +376,7 @@ pathspec
 pathspecs
 PDEATHSIG
 peekable
+PEEKDATA
 permalink
 phentsize
 phnum
@@ -384,6 +385,7 @@ pidfd
 pids
 pipefail
 pointee
+POKEDATA
 pollfd
 POLLIN
 POLLOUT

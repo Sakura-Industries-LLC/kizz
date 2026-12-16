@@ -162,6 +162,14 @@ mod decode;
 mod errors;
 mod filter;
 mod follow;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the DNS redirect of a later step is the first caller"
+    )
+)]
+mod patch;
 mod processes;
 mod spawn;
 mod sys;
