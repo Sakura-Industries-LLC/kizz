@@ -325,6 +325,14 @@ fn helper_process() {
         "dns_shared" => helper_dns_shared().unwrap(),
         "dns_overlap" => helper_dns_overlap().unwrap(),
         "dns_partial" => helper_dns_partial().unwrap(),
+        "dns_reply_recvfrom" => helper_dns_reply(ReceiveCall::From, false).unwrap(),
+        "dns_reply_batch" => helper_dns_reply(ReceiveCall::From, true).unwrap(),
+        "dns_reply_recvmsg" => helper_dns_reply(ReceiveCall::Msg, false).unwrap(),
+        "dns_reply_recvmmsg" => helper_dns_reply(ReceiveCall::Mmsg, true).unwrap(),
+        "plain_receive" => helper_plain_receive().unwrap(),
+        "swapped_connect" => helper_swapped_connect().unwrap(),
+        "dns_overlap_race" => helper_dns_overlap_race().unwrap(),
+        "dns_overlap_held" => helper_dns_overlap_held().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -3813,4 +3821,1117 @@ fn a_sendmmsg_with_a_server_without_an_endpoint_releases_its_patches() {
         RefusalKind::NoEndpoint,
     )
     .unwrap();
+}
+
+/// The variable that gives a helper the address of a socket of the test that
+/// is neither an endpoint nor a server: the sender of a plain datagram, or the
+/// listener to which a `connect` is swapped.
+const OTHER_VARIABLE: &str = "KIZZ_TRACE_TEST_OTHER";
+
+/// The call with which a helper receives datagrams with their sources.
+#[derive(Debug, Clone, Copy)]
+enum ReceiveCall {
+    /// `recvfrom`, once for each datagram.
+    From,
+    /// `recvmsg`, once for each datagram.
+    Msg,
+    /// One `recvmmsg` for all the datagrams.
+    Mmsg,
+}
+
+/// The IPv4 or IPv6 address and port of the socket address `name`, which the
+/// kernel wrote with `length` bytes.
+fn address_of(
+    name: &libc::sockaddr_storage,
+    length: libc::socklen_t,
+) -> Outcome<SocketAddr> {
+    let length = usize::try_from(length)?;
+    match libc::c_int::from(name.ss_family) {
+        libc::AF_INET if length >= mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: the kernel wrote a `sockaddr_in`, for which
+            // `sockaddr_storage` is large and aligned enough.
+            let v4 = unsafe { &*ptr::from_ref(name).cast::<libc::sockaddr_in>() };
+            Ok(SocketAddr::from((
+                v4.sin_addr.s_addr.to_ne_bytes(),
+                u16::from_be(v4.sin_port),
+            )))
+        },
+        libc::AF_INET6 if length >= mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: the kernel wrote a `sockaddr_in6`, for which
+            // `sockaddr_storage` is large and aligned enough.
+            let v6 = unsafe { &*ptr::from_ref(name).cast::<libc::sockaddr_in6>() };
+            Ok(SocketAddr::from((
+                v6.sin6_addr.s6_addr,
+                u16::from_be(v6.sin6_port),
+            )))
+        },
+        family => Err(format!("a source of family {family} and {length} bytes").into()),
+    }
+}
+
+/// The length of a `struct sockaddr_storage`, as a `socklen_t`.
+fn storage_length() -> Outcome<libc::socklen_t> {
+    Ok(libc::socklen_t::try_from(mem::size_of::<
+        libc::sockaddr_storage,
+    >())?)
+}
+
+/// Receive `count` datagrams on `socket` with `call`, each with a buffer of a
+/// `struct sockaddr_storage` for its source, and return each payload with its
+/// source, in order.
+fn receive_with(
+    socket: &UdpSocket,
+    call: ReceiveCall,
+    count: usize,
+) -> Outcome<Vec<(Vec<u8>, SocketAddr)>> {
+    let fd = socket.as_raw_fd();
+    let mut datagrams = vec![[0_u8; 16]; count];
+    // SAFETY: all zero bytes are a valid `sockaddr_storage`.
+    let mut names: Vec<libc::sockaddr_storage> = vec![unsafe { mem::zeroed() }; count];
+    let mut lengths = vec![storage_length()?; count];
+    match call {
+        ReceiveCall::From => {
+            for ((datagram, name), length) in datagrams
+                .iter_mut()
+                .zip(names.iter_mut())
+                .zip(lengths.iter_mut())
+            {
+                // SAFETY: every pointer names a live buffer of the size given.
+                let received = unsafe {
+                    libc::recvfrom(
+                        fd,
+                        datagram.as_mut_ptr().cast(),
+                        datagram.len(),
+                        0,
+                        ptr::from_mut(name).cast(),
+                        ptr::from_mut(length),
+                    )
+                };
+                if received < 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+        },
+        ReceiveCall::Msg => {
+            for ((datagram, name), length) in datagrams
+                .iter_mut()
+                .zip(names.iter_mut())
+                .zip(lengths.iter_mut())
+            {
+                let mut vector = libc::iovec {
+                    iov_base: datagram.as_mut_ptr().cast(),
+                    iov_len: datagram.len(),
+                };
+                let mut header = message(ptr::from_mut(name), *length, &mut vector);
+                // SAFETY: the header points to live buffers as long as it says.
+                if unsafe { libc::recvmsg(fd, &raw mut header, 0) } < 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                *length = header.msg_namelen;
+            }
+        },
+        ReceiveCall::Mmsg => receive_batch(fd, &mut datagrams, &mut names, &mut lengths)?,
+    }
+    datagrams
+        .iter()
+        .zip(names.iter().zip(&lengths))
+        .map(|(datagram, (name, length))| {
+            let end = datagram.iter().position(|byte| *byte == 0).unwrap_or(16);
+            Ok((
+                datagram.get(..end).unwrap_or_default().to_vec(),
+                address_of(name, *length)?,
+            ))
+        })
+        .collect()
+}
+
+/// Receive one datagram into each of `datagrams` on the socket `fd` with one
+/// `recvmmsg`, each source into its buffer of `names` with its length in
+/// `lengths`; fewer datagrams than buffers fail.
+fn receive_batch(
+    fd: libc::c_int,
+    datagrams: &mut [[u8; 16]],
+    names: &mut [libc::sockaddr_storage],
+    lengths: &mut [libc::socklen_t],
+) -> Outcome<()> {
+    let count = datagrams.len();
+    let mut vectors: Vec<libc::iovec> = datagrams
+        .iter_mut()
+        .map(|datagram| {
+            libc::iovec {
+                iov_base: datagram.as_mut_ptr().cast(),
+                iov_len: datagram.len(),
+            }
+        })
+        .collect();
+    let mut messages: Vec<libc::mmsghdr> = names
+        .iter_mut()
+        .zip(vectors.iter_mut())
+        .zip(lengths.iter())
+        .map(|((name, vector), length)| {
+            libc::mmsghdr {
+                msg_hdr: message(ptr::from_mut(name), *length, vector),
+                msg_len: 0,
+            }
+        })
+        .collect();
+    // SAFETY: every header points to live buffers as long as it says.
+    let received = unsafe {
+        libc::recvmmsg(
+            fd,
+            messages.as_mut_ptr(),
+            u32::try_from(count)?,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if usize::try_from(received).ok() != Some(count) {
+        return Err(format!(
+            "recvmmsg received {received}, not {count}: {}",
+            io::Error::last_os_error()
+        )
+        .into());
+    }
+    for (length, message) in lengths.iter_mut().zip(&messages) {
+        *length = message.msg_hdr.msg_namelen;
+    }
+    Ok(())
+}
+
+/// Send `kizz` to the target, and to the address that
+/// [`SECOND_TARGET_VARIABLE`] gives when it is set, from one unconnected UDP
+/// socket, as a resolver does, and receive each reply with `call`: one by one
+/// after each send as glibc does, or after every send when `batch`, as musl
+/// does. The reply of server N is `okN`, and its source must read as server N.
+/// Then receive one more datagram with `call`, `other`, whose source must be
+/// the address that [`OTHER_VARIABLE`] gives, unchanged.
+fn helper_dns_reply(
+    call: ReceiveCall,
+    batch: bool,
+) -> Outcome<()> {
+    let first = target()?;
+    let second = std::env::var(SECOND_TARGET_VARIABLE)
+        .ok()
+        .map(|second| second.parse::<SocketAddr>())
+        .transpose()?;
+    let other: SocketAddr = std::env::var(OTHER_VARIABLE)?.parse()?;
+    let servers: Vec<SocketAddr> = [first].into_iter().chain(second).collect();
+    let socket = UdpSocket::bind(loopback_like(first))?;
+    socket.set_read_timeout(Some(EXCHANGE))?;
+    let mut replies = Vec::new();
+    if batch {
+        for server in &servers {
+            socket.send_to(b"kizz", server)?;
+        }
+        replies = receive_with(&socket, call, servers.len())?;
+    } else {
+        for server in &servers {
+            socket.send_to(b"kizz", server)?;
+            replies.extend(receive_with(&socket, call, 1)?);
+        }
+    }
+    let mut answered = BTreeSet::new();
+    for (payload, source) in &replies {
+        let index = (1..=servers.len())
+            .find(|index| *payload == format!("ok{index}").into_bytes())
+            .ok_or_else(|| format!("an unknown reply {payload:?} from {source}"))?;
+        let server = index
+            .checked_sub(1)
+            .and_then(|at| servers.get(at))
+            .copied()
+            .ok_or("no server")?;
+        if *source != server {
+            return Err(format!("the reply of {server} came from {source}").into());
+        }
+        answered.insert(index);
+    }
+    if answered.len() != servers.len() {
+        return Err(format!("only the servers {answered:?} replied").into());
+    }
+    let last = receive_with(&socket, call, 1)?;
+    if last != [(b"other".to_vec(), other)] {
+        return Err(format!("the last datagram was {last:?}, not `other` from {other}").into());
+    }
+    println!("every reply came from its server");
+    Ok(())
+}
+
+/// Send `ready` to the target, a plain socket of the test, and receive the
+/// three datagrams that it sends back, with `recvfrom`, `recvmsg` and
+/// `recvmmsg`: each source must be the target, unchanged.
+fn helper_plain_receive() -> Outcome<()> {
+    let sender = target()?;
+    let socket = UdpSocket::bind(loopback_like(sender))?;
+    socket.set_read_timeout(Some(EXCHANGE))?;
+    socket.send_to(b"ready", sender)?;
+    for call in [ReceiveCall::From, ReceiveCall::Msg, ReceiveCall::Mmsg] {
+        for (_, source) in receive_with(&socket, call, 1)? {
+            if source != sender {
+                return Err(format!("received from {source}, not from {sender}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serve each of the UDP `endpoints` once, in order: receive one query and
+/// answer `okN` from endpoint N; then send `other` from the socket `other` to
+/// the last sender. Return the queries.
+fn serve_replies(
+    endpoints: &[UdpSocket],
+    other: &UdpSocket,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut queries = Vec::new();
+    let mut last = None;
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        endpoint
+            .set_read_timeout(Some(EXCHANGE))
+            .map_err(|error| error.to_string())?;
+        let mut query = [0_u8; 16];
+        let (received, sender) = endpoint
+            .recv_from(&mut query)
+            .map_err(|error| error.to_string())?;
+        let answer = format!("ok{}", index.saturating_add(1));
+        endpoint
+            .send_to(answer.as_bytes(), sender)
+            .map_err(|error| error.to_string())?;
+        queries.push(query.get(..received).unwrap_or_default().to_vec());
+        last = Some(sender);
+    }
+    let sender = last.ok_or("no endpoint")?;
+    other
+        .send_to(b"other", sender)
+        .map_err(|error| error.to_string())?;
+    Ok(queries)
+}
+
+/// Run the reply helper `mode` under every mode, with a DNS redirect that gives
+/// each of `servers` a UDP endpoint of its own on `loopback`: every reply reads
+/// as its server, the datagram of another socket keeps its source, and the run
+/// ends normally with no denial and no refusal, its connections naming the
+/// servers.
+fn check_replies(
+    test: &str,
+    mode: &str,
+    servers: &[SocketAddr],
+    loopback: IpAddr,
+) -> Outcome<()> {
+    let workspace = Workspace::new()?;
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network)? {
+            continue;
+        }
+        let endpoints: Vec<UdpSocket> = servers
+            .iter()
+            .map(|_| UdpSocket::bind(SocketAddr::new(loopback, 0)))
+            .collect::<Result<_, _>>()?;
+        let other = UdpSocket::bind(SocketAddr::new(loopback, 0))?;
+        let other_address = other.local_addr()?;
+        let udp = servers
+            .iter()
+            .zip(&endpoints)
+            .map(|(server, endpoint)| Ok((*server, endpoint.local_addr()?)))
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
+        let served = std::thread::spawn(move || serve_replies(&endpoints, &other));
+        let first = servers.first().ok_or("no server")?;
+        let mut request = helper(mode, &workspace.root, &first.to_string(), network)?;
+        if let Some(second) = servers.get(1) {
+            request.env.insert(
+                OsString::from(SECOND_TARGET_VARIABLE),
+                OsString::from(second.to_string()),
+            );
+        }
+        request.env.insert(
+            OsString::from(OTHER_VARIABLE),
+            OsString::from(other_address.to_string()),
+        );
+        request.dns = Some(Arc::new(ServerRedirect { udp }));
+        let result = run(&request)?;
+        if skipped_uninspectable(test, &result)? {
+            return Ok(());
+        }
+        let case = format!("{mode} under {name}");
+        assert_redirected_sends(&case, &result, servers);
+        assert!(
+            output_of(&result).contains("every reply came from its server"),
+            "{case}: {}",
+            output_of(&result)
+        );
+        let queries = served
+            .join()
+            .map_err(|_| "the endpoint thread panicked")??;
+        assert!(queries.iter().all(|query| query == b"kizz"), "{case}");
+    }
+    Ok(())
+}
+
+/// Under every mode, a resolver that sends with `sendto` to `192.0.2.1:53` and
+/// `192.0.2.2:53` from one unconnected socket, each server with an endpoint of
+/// its own, reads each reply's source as its server: as glibc does, receiving
+/// each reply with `recvfrom` after its query, and as musl does, receiving
+/// both after both queries and matching each with its list of servers. A
+/// datagram from another loopback socket keeps its source.
+#[test]
+fn replies_of_redirected_sends_read_as_their_servers_with_recvfrom() {
+    let test = "replies_of_redirected_sends_read_as_their_servers_with_recvfrom";
+    let servers = ["192.0.2.1:53", "192.0.2.2:53"].map(|server| server.parse().unwrap());
+    let loopback = IpAddr::from([127, 0, 0, 1]);
+    check_replies(test, "dns_reply_recvfrom", &servers, loopback).unwrap();
+    check_replies(test, "dns_reply_batch", &servers, loopback).unwrap();
+}
+
+/// The same through `recvmsg` after each query, and through one `recvmmsg`
+/// that receives both replies in one call.
+#[test]
+fn replies_of_redirected_sends_read_as_their_servers_with_recvmsg_and_recvmmsg() {
+    let test = "replies_of_redirected_sends_read_as_their_servers_with_recvmsg_and_recvmmsg";
+    let servers = ["192.0.2.1:53", "192.0.2.2:53"].map(|server| server.parse().unwrap());
+    let loopback = IpAddr::from([127, 0, 0, 1]);
+    check_replies(test, "dns_reply_recvmsg", &servers, loopback).unwrap();
+    check_replies(test, "dns_reply_recvmmsg", &servers, loopback).unwrap();
+}
+
+/// Under every mode, the reply of an IPv6 server, `[2001:db8::1]:53`, whose
+/// endpoint is on `::1`, reads as that server; skipped where the test process
+/// cannot use `::1`.
+#[test]
+fn the_reply_of_an_ipv6_server_reads_as_that_server() {
+    let test = "the_reply_of_an_ipv6_server_reads_as_that_server";
+    if UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).is_err() {
+        write_notice(&format!(
+            "NOTICE: {test}: this process cannot use ::1, skipped"
+        ))
+        .unwrap();
+        return;
+    }
+    let servers = ["[2001:db8::1]:53".parse().unwrap()];
+    check_replies(
+        test,
+        "dns_reply_recvfrom",
+        &servers,
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// Under `network=True` with a DNS redirect, a run that redirected nothing
+/// makes no pending receive call: its receives with `recvfrom`, `recvmsg` and
+/// `recvmmsg` see the true source of a test socket, as without the redirect.
+#[test]
+fn receives_of_a_run_that_redirected_nothing_are_unchanged() {
+    let workspace = Workspace::new().unwrap();
+    let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    sender.set_read_timeout(Some(EXCHANGE)).unwrap();
+    let address = sender.local_addr().unwrap();
+    let replies = std::thread::spawn(move || -> io::Result<()> {
+        let mut datagram = [0_u8; 16];
+        let (_, helper) = sender.recv_from(&mut datagram)?;
+        for _ in 0..3 {
+            sender.send_to(b"reply", helper)?;
+        }
+        Ok(())
+    });
+    let mut request = helper(
+        "plain_receive",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::AllowAll,
+    )
+    .unwrap();
+    request.dns = Some(Arc::new(TestRedirect {
+        tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+        udp: SocketAddr::from(([127, 0, 0, 1], 9)),
+    }));
+    let result = run(&request).unwrap();
+    assert_eq!(
+        result.termination,
+        Termination::Exited(0),
+        "{}\n{result:?}",
+        output_of(&result)
+    );
+    assert!(result.refusals.is_empty(), "{result:?}");
+    replies.join().unwrap().unwrap();
+}
+
+/// How many `connect` calls [`helper_swapped_connect`] makes.
+const SWAP_ATTEMPTS: usize = 300;
+
+/// The message with which [`helper_swapped_connect`] fails, with the status of
+/// a failed helper, when a `connect` reached the swapped address and the helper
+/// could go on.
+const WENT_ON: &str = "went on after a connect to";
+
+/// The IPv4 peer of the IPv4 `socket`, as `SO_PEERNAME` gives it, or `None`.
+/// `SO_PEERNAME` refuses a buffer longer than the address, so the buffer is
+/// that of a `sockaddr_in`.
+fn peer_of(socket: &OwnedFd) -> Option<SocketAddr> {
+    // SAFETY: all zero bytes are a valid `sockaddr_storage`.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut length = sockaddr_in_length().ok()?;
+    // SAFETY: `storage` is writable memory of more than `length` bytes, and
+    // `length` is writable too.
+    let returned = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERNAME,
+            (&raw mut storage).cast(),
+            &raw mut length,
+        )
+    };
+    (returned == 0).then(|| address_of(&storage, length).ok())?
+}
+
+/// Connect a non-blocking TCP socket to the target, [`SWAP_ATTEMPTS`] times,
+/// with one socket address whose port another thread swaps, for a moment each
+/// time, to the port of the listener that [`OTHER_VARIABLE`] gives on the same
+/// loopback address, and back to the port that it found there, which may be
+/// that of a redirect. After each `connect` that returned 0 or `EINPROGRESS`,
+/// a socket whose own `SO_PEERNAME` reads the other listener makes the helper
+/// fail with [`WENT_ON`]: the tracer let it go on after such a `connect`.
+fn helper_swapped_connect() -> Outcome<()> {
+    let allowed = sockaddr_in(target()?)?;
+    let other_address: SocketAddr = std::env::var(OTHER_VARIABLE)?.parse()?;
+    let other = sockaddr_in(other_address)?;
+    let name = Arc::new(RacingName {
+        family: allowed.sin_family,
+        port: AtomicU16::new(allowed.sin_port),
+        address: allowed.sin_addr,
+        zero: allowed.sin_zero,
+    });
+    let swapped = Arc::clone(&name);
+    // The thread holds its own reference, so the address outlives it; the
+    // process ends while it still runs.
+    std::thread::spawn(move || {
+        loop {
+            let port = swapped.port.load(Ordering::Relaxed);
+            swapped.port.store(other.sin_port, Ordering::Relaxed);
+            for _ in 0..32 {
+                std::hint::spin_loop();
+            }
+            swapped.port.store(port, Ordering::Relaxed);
+            for _ in 0..2048 {
+                std::hint::spin_loop();
+            }
+        }
+    });
+    let length = sockaddr_in_length()?;
+    for _ in 0..SWAP_ATTEMPTS {
+        name.port.store(allowed.sin_port, Ordering::Relaxed);
+        // SAFETY: `socket` takes plain integers and touches no memory.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        let socket = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        // SAFETY: `name` is a `struct sockaddr_in` of `length` bytes, which
+        // `name` keeps alive during the call; the kernel only reads it.
+        let returned = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                Arc::as_ptr(&name).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if returned != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) {
+            continue;
+        }
+        if peer_of(&socket) == Some(other_address) {
+            return Err(format!("{WENT_ON} {other_address}").into());
+        }
+    }
+    println!("no swap reached the kernel in {SWAP_ATTEMPTS} attempts");
+    Ok(())
+}
+
+/// How many runs of [`helper_swapped_connect`] each case makes.
+const SWAP_RUNS: usize = 4;
+
+/// Under `network=False` with a DNS redirect, whose `connect` to
+/// `192.0.2.1:53` goes to a TCP endpoint of the test, and under a list that
+/// allows one TCP listener of the test, a non-blocking TCP `connect` whose
+/// socket address another thread swaps for a moment to another listener of
+/// the test, neither the endpoint nor allowed, never lets the helper go on
+/// after it reached that listener: a swap that the kernel read after the
+/// check is denied as a peer mismatch with both addresses, as one that the
+/// patch comparison saw first may be denied as a changed redirect, and one
+/// that the check read is denied as not allowed. The notice says how many
+/// runs raced in each way.
+#[test]
+fn a_connect_whose_address_is_swapped_after_the_check_is_denied() {
+    let test = "a_connect_whose_address_is_swapped_after_the_check_is_denied";
+    let workspace = Workspace::new().unwrap();
+    let endpoint = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let listed = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let other = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let other_address = other.local_addr().unwrap();
+    let endpoint_address = endpoint.local_addr().unwrap();
+    let listed_address = listed.local_addr().unwrap();
+    let cases = [
+        (
+            "False with a redirect",
+            NetworkAccess::Deny,
+            DNS_SERVER.parse::<SocketAddr>().unwrap(),
+            endpoint_address,
+        ),
+        (
+            "a list",
+            allow(AllowedProtocol::Tcp, listed_address),
+            listed_address,
+            listed_address,
+        ),
+    ];
+    for (name, network, target, approved) in cases {
+        let (mut mismatched, mut changed, mut at_entry, mut quiet) =
+            (0_usize, 0_usize, 0_usize, 0_usize);
+        for _ in 0..SWAP_RUNS {
+            let mut request = helper(
+                "swapped_connect",
+                &workspace.root,
+                &target.to_string(),
+                network.clone(),
+            )
+            .unwrap();
+            request.env.insert(
+                OsString::from(OTHER_VARIABLE),
+                OsString::from(other_address.to_string()),
+            );
+            request.dns = Some(Arc::new(TestRedirect {
+                tcp: endpoint_address,
+                udp: endpoint_address,
+            }));
+            let result = run(&request).unwrap();
+            if skipped_uninspectable(test, &result).unwrap() {
+                return;
+            }
+            assert!(
+                !output_of(&result).contains(WENT_ON),
+                "{name}: the helper went on after a connect to {other_address}: {result:?}"
+            );
+            let Some(denial) = &result.denial else {
+                assert_eq!(
+                    result.termination,
+                    Termination::Exited(0),
+                    "{name}: {}\n{result:?}",
+                    output_of(&result)
+                );
+                quiet = quiet.saturating_add(1);
+                continue;
+            };
+            assert_eq!(
+                result.termination,
+                Termination::Signaled(libc::SIGKILL),
+                "{name}: {result:?}"
+            );
+            assert_eq!(denial.system_call, "connect", "{name}");
+            match &denial.reason {
+                DenialReason::PeerMismatch => {
+                    assert_eq!(denial.destination, Some(approved), "{name}");
+                    assert!(
+                        denial.peer.is_some() && denial.peer != Some(approved),
+                        "{name}: {denial:?}"
+                    );
+                    mismatched = mismatched.saturating_add(1);
+                },
+                DenialReason::RedirectChanged => changed = changed.saturating_add(1),
+                DenialReason::NotAllowed => {
+                    assert_ne!(denial.destination, Some(target), "{name}");
+                    at_entry = at_entry.saturating_add(1);
+                },
+                other => panic!("{name}: an unexpected denial {other:?}"),
+            }
+        }
+        write_notice(&format!(
+            "NOTICE: {test}: under {name}, of {SWAP_RUNS} runs of up to {SWAP_ATTEMPTS} \
+             attempts, {mismatched} were denied as a peer mismatch, {changed} as a changed \
+             redirect, {at_entry} at the entry, and {quiet} never raced"
+        ))
+        .unwrap();
+    }
+}
+
+/// How many datagrams each thread of [`helper_dns_overlap_race`] sends.
+const OVERLAP_ROUNDS: usize = 100;
+
+/// How many times the first thread of [`helper_dns_overlap_race`] repeats a
+/// refused send before it gives up.
+const OVERLAP_RETRIES: usize = 1000;
+
+/// The 128-byte buffer of [`helper_dns_overlap_race`] and
+/// [`helper_dns_overlap_held`], which starts with the `sockaddr_in` of the
+/// target, with its original bytes.
+fn overlap_buffer() -> Outcome<(Box<[u64; OVERLAP_SIZE / 8]>, Vec<u8>)> {
+    let server = sockaddr_in(target()?)?;
+    let mut buffer = Box::new([0_u64; OVERLAP_SIZE / 8]);
+    let base = buffer.as_mut_ptr().cast::<u8>();
+    // SAFETY: the buffer holds `OVERLAP_SIZE` bytes, aligned for a
+    // `sockaddr_in`.
+    unsafe { ptr::write(base.cast::<libc::sockaddr_in>(), server) };
+    // SAFETY: the buffer holds `OVERLAP_SIZE` bytes.
+    let original = unsafe { bytes_at(base.cast_const(), OVERLAP_SIZE) };
+    Ok((buffer, original))
+}
+
+/// Send `payload` from `socket` with `sendto` to the `length` bytes at `name`,
+/// and return its error number, or 0 for a datagram sent.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes, which live until the call
+/// returns.
+unsafe fn sendto_raw(
+    socket: &UdpSocket,
+    payload: &[u8],
+    name: *const u8,
+    length: libc::socklen_t,
+) -> libc::c_int {
+    // SAFETY: the payload is live, and the caller promises the address.
+    let sent = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            payload.as_ptr().cast(),
+            payload.len(),
+            0,
+            name.cast(),
+            length,
+        )
+    };
+    if sent < 0 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    } else {
+        0
+    }
+}
+
+/// Send `payload` from `socket` with `sendmsg`, or with a `sendmmsg` of one
+/// message when `batch`, to the `length` bytes at `name`, and return its error
+/// number, or 0 for a datagram sent.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes, which live until the call
+/// returns.
+unsafe fn sendmsg_raw(
+    socket: &UdpSocket,
+    payload: &[u8],
+    (name, length): (*const u8, libc::socklen_t),
+    batch: bool,
+) -> libc::c_int {
+    let mut bytes = payload.to_vec();
+    let mut vector = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let header = message(name.cast_mut(), length, &mut vector);
+    let sent = if batch {
+        let mut messages = [libc::mmsghdr {
+            msg_hdr: header,
+            msg_len: 0,
+        }];
+        // SAFETY: the header points to the caller's address and to a live
+        // buffer.
+        isize::try_from(unsafe { libc::sendmmsg(socket.as_raw_fd(), messages.as_mut_ptr(), 1, 0) })
+            .unwrap_or(-1)
+    } else {
+        // SAFETY: as above.
+        unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const header, 0) }
+    };
+    if sent < 0 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    } else {
+        0
+    }
+}
+
+/// Two threads send to the target through one 128-byte buffer `X` that starts
+/// with its `sockaddr_in`: the first repeats a `sendmsg` of `one!` with
+/// `msg_name = X` and `msg_namelen = 128`, again after each `ECONNREFUSED`,
+/// [`OVERLAP_ROUNDS`] times; the second repeats a `sendto(X, 16)` of `two!`
+/// [`OVERLAP_ROUNDS`] times, and counts its calls that returned `ECONNREFUSED`
+/// and those that succeeded. Any other error, or bytes of `X` that differ from
+/// the original after both threads end, fails the helper. It prints the
+/// counts.
+fn helper_dns_overlap_race() -> Outcome<()> {
+    let (buffer, original) = overlap_buffer()?;
+    let shared = SharedName(buffer.as_ptr().cast::<u8>());
+    let whole = libc::socklen_t::try_from(OVERLAP_SIZE)?;
+    let short = sockaddr_in_length()?;
+    let local = loopback_like(target()?);
+    let start = std::sync::Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| -> Outcome<(usize, (usize, usize))> {
+        let start = &start;
+        let first = scope.spawn(move || -> Result<usize, String> {
+            let socket = UdpSocket::bind(local).map_err(|error| error.to_string())?;
+            start.wait();
+            let mut refused = 0_usize;
+            for _ in 0..OVERLAP_ROUNDS {
+                let mut retries = 0_usize;
+                loop {
+                    // SAFETY: the buffer holds `OVERLAP_SIZE` bytes and
+                    // outlives the threads of this scope.
+                    match unsafe { sendmsg_raw(&socket, b"one!", (shared.get(), whole), false) } {
+                        0 => break,
+                        libc::ECONNREFUSED if retries < OVERLAP_RETRIES => {
+                            refused = refused.saturating_add(1);
+                            retries = retries.saturating_add(1);
+                        },
+                        error => return Err(format!("the sendmsg failed with {error}")),
+                    }
+                }
+            }
+            Ok(refused)
+        });
+        let second = scope.spawn(move || -> Result<(usize, usize), String> {
+            let socket = UdpSocket::bind(local).map_err(|error| error.to_string())?;
+            start.wait();
+            let (mut refused, mut sent) = (0_usize, 0_usize);
+            for _ in 0..OVERLAP_ROUNDS {
+                // SAFETY: as above.
+                match unsafe { sendto_raw(&socket, b"two!", shared.get(), short) } {
+                    0 => sent = sent.saturating_add(1),
+                    libc::ECONNREFUSED => refused = refused.saturating_add(1),
+                    error => return Err(format!("the sendto failed with {error}")),
+                }
+            }
+            Ok((refused, sent))
+        });
+        let first = first.join().map_err(|_| "a thread panicked")??;
+        let second = second.join().map_err(|_| "a thread panicked")??;
+        Ok((first, second))
+    })?;
+    // SAFETY: the buffer still holds `OVERLAP_SIZE` bytes.
+    if unsafe { bytes_at(shared.get(), OVERLAP_SIZE) } != original {
+        return Err("the buffer does not hold its original bytes".into());
+    }
+    drop(buffer);
+    let (refused, sent) = second;
+    println!("overlap: first refused {first}, second refused {refused}, second sent {sent}");
+    Ok(())
+}
+
+/// The counts that [`helper_dns_overlap_race`] printed: the refusals of the
+/// first thread, and the refusals and sends of the second.
+fn overlap_counts(output: &str) -> Option<(usize, usize, usize)> {
+    let line = output
+        .lines()
+        .find_map(|line| line.strip_prefix("overlap: "))?;
+    let numbers: Vec<usize> = line
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    match numbers.as_slice() {
+        [first, refused, sent] => Some((*first, *refused, *sent)),
+        _ => None,
+    }
+}
+
+/// Receive on `endpoint` until it is quiet for [`QUIET`] once `done` is set,
+/// and count the datagrams `one!` and `two!`.
+fn count_payloads(
+    endpoint: &UdpSocket,
+    done: &std::sync::atomic::AtomicBool,
+) -> io::Result<(usize, usize)> {
+    endpoint.set_read_timeout(Some(QUIET))?;
+    let (mut ones, mut twos) = (0_usize, 0_usize);
+    let mut datagram = [0_u8; 16];
+    loop {
+        match endpoint.recv(&mut datagram) {
+            Ok(length) => {
+                match datagram.get(..length) {
+                    Some(b"one!") => ones = ones.saturating_add(1),
+                    Some(b"two!") => twos = twos.saturating_add(1),
+                    _ => {},
+                }
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if done.load(Ordering::Acquire) {
+                    return Ok((ones, twos));
+                }
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Under `network=False` with a redirect, under an empty list and under
+/// `network=True`: while a `sendmsg` to `192.0.2.1:53` with a 128-byte name at
+/// `X` is patched, a `sendto(X, 16)` of another thread fails with
+/// `ECONNREFUSED` and sends nothing, and the reverse; each refusal is a soft
+/// refusal as memory not written, nothing is denied, the only connection is
+/// the server's, the endpoint receives every datagram that each thread sent
+/// and no other, and `X` holds its original bytes. The notice says how many
+/// calls hit a patch in flight.
+#[test]
+fn a_send_that_overlaps_a_patch_in_flight_is_refused_softly() {
+    let test = "a_send_that_overlaps_a_patch_in_flight_is_refused_softly";
+    let workspace = Workspace::new().unwrap();
+    let server: SocketAddr = DNS_SERVER.parse().unwrap();
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        let endpoint = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let redirect = TestRedirect {
+            tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            udp: endpoint.local_addr().unwrap(),
+        };
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let counted = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || count_payloads(&endpoint, &done))
+        };
+        let mut request = helper("dns_overlap_race", &workspace.root, DNS_SERVER, network).unwrap();
+        request.dns = Some(Arc::new(redirect));
+        let result = run(&request).unwrap();
+        done.store(true, Ordering::Release);
+        let (ones, twos) = counted.join().unwrap().unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        let output = output_of(&result);
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{name}: {output}\n{result:?}"
+        );
+        assert_eq!(result.denial, None, "{name}");
+        assert_eq!(
+            result.connections,
+            BTreeSet::from([Connection::Ip(server, Some(Protocol::Udp))]),
+            "{name}"
+        );
+        let (first, refused, sent) = overlap_counts(&output).unwrap();
+        let refusals = first.saturating_add(refused);
+        assert_eq!(
+            result.refusals.is_empty(),
+            refusals == 0,
+            "{name}: {result:?}"
+        );
+        assert!(
+            result
+                .refusals
+                .iter()
+                .all(|refusal| refusal.kind == RefusalKind::MemoryNotWritten),
+            "{name}: {result:?}"
+        );
+        assert_eq!(ones, OVERLAP_ROUNDS, "{name}");
+        assert_eq!(twos, sent, "{name}");
+        assert_eq!(refused.saturating_add(sent), OVERLAP_ROUNDS, "{name}");
+        write_notice(&format!(
+            "NOTICE: {test}: under {name}, {refusals} calls hit a patch in flight ({first} of \
+             the first thread, {refused} of the second), and the second thread sent {sent}"
+        ))
+        .unwrap();
+    }
+}
+
+/// A TCP listener of the test on 127.0.0.1 whose accept queue is full, so
+/// that a later `connect` to it stays in progress, with the connection that
+/// fills it.
+fn full_listener() -> Outcome<(OwnedFd, SocketAddr, TcpStream)> {
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let listener = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let name = sockaddr_in(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    // SAFETY: `name` is a `sockaddr_in` of the length given.
+    let bound = unsafe {
+        libc::bind(
+            listener.as_raw_fd(),
+            (&raw const name).cast(),
+            sockaddr_in_length()?,
+        )
+    };
+    // SAFETY: `listen` takes plain integers.
+    if bound != 0 || unsafe { libc::listen(listener.as_raw_fd(), 0) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let listener = TcpListener::from(listener);
+    let address = listener.local_addr()?;
+    let filler = TcpStream::connect(address)?;
+    Ok((OwnedFd::from(listener), address, filler))
+}
+
+/// Expect `error`, the error number of the call `call`, to be `ECONNREFUSED`.
+fn expect_refused(
+    call: &str,
+    error: libc::c_int,
+) -> Outcome<()> {
+    if error == libc::ECONNREFUSED {
+        Ok(())
+    } else {
+        Err(format!("{call} returned {error}, not ECONNREFUSED").into())
+    }
+}
+
+/// Connect a new non-blocking TCP socket to the `length` bytes at `name`, and
+/// return the socket with the call's error number, or 0.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes.
+unsafe fn connect_raw(
+    name: *const u8,
+    length: libc::socklen_t,
+) -> Outcome<(OwnedFd, libc::c_int)> {
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let socket = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    // SAFETY: the caller promises the address.
+    let returned = unsafe { libc::connect(socket.as_raw_fd(), name.cast(), length) };
+    let error = if returned == 0 {
+        0
+    } else {
+        io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    };
+    Ok((socket, error))
+}
+
+/// Hold a patch in flight, deterministically: one thread makes a blocking TCP
+/// `connect` to the target through the 128-byte buffer `X`, whose redirect to
+/// an endpoint with a full accept queue keeps the call, and its patch, in
+/// flight. Once `X` holds the patch, another thread finds refused with
+/// `ECONNREFUSED` a `sendto` at `X + 4`, which decodes as no IP address, a
+/// `sendmsg` with the 128 bytes of `X`, a `sendmmsg` at `X + 8` and a
+/// non-blocking `connect` at `X + 2`; a non-blocking `connect` with the 16
+/// bytes of `X`, the patch exactly, joins it and runs. Then it shuts the first
+/// socket down, which ends its `connect`, and `X` must hold its original bytes.
+fn helper_dns_overlap_held() -> Outcome<()> {
+    let (buffer, original) = overlap_buffer()?;
+    let shared = SharedName(buffer.as_ptr().cast::<u8>());
+    let short = sockaddr_in_length()?;
+    let whole = libc::socklen_t::try_from(OVERLAP_SIZE)?;
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let blocked = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    let blocked_fd = blocked.as_raw_fd();
+    std::thread::scope(|scope| -> Outcome<()> {
+        let held = scope.spawn(move || {
+            // SAFETY: the buffer holds `OVERLAP_SIZE` bytes and outlives the
+            // threads of this scope.
+            unsafe { libc::connect(blocked_fd, shared.get().cast(), short) }
+        });
+        let started = std::time::Instant::now();
+        // SAFETY: the buffer holds `OVERLAP_SIZE` bytes.
+        while Some(unsafe { bytes_at(shared.get(), 16) }.as_slice()) == original.get(..16) {
+            if started.elapsed() > EXCHANGE {
+                return Err("the connect was never patched".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let base = shared.get();
+        // SAFETY: every name lies inside the buffer, which outlives the calls.
+        unsafe {
+            expect_refused(
+                "sendto at X + 4",
+                sendto_raw(&socket, b"two!", base.add(4), short),
+            )?;
+            expect_refused(
+                "sendmsg of X",
+                sendmsg_raw(&socket, b"two!", (base, whole), false),
+            )?;
+            expect_refused(
+                "sendmmsg at X + 8",
+                sendmsg_raw(&socket, b"two!", (base.add(8), short), true),
+            )?;
+            let (_, error) = connect_raw(base.add(2), short)?;
+            expect_refused("connect at X + 2", error)?;
+            let (_joined, error) = connect_raw(base, short)?;
+            if error != 0 && error != libc::EINPROGRESS {
+                return Err(format!("the connect that joins the patch returned {error}").into());
+            }
+        }
+        // SAFETY: `shutdown` takes plain integers; the descriptor stays open.
+        unsafe { libc::shutdown(blocked_fd, libc::SHUT_RDWR) };
+        held.join().map_err(|_| "the connecting thread panicked")?;
+        Ok(())
+    })?;
+    drop(blocked);
+    // SAFETY: the buffer still holds `OVERLAP_SIZE` bytes.
+    if unsafe { bytes_at(shared.get(), OVERLAP_SIZE) } != original {
+        return Err("the buffer does not hold its original bytes".into());
+    }
+    drop(buffer);
+    println!("went on after the refusals");
+    Ok(())
+}
+
+/// Under every mode, while one thread's redirected TCP `connect` to
+/// `192.0.2.1:53` holds its patch of the 16 bytes at `X` in flight, another
+/// thread's `sendto`, `sendmsg`, `sendmmsg` and `connect` whose socket
+/// addresses overlap that patch at another offset or with another length, one
+/// of them decoding as no IP address, are each refused softly as memory not
+/// written, named by the decoded endpoint or by the server; a `connect` with
+/// the patch's address and length joins it and runs. Nothing is denied, the
+/// UDP endpoint receives nothing, the connections name the server over TCP,
+/// and `X` holds its original bytes.
+#[test]
+fn destinations_that_overlap_a_held_patch_are_refused_and_the_same_one_joins() {
+    let test = "destinations_that_overlap_a_held_patch_are_refused_and_the_same_one_joins";
+    let workspace = Workspace::new().unwrap();
+    let server: SocketAddr = DNS_SERVER.parse().unwrap();
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        let (_listener, endpoint, _filler) = full_listener().unwrap();
+        let datagrams = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let mut request = helper("dns_overlap_held", &workspace.root, DNS_SERVER, network).unwrap();
+        request.dns = Some(Arc::new(TestRedirect {
+            tcp: endpoint,
+            udp: datagrams.local_addr().unwrap(),
+        }));
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        let output = output_of(&result);
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{name}: {output}\n{result:?}"
+        );
+        assert!(output.contains("went on after the refusals"), "{name}");
+        assert_eq!(result.denial, None, "{name}");
+        assert_eq!(
+            result.refusals,
+            BTreeSet::from([
+                SoftRefusal {
+                    kind: RefusalKind::MemoryNotWritten,
+                    target: Connection::Ip(server, None),
+                },
+                SoftRefusal {
+                    kind: RefusalKind::MemoryNotWritten,
+                    target: Connection::Ip(endpoint, None),
+                },
+            ]),
+            "{name}"
+        );
+        assert_eq!(
+            result.connections,
+            BTreeSet::from([Connection::Ip(server, Some(Protocol::Tcp))]),
+            "{name}"
+        );
+        datagrams.set_read_timeout(Some(QUIET)).unwrap();
+        assert!(received_nothing(&datagrams), "{name}");
+    }
 }

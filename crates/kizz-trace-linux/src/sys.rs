@@ -797,21 +797,36 @@ pub(crate) fn same_object(
 /// The error of `getsockopt`, such as `ENOTSOCK` for a descriptor that is not a
 /// socket.
 pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
-    let mut protocol: c_int = 0;
+    socket_option(socket, libc::SO_PROTOCOL)
+}
+
+/// The `int` value of the option `option` at the level `SOL_SOCKET` of the
+/// socket `socket`, such as its protocol with `SO_PROTOCOL` or its family with
+/// `SO_DOMAIN`.
+///
+/// # Errors
+///
+/// The error of `getsockopt`, such as `ENOTSOCK` for a descriptor that is not a
+/// socket.
+fn socket_option(
+    socket: &OwnedFd,
+    option: c_int,
+) -> io::Result<c_int> {
+    let mut value: c_int = 0;
     let mut length = libc::socklen_t::try_from(mem::size_of::<c_int>())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    // SAFETY: `protocol` is writable memory of `length` bytes, the size of the
-    // `int` that `SO_PROTOCOL` writes, and `length` is writable too.
+    // SAFETY: `value` is writable memory of `length` bytes, the size of the
+    // `int` that the option writes, and `length` is writable too.
     check(unsafe {
         libc::getsockopt(
             socket.as_raw_fd(),
             libc::SOL_SOCKET,
-            libc::SO_PROTOCOL,
-            (&raw mut protocol).cast::<c_void>(),
+            option,
+            (&raw mut value).cast::<c_void>(),
             &raw mut length,
         )
     })?;
-    Ok(protocol)
+    Ok(value)
 }
 
 /// Stop the socket `socket` from sending, with `shutdown(SHUT_WR)`, so that
@@ -832,17 +847,54 @@ pub(crate) fn stop_sending(socket: &OwnedFd) -> io::Result<()> {
     }
 }
 
-/// The peer of the socket `socket`, as `getpeername` gives it: `Some` for an
-/// IPv4 or IPv6 peer, and `None` for a peer of another family.
+/// The peer of the socket `socket`: the destination that it is connected or
+/// connecting to, as `getsockopt(SOL_SOCKET, SO_PEERNAME)` gives it, which a
+/// TCP socket whose connection is still in progress (`SYN_SENT`) answers too;
+/// `Some` for an IPv4 or IPv6 peer, and `None` for a peer of another family.
+///
+/// `SO_PEERNAME` refuses a buffer longer than the address, so the buffer has
+/// the size of the address of the socket's family, which `SO_DOMAIN` gives.
+/// When `SO_PEERNAME` fails with any error other than `ENOTCONN`, or the
+/// socket is of neither family, the peer is read with `getpeername` instead,
+/// whose answer and error are then this function's.
 ///
 /// # Errors
 ///
-/// The error of `getpeername`, such as `ENOTCONN` for a socket that has no peer
-/// yet, which a TCP socket whose connection is still in progress answers.
+/// `ENOTCONN` for a socket that has no peer, as one that was never connected;
+/// otherwise the error of `getpeername`, after `SO_PEERNAME` failed.
 pub(crate) fn peer_address(socket: &OwnedFd) -> io::Result<Option<std::net::SocketAddr>> {
     // SAFETY: `sockaddr_storage` is plain data, for which all zero bytes are a
     // valid value.
     let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let size = match socket_option(socket, libc::SO_DOMAIN) {
+        Ok(libc::AF_INET) => Some(mem::size_of::<libc::sockaddr_in>()),
+        Ok(libc::AF_INET6) => Some(mem::size_of::<libc::sockaddr_in6>()),
+        Ok(_) | Err(_) => None,
+    };
+    if let Some(size) = size {
+        let mut length = libc::socklen_t::try_from(size)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // SAFETY: `storage` is writable memory of at least `length` bytes,
+        // which bounds what `SO_PEERNAME` writes, and `length` is writable
+        // too.
+        let named = check(unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERNAME,
+                (&raw mut storage).cast::<c_void>(),
+                &raw mut length,
+            )
+        });
+        match named {
+            Ok(_) => return Ok(ip_peer(&storage, length)),
+            Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => return Err(error),
+            Err(_) => {},
+        }
+    }
+    // The buffer of `SO_PEERNAME` may hold a part of an address; start again.
+    // SAFETY: as above.
+    storage = unsafe { mem::zeroed() };
     let mut length = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     // SAFETY: `storage` is writable memory of `length` bytes, which bounds what
@@ -854,30 +906,39 @@ pub(crate) fn peer_address(socket: &OwnedFd) -> io::Result<Option<std::net::Sock
             &raw mut length,
         )
     })?;
+    Ok(ip_peer(&storage, length))
+}
+
+/// The IPv4 or IPv6 address of the peer that the kernel wrote in `storage`,
+/// `length` bytes long, or `None` for another family or a short address.
+fn ip_peer(
+    storage: &libc::sockaddr_storage,
+    length: libc::socklen_t,
+) -> Option<std::net::SocketAddr> {
     let size = |value: usize| libc::socklen_t::try_from(value).unwrap_or(libc::socklen_t::MAX);
     match c_int::from(storage.ss_family) {
         libc::AF_INET if length >= size(mem::size_of::<libc::sockaddr_in>()) => {
             // SAFETY: the kernel wrote a `struct sockaddr_in` of the family
             // `AF_INET`, and `sockaddr_storage` is aligned for it.
-            let name = unsafe { &*(&raw const storage).cast::<libc::sockaddr_in>() };
+            let name = unsafe { &*ptr::from_ref(storage).cast::<libc::sockaddr_in>() };
             let address = std::net::Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr));
-            Ok(Some(std::net::SocketAddr::from((
+            Some(std::net::SocketAddr::from((
                 address,
                 u16::from_be(name.sin_port),
-            ))))
+            )))
         },
         libc::AF_INET6 if length >= size(mem::size_of::<libc::sockaddr_in6>()) => {
             // SAFETY: the kernel wrote a `struct sockaddr_in6` of the family
             // `AF_INET6`, and `sockaddr_storage` is aligned for it.
-            let name = unsafe { &*(&raw const storage).cast::<libc::sockaddr_in6>() };
-            Ok(Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            let name = unsafe { &*ptr::from_ref(storage).cast::<libc::sockaddr_in6>() };
+            Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
                 name.sin6_addr.s6_addr.into(),
                 u16::from_be(name.sin6_port),
                 name.sin6_flowinfo,
                 name.sin6_scope_id,
-            ))))
+            )))
         },
-        _ => Ok(None),
+        _ => None,
     }
 }
 
@@ -1538,5 +1599,159 @@ mod tests {
         assert_eq!(meminfo_field(text, "MemAvailable").unwrap(), 8_192);
         let missing = meminfo_field("MemTotal: 1 kB\n", "MemAvailable").unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A raw IPv4 socket of `kind`, non-blocking, owned.
+    fn raw_socket(kind: c_int) -> OwnedFd {
+        // SAFETY: `socket` takes plain values and returns a new descriptor.
+        let fd = unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_NONBLOCK, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    /// The `struct sockaddr_in` of `address`, and its length.
+    fn sockaddr(address: std::net::SocketAddrV4) -> (libc::sockaddr_in, libc::socklen_t) {
+        // SAFETY: `sockaddr_in` is plain data, for which all zero bytes are valid.
+        let mut name: libc::sockaddr_in = unsafe { mem::zeroed() };
+        name.sin_family = libc::sa_family_t::try_from(libc::AF_INET).unwrap();
+        name.sin_port = address.port().to_be();
+        name.sin_addr.s_addr = u32::from(*address.ip()).to_be();
+        let length = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_in>()).unwrap();
+        (name, length)
+    }
+
+    /// Start a `connect` of `socket` to `address`, and return its result: 0 or
+    /// the error number.
+    fn start_connect(
+        socket: &OwnedFd,
+        address: std::net::SocketAddrV4,
+    ) -> c_int {
+        let (name, length) = sockaddr(address);
+        // SAFETY: `name` is a `sockaddr_in` of `length` bytes.
+        let result = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                (&raw const name).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if result == 0 {
+            0
+        } else {
+            io::Error::last_os_error().raw_os_error().unwrap()
+        }
+    }
+
+    /// `peer_address` gives the destination of a non-blocking TCP `connect` that
+    /// returned `EINPROGRESS` and has not completed, where `getpeername` answers
+    /// `ENOTCONN`: a loopback listener with a full backlog drops the handshake,
+    /// so nothing leaves the machine.
+    #[test]
+    fn the_peer_of_a_connection_in_progress_is_its_destination() {
+        let listener = raw_socket(libc::SOCK_STREAM);
+        let (name, length) = sockaddr(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ));
+        // SAFETY: `name` is a `sockaddr_in` of `length` bytes.
+        let bound = unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&raw const name).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        assert_eq!(bound, 0);
+        // SAFETY: `listen` takes a descriptor and a backlog.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let Some(std::net::SocketAddr::V4(address)) = local_address(&listener) else {
+            panic!("the listener has no IPv4 address");
+        };
+        let mut clients = Vec::new();
+        let pending = (0..16).find_map(|_| {
+            let client = raw_socket(libc::SOCK_STREAM);
+            let started = start_connect(&client, address);
+            assert!(started == 0 || started == libc::EINPROGRESS, "{started}");
+            // Let a handshake that the listener answers complete.
+            thread::sleep(std::time::Duration::from_millis(20));
+            let in_progress =
+                started == libc::EINPROGRESS && getpeername_error(&client) == Some(libc::ENOTCONN);
+            if in_progress {
+                Some(client)
+            } else {
+                clients.push(client);
+                None
+            }
+        });
+        let pending = pending.expect("no connection stayed in progress");
+        assert_eq!(
+            peer_address(&pending).unwrap(),
+            Some(std::net::SocketAddr::V4(address))
+        );
+    }
+
+    /// The local address of `socket`.
+    fn local_address(socket: &OwnedFd) -> Option<std::net::SocketAddr> {
+        // SAFETY: `sockaddr_storage` is plain data.
+        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        let mut length = libc::socklen_t::try_from(mem::size_of_val(&storage)).unwrap();
+        // SAFETY: `storage` is writable memory of `length` bytes.
+        let result = unsafe {
+            libc::getsockname(
+                socket.as_raw_fd(),
+                (&raw mut storage).cast::<libc::sockaddr>(),
+                &raw mut length,
+            )
+        };
+        assert_eq!(result, 0);
+        ip_peer(&storage, length)
+    }
+
+    /// The error of `getpeername` on `socket`, or `None` when it succeeds.
+    fn getpeername_error(socket: &OwnedFd) -> Option<c_int> {
+        // SAFETY: `sockaddr_storage` is plain data.
+        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        let mut length = libc::socklen_t::try_from(mem::size_of_val(&storage)).unwrap();
+        // SAFETY: `storage` is writable memory of `length` bytes.
+        let result = unsafe {
+            libc::getpeername(
+                socket.as_raw_fd(),
+                (&raw mut storage).cast::<libc::sockaddr>(),
+                &raw mut length,
+            )
+        };
+        (result != 0).then(|| io::Error::last_os_error().raw_os_error().unwrap())
+    }
+
+    /// `peer_address` gives the peer of a connected TCP socket and of a
+    /// connected UDP socket, and fails with `ENOTCONN` for a socket that was
+    /// never connected.
+    #[test]
+    fn the_peer_of_a_connected_socket_is_read_and_an_unconnected_one_has_none() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let stream = OwnedFd::from(std::net::TcpStream::connect(target).unwrap());
+        assert_eq!(peer_address(&stream).unwrap(), Some(target));
+
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.connect(server.local_addr().unwrap()).unwrap();
+        let client = OwnedFd::from(client);
+        assert_eq!(
+            peer_address(&client).unwrap(),
+            Some(server.local_addr().unwrap())
+        );
+
+        let lonely = OwnedFd::from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        assert_eq!(
+            peer_address(&lonely).unwrap_err().raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+        let never = raw_socket(libc::SOCK_STREAM);
+        assert_eq!(
+            peer_address(&never).unwrap_err().raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
     }
 }

@@ -187,11 +187,12 @@
 //! exactly. A shutdown that fails denies the call, with
 //! [`DenialReason::UninspectableSocket`]. An allowed call keeps the copy of its
 //! socket until it returns, and closes it then. When an allowed `connect`
-//! returns 0 or `EINPROGRESS`, the loop reads the socket's peer with
-//! `getpeername` on that copy: a peer other than the destination that it allowed,
+//! returns 0 or `EINPROGRESS`, the loop reads the socket's peer on that copy
+//! with `SO_PEERNAME`, which names the destination of a TCP connection still in
+//! progress too: a peer other than the destination that it allowed,
 //! as when another thread rewrote the address after the check, is denied with
 //! [`DenialReason::PeerMismatch`] and both addresses, and the tree is killed;
-//! `ENOTCONN`, which a TCP connection still in progress answers, and a failed
+//! `ENOTCONN`, which a socket without a peer answers, and a failed
 //! `connect` prove nothing, so the check at the entry stands. A UDP send is
 //! checked at its entry only. To deny a call, the loop sets the
 //! call number to -1 and the result to `EACCES`, so the kernel skips the call; it
@@ -257,6 +258,24 @@
 //! `exec`. Without a redirect, nothing of this happens, and with
 //! [`NetworkAccess::AllowAll`] a call to any other port makes no extra system
 //! call.
+//!
+//! A call that names a socket address overlapping a patch in flight of its
+//! process without being that patch, the same address and length, is refused
+//! softly the same way, as memory not written, in every mode and whatever the
+//! bytes decode as, before anything else is checked or patched
+//! ([`Tree::check_overlap`]); a run with no patch in flight makes no system
+//! call for it.
+//!
+//! Once the run has a UDP endpoint, a `recvfrom`, `recvmsg` or `recvmmsg` waits
+//! for its exit too: the loop reads the capacity of each of its source-address
+//! buffers at its entry, and at the exit of a call that succeeded, writes over
+//! each source address that names a UDP endpoint the address and port of the
+//! endpoint's original server, in the same family and within that capacity
+//! ([`Tree::rewrite_sources`]), so that a resolver that compares a reply's
+//! source with its servers accepts the reply. That write is never restored; a
+//! failed one is noted as a soft refusal. Every other source stays as it is,
+//! so a connected socket's receives, which name no source or the peer that the
+//! program connected to, are untouched unless that peer is an endpoint.
 //!
 //! # The process tree
 //!
@@ -739,6 +758,21 @@ struct Pending {
     redirects: Vec<Redirect>,
 }
 
+/// A receive call, `recvfrom`, `recvmsg` or `recvmmsg`, that a thread is in
+/// while the run has a UDP DNS endpoint, until the loop rewrites at its exit
+/// the source addresses that name an endpoint (see [`Tree::rewrite_sources`]).
+#[derive(Debug)]
+struct Receive {
+    /// The call's number, one of [`decode::RECEIVE_CALLS`].
+    number: c_long,
+    /// The call's arguments, as its entry gave them.
+    arguments: decode::Arguments,
+    /// The capacity of each source-address buffer of the call, read at its
+    /// entry ([`decode::receive_capacities`]): the rewrite writes no byte past
+    /// it.
+    capacities: Vec<Option<u32>>,
+}
+
 /// What the loop knows about one traced thread.
 #[derive(Debug)]
 struct Tracee {
@@ -751,6 +785,9 @@ struct Tracee {
     announced: bool,
     /// The tracked system call the thread is in, until the loop reads its result.
     pending: Option<Pending>,
+    /// The receive call the thread is in, until the loop rewrites its source
+    /// addresses at its exit.
+    receive: Option<Receive>,
 }
 
 impl Tracee {
@@ -763,6 +800,7 @@ impl Tracee {
             awaiting_initial_stop,
             announced,
             pending: None,
+            receive: None,
         }
     }
 }
@@ -1160,7 +1198,8 @@ impl<'a> Tree<'a> {
     }
 
     /// Resume a stopped thread, delivering `signal` unless it is zero. A thread in
-    /// a tracked call is resumed to the exit of the call.
+    /// a tracked call, or in a receive call whose source addresses the loop may
+    /// rewrite, is resumed to the exit of the call.
     fn resume(
         &self,
         pid: pid_t,
@@ -1169,7 +1208,7 @@ impl<'a> Tree<'a> {
         let in_call = self
             .tracees
             .get(&pid)
-            .is_some_and(|tracee| tracee.pending.is_some());
+            .is_some_and(|tracee| tracee.pending.is_some() || tracee.receive.is_some());
         unless_vanished(if in_call {
             sys::resume_to_exit(pid, signal)
         } else {
@@ -1429,21 +1468,25 @@ impl<'a> Tree<'a> {
     }
 
     /// Handle the stop at the exit of a tracked system call: read the result,
-    /// record the call's paths, and let the thread continue.
+    /// record the call's paths, or rewrite the source addresses of a receive
+    /// call, and let the thread continue.
     fn system_call_exit(
         &mut self,
         pid: pid_t,
     ) -> io::Result<()> {
-        let pending = self
-            .tracees
-            .get_mut(&pid)
-            .and_then(|tracee| tracee.pending.take());
+        let (pending, receive) = self.tracees.get_mut(&pid).map_or((None, None), |tracee| {
+            (tracee.pending.take(), tracee.receive.take())
+        });
+        // Without the registers the result is unknown, so a call is recorded as
+        // one that may or may not have taken effect.
+        let result = (pending.is_some() || receive.is_some())
+            .then(|| sys::registers(pid).ok())
+            .flatten()
+            .map(|registers| i64::from_ne_bytes(registers.rax.to_ne_bytes()));
+        if let Some(receive) = receive {
+            self.rewrite_sources(pid, &receive, result);
+        }
         if let Some(mut pending) = pending {
-            // Without the registers the result is unknown, so the call is recorded
-            // as one that may or may not have taken effect.
-            let result = sys::registers(pid)
-                .ok()
-                .map(|registers| i64::from_ne_bytes(registers.rax.to_ne_bytes()));
             // A descriptor the call returned names the object it actually opened.
             pending.call.opened(result, &sys::Thread(pid));
             self.release(pid, &pending);
@@ -1489,20 +1532,21 @@ impl<'a> Tree<'a> {
     /// Check the peer of an allowed `connect` that the thread `pid` made, in
     /// [`NetworkAccess::Allow`], or of a `connect` that the loop redirected to
     /// a DNS endpoint, in [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`],
-    /// which returned `result`: when it returned 0 or `EINPROGRESS`,
-    /// `getpeername` on the copy of its socket, made at the entry, must give
-    /// the destination that the loop allowed, or the endpoint
-    /// ([`kizz_trace::same_peer`]). A peer that differs is denied as
-    /// [`DenialReason::PeerMismatch`], with both addresses (see
+    /// which returned `result`: when it returned 0 or `EINPROGRESS`, the peer
+    /// that [`sys::peer_address`] reads on the copy of its socket, made at the
+    /// entry, with `SO_PEERNAME`, which also names the destination of a TCP
+    /// connection still in progress, must be the destination that the loop
+    /// allowed, or the endpoint ([`kizz_trace::same_peer`]). A peer that differs
+    /// is denied as [`DenialReason::PeerMismatch`], with both addresses (see
     /// [`Tree::report`]); a peer that cannot be read, other than with
     /// `ENOTCONN`, or that is not an IPv4 or IPv6 address, is denied as
     /// [`DenialReason::UninspectableSocket`], since the socket may have reached
     /// another destination. With [`NetworkAccess::AllowAll`] nothing is
     /// checked.
     ///
-    /// `ENOTCONN`, which a TCP socket whose connection is still in progress
-    /// answers, proves no mismatch, nor does a `connect` that failed otherwise
-    /// or whose result is unknown: the check at the entry stands.
+    /// `ENOTCONN`, which a socket without a peer answers, proves no mismatch,
+    /// nor does a `connect` that failed otherwise or whose result is unknown:
+    /// the check at the entry stands.
     fn check_peer(
         &mut self,
         pid: pid_t,
@@ -1586,15 +1630,16 @@ impl<'a> Tree<'a> {
             },
         };
         let thread = sys::Thread(pid);
-        let Some((number, mut call)) = c_long::try_from(registers.orig_rax)
-            .ok()
-            // A receive call stops only for a later rewrite of its source address:
-            // it makes no pending call and asks for no exit stop.
-            .filter(|number| !decode::RECEIVE_CALLS.contains(number))
-            .and_then(|number| {
-                decode::enter(number, arguments(&registers), &thread).map(|call| (number, call))
-            })
-        else {
+        let number = c_long::try_from(registers.orig_rax).ok();
+        // A receive call makes no pending call: it waits for its exit only to
+        // rewrite its source addresses, once the run has a UDP endpoint.
+        if let Some(number) = number.filter(|number| decode::RECEIVE_CALLS.contains(number)) {
+            self.receive_entry(pid, number, &registers);
+            return;
+        }
+        let Some((number, mut call)) = number.and_then(|number| {
+            decode::enter(number, arguments(&registers), &thread).map(|call| (number, call))
+        }) else {
             return;
         };
         let Ok(Checked {
@@ -1691,12 +1736,18 @@ impl<'a> Tree<'a> {
     ///   ([`kizz_trace::AllowMatch::Probe`]) has its socket shut down for writing, for
     ///   good, before it runs; a failed shutdown is denied as
     ///   [`DenialReason::UninspectableSocket`].
+    ///
+    /// Before all of this, in every mode, a call that names a socket address
+    /// that overlaps a patch in flight without being it is refused softly (see
+    /// [`Tree::check_overlap`]), so that the policy never judges bytes that the
+    /// loop wrote, and no patch of the call is made.
     fn check_network(
         &mut self,
         pid: pid_t,
         registers: libc::user_regs_struct,
         call: &mut decode::Call,
     ) -> Result<Checked, Denied> {
+        self.check_overlap(pid, registers, call)?;
         let first = call.destinations().next();
         let unread = call.unread_destination().is_some();
         let unspecified = call.unspecified_family();
@@ -1774,6 +1825,168 @@ impl<'a> Tree<'a> {
             approved,
             redirects,
         })
+    }
+
+    /// Refuse softly the network call `call` that the thread `pid` is entering,
+    /// with the `registers` that the loop read at its seccomp stop, when one of
+    /// the socket addresses that it names overlaps a patch in flight of the
+    /// thread's process without being it ([`Patches::overlapped`]): the
+    /// destination of `connect` and `sendto`, the `msg_name` of `sendmsg` and
+    /// each `msg_name` of `sendmmsg`, each with the length that the call gives
+    /// ([`named_ranges`]), in every mode and whatever the bytes decode as. The
+    /// whole call is refused with [`RefusalKind::MemoryNotWritten`] (see
+    /// [`Tree::refuse`]), and named by the destination as it decodes, when it is
+    /// an IPv4 or IPv6 address, and otherwise by the original server of the
+    /// overlapped patch. Return `Err` for a refused call.
+    ///
+    /// A destination with the address and the length of a patch is that patch,
+    /// which [`Tree::redirect`] joins or refuses as before. A run with no patch
+    /// in flight makes no system call here, and the thread's process is read
+    /// only when a range overlaps a patch of some process.
+    fn check_overlap(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+    ) -> Result<(), Denied> {
+        if self.patches.is_empty() {
+            return Ok(());
+        }
+        let ranges = named_ranges(call.name(), &registers, &sys::Thread(pid));
+        if !ranges
+            .iter()
+            .any(|&(address, length)| self.patches.overlapped_anywhere(address, length))
+        {
+            return Ok(());
+        }
+        // A process that cannot be read is taken to be the one whose patch the
+        // range overlaps, so the call never runs over a patch.
+        let process = sys::thread_group(pid).ok();
+        let overlapped = ranges.iter().find_map(|&(address, length)| {
+            match process {
+                Some(process) => {
+                    self.patches
+                        .overlapped(process, address, length)
+                        .map(|(_, original)| (address, ip_socket_address(original)))
+                },
+                None => {
+                    self.patches
+                        .overlapped_anywhere(address, length)
+                        .then_some((address, None))
+                },
+            }
+        });
+        let Some((address, server)) = overlapped else {
+            return Ok(());
+        };
+        let named = call
+            .destination_bytes()
+            .iter()
+            .find(|original| original.address == address)
+            .map(|original| original.destination)
+            .or(server)
+            // A patch is only ever made over an IPv4 or IPv6 address to port
+            // 53, so this names nothing that the loop could have known better.
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DNS_PORT)));
+        let name = call.name();
+        let target = Connection::Ip(named, None);
+        self.refuse(pid, registers, name, RefusalKind::MemoryNotWritten, target);
+        Err(Denied)
+    }
+
+    /// Whether a receive call waits for its exit, so that the loop can rewrite
+    /// its source addresses: once the run has a UDP endpoint.
+    fn awaits_receives(&self) -> bool {
+        self.endpoints
+            .keys()
+            .any(|(protocol, _)| matches!(protocol, Protocol::Udp))
+    }
+
+    /// The original server of the UDP endpoint at `source`, an IPv4 address or
+    /// the same address mapped into IPv6, or `None` when `source` is no UDP
+    /// endpoint of the run.
+    fn udp_server(
+        &self,
+        source: SocketAddr,
+    ) -> Option<SocketAddr> {
+        self.endpoints
+            .iter()
+            .find(|((protocol, endpoint), _)| {
+                matches!(protocol, Protocol::Udp)
+                    && endpoint.port() == source.port()
+                    && endpoint.ip().to_canonical() == source.ip().to_canonical()
+            })
+            .map(|(_, server)| *server)
+    }
+
+    /// Handle the entry of the receive call `number` of the thread `pid`, with
+    /// the `registers` that the loop read at its seccomp stop: once the run has
+    /// a UDP endpoint, read the capacity of each of its source-address buffers
+    /// and keep the call, so that the thread stops at its exit; before that,
+    /// the call asks for no exit stop.
+    fn receive_entry(
+        &mut self,
+        pid: pid_t,
+        number: c_long,
+        registers: &libc::user_regs_struct,
+    ) {
+        if !self.awaits_receives() {
+            return;
+        }
+        let arguments = arguments(registers);
+        let capacities = decode::receive_capacities(number, arguments, &sys::Thread(pid));
+        if let Some(tracee) = self.tracees.get_mut(&pid) {
+            tracee.receive = Some(Receive {
+                number,
+                arguments,
+                capacities,
+            });
+        }
+    }
+
+    /// Rewrite the source addresses of the receive call `receive` of the thread
+    /// `pid`, which returned `result`: when it succeeded, each source address
+    /// that [`decode::received_sources`] gives and that is a UDP endpoint of
+    /// the run ([`Tree::udp_server`]) gets the address and port of the
+    /// endpoint's original server, in the family of the source address, over
+    /// the bytes that the kernel wrote there and within the buffer's capacity
+    /// at the call's entry ([`decode::redirected_bytes`]): a resolver then sees
+    /// the reply come from the server that it asked. The write is a result of
+    /// the call and is never restored. A write that fails is noted as a soft
+    /// refusal, [`RefusalKind::MemoryNotWritten`] to the server over UDP, and
+    /// changes nothing else. Every other source address stays as it is.
+    fn rewrite_sources(
+        &mut self,
+        pid: pid_t,
+        receive: &Receive,
+        result: Option<i64>,
+    ) {
+        let Some(result) = result.filter(|result| *result >= 0) else {
+            return;
+        };
+        let thread = sys::Thread(pid);
+        let sources = decode::received_sources(
+            receive.number,
+            receive.arguments,
+            result,
+            &receive.capacities,
+            &thread,
+        );
+        for received in sources {
+            let Some(server) = self.udp_server(received.source) else {
+                continue;
+            };
+            let written = in_family(server, received.source)
+                .and_then(|server| decode::redirected_bytes(&received.bytes, server))
+                .filter(|bytes| bytes.len() == received.bytes.len())
+                .map(|bytes| thread.write_memory(received.address, &bytes));
+            if !matches!(written, Some(Ok(()))) {
+                self.note_refusal(pid, SoftRefusal {
+                    kind: RefusalKind::MemoryNotWritten,
+                    target: Connection::Ip(server, Some(Protocol::Udp)),
+                });
+            }
+        }
     }
 
     /// Sort the IPv4 and IPv6 destinations of the call `call` that the thread
@@ -2100,7 +2313,17 @@ impl<'a> Tree<'a> {
             }
             return;
         }
-        let refusal = SoftRefusal { kind, target };
+        self.note_refusal(pid, SoftRefusal { kind, target });
+    }
+
+    /// Note the soft refusal `refusal` of a call of the thread `pid` in the
+    /// outcome, and with the process tree also attribute it to the program that
+    /// the thread's process runs.
+    fn note_refusal(
+        &mut self,
+        pid: pid_t,
+        refusal: SoftRefusal,
+    ) {
         if let Some(caller) = self.current(pid)
             && let Some(processes) = self.processes.as_mut()
         {
@@ -2255,8 +2478,12 @@ impl<'a> Tree<'a> {
             },
             libc::PTRACE_EVENT_EXEC => {
                 // The memory of the former program is gone, and the patches in it
-                // with it.
+                // with it, and so is a receive call of the former leader, whose
+                // buffers it named.
                 self.patches.forget(pid);
+                if let Some(tracee) = self.tracees.get_mut(&pid) {
+                    tracee.receive = None;
+                }
                 // A thread other than the leader that runs `exec` takes over the
                 // leader's ID, and its former ID disappears without an exit. The
                 // live set never held that ID, so nothing has signaled it. The
@@ -2594,6 +2821,105 @@ const fn arguments(registers: &libc::user_regs_struct) -> decode::Arguments {
         registers.r8,
         registers.r9,
     ]
+}
+
+/// The size of `struct sockaddr_storage`, to which the kernel cuts a longer
+/// `msg_namelen` of `sendmsg` and `sendmmsg`.
+const NAME_LIMIT: usize = 128;
+/// The size of the start of `struct msghdr` that holds `msg_name`, a pointer,
+/// and then `msg_namelen`.
+const MESSAGE_NAME_SIZE: usize = 12;
+/// The size of `struct mmsghdr`, the elements of the array of `sendmmsg`.
+const MMSGHDR_SIZE: u64 = 64;
+/// The most messages that one `sendmmsg` sends, `UIO_MAXIOV`.
+const MOST_MESSAGES: u64 = 1024;
+
+/// The range in the memory of the thread, which `inspect` reads, of each
+/// socket address that the network call `name`, with the argument
+/// `registers`, names, as its address and its length as the call gives it,
+/// whatever the bytes decode as: the address and `addrlen` of `connect` and of
+/// a `sendto` with an address, the `msg_name` and `msg_namelen` of `sendmsg`,
+/// and of each message of `sendmmsg`, cut to [`MOST_MESSAGES`]; the kernel
+/// reads at most [`NAME_LIMIT`] bytes of a `msg_name`, so its length is cut
+/// there. A null `msg_name`, and a header that cannot be read, name nothing;
+/// any other call names nothing.
+fn named_ranges(
+    name: &str,
+    registers: &libc::user_regs_struct,
+    inspect: &(impl decode::Inspect + ?Sized),
+) -> Vec<(u64, usize)> {
+    let [_, second, third, _, fifth, sixth] = arguments(registers);
+    let low = |value: u64| usize::try_from(value & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+    let message = |header: u64| -> Option<(u64, usize)> {
+        let mut bytes = [0_u8; MESSAGE_NAME_SIZE];
+        if inspect.memory(header, &mut bytes).ok()? != MESSAGE_NAME_SIZE {
+            return None;
+        }
+        let pointer = u64::from_ne_bytes(bytes.get(..8)?.try_into().ok()?);
+        let length = u32::from_ne_bytes(bytes.get(8..MESSAGE_NAME_SIZE)?.try_into().ok()?);
+        (pointer != 0).then(|| (pointer, low(u64::from(length)).min(NAME_LIMIT)))
+    };
+    match name {
+        "connect" => vec![(second, low(third))],
+        "sendto" if fifth != 0 => vec![(fifth, low(sixth))],
+        "sendmsg" => message(second).into_iter().collect(),
+        "sendmmsg" => {
+            (0..(third & u64::from(u32::MAX)).min(MOST_MESSAGES))
+                .filter_map(|index| {
+                    index
+                        .checked_mul(MMSGHDR_SIZE)
+                        .and_then(|offset| second.checked_add(offset))
+                        .and_then(&message)
+                })
+                .collect()
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The IPv4 or IPv6 address and port that the socket address `bytes` names,
+/// or `None` for another family or bytes too short for theirs.
+fn ip_socket_address(bytes: &[u8]) -> Option<SocketAddr> {
+    let family = c_int::from(u16::from_ne_bytes(bytes.get(..2)?.try_into().ok()?));
+    let port = u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?);
+    match family {
+        libc::AF_INET => {
+            let address: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
+            Some(SocketAddr::from((address, port)))
+        },
+        libc::AF_INET6 => {
+            let address: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
+            Some(SocketAddr::from((address, port)))
+        },
+        _ => None,
+    }
+}
+
+/// The address `server` in the family of `source`: itself in the same family,
+/// an IPv4 server mapped into IPv6 for an IPv6 source, and an IPv4-mapped IPv6
+/// server as IPv4 for an IPv4 source; `None` for any other IPv6 server and an
+/// IPv4 source.
+fn in_family(
+    server: SocketAddr,
+    source: SocketAddr,
+) -> Option<SocketAddr> {
+    match (server, source) {
+        (SocketAddr::V4(_), SocketAddr::V4(_)) | (SocketAddr::V6(_), SocketAddr::V6(_)) => {
+            Some(server)
+        },
+        (SocketAddr::V4(server), SocketAddr::V6(_)) => {
+            Some(SocketAddr::from((
+                server.ip().to_ipv6_mapped(),
+                server.port(),
+            )))
+        },
+        (SocketAddr::V6(server), SocketAddr::V4(_)) => {
+            server
+                .ip()
+                .to_ipv4_mapped()
+                .map(|address| SocketAddr::from((address, server.port())))
+        },
+    }
 }
 
 /// Follow the tree whose first process is `root` until all of it has exited, and
@@ -4442,5 +4768,88 @@ mod tests {
         assert_eq!(call(x32, bit + 538, 0), Some("sendmmsg"));
         assert_eq!(call(x32, bit + 39, 0), None);
         assert_eq!(call(filter::DATA_TRACKED, 42, 0), None);
+    }
+
+    /// A run whose redirect gave no UDP endpoint, as one that redirected
+    /// nothing or only TCP, makes no pending receive call; once it has a UDP
+    /// endpoint, receives wait for their exit, and a source at that endpoint,
+    /// also mapped into IPv6, names the endpoint's server, while another port
+    /// or a TCP endpoint names nothing.
+    #[test]
+    fn receives_wait_for_their_exit_only_once_the_run_has_a_udp_endpoint() {
+        const FIRST: pid_t = 5_000_011;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(FIRST, &live, &escalation).unwrap();
+        let endpoint: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let server: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        assert!(!tree.awaits_receives());
+        tree.endpoints.insert((Protocol::Tcp, endpoint), server);
+        assert!(!tree.awaits_receives());
+        assert_eq!(tree.udp_server(endpoint), None);
+        tree.endpoints.insert((Protocol::Udp, endpoint), server);
+        assert!(tree.awaits_receives());
+        assert_eq!(tree.udp_server(endpoint), Some(server));
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:5353".parse().unwrap();
+        assert_eq!(tree.udp_server(mapped), Some(server));
+        let other: SocketAddr = "127.0.0.1:5354".parse().unwrap();
+        assert_eq!(tree.udp_server(other), None);
+    }
+
+    /// A server is written in the family of the source that it replaces.
+    #[test]
+    fn a_server_is_written_in_the_family_of_the_source() {
+        let v4: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:53".parse().unwrap();
+        let source_v4: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let source_v6: SocketAddr = "[::1]:9".parse().unwrap();
+        assert_eq!(in_family(v4, source_v4), Some(v4));
+        assert_eq!(in_family(v6, source_v6), Some(v6));
+        assert_eq!(in_family(v4, source_v6), Some(mapped));
+        assert_eq!(in_family(mapped, source_v4), Some(v4));
+        assert_eq!(in_family(v6, source_v4), None);
+    }
+
+    /// The original bytes of a patch name an IPv4 or IPv6 address and port;
+    /// another family or too few bytes name none.
+    #[test]
+    fn socket_address_bytes_name_their_address() {
+        let mut v4 = vec![0_u8; 16];
+        v4[..2].copy_from_slice(&u16::try_from(libc::AF_INET).unwrap().to_ne_bytes());
+        v4[2..4].copy_from_slice(&53_u16.to_be_bytes());
+        v4[4..8].copy_from_slice(&[192, 0, 2, 1]);
+        assert_eq!(
+            ip_socket_address(&v4),
+            Some("192.0.2.1:53".parse().unwrap())
+        );
+        let mut v6 = vec![0_u8; 28];
+        v6[..2].copy_from_slice(&u16::try_from(libc::AF_INET6).unwrap().to_ne_bytes());
+        v6[2..4].copy_from_slice(&53_u16.to_be_bytes());
+        v6[23] = 1;
+        assert_eq!(ip_socket_address(&v6), Some("[::1]:53".parse().unwrap()));
+        assert_eq!(ip_socket_address(&v4[..6]), None);
+        let mut unix = v4.clone();
+        unix[..2].copy_from_slice(&u16::try_from(libc::AF_UNIX).unwrap().to_ne_bytes());
+        assert_eq!(ip_socket_address(&unix), None);
+    }
+
+    /// `connect` and a `sendto` with an address name the range of their
+    /// argument, whatever it holds; a `sendto` without one, and any other
+    /// call, name none.
+    #[test]
+    fn calls_name_the_range_of_their_socket_address() {
+        // SAFETY: all zero bytes are valid registers.
+        let mut registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+        registers.rsi = 0x1000;
+        registers.rdx = 16;
+        registers.r8 = 0x2000;
+        registers.r9 = 0x1_0000_0080;
+        let thread = sys::Thread(0);
+        assert_eq!(named_ranges("connect", &registers, &thread), [(0x1000, 16)]);
+        assert_eq!(named_ranges("sendto", &registers, &thread), [(0x2000, 128)]);
+        registers.r8 = 0;
+        assert_eq!(named_ranges("sendto", &registers, &thread), []);
+        assert_eq!(named_ranges("openat", &registers, &thread), []);
     }
 }

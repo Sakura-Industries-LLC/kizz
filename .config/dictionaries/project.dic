@@ -1,5 +1,6 @@
 ACCMODE
 addrinfo
+addrlen
 addrs
 allocative
 alpn
@@ -254,6 +255,7 @@ GETREGS
 getrlimit
 getsid
 GETSIGINFO
+getsockname
 getsockopt
 getstack
 gettid
@@ -379,6 +381,7 @@ pathspecs
 PDEATHSIG
 peekable
 PEEKDATA
+PEERNAME
 permalink
 phentsize
 phnum

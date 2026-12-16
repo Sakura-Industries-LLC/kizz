@@ -251,11 +251,60 @@ impl Patches {
             .any(|(&(_, patched), patch)| patched == address && patch.written == bytes)
     }
 
-    /// Whether no patch is in flight.
-    #[cfg(test)]
+    /// The patch in flight of the process `process` that the range of `length`
+    /// bytes from `address` overlaps without being it, with its address and
+    /// its original bytes, or `None`. Ranges are half-open, so adjacent ranges
+    /// do not overlap, and a range of length 0 overlaps nothing; a range at the
+    /// address of a patch with the patch's length is that patch, whatever the
+    /// bytes, and a range at that address with another length is not.
+    pub(crate) fn overlapped(
+        &self,
+        process: pid_t,
+        address: u64,
+        length: usize,
+    ) -> Option<(u64, &[u8])> {
+        self.patches
+            .range((process, 0)..=(process, u64::MAX))
+            .find(|(key, patch)| conflicts(key.1, patch, address, length))
+            .map(|(key, patch)| (key.1, patch.original.as_slice()))
+    }
+
+    /// Whether the range of `length` bytes from `address` overlaps a patch in
+    /// flight of any process without being it (see [`Patches::overlapped`]),
+    /// which tells, without asking the kernel which process a thread belongs
+    /// to, that a call may overlap one.
+    pub(crate) fn overlapped_anywhere(
+        &self,
+        address: u64,
+        length: usize,
+    ) -> bool {
+        self.patches
+            .iter()
+            .any(|(&(_, patched), patch)| conflicts(patched, patch, address, length))
+    }
+
+    /// Whether no patch is in flight, which spares a call the search for an
+    /// overlap.
     pub(crate) fn is_empty(&self) -> bool {
         self.patches.is_empty()
     }
+}
+
+/// Whether the range of `length` bytes from `address` overlaps `patch`, at
+/// `patched`, without being it: the same address and the same length.
+fn conflicts(
+    patched: u64,
+    patch: &Patch,
+    address: u64,
+    length: usize,
+) -> bool {
+    let patch_length = patch.written.len();
+    if length == 0 || (patched == address && patch_length == length) {
+        return false;
+    }
+    let end = address.saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
+    let patched_end = patched.saturating_add(u64::try_from(patch_length).unwrap_or(u64::MAX));
+    patched < end && address < patched_end
 }
 
 /// Tests of the counting and the comparison with a fake memory, and of the real
@@ -381,6 +430,45 @@ mod tests {
         );
         assert_eq!(memory.at(0x1008), [8, 9, 10, 11]);
         assert!(patches.is_empty());
+    }
+
+    /// A range that overlaps a patch in flight of the process from inside, from
+    /// below, enclosing it, by one byte, or at its address with another length
+    /// is an overlap that is not the patch; the same address and length is the
+    /// patch; an adjacent range, a range of length 0 and a range of another
+    /// process are not overlaps.
+    #[test]
+    fn a_range_that_overlaps_a_patch_without_being_it_is_reported() {
+        let memory = FakeMemory::new();
+        let mut patches = Patches::default();
+        // The patch covers 0x1010..0x1018.
+        patches.apply(7, &memory, 0x1010, &[1; 8]).unwrap();
+        let original: Vec<u8> = (16..24).collect();
+        for (address, length) in [
+            (0x1012, 2),
+            (0x100C, 8),
+            (0x100C, 16),
+            (0x1017, 1),
+            (0x100F, 2),
+            (0x1010, 4),
+            (0x1010, 16),
+        ] {
+            assert_eq!(
+                patches.overlapped(7, address, length),
+                Some((0x1010, original.as_slice())),
+                "{address:#x} {length}"
+            );
+            assert!(patches.overlapped_anywhere(address, length));
+        }
+        for (address, length) in [(0x1010, 8), (0x1008, 8), (0x1018, 4), (0x1012, 0)] {
+            assert_eq!(
+                patches.overlapped(7, address, length),
+                None,
+                "{address:#x} {length}"
+            );
+            assert!(!patches.overlapped_anywhere(address, length));
+        }
+        assert_eq!(patches.overlapped(8, 0x1012, 2), None);
     }
 
     /// A release after another party rewrote the bytes reports the change and
