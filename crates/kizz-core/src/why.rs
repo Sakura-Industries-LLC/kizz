@@ -7,10 +7,12 @@
 //! whole or as line counts, each step's metadata (its last run and its duration,
 //! its last restore, its runs and hits and its cumulative and average run time),
 //! each step's untracked `/proc` and `/sys` accesses, its connections to the
-//! network and to Unix sockets, the system calls it made that the tracer does not
-//! know, the recorded machine state of the parts it names, or of every part with
-//! `--verbose`, and how many accesses it ignored; and each task's fetches, remote
-//! modules included, with how kizz decided each, which its task record holds.
+//! network and to Unix sockets, each with the names that answered its address,
+//! the names that its command looked up through its intercepted DNS, the system calls it
+//! made that the tracer does not know, the recorded machine state of the parts it names,
+//! or of every part with `--verbose`, and how many accesses it ignored; and each task's
+//! fetches, remote modules included, with how kizz decided each, which its task record
+//! holds.
 //!
 //! The tasks under a directory are the task records whose `kizz.md` is under it; a
 //! path that names a file selects the tasks of that file, and `<kizz.md>:<line>`
@@ -27,13 +29,14 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, BuildId, Connection, MachinePart, MachineStateRecord, PathState, RecordedOutput,
-    StepExit, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord,
-    Verdict, path_prefix, time_text,
+    AccessBits, BuildId, Connection, LookupsRecord, MachinePart, MachineStateRecord, PathState,
+    RecordedOutput, StepExit, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId,
+    TaskLabel, TaskRecord, Verdict, path_prefix, time_text,
 };
 
 use crate::{
     discovery::KIZZ_FILE_NAME,
+    dns::MAX_LOOKED_UP_NAMES,
     explain::{RepeatedWarning, RewrittenInput, rewritten_inputs},
     progress::time,
     render::{Detail, Entry, Render, detail_lines},
@@ -153,6 +156,10 @@ pub struct WhyStep {
     /// The connections that the step's command made to IPv4 or IPv6 addresses or to
     /// Unix sockets, sorted, as its record lists them.
     pub connections: Vec<Connection>,
+    /// The names that the step's command looked up through its intercepted DNS,
+    /// as its record keeps them, or `None` when it looked nothing up, the record
+    /// predates them, or the step record is gone.
+    pub lookups: Option<LookupsRecord>,
     /// The names of the parts of the machine state that the step names, sorted, as
     /// its specification lists them.
     pub machine_names: Vec<String>,
@@ -561,6 +568,7 @@ fn step(
             ignored: 0,
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
+            lookups: None,
             machine_names: Vec::new(),
             machine: MachineStateRecord::default(),
             exit: None,
@@ -588,6 +596,7 @@ fn step(
         ignored: record.ignored,
         unknown_system_calls: record.unknown_system_calls,
         connections: record.connections,
+        lookups: record.lookups,
         machine_names: record.spec.machine,
         machine: record.machine,
         exit: Some(record.exit),
@@ -600,7 +609,8 @@ impl Render {
     /// The report of `kizz why` as text: each task with its targets, and each step
     /// with its command, how it ended, its metadata on one line, its full reasons,
     /// its untracked `/proc` and `/sys` accesses, on a line of their own its
-    /// connections, or that it made none, and the system calls it made that the
+    /// connections, or that it made none, the names that its command looked
+    /// up, or that it looked none up, and the system calls it made that the
     /// tracer does not know, when there are
     /// any, the recorded machine state of each part it names, or with `--verbose` of
     /// every part, one line for each, how many accesses it ignored, and its stored
@@ -666,11 +676,8 @@ impl Render {
                 lines.extend(
                     self.untracked(&step.untracked)
                         .into_iter()
-                        .map(|line| format!("    {line}")),
-                );
-                lines.extend(
-                    self.connections(&step.connections)
-                        .into_iter()
+                        .chain(self.connections(&step.connections, step.lookups.as_ref()))
+                        .chain(looked_up_lines(step.lookups.as_ref()))
                         .map(|line| format!("    {line}")),
                 );
                 if !step.unknown_system_calls.is_empty() {
@@ -738,10 +745,13 @@ impl Render {
 
     /// The connections of a step: `connections: none`, or the reason line and
     /// each connection on its own line, each Unix socket path relative to the
-    /// base and in backticks.
+    /// base and in backticks, and each IPv4 or IPv6 connection followed by the
+    /// names of `lookups` that answered its address, such as
+    /// `140.82.112.3:443 (github.com)`.
     fn connections(
         &self,
         connections: &[Connection],
+        lookups: Option<&LookupsRecord>,
     ) -> Vec<String> {
         if connections.is_empty() {
             return vec!["connections: none".to_owned()];
@@ -751,7 +761,13 @@ impl Render {
             entries: connections
                 .iter()
                 .map(|connection| {
-                    Entry::plain(connection.text(|path| format!("`{}`", self.path(path))))
+                    let text = connection.text(|path| format!("`{}`", self.path(path)));
+                    let names = connection_names(connection, lookups);
+                    if names.is_empty() {
+                        Entry::plain(text)
+                    } else {
+                        Entry::plain(format!("{text} ({})", names.join(", ")))
+                    }
                 })
                 .collect(),
         };
@@ -781,6 +797,87 @@ impl Render {
         };
         detail_lines(&detail, None)
     }
+}
+
+/// The names of `lookups` that answered the address of `connection`, an IPv4 or
+/// IPv6 connection, in the order of the record; none for a Unix socket, or for
+/// an address that no kept name answered.
+fn connection_names<'r>(
+    connection: &Connection,
+    lookups: Option<&'r LookupsRecord>,
+) -> Vec<&'r str> {
+    let address: std::net::IpAddr = match connection {
+        Connection::Ipv4 { address, .. } => (*address).into(),
+        Connection::Ipv6 { address, .. } => (*address).into(),
+        Connection::UnixPath { .. } | Connection::UnixAbstract { .. } => return Vec::new(),
+    };
+    lookups
+        .map_or(&[][..], |lookups| lookups.names.as_slice())
+        .iter()
+        .filter(|looked_up| {
+            looked_up
+                .addresses
+                .iter()
+                .any(|answered| answered.0.to_canonical() == address.to_canonical())
+        })
+        .map(|looked_up| looked_up.name.as_str())
+        .collect()
+}
+
+/// The names that a step's command looked up, as `kizz why` shows them:
+/// `names looked up: none`, or the reason line and one entry for each name, with
+/// its addresses, `no address`, or `refused` with the reason, and the count of
+/// its lookups when it is more than 1; then, when the command looked up more
+/// than [`MAX_LOOKED_UP_NAMES`] distinct names, a line with the count of the
+/// lookups of names that the record does not keep.
+fn looked_up_lines(lookups: Option<&LookupsRecord>) -> Vec<String> {
+    let Some(lookups) = lookups.filter(|lookups| !lookups.names.is_empty() || lookups.omitted != 0)
+    else {
+        return vec!["names looked up: none".to_owned()];
+    };
+    let mut entries: Vec<Entry> = lookups
+        .names
+        .iter()
+        .map(|looked_up| {
+            let answer = match looked_up.refused {
+                Some(reason) => format!("refused, {reason}"),
+                None if looked_up.addresses.is_empty() => "no address".to_owned(),
+                None => {
+                    looked_up
+                        .addresses
+                        .iter()
+                        .map(|answered| answered.0.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            };
+            let note = if looked_up.count > 1 {
+                format!("{answer} ({} lookups)", looked_up.count)
+            } else {
+                answer
+            };
+            Entry::noted(looked_up.name.clone(), note)
+        })
+        .collect();
+    if lookups.omitted != 0 {
+        entries.push(Entry::plain(omitted_text(lookups.omitted)));
+    }
+    detail_lines(
+        &Detail {
+            reason: "names looked up".to_owned(),
+            entries,
+        },
+        None,
+    )
+}
+
+/// The line of `omitted` lookups of names that a record does not keep, past the
+/// cap of [`MAX_LOOKED_UP_NAMES`] names: `+N more lookups of names past the
+/// first 1024`. A name past the cap is not kept, so each of its lookups counts.
+#[must_use]
+pub fn omitted_text(omitted: u64) -> String {
+    let lookups = if omitted == 1 { "lookup" } else { "lookups" };
+    format!("+{omitted} more {lookups} of names past the first {MAX_LOOKED_UP_NAMES}")
 }
 
 /// How a recorded command ended, as `kizz why` shows it: its exit code, the signal

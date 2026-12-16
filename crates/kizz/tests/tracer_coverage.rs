@@ -4735,6 +4735,7 @@ fn incomplete_step(
         total_runs: 0,
         cumulative_run_time: 0,
         total_hits: 0,
+        lookups: None,
     }
 }
 

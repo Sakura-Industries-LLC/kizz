@@ -168,6 +168,7 @@ kizz.md:11 (Count words) [ci]
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout:
       4 notes.txt

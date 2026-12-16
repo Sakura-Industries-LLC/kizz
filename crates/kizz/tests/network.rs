@@ -13,7 +13,9 @@
 //! interception: a helper's glibc `getaddrinfo` of a listed name is answered by
 //! the command's endpoint, and a cache hit opens none; under `network=False` the
 //! lookup fails without stopping the build; under `network=True` a query is
-//! forwarded only to the nameserver of `resolv.conf`.
+//! forwarded only to the nameserver of `resolv.conf`; and `kizz why` shows the
+//! names that a step looked up, the name of each connection, and the count of
+//! the lookups past the cap.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
 //! `kizz` a cache in another, with an environment that holds only
@@ -644,6 +646,15 @@ fn helper_process() {
     };
     let status = match mode.to_str() {
         Some("getaddrinfo") => helper_getaddrinfo(),
+        Some("lookups") => {
+            match helper_lookups() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("lookups helper: {error}");
+                    1
+                },
+            }
+        },
         Some("ask") => {
             match helper_ask() {
                 Ok(()) => 0,
@@ -815,6 +826,109 @@ fn helper_ask() -> TestResult {
     };
     fs::write(output, text)?;
     Ok(())
+}
+
+/// The variable that gives the `lookups` helper the number of further names,
+/// `nN.many.kizz.test`, that it looks up.
+const COUNT_VARIABLE: &str = "KIZZ_NETWORK_TEST_COUNT";
+
+/// An A query for `name` with the ID `id` and recursion desired.
+fn a_query(
+    name: &str,
+    id: u16,
+) -> Vec<u8> {
+    let mut query = Vec::from(id.to_be_bytes());
+    query.extend([0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).unwrap_or(0));
+        query.extend(label.as_bytes());
+    }
+    query.extend([0, 0, 1, 0, 1]);
+    query
+}
+
+/// The first IPv4 address of the A records of `reply`, a reply to one question,
+/// or `None` when it has none.
+fn first_a_address(reply: &[u8]) -> Option<Ipv4Addr> {
+    let answers = u16::from_be_bytes(reply.get(6..8)?.try_into().ok()?);
+    if answers == 0 {
+        return None;
+    }
+    let mut at: usize = 12;
+    while *reply.get(at)? != 0 {
+        at = at
+            .checked_add(usize::from(*reply.get(at)?))?
+            .checked_add(1)?;
+    }
+    // The question's final zero, type and class.
+    at = at.checked_add(5)?;
+    // The answer's name: a pointer, or labels.
+    if reply.get(at)? & 0xC0 == 0xC0 {
+        at = at.checked_add(2)?;
+    } else {
+        while *reply.get(at)? != 0 {
+            at = at
+                .checked_add(usize::from(*reply.get(at)?))?
+                .checked_add(1)?;
+        }
+        at = at.checked_add(1)?;
+    }
+    let kind = reply.get(at..at.checked_add(2)?)?;
+    let data = at.checked_add(10)?;
+    let octets: [u8; 4] = reply.get(data..data.checked_add(4)?)?.try_into().ok()?;
+    (kind == [0, 1]).then_some(Ipv4Addr::from(octets))
+}
+
+/// The `lookups` helper: send an A query over UDP to `127.0.0.1:53`, which the
+/// tracer redirects to the command's endpoint, for each name of the
+/// comma-separated [`NAME_VARIABLE`], then for each of the
+/// [`COUNT_VARIABLE`] names `nN.many.kizz.test`, each waiting for its reply;
+/// then, when [`TARGET_VARIABLE`] gives a port, connect over TCP to the first
+/// answered address at that port.
+fn helper_lookups() -> TestResult {
+    let names = std::env::var(NAME_VARIABLE).unwrap_or_default();
+    let count: usize = std::env::var(COUNT_VARIABLE).map_or(Ok(0), |count| count.parse())?;
+    let many = (0..count).map(|index| format!("n{index}.many.kizz.test"));
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut answered = None;
+    let mut buffer = [0_u8; 1500];
+    let all = names
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .chain(many);
+    for (index, name) in all.enumerate() {
+        let id = u16::try_from(index % 0xFFFF).unwrap_or(0);
+        socket.send_to(&a_query(&name, id), (Ipv4Addr::LOCALHOST, 53))?;
+        let (length, _) = socket.recv_from(&mut buffer)?;
+        if answered.is_none() {
+            answered = buffer.get(..length).and_then(first_a_address);
+        }
+    }
+    if let Ok(port) = std::env::var(TARGET_VARIABLE) {
+        let address = answered.ok_or("no name was answered")?;
+        TcpStream::connect((address, port.parse::<u16>()?))?;
+    }
+    Ok(())
+}
+
+/// Run `kizz --color never --no-banner why` in `project`, with the environment
+/// of its builds.
+fn why(project: &Project) -> TestResult<Run> {
+    let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(["--color", "never", "--no-banner", "why"])
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", project.cache.path())
+        .env("PATH", PATH)
+        .current_dir(&project.root)
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(Run {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 /// The step that runs the test executable as the helper of `mode`, with the
@@ -1030,5 +1144,104 @@ fn under_network_true_only_an_allowed_server_is_forwarded() -> TestResult {
         "{run:?}"
     );
     assert_eq!(queries.load(Ordering::SeqCst), 1, "{run:?}");
+    Ok(())
+}
+
+/// D8 through `kizz why`: a step whose list names `svc.kizz.test` looks it up
+/// once and `other.kizz.test` twice, then connects to the answered address. Its
+/// record keeps both names, which `kizz why` shows with the address, the reason
+/// and the count, and the connection with its name. When the list no longer
+/// names `svc.kizz.test`, the step is still a cache hit, since DNS is in neither
+/// the step key nor the cache check, and `kizz why` still shows the names of the
+/// recorded run.
+#[test]
+fn why_shows_the_names_looked_up_and_the_connection_name() -> TestResult {
+    let dns_port = dns_server()?;
+    let (listener, port) = tcp_listener()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    fs::write(project.root.join("listed.txt"), "")?;
+    let port_text = port.to_string();
+    let step = helper_step(
+        "lookups",
+        &[
+            (
+                NAME_VARIABLE,
+                "svc.kizz.test,other.kizz.test,other.kizz.test",
+            ),
+            (TARGET_VARIABLE, &port_text),
+        ],
+        &format!(
+            "[\"TCP:svc.kizz.test:{port}\"] if fs.exists(\"listed.txt\") else \
+             [\"TCP:127.0.0.1:{port}\"]"
+        ),
+        "[0]",
+    )?;
+    project.kizz_md(&[("Named", &step)])?;
+    let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(accepted(&listener)?, "no connection: {run:?}");
+    let expected = [
+        format!("      127.0.0.1:{port} (svc.kizz.test)\n"),
+        "    names looked up:\n      other.kizz.test: refused, unlisted (2 lookups)\n      \
+         svc.kizz.test: 127.0.0.1\n"
+            .to_owned(),
+    ];
+    let shown = why(&project)?;
+    assert_eq!(shown.status, Some(0), "{shown:?}");
+    for text in &expected {
+        assert!(shown.stdout.contains(text.as_str()), "{text}\n{shown:?}");
+    }
+    assert!(!shown.stdout.contains("more lookup"), "{shown:?}");
+
+    fs::remove_file(project.root.join("listed.txt"))?;
+    let hit = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    assert_eq!(hit.status, Some(0), "{hit:?}");
+    assert!(
+        support::final_line(&hit.stdout).contains("0 ran, 1 cached"),
+        "{hit:?}"
+    );
+    let shown = why(&project)?;
+    for text in &expected {
+        assert!(shown.stdout.contains(text.as_str()), "{text}\n{shown:?}");
+    }
+    Ok(())
+}
+
+/// The record of a step's names is capped: a step that looks up more than 1024
+/// distinct names keeps 1024 of them, and `kizz why` shows the count of the
+/// lookups past the cap on one line after them.
+#[test]
+fn why_shows_the_lookups_past_the_cap() -> TestResult {
+    let project = Project::new()?;
+    let step = helper_step(
+        "lookups",
+        &[(NAME_VARIABLE, "first.kizz.test"), (COUNT_VARIABLE, "1026")],
+        "False",
+        "[0]",
+    )?;
+    project.kizz_md(&[("Many", &step)])?;
+    let run = project.build()?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let shown = why(&project)?;
+    assert_eq!(shown.status, Some(0), "{shown:?}");
+    let names = shown
+        .stdout
+        .lines()
+        .filter(|line| line.ends_with(": refused, network=False"))
+        .count();
+    assert_eq!(names, 1024, "{shown:?}");
+    assert!(
+        shown
+            .stdout
+            .contains("      +3 more lookups of names past the first 1024\n"),
+        "{shown:?}"
+    );
     Ok(())
 }

@@ -9,7 +9,8 @@
 //! run recovers, a merge that fails keeps the build's own exit status,
 //! `KIZZ_CACHE_TIMINGS=1` prints the clone's and the merge's line, and a build that
 //! the network policy denies beside a running allowed one merges its clone and
-//! stores no record of the denied step.
+//! stores no record of the denied step, and parallel builds whose steps looked
+//! names up merge records that hold them.
 //!
 //! Each test writes its projects into temporary directories and gives every run of
 //! `kizz` a temporary cache, shared by the projects of the test. Every run gets an
@@ -27,6 +28,7 @@
 
 use std::{
     error::Error,
+    fmt::Write as _,
     fs,
     io::{self, BufRead as _, BufReader, Write as _},
     net::{Ipv4Addr, TcpListener},
@@ -832,5 +834,83 @@ fn a_denied_build_beside_a_running_allowed_build_on_one_cache() -> TestResult {
     assert_merged(&again);
     assert!(!accepted(&refused)?, "the denied step connected: {again:?}");
     assert!(!denied.root.join("marker.txt").exists(), "{again:?}");
+    cache.assert_settled()
+}
+
+/// A `bash` command, as Starlark source in double quotes, that sends one A query
+/// for `name` over UDP to `127.0.0.1:53` with `printf`, then runs `then`.
+fn lookup_command(
+    name: &str,
+    then: &str,
+) -> String {
+    let mut query: Vec<u8> = vec![0x12, 0x34, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).unwrap_or(0));
+        query.extend(label.as_bytes());
+    }
+    query.extend([0, 0, 1, 0, 1]);
+    let mut bytes = String::new();
+    for byte in query {
+        write!(bytes, "\\\\x{byte:02x}").unwrap_or_default();
+    }
+    format!(
+        "run(\"bash\", \"-c\", \"printf '{bytes}' > /dev/udp/127.0.0.1/53; {then}\", expect = [0])"
+    )
+}
+
+/// Cache clones and the names looked up together: while a build on one cache
+/// holds a step that looked `held.kizz.test` up, a build of another project on
+/// the same cache whose step looks `quick.kizz.test` up finishes; both merge,
+/// and `kizz why` of each project shows its own name, refused under
+/// `network=False`.
+#[test]
+fn parallel_builds_merge_records_that_hold_names() -> TestResult {
+    let cache = Cache::new()?;
+    let holder = Project::new(&one_task(
+        "hold",
+        &lookup_command("held.kizz.test", ": > started; cat fifo"),
+    ))?;
+    make_fifo(&holder.root.join("fifo"))?;
+    let quick = Project::new(&one_task(
+        "quick",
+        &lookup_command("quick.kizz.test", "true"),
+    ))?;
+
+    let held = network_build(&holder, &cache)?.spawn()?;
+    if let Err(error) = support::wait_for_file(&holder.root.join("started")) {
+        let run = finish_child(held)?;
+        if skipped_uninspectable(&run)? {
+            return Ok(());
+        }
+        return Err(format!("the held build did not start its step ({error}): {run:?}").into());
+    }
+    let other = Project::finish(network_build(&quick, &cache)?)?;
+    if skipped_uninspectable(&other)? {
+        holder.release()?;
+        finish_child(held)?;
+        return Ok(());
+    }
+    assert_eq!(other.status, Some(0), "{other:?}");
+    assert_merged(&other);
+    holder.release()?;
+    let held = finish_child(held)?;
+    assert_eq!(held.status, Some(0), "{held:?}");
+    assert_merged(&held);
+    cache.assert_settled()?;
+
+    for (project, name, other_name) in [
+        (&holder, "held.kizz.test", "quick.kizz.test"),
+        (&quick, "quick.kizz.test", "held.kizz.test"),
+    ] {
+        let why = project.run(&cache, &["why"])?;
+        assert_eq!(why.status, Some(0), "{why:?}");
+        assert!(
+            why.stdout.contains(&format!(
+                "    names looked up:\n      {name}: refused, network=False\n"
+            )),
+            "{why:?}"
+        );
+        assert!(!why.stdout.contains(other_name), "{why:?}");
+    }
     cache.assert_settled()
 }

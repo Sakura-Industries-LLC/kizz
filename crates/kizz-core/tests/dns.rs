@@ -24,7 +24,8 @@ use std::{
 };
 
 use kizz_core::{
-    CommandDecider, DnsServers, LookedUp, LookupOutcome, NameCache, NetworkPolicy, NetworkRule,
+    CommandDecider, DnsServers, LookedUp, LookupOutcome, MAX_LOOKED_UP_NAMES, NameCache,
+    NetworkPolicy, NetworkRule,
 };
 use kizz_resolve::{
     AddressRecord, AnsweredAddress, Decider, Forwarded, HostName, NameLookup, QueryTransport,
@@ -715,4 +716,60 @@ fn a_decision_waits_for_another_lookup_within_its_patience() {
         answer(&[ip(1)], TTL)
     );
     assert_eq!(resolver.calls(), vec![vec![name("dogs.com")]]);
+}
+
+/// The record of one command holds at most `MAX_LOOKED_UP_NAMES` names: past
+/// them, a lookup of a name that it does not hold counts in the overflow
+/// counter instead, once for each lookup, and a name that it holds keeps
+/// counting; every verdict and grant is the same as without the cap.
+#[test]
+fn the_record_of_names_is_capped_and_counts_the_rest() {
+    let command = Command::new(
+        rules(&["TCP:dogs.com:443"]),
+        servers(&[]),
+        FakeLookup::new("fake").answer(&name("dogs.com"), [ip(1)], TTL),
+    );
+    let unlisted = Verdict::Refuse(RefusalReason::Unlisted);
+    for index in 0..MAX_LOOKED_UP_NAMES {
+        assert_eq!(
+            command.ask(NAMESERVER, &format!("n{index:04}.example"), RecordType::A),
+            unlisted
+        );
+    }
+    assert_eq!(MAX_LOOKED_UP_NAMES, 1024);
+    assert_eq!(command.decider.lookups().len(), MAX_LOOKED_UP_NAMES);
+    assert_eq!(command.decider.lookups_omitted(), 0);
+    // Past the cap: a refused name, asked twice, and a listed name, answered
+    // and granted as without the cap.
+    for _ in 0..2 {
+        assert_eq!(
+            command.ask(NAMESERVER, "over.example", RecordType::A),
+            unlisted
+        );
+    }
+    assert_eq!(
+        command.ask(NAMESERVER, "dogs.com", RecordType::A),
+        answer(&[ip(1)], TTL)
+    );
+    assert!(command.tcp(ip(1), 443));
+    assert_eq!(command.names(ip(1)), vec!["dogs.com".to_owned()]);
+    // A name in the record keeps counting, and not in the counter.
+    assert_eq!(command.ask(NAMESERVER, "n0000.example", TXT), unlisted);
+    let lookups = command.decider.lookups();
+    assert_eq!(lookups.len(), MAX_LOOKED_UP_NAMES);
+    assert!(
+        lookups
+            .iter()
+            .all(|record| record.name.starts_with('n') && record.name.ends_with(".example"))
+    );
+    assert_eq!(
+        command.record("n0000.example"),
+        looked_up(
+            "n0000.example",
+            2,
+            &[],
+            LookupOutcome::Refused(RefusalReason::Unlisted)
+        )
+    );
+    assert_eq!(command.decider.lookups_omitted(), 3);
 }

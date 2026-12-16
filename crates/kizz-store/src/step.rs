@@ -1260,6 +1260,101 @@ pub fn connections_text(
     }
 }
 
+/// The names that a traced command looked up through its intercepted DNS ("DNS
+/// interception" in `architecture.md`), as its step record keeps them. They are
+/// a record of what the command did, like its connections: never part of the
+/// step key and never read by the cache check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
+pub struct LookupsRecord {
+    /// Each distinct name, up to the cap of the decider, sorted by name.
+    #[n(0)]
+    pub names: Vec<NameLookup>,
+    /// The lookups of names that the record does not keep, because the command
+    /// had already looked up as many distinct names as the cap allows,
+    /// saturating; 0 for a command that stayed under the cap. A name past the
+    /// cap is not kept, so a repeated lookup of it counts again.
+    #[n(1)]
+    pub omitted: u64,
+}
+
+/// One name that a command looked up.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct NameLookup {
+    /// The name, as the question asked it.
+    #[n(0)]
+    pub name: String,
+    /// How many questions asked for it.
+    #[n(1)]
+    pub count: u64,
+    /// The addresses answered for it, sorted and without repeats.
+    #[n(2)]
+    pub addresses: Vec<LookupAddress>,
+    /// Why every question for it was refused, or `None` when one was answered.
+    #[n(3)]
+    pub refused: Option<LookupRefusal>,
+}
+
+/// An address answered for a looked-up name, stored as its four or sixteen
+/// bytes in network order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LookupAddress(pub std::net::IpAddr);
+
+impl<C> Encode<C> for LookupAddress {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        match self.0 {
+            std::net::IpAddr::V4(address) => e.bytes(&address.octets())?,
+            std::net::IpAddr::V6(address) => e.bytes(&address.octets())?,
+        };
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for LookupAddress {
+    fn decode(
+        d: &mut Decoder<'b>,
+        _ctx: &mut C,
+    ) -> Result<Self, decode::Error> {
+        let bytes = d.bytes()?;
+        if let Ok(octets) = <[u8; 4]>::try_from(bytes) {
+            return Ok(Self(octets.into()));
+        }
+        <[u8; 16]>::try_from(bytes)
+            .map(|octets| Self(octets.into()))
+            .map_err(|_| decode::Error::message("an address is neither 4 nor 16 bytes"))
+    }
+}
+
+/// Why the questions for a looked-up name were refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+pub enum LookupRefusal {
+    /// The name is not in the step's list.
+    #[n(0)]
+    Unlisted,
+    /// The step runs under `network=False`.
+    #[n(1)]
+    NetworkFalse,
+    /// The asked server is not an allowed DNS server.
+    #[n(2)]
+    NotAnAllowedDnsServer,
+}
+
+impl fmt::Display for LookupRefusal {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unlisted => "unlisted",
+            Self::NetworkFalse => "network=False",
+            Self::NotAnAllowedDnsServer => "not an allowed DNS server",
+        })
+    }
+}
+
 /// Why the result of a run was not cached.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Encode, Decode)]
 pub enum NotCachedReason {
@@ -1566,6 +1661,11 @@ pub struct StepRecord {
     /// How many cache hits the record had, restores included, saturating.
     #[n(22)]
     pub total_hits: u64,
+    /// The names that the command looked up through its intercepted DNS, with
+    /// the count of lookups past the cap, or `None` for a command that looked
+    /// nothing up, ran untraced, or was recorded before the field existed.
+    #[n(23)]
+    pub lookups: Option<LookupsRecord>,
 }
 
 /// The milliseconds that a run of `duration_nanos` counts: the duration rounded up
@@ -1855,7 +1955,157 @@ mod tests {
             total_runs: 13,
             cumulative_run_time: 14,
             total_hits: 15,
+            lookups: Some(lookups()),
         }
+    }
+
+    /// The names of a command past the cap: one answered with an IPv4 and an
+    /// IPv6 address, one refused of each reason, and lookups left out.
+    fn lookups() -> LookupsRecord {
+        let refused = |name: &str, reason| {
+            NameLookup {
+                name: name.to_owned(),
+                count: 2,
+                addresses: Vec::new(),
+                refused: Some(reason),
+            }
+        };
+        LookupsRecord {
+            names: vec![
+                NameLookup {
+                    name: "example.com".to_owned(),
+                    count: 1,
+                    addresses: vec![
+                        LookupAddress([192, 0, 2, 1].into()),
+                        LookupAddress(
+                            std::net::Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 1).into(),
+                        ),
+                    ],
+                    refused: None,
+                },
+                refused("evil.example", LookupRefusal::Unlisted),
+                refused("off.example", LookupRefusal::NetworkFalse),
+                refused("server.example", LookupRefusal::NotAnAllowedDnsServer),
+            ],
+            omitted: u64::MAX,
+        }
+    }
+
+    /// A copy of the step record as kizz at `f38b13d` wrote it, without the names
+    /// looked up, for the test that such a record still decodes.
+    #[derive(Encode)]
+    struct EarlierStepRecord {
+        #[n(0)]
+        spec: StepSpecRecord,
+        #[n(1)]
+        program: Option<ProgramPath>,
+        #[n(2)]
+        observations: Vec<Observation>,
+        #[n(3)]
+        ignored: u64,
+        #[n(4)]
+        exit: StepExit,
+        #[n(5)]
+        output: RecordedOutput,
+        #[n(6)]
+        duration_nanos: u64,
+        #[n(7)]
+        run_started: u64,
+        #[n(8)]
+        reason: RunReason,
+        #[n(9)]
+        recorded_at_nanos: u64,
+        #[n(10)]
+        failure: Option<String>,
+        #[n(11)]
+        not_cached: Option<NotCachedReason>,
+        #[n(12)]
+        owners: BTreeSet<TaskId>,
+        #[n(13)]
+        unknown_system_calls: Vec<u32>,
+        #[n(14)]
+        connections: Vec<Connection>,
+        #[n(15)]
+        machine: MachineStateRecord,
+        #[n(16)]
+        rewritten: Vec<ChangedRead>,
+        #[n(17)]
+        outputs: Option<Vec<RestorableOutput>>,
+        #[n(18)]
+        run_finished: Stamp,
+        #[n(19)]
+        last_hit: Option<Stamp>,
+        #[n(20)]
+        total_runs: u64,
+        #[n(21)]
+        cumulative_run_time: u64,
+        #[n(22)]
+        total_hits: u64,
+    }
+
+    /// A record written before the names looked up existed decodes, with `None`
+    /// for them and every other field as written.
+    #[test]
+    fn a_record_without_the_names_looked_up_decodes() {
+        let written = record();
+        let earlier = EarlierStepRecord {
+            spec: written.spec.clone(),
+            program: written.program.clone(),
+            observations: written.observations.clone(),
+            ignored: written.ignored,
+            exit: written.exit,
+            output: written.output.clone(),
+            duration_nanos: written.duration_nanos,
+            run_started: written.run_started,
+            reason: written.reason.clone(),
+            recorded_at_nanos: written.recorded_at_nanos,
+            failure: written.failure.clone(),
+            not_cached: written.not_cached.clone(),
+            owners: written.owners.clone(),
+            unknown_system_calls: written.unknown_system_calls.clone(),
+            connections: written.connections.clone(),
+            machine: written.machine.clone(),
+            rewritten: written.rewritten.clone(),
+            outputs: written.outputs.clone(),
+            run_finished: written.run_finished,
+            last_hit: written.last_hit,
+            total_runs: written.total_runs,
+            cumulative_run_time: written.cumulative_run_time,
+            total_hits: written.total_hits,
+        };
+        let bytes = minicbor::to_vec(&earlier).unwrap();
+        let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
+        assert_eq!(decoded, StepRecord {
+            lookups: None,
+            ..written
+        });
+    }
+
+    /// The names looked up round-trip, with the overflow counter, whether the
+    /// command went past the cap or not, and so does a record without them.
+    #[test]
+    fn the_names_looked_up_round_trip_with_the_overflow_counter() {
+        for omitted in [0, 3, u64::MAX] {
+            let mut record = record();
+            record.lookups = Some(LookupsRecord {
+                omitted,
+                ..lookups()
+            });
+            let bytes = minicbor::to_vec(&record).unwrap();
+            assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+        }
+        let mut without = record();
+        without.lookups = None;
+        let bytes = minicbor::to_vec(&without).unwrap();
+        assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), without);
+    }
+
+    /// An address of a looked-up name that is neither 4 nor 16 bytes does not
+    /// decode.
+    #[test]
+    fn a_looked_up_address_of_another_length_does_not_decode() {
+        let bytes = minicbor::to_vec(minicbor::bytes::ByteVec::from(vec![1, 2, 3])).unwrap();
+        assert!(minicbor::decode::<LookupAddress>(&bytes).is_err());
     }
 
     /// The files a run rewrote: one whose content changed, one with the same
@@ -2485,7 +2735,7 @@ mod tests {
 
     /// The bytes of a record's last fields: the outputs, then the step metadata
     /// (`run_finished`, `last_hit`, `total_runs`, `cumulative_run_time`,
-    /// `total_hits`).
+    /// `total_hits`), then the names looked up, when there are any.
     fn outputs_and_metadata(record: &StepRecord) -> Vec<u8> {
         [
             minicbor::to_vec(&record.outputs).unwrap(),
@@ -2494,6 +2744,10 @@ mod tests {
             minicbor::to_vec(record.total_runs).unwrap(),
             minicbor::to_vec(record.cumulative_run_time).unwrap(),
             minicbor::to_vec(record.total_hits).unwrap(),
+            record
+                .lookups
+                .as_ref()
+                .map_or_else(Vec::new, |lookups| minicbor::to_vec(lookups).unwrap()),
         ]
         .concat()
     }
@@ -2501,9 +2755,9 @@ mod tests {
     #[test]
     fn records_use_definite_lengths() {
         let bytes = minicbor::to_vec(record()).unwrap();
-        // A definite-length array of twenty-three fields, then the specification as
+        // A definite-length array of twenty-four fields, then the specification as
         // a definite-length array of sixteen.
-        assert_eq!(bytes.get(..2), Some(&[0x97, 0x90][..]));
+        assert_eq!(bytes.get(..3), Some(&[0x98, 0x18, 0x90][..]));
         // The environment is a definite-length map of two entries, sorted by name
         // whatever the insertion order.
         let encoded_env = minicbor::to_vec(&record().spec.env).unwrap();

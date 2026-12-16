@@ -865,6 +865,17 @@ Prints the help of `kizz why` and exits with 0.
   The average is the cumulative time divided by the runs; a step that was never hit has no hit text and no restore time.
   Times are seconds since the Unix epoch with nine decimals, and durations have the form of the build's lines.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
+  An IPv4 or IPv6 connection to an address that a name looked up by the command answered shows the name after it,
+  such as `140.82.112.3:443 (github.com)`.
+* The names that the step's command looked up through its intercepted DNS, after its connections: `names looked up: none`,
+  or one line for each name with its answered addresses, `no address`, or `refused` with the reason
+  (`unlisted`, `network=False` or `not an allowed DNS server`),
+  and the number of lookups when it is more than 1, such as `example.com: refused, unlisted (3 lookups)`.
+  The record of one command keeps at most 1024 distinct names.
+  Past them, a lookup of a name that the record does not keep is only counted, each time,
+  since kizz cannot tell whether it saw the name before, and one line after the names gives that count,
+  such as `+12 more lookups of names past the first 1024`.
+  The names are a record of what the command did: they are never part of the step key or of the cache check.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
 * How many accesses the step's `ignore` patterns left out,
@@ -918,6 +929,7 @@ kizz.md:5 (Count the words) [ci]
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 1 line, stderr: 0 lines
 ```
@@ -940,6 +952,7 @@ kizz.md:5 (Count the words) [ci]
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout:
       4 notes.txt

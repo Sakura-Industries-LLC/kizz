@@ -102,11 +102,11 @@ pub use records::{
 pub use stamp::{MAX_COUNTER, MAX_MILLIS, ParseStampError, Stamp, StampError, StampGenerator};
 pub use step::{
     AccessBits, Attribute, Attributes, Capture, Change, ChangedRead, Connection, ContentHash,
-    Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, MAX_LISTED_NAMES,
-    NotCachedReason, Observation, OutputKind, Owner, PERMISSION_BITS, PathState, PathType,
-    ProgramPath, RecordedOutput, RestorableOutput, RunReason, SpecialKind, StepExit, StepRecord,
-    StepSpecRecord, Times, changed_reads_head, connections_text, permission_bits, run_millis,
-    system_call_numbers, time_text, unknown_calls_head,
+    Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, LookupAddress, LookupRefusal,
+    LookupsRecord, MAX_LISTED_NAMES, NameLookup, NotCachedReason, Observation, OutputKind, Owner,
+    PERMISSION_BITS, PathState, PathType, ProgramPath, RecordedOutput, RestorableOutput, RunReason,
+    SpecialKind, StepExit, StepRecord, StepSpecRecord, Times, changed_reads_head, connections_text,
+    permission_bits, run_millis, system_call_numbers, time_text, unknown_calls_head,
 };
 pub use store::{
     DATABASE_DIR, EntryCounts, Inventory, RawValue, SCHEMA_VERSION, STALL_THRESHOLD, Store,

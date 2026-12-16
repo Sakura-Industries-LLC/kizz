@@ -35,8 +35,10 @@
 //!
 //! Each distinct name is recorded once with the count of its questions, the union
 //! of its answered addresses, and whether it was answered or refused and why
-//! ([`CommandDecider::lookups`]). Nothing here is hashed into a step key or read by
-//! the cache check.
+//! ([`CommandDecider::lookups`]), up to [`MAX_LOOKED_UP_NAMES`] names; past
+//! them, the lookups of names that it does not hold are only counted
+//! ([`CommandDecider::lookups_omitted`]). Nothing here is hashed into a step key or read
+//! by the cache check.
 //!
 //! The engine and `kizz execute` open one endpoint for each traced command that
 //! is about to run, through an [`EndpointFactory`], for that command's
@@ -81,6 +83,14 @@ use crate::{
 /// holds: the timeout of one batch of the resolvers, [`WARM_TIMEOUT`]. A lookup
 /// that the decision starts itself is bounded by [`WARM_TIMEOUT`] too.
 pub const DECIDE_PATIENCE: Duration = WARM_TIMEOUT;
+
+/// The most distinct names that the record of one command's lookups keeps
+/// ([`CommandDecider::lookups`]). A traced command is untrusted, so it must not
+/// be able to exhaust kizz's memory by asking for ever new names: past the cap,
+/// a lookup of a name that the record does not hold adds no entry and counts in
+/// [`CommandDecider::lookups_omitted`] instead. The cap changes no verdict,
+/// forward, alias, hint or grant; it applies only where the record is written.
+pub const MAX_LOOKED_UP_NAMES: usize = 1024;
 
 /// The varlink socket of `systemd-resolved`, through which glibc's
 /// `nss-resolve` looks names up outside DNS, under `/run`.
@@ -164,8 +174,11 @@ struct State {
     /// Each allowed alias, with the indices of the rules of the name it came
     /// from.
     aliases: BTreeMap<String, BTreeSet<usize>>,
-    /// The record of each name looked up.
+    /// The record of each name looked up, at most [`MAX_LOOKED_UP_NAMES`].
     lookups: BTreeMap<String, LookedUp>,
+    /// The lookups of names that the record does not hold because it was full,
+    /// saturating.
+    omitted: u64,
 }
 
 /// The answering policy of one command; see the [module](self).
@@ -237,6 +250,15 @@ impl CommandDecider {
             |_| Vec::new(),
             |state| state.lookups.values().cloned().collect(),
         )
+    }
+
+    /// How many lookups asked for a name that the record does not hold because
+    /// it already held [`MAX_LOOKED_UP_NAMES`] names, saturating. Such a name is
+    /// not kept, so each of its lookups counts, and the count can exceed the
+    /// number of distinct names left out.
+    #[must_use]
+    pub fn lookups_omitted(&self) -> u64 {
+        self.state().map_or(0, |state| state.omitted)
     }
 
     /// The state, locked.
@@ -383,6 +405,10 @@ impl CommandDecider {
         let Ok(mut state) = self.state() else {
             return;
         };
+        if state.lookups.len() >= MAX_LOOKED_UP_NAMES && !state.lookups.contains_key(name) {
+            state.omitted = state.omitted.saturating_add(1);
+            return;
+        }
         let record = state.lookups.entry(name.to_owned()).or_insert_with(|| {
             LookedUp {
                 name: name.to_owned(),
@@ -552,6 +578,19 @@ pub fn command_redirect(
     cache: impl FnOnce() -> Arc<NameCache>,
     servers: DnsServers,
 ) -> Arc<dyn DnsRedirect> {
+    command_decider_redirect(endpoints, policy, network, cache, servers)
+}
+
+/// The redirect of [`command_redirect`], as its own type, so that the caller
+/// can read its decider's record of the names looked up when the command ends.
+#[must_use]
+pub fn command_decider_redirect(
+    endpoints: &dyn EndpointFactory,
+    policy: &NetworkPolicy,
+    network: &NetworkAccess,
+    cache: impl FnOnce() -> Arc<NameCache>,
+    servers: DnsServers,
+) -> Arc<CommandRedirect> {
     let (live, cache) = match network {
         NetworkAccess::Allow(live) => (Arc::clone(live), cache()),
         NetworkAccess::Deny | NetworkAccess::AllowAll => {

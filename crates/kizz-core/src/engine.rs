@@ -177,14 +177,15 @@ use std::{
 };
 
 use kizz_fetch::Registry;
-use kizz_resolve::{EndpointFactory, HostName, NameLookup};
+use kizz_resolve::{EndpointFactory, HostName, NameLookup, RefusalReason};
 use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
-    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MAX_COUNTER,
-    MAX_MILLIS, MachineChange, MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason,
-    Observation, PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput,
-    RunReason, Stamp, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store,
-    StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
+    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, LookupAddress,
+    LookupRefusal, LookupsRecord, MAX_COUNTER, MAX_MILLIS, MachineChange, MachinePart,
+    MachineStateRecord, MemoryRecord, NameLookup as StoredLookup, NotCachedReason, Observation,
+    PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, Stamp,
+    StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId,
+    TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
@@ -197,7 +198,10 @@ use thiserror::Error;
 use crate::{
     cells,
     check::{Checked, check_with_ignores},
-    dns::{DnsServers, command_redirect, resolver_sockets},
+    dns::{
+        CommandDecider, CommandRedirect, DnsServers, LookupOutcome, command_decider_redirect,
+        resolver_sockets,
+    },
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
@@ -725,13 +729,13 @@ impl<'a> Engine<'a> {
         &self,
         step: &StepSpec,
         network: &NetworkAccess,
-    ) -> Option<Arc<dyn DnsRedirect>> {
+    ) -> Option<Arc<CommandRedirect>> {
         let (endpoints, extra) = self.dns.as_ref()?;
         let servers = DnsServers {
             system: self.system_nameservers().to_vec(),
             extra: extra.clone(),
         };
-        Some(command_redirect(
+        Some(command_decider_redirect(
             *endpoints,
             &step.network,
             network,
@@ -1500,6 +1504,9 @@ struct Finished {
     /// The connections that the command made, sorted and without repeats; empty
     /// for a command that did not run.
     connections: Vec<Connection>,
+    /// The names that the command looked up through its intercepted DNS, or
+    /// `None` when it looked nothing up or did not run.
+    lookups: Option<LookupsRecord>,
     /// The machine state that the command started with, queried right before the
     /// lookup of its program.
     machine: MachineStateRecord,
@@ -1587,6 +1594,38 @@ fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Con
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The names that `decider` recorded for its command, as a record keeps them:
+/// sorted by name, with the lookups past the cap; `None` when the command looked
+/// nothing up. They are never read by the cache check or hashed into a step key.
+fn stored_lookups(decider: &CommandDecider) -> Option<LookupsRecord> {
+    let names: Vec<StoredLookup> = decider
+        .lookups()
+        .into_iter()
+        .map(|looked_up| {
+            StoredLookup {
+                name: looked_up.name,
+                count: looked_up.count,
+                addresses: looked_up.addresses.into_iter().map(LookupAddress).collect(),
+                refused: match looked_up.outcome {
+                    LookupOutcome::Answered => None,
+                    LookupOutcome::Refused(reason) => Some(stored_refusal(reason)),
+                },
+            }
+        })
+        .collect();
+    let omitted = decider.lookups_omitted();
+    (!names.is_empty() || omitted != 0).then_some(LookupsRecord { names, omitted })
+}
+
+/// The refusal reason `reason` of a decider, as a record keeps it.
+const fn stored_refusal(reason: RefusalReason) -> LookupRefusal {
+    match reason {
+        RefusalReason::Unlisted => LookupRefusal::Unlisted,
+        RefusalReason::NetworkFalse => LookupRefusal::NetworkFalse,
+        RefusalReason::NotAnAllowedDnsServer => LookupRefusal::NotAnAllowedDnsServer,
+    }
 }
 
 /// A step error from a store error.
@@ -2846,6 +2885,7 @@ impl TaskSteps<'_> {
         network: NetworkAccess,
     ) -> Result<StepOutcome, StepError> {
         let tree = self.engine.reports();
+        let mut redirect = None;
         let mut request = run_request(
             step,
             program.clone(),
@@ -2854,7 +2894,10 @@ impl TaskSteps<'_> {
             network,
         );
         if !(step.untraced || self.interactive) {
-            request.dns = self.engine.command_dns(step, &request.network);
+            redirect = self.engine.command_dns(step, &request.network);
+            request.dns = redirect
+                .clone()
+                .map(|redirect| -> Arc<dyn DnsRedirect> { redirect });
             request
                 .refused_sockets
                 .clone_from(&self.engine.refused_sockets);
@@ -2862,6 +2905,9 @@ impl TaskSteps<'_> {
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();
+        let lookups = redirect
+            .as_deref()
+            .and_then(|redirect| stored_lookups(redirect.decider()));
         self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
         self.keep_run(
@@ -2903,6 +2949,7 @@ impl TaskSteps<'_> {
                     first_reads: result.first_reads,
                     unknown_system_calls: result.unknown_system_calls.into_iter().collect(),
                     connections: stored_connections(&result.connections),
+                    lookups,
                     machine,
                 };
                 self.finish_run(step, pending, finished, why, Ok(outcome.clone()))?;
@@ -2929,6 +2976,7 @@ impl TaskSteps<'_> {
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
+                    lookups: None,
                     machine,
                 })?;
                 Err(StepError::new(message))
@@ -2950,6 +2998,7 @@ impl TaskSteps<'_> {
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
+                    lookups: None,
                     machine,
                 };
                 let why = NotCachedReason::StartFailed { message };
@@ -3278,6 +3327,7 @@ impl TaskSteps<'_> {
             total_runs: 0,
             cumulative_run_time: 0,
             total_hits: 0,
+            lookups: finished.lookups,
         }
     }
 
@@ -3406,6 +3456,7 @@ impl TaskSteps<'_> {
             first_reads: FirstReads::new(),
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
+            lookups: None,
             machine,
         });
         Attempt::Ran(stored.and(Err(StepError::new(message))))
