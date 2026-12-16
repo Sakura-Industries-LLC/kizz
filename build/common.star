@@ -4,11 +4,6 @@
 
 """Explicit task environment overrides and tool version checks for kizz's build."""
 
-load("../stdlib/service/github.star", "github_meta", "github_network")
-
-# Cache path for GitHub's Meta API response (relative to the task directory, inside Git-ignored `target/`).
-GITHUB_META = "target/stdlib/github-meta.json"
-
 
 def task_env(*names):
     """Inherit only named variables, with matching .env entries taking precedence."""
@@ -81,11 +76,18 @@ MISE_INSTALL = [
 
 
 def github(ssh=False, https=False):
-    """Return `github_network()` allow-list rules using the cached Meta API response in `GITHUB_META`.
+    """Return allow-list rules for GitHub by name.
 
-    Refreshes at most once a day; offline builds reuse the cached file.
+    `https` allows `github.com` and `api.github.com` on port 443; `ssh` allows `github.com` on port 22 and
+    `ssh.github.com` on port 443. Kizz answers the command's own lookups, so the addresses it connects to are
+    the ones kizz allowed, however GitHub's DNS answers rotate.
     """
-    return github_network(github_meta(GITHUB_META), ssh=ssh, https=https)
+    rules = []
+    if https:
+        rules += ["github.com", "api.github.com"]
+    if ssh:
+        rules += ["TCP:github.com:22", "TCP:ssh.github.com:443"]
+    return rules
 
 
 def proxy_rules():

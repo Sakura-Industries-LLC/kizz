@@ -240,12 +240,10 @@ Cargo tasks that resolve dependencies allow `CRATES_IO` from [stdlib/language/ru
 so Cargo can download crates missing from `CARGO_HOME` (making no connections when `CARGO_HOME` is warm).
 `cargo fmt` and `cargo metadata --no-deps` do not resolve dependencies and need no network access.
 
-No rule names `github.com` directly, because its DNS answers rotate across many IP addresses
-and a command could resolve a different address than kizz did.
-Instead, `github()` in [build/common.star](build/common.star) uses [stdlib/service/github.star](stdlib/service/github.star) to allow
-GitHub's published CIDR blocks (`git` on ports 22 and 443 for SSH, including `ssh.github.com`, and `web` on port 443 for HTTPS).
-The Meta API response is cached in `target/stdlib/github-meta.json` and refreshed at most once a day;
-offline builds and transient upstream failures reuse the cached copy.
+GitHub's rules name its hosts: `github()` in [build/common.star](build/common.star) allows `github.com`
+and `api.github.com` on port 443 for HTTPS, and `github.com` on port 22 and `ssh.github.com` on port 443 for SSH.
+Names work even though GitHub's DNS answers rotate across many IP addresses,
+because kizz answers the command's own lookups and allows exactly the addresses it returned to that command.
 
 ```starlark clippy tags=[ci] runnable
 load("build/common.star", "allow", "task_env")
@@ -463,8 +461,8 @@ cargo_build("--workspace", "--release", network=allow(CRATES_IO))
 Commit all tracked changes first and make sure Git can authenticate to `origin`.
 If the push fails, rerunning from the same commit retries the push cleanly.
 Pushing the tag triggers the [GitHub release workflow](.github/workflows/release.yml).
-The remote `git` push to `origin` (`git@github.com:Sakura-Industries-LLC/kizz.git`) allows only GitHub's SSH blocks on ports 22
-and 443 (`github(ssh=True)`); all other `git` commands are local.
+The remote `git` push to `origin` (`git@github.com:Sakura-Industries-LLC/kizz.git`) allows only GitHub's SSH names,
+`github.com` on port 22 and `ssh.github.com` on port 443 (`github(ssh=True)`); all other `git` commands are local.
 `release_env()` from [build/common.star](build/common.star) inherits the variables that Cargo and `git` need.
 
 ```starlark release runnable cache=never
