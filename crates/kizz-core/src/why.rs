@@ -29,9 +29,9 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, BuildId, Connection, LookupsRecord, MachinePart, MachineStateRecord, PathState,
-    RecordedOutput, StepExit, StepKey, StepPosition, StepRecord, Store, StoreError, TaskId,
-    TaskLabel, TaskRecord, Verdict, path_prefix, time_text,
+    AccessBits, BuildId, Connection, LookupsRecord, MachinePart, MachineStateRecord, NameLookup,
+    PathState, RecordedOutput, StepExit, StepKey, StepPosition, StepRecord, Store, StoreError,
+    TaskId, TaskLabel, TaskRecord, Verdict, path_prefix, time_text,
 };
 
 use crate::{
@@ -838,26 +838,7 @@ fn looked_up_lines(lookups: Option<&LookupsRecord>) -> Vec<String> {
     let mut entries: Vec<Entry> = lookups
         .names
         .iter()
-        .map(|looked_up| {
-            let answer = match looked_up.refused {
-                Some(reason) => format!("refused, {reason}"),
-                None if looked_up.addresses.is_empty() => "no address".to_owned(),
-                None => {
-                    looked_up
-                        .addresses
-                        .iter()
-                        .map(|answered| answered.0.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-            };
-            let note = if looked_up.count > 1 {
-                format!("{answer} ({} lookups)", looked_up.count)
-            } else {
-                answer
-            };
-            Entry::noted(looked_up.name.clone(), note)
-        })
+        .map(|looked_up| Entry::noted(looked_up.name.clone(), lookup_note(looked_up)))
         .collect();
     if lookups.omitted != 0 {
         entries.push(Entry::plain(omitted_text(lookups.omitted)));
@@ -869,6 +850,32 @@ fn looked_up_lines(lookups: Option<&LookupsRecord>) -> Vec<String> {
         },
         None,
     )
+}
+
+/// What output shows for the looked-up name `looked_up`, in `kizz why`, the
+/// observation report and the live output of a build: its addresses, separated
+/// by `, `, `no address`, or `refused, ` and the reason, followed by the count of
+/// its lookups in parentheses when it is more than 1, such as `refused,
+/// unlisted (2 lookups)`.
+#[must_use]
+pub fn lookup_note(looked_up: &NameLookup) -> String {
+    let answer = match looked_up.refused {
+        Some(reason) => format!("refused, {reason}"),
+        None if looked_up.addresses.is_empty() => "no address".to_owned(),
+        None => {
+            looked_up
+                .addresses
+                .iter()
+                .map(|answered| answered.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    };
+    if looked_up.count > 1 {
+        format!("{answer} ({} lookups)", looked_up.count)
+    } else {
+        answer
+    }
 }
 
 /// The line of `omitted` lookups of names that a record does not keep, past the

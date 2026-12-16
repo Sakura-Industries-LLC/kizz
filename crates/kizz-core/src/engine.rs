@@ -191,7 +191,7 @@ use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
     EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
-    RunRequest, RunResult, Termination, TraceError, Tracer,
+    RunRequest, RunResult, SoftRefusal, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
@@ -351,6 +351,21 @@ pub struct StepConnections {
     pub cached: bool,
 }
 
+/// A run of a step under `network=False` whose command looked names up, all of
+/// them refused, as the engine keeps it for the build's warnings ("DNS
+/// interception").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepLookupsRefused {
+    /// The step key.
+    pub key: StepKey,
+    /// The names looked up, as the step record keeps them, with the lookups past
+    /// the cap.
+    pub lookups: LookupsRecord,
+    /// Whether the result was cached: refused lookups never keep it out of the
+    /// cache, but another reason may.
+    pub cached: bool,
+}
+
 /// A network call of a step's command that the tracer denied, as the engine keeps
 /// it for the build: the build stops after it ("Network policy of commands").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,6 +443,9 @@ pub struct Engine<'a> {
     unknown_calls: Mutex<Vec<UnknownCalls>>,
     /// The runs of the build that made connections, in the order they ended.
     connections: Mutex<Vec<StepConnections>>,
+    /// The runs of the build under `network=False` that looked names up, in the
+    /// order they ended.
+    lookups_refused: Mutex<Vec<StepLookupsRefused>>,
     /// The first network call of the build that the tracer denied, which
     /// cancelled the build.
     denial: OnceLock<StepDenial>,
@@ -578,6 +596,8 @@ const UNKNOWN_CALLS: &str = "the build's runs that made unknown system calls";
 
 /// What the engine's field `connections` holds, as a [`LockError`] names it.
 const CONNECTIONS: &str = "the build's runs that made connections";
+/// What the engine's field `lookups_refused` holds, as a [`LockError`] names it.
+const LOOKUPS_REFUSED: &str = "the build's runs whose lookups were refused";
 
 /// What the engine's field `machine_compared` holds, as a [`LockError`] names it.
 const MACHINE_COMPARED: &str = "the build's compared machine states";
@@ -637,6 +657,7 @@ impl<'a> Engine<'a> {
             cache_unknown_system_calls: false,
             unknown_calls: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
+            lookups_refused: Mutex::new(Vec::new()),
             denial: OnceLock::new(),
             fail_unchecked: false,
             command_name: "kizz build",
@@ -1015,6 +1036,17 @@ impl<'a> Engine<'a> {
     /// A [`LockError`] when the runs stay locked.
     pub fn connections(&self) -> Result<Vec<StepConnections>, LockError> {
         Ok(lock(&self.connections, CONNECTIONS, self.lock_patience)?.clone())
+    }
+
+    /// The runs of the build under `network=False` whose command looked names up,
+    /// each refused, in the order they ended, each with its names and whether its
+    /// result was cached. A cache hit is no run, so it adds nothing.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the runs stay locked.
+    pub fn lookups_refused(&self) -> Result<Vec<StepLookupsRefused>, LockError> {
+        Ok(lock(&self.lookups_refused, LOOKUPS_REFUSED, self.lock_patience)?.clone())
     }
 
     /// The engine, which makes a task run that leaves a step unchecked fail when
@@ -2635,6 +2667,8 @@ impl TaskSteps<'_> {
             rewritten: Vec::new(),
             interactive: step.interactive,
             denied: false,
+            lookups: None,
+            refusals: BTreeSet::new(),
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2700,10 +2734,36 @@ impl TaskSteps<'_> {
             rewritten: Vec::new(),
             interactive: step.interactive,
             denied: false,
+            lookups: None,
+            refusals: BTreeSet::new(),
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
         Ok(())
+    }
+
+    /// Note in the decision of the step at `position` the names that its command
+    /// looked up, `lookups`, and the calls that the tracer refused softly,
+    /// `refusals`, for the live output of its run.
+    fn note_lookups(
+        &self,
+        position: u32,
+        lookups: Option<LookupsRecord>,
+        refusals: BTreeSet<SoftRefusal>,
+    ) {
+        if lookups.is_none() && refusals.is_empty() {
+            return;
+        }
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == position)
+            {
+                decision.lookups = lookups;
+                decision.refusals = refusals;
+            }
+        });
     }
 
     /// Note in the decision of the step at `position` that its command ran for
@@ -2917,6 +2977,10 @@ impl TaskSteps<'_> {
         let lookups = redirect
             .as_deref()
             .and_then(|redirect| stored_lookups(redirect.decider()));
+        let refusals = result
+            .as_ref()
+            .map_or_default(|result| result.refusals.clone());
+        self.note_lookups(pending.position, lookups.clone(), refusals);
         self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
         self.keep_run(
@@ -3242,6 +3306,20 @@ impl TaskSteps<'_> {
             .push(StepConnections {
                 key: pending.key,
                 connections: unix,
+                cached: why.is_none(),
+            });
+        }
+        if matches!(step.network, NetworkPolicy::Deny)
+            && let Some(lookups) = &record.lookups
+        {
+            step_lock(
+                &self.engine.lookups_refused,
+                LOOKUPS_REFUSED,
+                self.engine.lock_patience,
+            )?
+            .push(StepLookupsRefused {
+                key: pending.key,
+                lookups: lookups.clone(),
                 cached: why.is_none(),
             });
         }

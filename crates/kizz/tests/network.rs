@@ -1743,3 +1743,198 @@ fn reports_show_the_lookups_past_the_cap() -> TestResult {
     }
     Ok(())
 }
+
+/// The step of the task `Lookup`, which looks up `svc.kizz.test` twice and
+/// `other.kizz.test` once, under the `network` argument `network`.
+fn lookup_step(network: &str) -> TestResult<String> {
+    helper_step(
+        "lookups",
+        &[(NAME_VARIABLE, "svc.kizz.test,svc.kizz.test,other.kizz.test")],
+        network,
+        "[0]",
+    )
+}
+
+/// The lines of `output` that start with `prefix`.
+fn lines_with<'a>(
+    output: &'a str,
+    prefix: &str,
+) -> Vec<&'a str> {
+    output
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .collect()
+}
+
+/// Q12 under `network=False`: a step whose command looks names up ends
+/// `build succeeded` with the one warning line of refused lookups; without
+/// `--verbose` it prints no name line, and with it each name follows the step
+/// line, prefixed like the step's output, and the warning's whole text, which
+/// lists the names, follows the warning line. The same build again is a cache
+/// hit, which prints no name line and gives no warning.
+#[test]
+fn live_output_shows_the_names_looked_up_and_warns_under_network_false() -> TestResult {
+    let warning = "warning: 1 step with DNS lookups refused; first: kizz.md:3; details: kizz why \
+                   kizz.md:3";
+    let quiet = Project::new()?;
+    quiet.kizz_md(&[("Lookup", &lookup_step("False")?)])?;
+    let run = quiet.build()?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        support::final_line(&run.stdout).starts_with("build succeeded"),
+        "{run:?}"
+    );
+    assert_eq!(lines_with(&run.stdout, "warning: "), [warning], "{run:?}");
+    assert!(!run.stdout.contains("looked up"), "{run:?}");
+
+    let project = Project::new()?;
+    project.kizz_md(&[("Lookup", &lookup_step("False")?)])?;
+    let verbose = project.kizz(&["--verbose", "build", "ci"], &[])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert_eq!(
+        lines_with(&verbose.stdout, "Lookup: looked up "),
+        [
+            "Lookup: looked up other.kizz.test: refused, network=False",
+            "Lookup: looked up svc.kizz.test: refused, network=False (2 lookups)",
+        ],
+        "{verbose:?}"
+    );
+    assert!(!verbose.stdout.contains("more lookup"), "{verbose:?}");
+    let shown: Vec<&str> = verbose
+        .stdout
+        .lines()
+        .skip_while(|line| *line != warning)
+        .take(4)
+        .collect();
+    let [_, reason, other, svc] = shown.as_slice() else {
+        return Err(format!("no warning with its names: {verbose:?}").into());
+    };
+    assert!(
+        reason.starts_with("  `") && reason.contains("looked up 2 names under `network = False`"),
+        "{verbose:?}"
+    );
+    assert_eq!(*other, "    other.kizz.test: refused, network=False");
+    assert_eq!(
+        *svc,
+        "    svc.kizz.test: refused, network=False (2 lookups)"
+    );
+
+    let cached = project.kizz(&["--verbose", "build", "ci"], &[])?;
+    assert_eq!(cached.status, Some(0), "{cached:?}");
+    assert!(
+        support::final_line(&cached.stdout).contains("0 ran, 1 cached"),
+        "{cached:?}"
+    );
+    assert!(!cached.stdout.contains("looked up"), "{cached:?}");
+    assert!(!cached.stdout.contains("warning"), "{cached:?}");
+    Ok(())
+}
+
+/// A name refused under a list, because the list does not name it, gives no
+/// warning; `--verbose` still shows it with its reason.
+#[test]
+fn an_unlisted_name_under_a_list_gives_no_warning() -> TestResult {
+    let dns_port = dns_server()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    project.kizz_md(&[(
+        "Lookup",
+        &helper_step(
+            "lookups",
+            &[(NAME_VARIABLE, "other.kizz.test")],
+            "[\"TCP:svc.kizz.test:9\"]",
+            "[0]",
+        )?,
+    )])?;
+    let run = project.kizz(&["--verbose", "build", "ci"], &[(
+        "KIZZ_TEST_RESOLV_CONF",
+        &resolv_conf,
+    )])?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        lines_with(&run.stdout, "Lookup: looked up "),
+        ["Lookup: looked up other.kizz.test: refused, unlisted"],
+        "{run:?}"
+    );
+    assert_eq!(
+        lines_with(&run.stdout, "warning: "),
+        Vec::<&str>::new(),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// A step past the cap of names: `--verbose` prints 1024 name lines and then
+/// the overflow line with its count, as `kizz why` words it; without
+/// `--verbose`, no overflow line.
+#[test]
+fn live_output_shows_the_lookups_past_the_cap() -> TestResult {
+    let step = helper_step(
+        "lookups",
+        &[(NAME_VARIABLE, "first.kizz.test"), (COUNT_VARIABLE, "1026")],
+        "False",
+        "[0]",
+    )?;
+    let quiet = Project::new()?;
+    quiet.kizz_md(&[("Many", &step)])?;
+    let run = quiet.build()?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(!run.stdout.contains("more lookups"), "{run:?}");
+
+    let project = Project::new()?;
+    project.kizz_md(&[("Many", &step)])?;
+    let verbose = project.kizz(&["--verbose", "build", "ci"], &[])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    let names = lines_with(&verbose.stdout, "Many: looked up ");
+    assert_eq!(names.len(), 1024, "{verbose:?}");
+    let after: Vec<&str> = verbose
+        .stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("Many: looked up "))
+        .skip(1024)
+        .take(1)
+        .collect();
+    assert_eq!(
+        after,
+        ["Many: +3 more lookups of names past the first 1024"],
+        "{verbose:?}"
+    );
+    Ok(())
+}
+
+/// A soft refusal, a `connect` to port 853 of encrypted DNS, appears under
+/// `--verbose` only, after the step line, prefixed like the step's output.
+#[test]
+fn a_soft_refusal_shows_under_verbose_only() -> TestResult {
+    let body = "run(\"bash\", \"-c\", \"(exec 3<>/dev/tcp/127.0.0.1/853) 2>/dev/null; true\", \
+                network = False)";
+    let quiet = Project::new()?;
+    quiet.kizz_md(&[("Encrypted", body)])?;
+    let run = quiet.build()?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(!run.stdout.contains("refused softly"), "{run:?}");
+
+    let project = Project::new()?;
+    project.kizz_md(&[("Encrypted", body)])?;
+    let verbose = project.kizz(&["--verbose", "build", "ci"], &[])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    // bash may also try the `nscd` socket, which is refused softly too.
+    let refused = lines_with(&verbose.stdout, "Encrypted: refused softly: ");
+    assert!(
+        refused.contains(&"Encrypted: refused softly: ip TCP 127.0.0.1:853: encrypted DNS"),
+        "{verbose:?}"
+    );
+    Ok(())
+}

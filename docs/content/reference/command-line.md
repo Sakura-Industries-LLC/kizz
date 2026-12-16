@@ -110,7 +110,14 @@ Prints more detail; it is off by default.
 * `kizz build` also prints the line of each fully cached task, with status `unchanged`, in place of counting them,
   and the line of each cached step of a task that ran, with status `cached`.
   For each step that runs, it prints `task  step N  command  started` when the step starts; when the step ends, its step line,
-  the detail of its status, then its captured output in one piece, each line prefixed with `task: `.
+  the detail of its status, the names its command looked up and the calls that kizz refused softly,
+  then its captured output in one piece, each line prefixed with `task: `.
+  Each name looked up has one line, `looked up <name>: <addresses>`, `no address`, or `refused, <reason>`,
+  followed by `(N lookups)` when it was looked up more than once, as [`kizz why`](#kizz-why) shows it.
+  A command that looked up more than 1024 distinct names has 1024 such lines and one more,
+  `+N more lookups of names past the first 1024`, which counts each lookup of a name that the record does not keep.
+  Each call refused softly, such as a `connect` to port 853, has one line, `refused softly: <target>: <kind>`.
+  A step from the cache has none of these lines.
   When the run of a task ends, the lines its program printed with `print()`, with the same prefix, then the task line.
   Without `--verbose`, a build shows no command output and no `print()` line, except in the block of a failing task.
 * `kizz build` prints the detail of each status, its reason and its list, once, under the line that carries the status,
@@ -673,6 +680,7 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
 | `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, a list allows the calls its rules match and denies the others, and `network = True` allows it. Only `network = True` suppresses the Unix socket warning. |
+| `step(s) with DNS lookups refused` | Each command of a step under `network = False` that looked names up, each of which kizz answered with `REFUSED`, without stopping the build: the command, the count of its names and whether its result is still cached, ended with `:`, then each name with `refused, network=False` and, when it was looked up more than once, its count of lookups, and the count of the lookups past the first 1024 names when there are any, each on its own line, indented by two spaces. A name refused under a list, because the list does not name it, gives no warning; `kizz why` shows it. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
 | `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. The reason, with the count of files, ends with `:`, then each file is on its own line, indented by two spaces. |

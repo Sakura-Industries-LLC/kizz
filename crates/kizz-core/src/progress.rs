@@ -37,8 +37,9 @@ use crate::{
     build::{BuildOutcome, BuildReport, TaskResult, task_id},
     explain::StepDecision,
     render::{Detail, Entry, Render, VERBOSE_ENTRIES, counted, detail_lines},
+    report::connection_text,
     runtime::{TaskFailure, TaskInfo, UncheckedExit, unchecked_headline},
-    why::{signal_name, text_lines},
+    why::{lookup_note, omitted_text, signal_name, text_lines},
 };
 
 /// The separator between the fields of a line when standard output is not a
@@ -231,6 +232,43 @@ pub fn verbose_detail(
         .into_iter()
         .map(|line| format!("{indent}{line}"))
         .collect()
+}
+
+/// The lines that `--verbose` prints, after the step line of the step `decision`
+/// that ran, for what its command did through DNS, without the task's prefix:
+/// `looked up NAME: NOTE` for each name that it looked up, the name escaped as
+/// [`command_text`] escapes it and the note as `kizz why` writes it
+/// ([`lookup_note`]); then, when the command looked up more names than its record
+/// keeps, the line of the lookups past the cap as `kizz why` writes it
+/// ([`omitted_text`]); then `refused softly: TARGET: KIND` for each call that the
+/// tracer refused softly, the target as the observation report shows a
+/// connection. None for a step from the cache.
+#[must_use]
+pub fn lookup_lines(decision: &StepDecision) -> Vec<String> {
+    if !step_ran(decision) {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if let Some(lookups) = &decision.lookups {
+        lines.extend(lookups.names.iter().map(|looked_up| {
+            format!(
+                "looked up {}: {}",
+                escaped(&looked_up.name),
+                lookup_note(looked_up)
+            )
+        }));
+        if lookups.omitted != 0 {
+            lines.push(omitted_text(lookups.omitted));
+        }
+    }
+    lines.extend(decision.refusals.iter().map(|refusal| {
+        format!(
+            "refused softly: {}: {}",
+            connection_text(&refusal.target),
+            refusal.kind
+        )
+    }));
+    lines
 }
 
 /// The line of the fetch `fetch`, which took `nanos`, as a step of its task:

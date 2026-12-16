@@ -52,7 +52,10 @@ use kizz_trace::{
     TraceError,
 };
 
-use crate::{render::InputFacts, why::omitted_text};
+use crate::{
+    render::InputFacts,
+    why::{lookup_note, omitted_text},
+};
 
 /// The name of the JSON format, its `format` field.
 pub const FORMAT: &str = "kizz-execute";
@@ -1434,7 +1437,7 @@ fn outcome_list<'a>(outcomes: impl Iterator<Item = &'a Outcome>) -> String {
 /// address, such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix PATH`; or
 /// `abstract NAME`, with the path and the name as [`lossy`] makes them, escaped
 /// as [`escape_text`] escapes them.
-fn connection_text(connection: &Connection) -> String {
+pub(crate) fn connection_text(connection: &Connection) -> String {
     match connection {
         Connection::Ip(address, Some(protocol)) => format!("ip {protocol} {address}"),
         Connection::Ip(address, None) => format!("ip {address}"),
@@ -1609,30 +1612,6 @@ fn text_command(
         text_processes(&mut text, &command.processes, &command.lookups);
     }
     text
-}
-
-/// What a text report shows for the looked-up name `looked_up`, as `kizz why`
-/// shows it: its addresses, separated by `, `, `no address`, or `refused, ` and
-/// the reason, followed by the count of its lookups in parentheses when it is
-/// more than 1, such as `refused, unlisted (2 lookups)`.
-fn lookup_note(looked_up: &NameLookup) -> String {
-    let answer = match looked_up.refused {
-        Some(reason) => format!("refused, {reason}"),
-        None if looked_up.addresses.is_empty() => "no address".to_owned(),
-        None => {
-            looked_up
-                .addresses
-                .iter()
-                .map(|answered| answered.0.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        },
-    };
-    if looked_up.count > 1 {
-        format!("{answer} ({} lookups)", looked_up.count)
-    } else {
-        answer
-    }
 }
 
 /// Append the names that a command looked up to `text`, when it looked any up:

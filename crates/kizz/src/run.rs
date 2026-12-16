@@ -769,6 +769,8 @@ mod tests {
             rewritten: Vec::new(),
             interactive: false,
             denied: false,
+            lookups: None,
+            refusals: std::collections::BTreeSet::new(),
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }
