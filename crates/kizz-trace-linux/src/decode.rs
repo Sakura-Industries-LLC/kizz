@@ -836,6 +836,16 @@ pub(crate) struct Call {
     /// Linux abandoned the lookup over a race, so [`Call::finish_observed`]
     /// records nothing for that failure.
     race_abandons: bool,
+    /// Why the destination of a `connect`, `sendto`, `sendmsg` or `sendmmsg`
+    /// could not be read at the entry: its socket address or a message header
+    /// could not be read in full, so the call may name an IPv4 or IPv6
+    /// destination that [`Call::destinations`] does not give. `None` when every
+    /// destination was read, or the call names none.
+    unread_destination: Option<String>,
+    /// Whether a `sendto`, `sendmsg` or `sendmmsg` names a socket address of the
+    /// unspecified family (`AF_UNSPEC`) at least as long as a `struct
+    /// sockaddr_in`: see [`Call::unspecified_family`].
+    unspecified_family: bool,
 }
 
 /// The files whose metadata a call gives when it succeeds, as reads or runs that
@@ -1058,9 +1068,54 @@ impl Call {
             .is_some_and(|errno| NOT_FOUND.into_iter().any(|code| i64::from(code) == errno));
         self.connections
             .iter()
-            .filter(|connection| matches!(connection, Connection::Ip(_)) || !not_found)
+            .filter(|connection| matches!(connection, Connection::Ip(..)) || !not_found)
             .cloned()
             .collect()
+    }
+
+    /// The `x86_64` name of the call, such as `connect`.
+    pub(crate) const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The IPv4 and IPv6 destinations that the call connects or sends to, known at
+    /// its entry, in the order of its arguments and messages: the destination of
+    /// `connect` and `sendto`, the `msg_name` of `sendmsg`, and the `msg_name` of
+    /// each message of `sendmmsg`. A Unix socket is not one, and `bind`, whose
+    /// address is no destination, and every call that is not a socket call give
+    /// none.
+    pub(crate) fn destinations(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.connections.iter().filter_map(|connection| {
+            match connection {
+                Connection::Ip(destination, _) => Some(*destination),
+                Connection::UnixPath(_) | Connection::UnixAbstract(_) => None,
+            }
+        })
+    }
+
+    /// Why a destination of the call could not be read at its entry, when one
+    /// could not: a socket address of `connect` or `sendto`, the message header
+    /// of `sendmsg` or of a message of `sendmmsg`, or the `msg_name` it points
+    /// to, that could not be read in full. The call may then name an IPv4 or IPv6
+    /// destination that [`Call::destinations`] does not give; a check that
+    /// denies such destinations denies the call. A null address, and an address
+    /// that the kernel rejects without reading it, such as one longer than
+    /// `connect` and `sendto` accept, are read as naming nothing.
+    pub(crate) fn unread_destination(&self) -> Option<&str> {
+        self.unread_destination.as_deref()
+    }
+
+    /// Whether the call is a `sendto`, `sendmsg` or `sendmmsg` with a socket
+    /// address of the unspecified family (`AF_UNSPEC`, 0) at least as long as a
+    /// `struct sockaddr_in`. The kernel sends to such an address as an IPv4
+    /// destination on an IPv4 UDP or raw socket, and as an IPv6 one on an IPv6
+    /// raw socket, and the decoder does not know the socket's family, so the call
+    /// may name an IPv4 or IPv6 destination that [`Call::destinations`] does not
+    /// give. `connect` with `AF_UNSPEC` disconnects the socket and names nothing;
+    /// a shorter address is one that IP sockets reject with `EINVAL` or read as
+    /// no address.
+    pub(crate) const fn unspecified_family(&self) -> bool {
+        self.unspecified_family
     }
 
     /// Record the paths of the call, now that it returned `result`, or `None` when
@@ -2140,17 +2195,28 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         match read_memory(self.inspect, address, bytes, false) {
             Ok(filled) if filled == length => {},
             Ok(_) => {
-                self.problem(format!("could not read the socket address at {address:#x}"));
+                let problem = format!("could not read the socket address at {address:#x}");
+                self.unread_destination(connects, &problem);
+                self.problem(problem);
                 return;
             },
             Err(problem) => {
+                self.unread_destination(connects, &problem);
                 self.problem(problem);
                 return;
             },
         }
+        if connects
+            && self.call.name != "connect"
+            && bytes.len() >= SOCKADDR_IN_SIZE
+            && u16_at(bytes, 0).is_some_and(|family| c_int::from(family) == libc::AF_UNSPEC)
+        {
+            self.call.unspecified_family = true;
+            return;
+        }
         let connection = match socket_name(bytes) {
             None => return,
-            Some(SocketName::Ip(destination)) => Connection::Ip(destination),
+            Some(SocketName::Ip(destination)) => Connection::Ip(destination, None),
             Some(SocketName::Abstract(name)) => Connection::UnixAbstract(name),
             Some(SocketName::Path(path)) => {
                 let Some(resolved) = self.socket_path(&path, kinds) else {
@@ -2161,6 +2227,18 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         };
         if connects {
             self.call.connections.push(connection);
+        }
+    }
+
+    /// Note `problem` as the reason that a destination of the call could not be
+    /// read, when the address is one (`connects`), unless an earlier one is noted.
+    fn unread_destination(
+        &mut self,
+        connects: bool,
+        problem: &str,
+    ) {
+        if connects && self.call.unread_destination.is_none() {
+            self.call.unread_destination = Some(problem.to_owned());
         }
     }
 
@@ -2200,10 +2278,13 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         match read_memory(self.inspect, header, &mut bytes, false) {
             Ok(MSGHDR_NAME_SIZE) => {},
             Ok(_) => {
-                self.problem(format!("could not read the message header at {header:#x}"));
+                let problem = format!("could not read the message header at {header:#x}");
+                self.unread_destination(true, &problem);
+                self.problem(problem);
                 return;
             },
             Err(problem) => {
+                self.unread_destination(true, &problem);
                 self.problem(problem);
                 return;
             },
@@ -2214,8 +2295,8 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
     }
 
     /// Decode the `msg_name` of each `struct mmsghdr` of the array at `array`, the
-    /// first `count` of them, cut to [`UIO_MAXIOV`] as the kernel cuts it, until one
-    /// cannot be read.
+    /// first `count` of them, cut to [`UIO_MAXIOV`] as the kernel cuts it, until a
+    /// destination cannot be read, which leaves the later messages unread.
     fn message_names(
         &mut self,
         array: u64,
@@ -2227,10 +2308,12 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
                 .checked_mul(MMSGHDR_SIZE)
                 .and_then(|offset| array.checked_add(offset))
             else {
+                // An array past the end of the address space, which the kernel
+                // cannot read either: it fails with `EFAULT`.
                 break;
             };
             self.message_name(header, kinds);
-            if self.call.problem.is_some() {
+            if self.call.unread_destination.is_some() || self.call.unspecified_family {
                 break;
             }
         }
@@ -2357,6 +2440,8 @@ pub(crate) fn enter(
             first_read: FirstRead::Nothing,
             connections: Vec::new(),
             race_abandons: false,
+            unread_destination: None,
+            unspecified_family: false,
         },
         open_flags: None,
     };
@@ -5132,6 +5217,18 @@ mod tests {
     const MMSG: u64 = 0x2_9000;
     /// The address of an array of one `struct mmsghdr`, whose name is not mapped.
     const MMSG_UNMAPPED: u64 = 0x2_A000;
+    /// The address of an array of one `struct mmsghdr`, whose name is [`SOCK_UNIX`],
+    /// followed by unmapped memory, where a second message would be.
+    const MMSG_SHORT: u64 = 0x2_B000;
+    /// The address of the bytes of [`SOCK_V4`] with the unspecified family
+    /// (`AF_UNSPEC`) instead of `AF_INET`, padded with zeros to 128 bytes.
+    const SOCK_UNSPEC: u64 = 0x2_C000;
+    /// The address of a `struct msghdr` whose `msg_name` is [`SOCK_UNSPEC`], 16
+    /// bytes.
+    const MSG_UNSPEC: u64 = 0x2_D000;
+    /// The address of an array of two `struct mmsghdr`, whose names are
+    /// [`SOCK_UNIX`] and [`SOCK_UNSPEC`].
+    const MMSG_UNSPEC: u64 = 0x2_E000;
 
     /// The two bytes of the address family `family`, as a `sa_family_t`.
     fn family(family: c_int) -> Vec<u8> {
@@ -5201,6 +5298,14 @@ mod tests {
         messages.resize(64, 0);
         messages.extend(msghdr(SOCK_V6, 28));
         messages.resize(128, 0);
+        let mut unspecified_messages = msghdr(SOCK_UNIX, 7);
+        unspecified_messages.resize(64, 0);
+        unspecified_messages.extend(msghdr(SOCK_UNSPEC, 16));
+        unspecified_messages.resize(128, 0);
+        let mut unspecified = family(libc::AF_UNSPEC);
+        unspecified.extend(80_u16.to_be_bytes());
+        unspecified.extend([127, 0, 0, 1]);
+        unspecified.resize(128, 0);
         fake.memory.extend([
             (SOCK_V4, sockaddr_in([127, 0, 0, 1], 80, 128)),
             (SOCK_V6, sockaddr_in6(LINK_LOCAL, 443, 2)),
@@ -5217,6 +5322,14 @@ mod tests {
             (MSG_LONG, msghdr(SOCK_V4, 4096)),
             (MMSG, messages),
             (MMSG_UNMAPPED, msghdr(UNMAPPED, 16)),
+            (MMSG_SHORT, {
+                let mut message = msghdr(SOCK_UNIX, 7);
+                message.resize(64, 0);
+                message
+            }),
+            (SOCK_UNSPEC, unspecified),
+            (MSG_UNSPEC, msghdr(SOCK_UNSPEC, 16)),
+            (MMSG_UNSPEC, unspecified_messages),
         ]);
         fake
     }
@@ -5419,6 +5532,146 @@ mod tests {
         assert_eq!(
             connected("sendmmsg", &[3, MMSG, 0, 0], Some(0)),
             (expect(&[]), Vec::new(), None)
+        );
+    }
+
+    /// The IP destinations of a socket call at its entry, as text.
+    fn destinations(
+        name: &str,
+        arguments: &[u64],
+    ) -> Vec<String> {
+        decode(&socket_thread(), name, arguments)
+            .destinations()
+            .map(|destination| destination.to_string())
+            .collect()
+    }
+
+    /// At the entry, before any result, `connect`, `sendto`, `sendmsg` and
+    /// `sendmmsg` give their IPv4 and IPv6 destinations and none of their Unix
+    /// sockets; `sendmmsg` gives the IP destination among its messages; `bind`, a
+    /// `sendto` without an address and a call that is not a socket call give none.
+    #[test]
+    fn the_four_calls_give_their_ip_destinations_at_the_entry() {
+        assert_eq!(destinations("connect", &[3, SOCK_V4, 16]), ["127.0.0.1:80"]);
+        assert_eq!(destinations("connect", &[3, SOCK_V6, 28]), [
+            "[fe80::1%2]:443"
+        ]);
+        assert_eq!(
+            destinations("connect", &[3, SOCK_UNIX, 7]),
+            Vec::<String>::new()
+        );
+        assert_eq!(destinations("sendto", &[3, REL, 1, 0, SOCK_V4, 16]), [
+            "127.0.0.1:80"
+        ]);
+        assert_eq!(
+            destinations("sendto", &[3, REL, 1, 0, SOCK_ABSTRACT, 6]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            destinations("sendto", &[3, REL, 1, 0, 0, 0]),
+            Vec::<String>::new()
+        );
+        assert_eq!(destinations("sendmsg", &[3, MSG_V4, 0]), ["127.0.0.1:80"]);
+        assert_eq!(
+            destinations("sendmsg", &[3, MSG_NULL, 0]),
+            Vec::<String>::new()
+        );
+        assert_eq!(destinations("sendmmsg", &[3, MMSG, 2, 0]), [
+            "[fe80::1%2]:443"
+        ]);
+        assert_eq!(
+            destinations("sendmmsg", &[3, MMSG, 1, 0]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            destinations("bind", &[3, SOCK_V4, 16]),
+            Vec::<String>::new()
+        );
+        assert_eq!(destinations("stat", &[REL]), Vec::<String>::new());
+        assert_eq!(
+            decode(&socket_thread(), "connect", &[3, SOCK_V4, 16]).name(),
+            "connect"
+        );
+    }
+
+    /// Whether the socket call `name` with `arguments` has a destination that
+    /// could not be read at its entry.
+    fn unread(
+        name: &str,
+        arguments: &[u64],
+    ) -> bool {
+        decode(&socket_thread(), name, arguments)
+            .unread_destination()
+            .is_some()
+    }
+
+    /// A destination that cannot be read in full is unread: an unmapped or short
+    /// address of `connect` or `sendto`, an unmapped message header of `sendmsg`,
+    /// an unmapped `msg_name` of a message of `sendmmsg`, and a later message
+    /// header of `sendmmsg` that cannot be read after one that names a Unix socket.
+    /// A null address, an address the kernel rejects for its length, a Unix
+    /// socket, an IP address that was read, and the address of `bind` are not.
+    #[test]
+    fn destinations_that_cannot_be_read_are_unread() {
+        assert!(unread("connect", &[3, UNMAPPED, 16]));
+        assert!(unread("connect", &[3, SOCK_V6, 64]));
+        assert!(unread("sendto", &[3, REL, 1, 0, UNMAPPED, 16]));
+        assert!(unread("sendmsg", &[3, UNMAPPED, 0]));
+        assert!(unread("sendmmsg", &[3, MMSG_UNMAPPED, 1, 0]));
+        assert!(unread("sendmmsg", &[3, MMSG_SHORT, 2, 0]));
+        let call = decode(&socket_thread(), "sendmmsg", &[3, MMSG_SHORT, 2, 0]);
+        assert_eq!(call.destinations().count(), 0);
+        // The second header, 64 bytes after the first, is the one not read.
+        assert!(
+            call.unread_destination()
+                .is_some_and(|problem| problem.contains("0x2b040")),
+            "{call:?}"
+        );
+        assert!(!unread("sendmmsg", &[3, MMSG_SHORT, 1, 0]));
+        assert!(!unread("sendmmsg", &[3, MMSG, 2, 0]));
+        assert!(!unread("connect", &[3, SOCK_V4, 16]));
+        assert!(!unread("connect", &[3, SOCK_UNIX, 7]));
+        assert!(!unread("connect", &[3, 0, 16]));
+        assert!(!unread("connect", &[3, UNMAPPED, 4096]));
+        assert!(!unread("sendto", &[3, REL, 1, 0, 0, 0]));
+        assert!(!unread("sendmsg", &[3, MSG_NULL, 0]));
+        assert!(!unread("bind", &[3, UNMAPPED, 16]));
+    }
+
+    /// Whether the socket call `name` with `arguments` names an address of the
+    /// unspecified family that an IP socket may send to.
+    fn unspecified(
+        name: &str,
+        arguments: &[u64],
+    ) -> bool {
+        decode(&socket_thread(), name, arguments).unspecified_family()
+    }
+
+    /// A `sendto`, `sendmsg` or message of `sendmmsg` whose address has the family
+    /// `AF_UNSPEC` and at least the 16 bytes of a `struct sockaddr_in` names an
+    /// address of the unspecified family, with no destination and nothing unread;
+    /// `connect` with it disconnects and names none, and neither does `bind`, a
+    /// shorter address, which IP sockets reject or read as none, or another family.
+    #[test]
+    fn send_calls_with_the_unspecified_family_are_told() {
+        assert!(unspecified("sendto", &[3, REL, 1, 0, SOCK_UNSPEC, 16]));
+        assert!(unspecified("sendto", &[3, REL, 1, 0, SOCK_UNSPEC, 128]));
+        assert!(unspecified("sendmsg", &[3, MSG_UNSPEC, 0]));
+        assert!(unspecified("sendmmsg", &[3, MMSG_UNSPEC, 2, 0]));
+        let call = decode(&socket_thread(), "sendto", &[3, REL, 1, 0, SOCK_UNSPEC, 16]);
+        assert_eq!(call.destinations().count(), 0);
+        assert_eq!(call.unread_destination(), None);
+        assert!(!unspecified("sendmmsg", &[3, MMSG_UNSPEC, 1, 0]));
+        assert!(!unspecified("sendto", &[3, REL, 1, 0, SOCK_UNSPEC, 15]));
+        assert!(!unspecified("sendto", &[3, REL, 1, 0, SOCK_UNSPEC, 2]));
+        assert!(!unspecified("connect", &[3, SOCK_UNSPEC, 16]));
+        assert!(!unspecified("bind", &[3, SOCK_UNSPEC, 16]));
+        assert!(!unspecified("sendto", &[3, REL, 1, 0, SOCK_V4, 16]));
+        assert!(!unspecified("sendto", &[3, REL, 1, 0, SOCK_NETLINK, 12]));
+        assert!(!unspecified("sendmsg", &[3, MSG_NULL, 0]));
+        assert_eq!(
+            destinations("connect", &[3, SOCK_UNSPEC, 16]),
+            Vec::<String>::new()
         );
     }
 

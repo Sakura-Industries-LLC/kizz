@@ -19,6 +19,9 @@
 //!   process ID or status, whose program is the name that kizz looked up;
 //! * lists every reason that a command was traced incompletely, with its process: each
 //!   reason of a program, each unknown system call, and a tracer failure;
+//! * keeps the network call that the tracer denied, the first that a program of the
+//!   command's tree carries, as the command's [`ReportDenial`], live from the run and
+//!   never stored;
 //! * combines every observation and connection of the report, the task program's
 //!   included, and counts the [`Totals`].
 //!
@@ -43,8 +46,8 @@ use std::{
 
 use kizz_store::{FetchDecision, FetchExplanation};
 use kizz_trace::{
-    AbsolutePath, AccessKind, Connection, IncompleteReason, Observations, Outcome, ProcessTree,
-    Program, Termination, TraceError,
+    AbsolutePath, AccessKind, Connection, DenialReason, IncompleteReason, NetworkDenial,
+    Observations, Outcome, ProcessTree, Program, Protocol, Termination, TraceError,
 };
 
 use crate::render::InputFacts;
@@ -159,8 +162,9 @@ impl JsonField {
 ///
 /// An object holds only some of its fields when its kind says so: an outcome has
 /// `code`, `signal` or `error`, a process's `exit` has `code` or `signal`, and a
-/// connection has `address`, `path` or `name`. Every other field is always
-/// present, `null` when it has no value.
+/// connection has `address` and `protocol`, `path` or `name`. Every other field
+/// is always present, `null` when it has no value; so is a command's `denial`,
+/// whose object always holds all of its fields.
 pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("format"),
     JsonField::both("version"),
@@ -191,6 +195,18 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("commands[].outcome.signal"),
     JsonField::both("commands[].outcome.error"),
     JsonField::both("commands[].complete"),
+    JsonField::both("commands[].denial"),
+    JsonField::both("commands[].denial.system_call"),
+    JsonField::both("commands[].denial.protocol"),
+    JsonField::both("commands[].denial.address"),
+    JsonField::both("commands[].denial.port"),
+    JsonField::both("commands[].denial.peer_address"),
+    JsonField::both("commands[].denial.peer_port"),
+    JsonField::both("commands[].denial.program"),
+    JsonField::both("commands[].denial.pid"),
+    JsonField::hierarchical("commands[].denial.process"),
+    JsonField::both("commands[].denial.reason"),
+    JsonField::both("commands[].denial.detail"),
     JsonField::both("commands[].incomplete"),
     JsonField::both("commands[].incomplete[].kind"),
     JsonField::both("commands[].incomplete[].detail"),
@@ -235,6 +251,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::hierarchical("commands[].processes[].programs[].connections"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].kind"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].address"),
+    JsonField::hierarchical("commands[].processes[].programs[].connections[].protocol"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].path"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].name"),
     JsonField::both("task_program"),
@@ -272,6 +289,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::compact("connections"),
     JsonField::compact("connections[].kind"),
     JsonField::compact("connections[].address"),
+    JsonField::compact("connections[].protocol"),
     JsonField::compact("connections[].path"),
     JsonField::compact("connections[].name"),
 ];
@@ -536,6 +554,53 @@ pub struct ReportProcess {
     pub programs: Vec<ReportProgram>,
 }
 
+/// The network call of a command that the tracer denied, as the report shows it.
+///
+/// The data is live: it comes from the run's process tree and is never read
+/// from or written to the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportDenial {
+    /// The process that made the call, by its number in the report.
+    pub process: u32,
+    /// The denial, as the tracer reported it.
+    pub denial: NetworkDenial,
+}
+
+impl ReportDenial {
+    /// The denial as text shows it, on one line, such as `connect to
+    /// 127.0.0.1:9 by /usr/bin/curl (process 42): not allowed`, as
+    /// [`NetworkDenial`] displays it, escaped as [`escape_text`] escapes it.
+    #[must_use]
+    pub fn text(&self) -> String {
+        escape_text(&self.denial.to_string())
+    }
+}
+
+/// The name of `protocol` in JSON: `tcp`, `udp`, or `protocol` and the kernel's
+/// number, such as `protocol 132`.
+fn protocol_name(protocol: Protocol) -> String {
+    match protocol {
+        Protocol::Tcp => "tcp".to_owned(),
+        Protocol::Udp => "udp".to_owned(),
+        Protocol::Other(number) => format!("protocol {number}"),
+    }
+}
+
+/// The name of `reason` in JSON, such as `not_allowed`, and its detail, if it
+/// has one.
+fn denial_reason(reason: &DenialReason) -> (&'static str, Option<&str>) {
+    match reason {
+        DenialReason::NotAllowed => ("not_allowed", None),
+        DenialReason::NonNativeCall { detail } => ("non_native_call", Some(detail.as_str())),
+        DenialReason::UnreadDestination { detail } => ("unread_destination", Some(detail.as_str())),
+        DenialReason::UnspecifiedFamily => ("unspecified_family", None),
+        DenialReason::UninspectableSocket { detail } => {
+            ("uninspectable_socket", Some(detail.as_str()))
+        },
+        DenialReason::PeerMismatch => ("peer_mismatch", None),
+    }
+}
+
 /// One command of the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportCommand {
@@ -549,6 +614,9 @@ pub struct ReportCommand {
     pub cached: bool,
     /// How it ended, or why it did not run.
     pub outcome: CommandOutcome,
+    /// The network call that the tracer denied, which killed the command, or
+    /// `None` when it denied none; always `None` for a cached command.
+    pub denial: Option<ReportDenial>,
     /// Every reason that it was traced incompletely, sorted, each once.
     pub incomplete: Vec<Reason>,
     /// Its processes, in the order they started; none for a cached command.
@@ -591,6 +659,7 @@ impl ReportCommand {
                     cwd,
                     cached: true,
                     outcome,
+                    denial: None,
                     incomplete: Vec::new(),
                     processes: Vec::new(),
                     changed_inputs: Vec::new(),
@@ -602,7 +671,7 @@ impl ReportCommand {
                 lookup,
             } => (outcome, tree, lookup),
         };
-        let (mut processes, mut incomplete) = renumber(tree.unwrap_or_default(), next_id);
+        let (mut processes, mut incomplete, denial) = renumber(tree.unwrap_or_default(), next_id);
         if processes.is_empty() {
             processes.push(ReportProcess {
                 id: take_id(next_id),
@@ -637,6 +706,7 @@ impl ReportCommand {
             cwd,
             cached: false,
             outcome,
+            denial,
             incomplete,
             processes,
             changed_inputs: Vec::new(),
@@ -652,12 +722,13 @@ fn take_id(next_id: &mut u32) -> u32 {
 }
 
 /// The processes of `tree` in their start order, the order of the tracer's
-/// numbers, numbered from `next_id`, with their parents renumbered, and every
-/// reason that their programs made the trace incomplete.
+/// numbers, numbered from `next_id`, with their parents renumbered, every
+/// reason that their programs made the trace incomplete, and the first network
+/// denial of their programs in that order, if any.
 fn renumber(
     tree: ProcessTree,
     next_id: &mut u32,
-) -> (Vec<ReportProcess>, Vec<Reason>) {
+) -> (Vec<ReportProcess>, Vec<Reason>, Option<ReportDenial>) {
     let mut processes = tree.processes;
     processes.sort_by_key(|process| process.number);
     let mut ids = BTreeMap::new();
@@ -670,13 +741,14 @@ fn renumber(
         })
         .collect();
     let mut reasons = Vec::new();
+    let mut denial = None;
     let renumbered = numbered
         .into_iter()
         .map(|(id, process)| {
             let programs = process
                 .programs
                 .into_iter()
-                .map(|program| report_program(program, id, &mut reasons))
+                .map(|program| report_program(program, id, &mut reasons, &mut denial))
                 .collect();
             ReportProcess {
                 id,
@@ -687,15 +759,17 @@ fn renumber(
             }
         })
         .collect();
-    (renumbered, reasons)
+    (renumbered, reasons, denial)
 }
 
 /// The report's program of `program`, which the process numbered `process` ran,
-/// adding each reason that it made the trace incomplete to `reasons`.
+/// adding each reason that it made the trace incomplete to `reasons`, and its
+/// network denial to `denial` unless `denial` already holds one.
 fn report_program(
     program: Program,
     process: u32,
     reasons: &mut Vec<Reason>,
+    denial: &mut Option<ReportDenial>,
 ) -> ReportProgram {
     let Program {
         path,
@@ -705,7 +779,16 @@ fn report_program(
         connections,
         unknown_system_calls,
         incomplete,
+        denial: denied,
     } = program;
+    if denial.is_none() {
+        *denial = denied.map(|denied| {
+            ReportDenial {
+                process,
+                denial: denied,
+            }
+        });
+    }
     reasons.extend(
         incomplete
             .into_iter()
@@ -1159,12 +1242,14 @@ fn outcome_list<'a>(outcomes: impl Iterator<Item = &'a Outcome>) -> String {
     outcomes.join(", ")
 }
 
-/// A connection as text shows it: `ip ADDRESS`, `unix PATH` or `abstract NAME`,
-/// with the path and the name as [`lossy`] makes them, escaped as [`escape_text`]
-/// escapes them.
+/// A connection as text shows it: `ip`, the protocol when it is known, and the
+/// address, such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix PATH`; or
+/// `abstract NAME`, with the path and the name as [`lossy`] makes them, escaped
+/// as [`escape_text`] escapes them.
 fn connection_text(connection: &Connection) -> String {
     match connection {
-        Connection::Ip(address) => format!("ip {address}"),
+        Connection::Ip(address, Some(protocol)) => format!("ip {protocol} {address}"),
+        Connection::Ip(address, None) => format!("ip {address}"),
         Connection::UnixPath(path) => format!("unix {}", text_path(path.as_path())),
         Connection::UnixAbstract(name) => {
             format!("abstract {}", escape_text(&String::from_utf8_lossy(name)))
@@ -1287,6 +1372,13 @@ fn text_command(
         1,
         &format!("outcome: {}", command.outcome.text()),
     );
+    if let Some(denial) = &command.denial {
+        let head = match mode {
+            ReportMode::Hierarchical => format!("denied, process {}", denial.process),
+            ReportMode::Compact => "denied".to_owned(),
+        };
+        line(&mut text, 1, &format!("{head}: {}", denial.text()));
+    }
     let trace = match command.complete() {
         None => "cached, not traced",
         Some(true) => "complete",
@@ -1677,30 +1769,41 @@ fn json_observations(observations: &Observations) -> Json {
 }
 
 /// The JSON of `connections`: each with its `kind`, `ip`, `unix` or `abstract`,
-/// and its `address`, `path` or `name`.
+/// and its `address` and `protocol`, `null` when it is unknown, its `path` or its
+/// `name`.
 fn json_connections(connections: &BTreeSet<Connection>) -> Json {
     Json::Array(
         connections
             .iter()
             .map(|connection| {
-                let (kind, member) = match connection {
-                    Connection::Ip(address) => {
-                        ("ip", ("address", Json::String(address.to_string())))
+                let (kind, members) = match connection {
+                    Connection::Ip(address, protocol) => {
+                        ("ip", vec![
+                            ("address", Json::String(address.to_string())),
+                            (
+                                "protocol",
+                                protocol.map_or(Json::Null, |protocol| {
+                                    Json::String(protocol_name(protocol))
+                                }),
+                            ),
+                        ])
                     },
                     Connection::UnixPath(path) => {
-                        ("unix", ("path", Json::String(lossy_path(path.as_path()))))
+                        ("unix", vec![(
+                            "path",
+                            Json::String(lossy_path(path.as_path())),
+                        )])
                     },
                     Connection::UnixAbstract(name) => {
-                        (
-                            "abstract",
-                            (
-                                "name",
-                                Json::String(String::from_utf8_lossy(name).into_owned()),
-                            ),
-                        )
+                        ("abstract", vec![(
+                            "name",
+                            Json::String(String::from_utf8_lossy(name).into_owned()),
+                        )])
                     },
                 };
-                Json::Object(vec![("kind", Json::text(kind)), member])
+                let mut object = vec![("kind", Json::text(kind))];
+                object.extend(members);
+                Json::Object(object)
             })
             .collect(),
     )
@@ -1731,6 +1834,55 @@ fn json_process(process: &ReportProcess) -> Json {
     ])
 }
 
+/// The JSON of `denial`, with the members of `commands[].denial`, its process
+/// in a hierarchical report.
+fn json_denial(
+    denial: &ReportDenial,
+    mode: ReportMode,
+) -> Json {
+    let call = &denial.denial;
+    let (reason, detail) = denial_reason(&call.reason);
+    let mut members = vec![
+        ("system_call", Json::text(&call.system_call)),
+        (
+            "protocol",
+            call.protocol
+                .map_or(Json::Null, |protocol| Json::String(protocol_name(protocol))),
+        ),
+        (
+            "address",
+            call.destination
+                .map_or(Json::Null, |address| Json::String(address.ip().to_string())),
+        ),
+        (
+            "port",
+            Json::optional(call.destination.map(|address| address.port())),
+        ),
+        (
+            "peer_address",
+            call.peer
+                .map_or(Json::Null, |peer| Json::String(peer.ip().to_string())),
+        ),
+        (
+            "peer_port",
+            Json::optional(call.peer.map(|peer| peer.port())),
+        ),
+        (
+            "program",
+            call.program.as_ref().map_or(Json::Null, |program| {
+                Json::String(lossy_path(program.as_path()))
+            }),
+        ),
+        ("pid", Json::Number(call.pid.to_string())),
+    ];
+    if mode == ReportMode::Hierarchical {
+        members.push(("process", Json::Number(denial.process.to_string())));
+    }
+    members.push(("reason", Json::text(reason)));
+    members.push(("detail", detail.map_or(Json::Null, Json::text)));
+    Json::Object(members)
+}
+
 /// The JSON of `command`, with its processes in a hierarchical report.
 fn json_command(
     command: &ReportCommand,
@@ -1750,6 +1902,13 @@ fn json_command(
         (
             "complete",
             command.complete().map_or(Json::Null, Json::Bool),
+        ),
+        (
+            "denial",
+            command
+                .denial
+                .as_ref()
+                .map_or(Json::Null, |denial| json_denial(denial, mode)),
         ),
         (
             "incomplete",

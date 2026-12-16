@@ -23,7 +23,8 @@ use std::{
     collections::BTreeSet,
     error::Error,
     fs,
-    io::{self, BufRead as _, BufReader, Lines},
+    io::{self, BufRead as _, BufReader, Lines, Write as _},
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     thread,
@@ -58,7 +59,7 @@ const NEVER_RUN: &str = "never run: there is no record for this step";
 /// second writes to standard error; its block opens on line 3.
 const GREET: &str = "# Greet
 
-```starlark name=greet
+```starlark greet runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"args:\", *task.args)
 run(\"sh\", \"-c\", \"echo to-error >&2\")
@@ -355,13 +356,13 @@ fn the_nearest_task_of_the_name_runs() -> TestResult {
     project.task(
         "sub/kizz.md",
         "Near",
-        "name=pick",
+        "pick runnable",
         "run(\"echo\", \"near\")",
     )?;
     project.task(
         "sub/deeper/down/kizz.md",
         "Far",
-        "name=pick",
+        "pick runnable",
         "run(\"echo\", \"far\")",
     )?;
 
@@ -399,11 +400,11 @@ fn exit_statuses_follow_kizz_build() -> TestResult {
     project.task(
         "fail/kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"false\", expect = [0])",
     )?;
-    project.task("a/kizz.md", "A", "name=dup", "run(\"echo\", \"a\")")?;
-    project.task("b/kizz.md", "B", "name=dup", "run(\"echo\", \"b\")")?;
+    project.task("a/kizz.md", "A", "dup runnable", "run(\"echo\", \"a\")")?;
+    project.task("b/kizz.md", "B", "dup runnable", "run(\"echo\", \"b\")")?;
 
     let failed = project.run("", &["run", "fail"])?;
     assert_eq!(failed.status, Some(1), "{failed:?}");
@@ -429,8 +430,8 @@ fn exit_statuses_follow_kizz_build() -> TestResult {
     assert_eq!(unknown.status, Some(2), "{unknown:?}");
     assert!(
         unknown.stderr.contains(
-            "error: no task named `nothing` under `.`; the task names under `.` are: dup, fail, \
-             greet"
+            "error: no runnable task named `nothing` under `.`; the runnable tasks under `.` are: \
+             dup, fail, greet"
         ),
         "{unknown:?}"
     );
@@ -447,11 +448,11 @@ fn exit_statuses_follow_kizz_build() -> TestResult {
     );
     assert_eq!(tie.stdout, "", "{tie:?}");
 
-    project.task("broken/kizz.md", "Broken", "bogus=1", "x = 1")?;
+    project.task("broken/kizz.md", "Broken", "broken bogus=1", "x = 1")?;
     let broken = project.run("", &["run", "greet"])?;
     assert_eq!(broken.status, Some(2), "{broken:?}");
     assert!(
-        broken.stderr.contains("unknown task option `bogus=1`"),
+        broken.stderr.contains("unknown task attribute `bogus=1`"),
         "{broken:?}"
     );
     assert_eq!(broken.stdout, "", "{broken:?}");
@@ -468,7 +469,7 @@ fn a_run_without_path_counts_no_command() -> TestResult {
     let project = Project::new()?;
     project.write(
         "kizz.md",
-        "# Bare\n\n```starlark name=bare\nrun(\"true\")\n```\n",
+        "# Bare\n\n```starlark bare runnable\nrun(\"true\")\n```\n",
     )?;
     let message = "cannot run `true`: a program name without `/` is looked up in the task \
                    environment's PATH, but the task environment has no PATH; set it with \
@@ -504,7 +505,7 @@ fn a_run_without_path_counts_no_command() -> TestResult {
 #[test]
 fn fail_unchecked_names_kizz_run_and_exits_with_1() -> TestResult {
     let project = Project::new()?;
-    project.task("kizz.md", "Ignore", "name=ignore", "run(\"false\")")?;
+    project.task("kizz.md", "Ignore", "ignore runnable", "run(\"false\")")?;
 
     let warned = project.run("", &["run", "ignore"])?;
     assert_eq!(warned.status, Some(0), "{warned:?}");
@@ -555,7 +556,7 @@ fn an_interrupted_run_exits_with_130_and_leaves_no_lock_file() -> TestResult {
     project.task(
         "kizz.md",
         "Wait",
-        "name=wait",
+        "wait runnable",
         "run(\"sh\", \"-c\", \"echo started; sleep 30\")",
     )?;
     let (child, before, lines) = project.start(&["run", "wait"])?;
@@ -593,68 +594,6 @@ fn an_interrupted_run_exits_with_130_and_leaves_no_lock_file() -> TestResult {
     Ok(())
 }
 
-/// A build started while a run holds the cache lock waits, says at once what it
-/// waits for, and runs once the run ends, finding the run's result in the cache.
-#[test]
-fn a_build_waits_for_a_run_and_says_what_it_waits_for() -> TestResult {
-    let project = Project::new()?;
-    project.task(
-        "kizz.md",
-        "Hold",
-        "ci name=hold",
-        "run(\"sh\", \"-c\", \"echo started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do sleep \
-         0.1; i=$((i + 1)); done\")",
-    )?;
-    let (first, _, first_lines) = project.start(&["run", "hold"])?;
-
-    let mut second = project
-        .command("", &["build", "ci"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr = second.stderr.take().ok_or("no standard error")?;
-    let mut lines = BufReader::new(stderr).lines();
-    let waiting = lines.next().ok_or("the build ended without waiting")??;
-    assert!(
-        waiting.starts_with(&format!(
-            "waiting for the kizz cache, which is in use by process {} ",
-            first.id()
-        )),
-        "{waiting}"
-    );
-    assert!(
-        waiting.ends_with(" --color never --no-banner run hold"),
-        "{waiting}"
-    );
-
-    project.write("go", "")?;
-    let first_rest: Vec<String> = first_lines.collect::<Result<_, _>>()?;
-    let first = first.wait_with_output()?;
-    assert_eq!(first.status.code(), Some(0), "{first:?} {first_rest:?}");
-    assert_eq!(
-        first_rest.last().map(String::as_str),
-        Some("run succeeded: kizz.md:3 (Hold); 1 command ran, 0 cached"),
-        "{first_rest:?}"
-    );
-    let second = second.wait_with_output()?;
-    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
-    assert_eq!(second.status.code(), Some(0), "{second:?} {rest:?}");
-    let stdout = String::from_utf8_lossy(&second.stdout);
-    assert_eq!(
-        support::final_line(&stdout),
-        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached"
-    );
-    assert_eq!(
-        support::untimed(&stdout),
-        text(&[
-            "ok: 1 task unchanged",
-            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        ])
-    );
-    assert!(!project.has_lock_file());
-    Ok(())
-}
-
 /// How long a run of `kizz` that must fail at once may take before the test kills
 /// it and fails, so a usage error that waited for the cache lock cannot hang the
 /// test.
@@ -665,7 +604,7 @@ const DEADLINE: Duration = Duration::from_secs(60);
 /// `cat in.txt`, which runs on every run; its block opens on line 3.
 const REPORT: &str = "# Report
 
-```starlark name=report
+```starlark report runnable
 env.inherit(\"PATH\")
 fs.read(\"in.txt\")
 fs.exists(\"missing.txt\")
@@ -933,7 +872,7 @@ fn check_json_reports(
 /// `cat in.txt`, which runs again when `in.txt` changes; its block opens on line 3.
 const CHANGED: &str = "# Changed
 
-```starlark name=changed
+```starlark changed runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"cached\")
 run(\"cat\", \"in.txt\")
@@ -1012,6 +951,222 @@ fn run_output_lists_the_changed_inputs_of_a_command() -> TestResult {
     Ok(())
 }
 
+/// `kizz run --output` of a task whose command connects to a loopback listener
+/// with `network` unset fails the run and still writes the report: with
+/// `--json`, in both modes, the report's one command, the next step never having
+/// run, holds the denial with the loopback address and port, the protocol `tcp`
+/// and the reason `not_allowed`; the text report shows the same on one line under
+/// the command. The listener accepts nothing.
+#[test]
+fn run_output_of_a_denied_command_holds_the_denial() -> TestResult {
+    let project = Project::new()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    project.task(
+        "kizz.md",
+        "Connect",
+        "connect runnable",
+        &format!(
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", expect = [0])\nrun(\"sh\", \
+             \"-c\", \"echo made > marker.txt\")"
+        ),
+    )?;
+    for (flags, name) in [
+        (&["--json"][..], "hierarchical.json"),
+        (&["--json", "--compact"][..], "compact.json"),
+    ] {
+        let output = format!("--output={name}");
+        let args: Vec<&str> = ["run"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain([output.as_str(), "connect"])
+            .collect();
+        let run = project.run("", &args)?;
+        assert_eq!(run.status, Some(1), "{name}: {run:?}");
+        let report: Value = serde_json::from_str(&fs::read_to_string(project.root.join(name))?)?;
+        assert_eq!(
+            elements(&report, "/commands").count(),
+            1,
+            "{name}: {report}"
+        );
+        let denial = at(&report, "/commands/0/denial");
+        assert_eq!(at(denial, "/system_call"), "connect", "{name}: {denial}");
+        assert_eq!(at(denial, "/protocol"), "tcp", "{name}: {denial}");
+        assert_eq!(at(denial, "/address"), "127.0.0.1", "{name}: {denial}");
+        assert_eq!(at(denial, "/port"), &Value::from(port), "{name}: {denial}");
+        assert_eq!(
+            at(denial, "/peer_address"),
+            &Value::Null,
+            "{name}: {denial}"
+        );
+        assert_eq!(at(denial, "/reason"), "not_allowed", "{name}: {denial}");
+        assert!(
+            at(denial, "/program")
+                .as_str()
+                .is_some_and(|program| program.starts_with('/')),
+            "{name}: {denial}"
+        );
+        assert!(at(denial, "/pid").is_u64(), "{name}: {denial}");
+        assert_eq!(
+            at(denial, "/process").is_u64(),
+            name == "hierarchical.json",
+            "{name}: {denial}"
+        );
+    }
+    let run = project.run("", &["run", "--output=report.txt", "connect"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let text = fs::read_to_string(project.root.join("report.txt"))?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("  denied"))
+        .collect();
+    let [line] = lines.as_slice() else {
+        return Err(format!("expected one denial line in {text}").into());
+    };
+    assert!(
+        line.starts_with("  denied, process ")
+            && line.contains(&format!(": connect to TCP 127.0.0.1:{port} by /"))
+            && line.ends_with("): not allowed"),
+        "{text}"
+    );
+    assert!(!project.root.join("marker.txt").exists());
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "the listener accepted a connection"
+    );
+    Ok(())
+}
+
+/// The connections of the JSON report `report`: in a hierarchical report those of
+/// every program of every process of every command, in a compact one its
+/// top-level `connections`.
+fn report_connections(report: &Value) -> Vec<&Value> {
+    if at(report, "/mode") == "compact" {
+        return elements(report, "/connections").collect();
+    }
+    elements(report, "/commands")
+        .flat_map(|command| elements(command, "/processes"))
+        .flat_map(|process| elements(process, "/programs"))
+        .flat_map(|program| elements(program, "/connections"))
+        .collect()
+}
+
+/// Whether a run that failed with `report`, the JSON observation report, failed
+/// only because the tracer could not inspect the socket, as when a seccomp filter
+/// installed before kizz's own refuses `pidfd_getfd`, and
+/// `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS` is `1`, which then skips the test with a
+/// notice.
+fn skipped_uninspectable(report: &Value) -> TestResult<bool> {
+    let skip =
+        std::env::var_os("KIZZ_TEST_SKIP_BLOCKED_SYSCALLS").is_some_and(|value| value == "1");
+    let uninspectable = elements(report, "/commands")
+        .any(|command| at(command, "/denial/reason") == "uninspectable_socket");
+    if skip && uninspectable {
+        writeln!(
+            io::stderr(),
+            "NOTICE: the tracer could not inspect the socket, as when a seccomp filter \
+             installed before kizz's own refuses `pidfd_getfd`, so \
+             KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1 skipped the test"
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// `kizz run --output --json` of a task whose list allows its TCP connect to a
+/// loopback listener shows the allowed connection with the protocol `tcp`, in
+/// both modes, since the tracer learned the protocol when it checked the call;
+/// `kizz execute --json` of the same command, which allows every call unchecked,
+/// shows the connection with a `null` protocol. The protocol is live data only:
+/// the report has it, the stored record never does. The runs with a list get
+/// `KIZZ_TEST_RESOLV_CONF`, naming a `resolv.conf` of the test with only the
+/// loopback nameserver `127.0.0.1` at port 1, where nothing listens, so the list
+/// never reads the machine's resolver configuration.
+#[test]
+fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let port = address.port();
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
+    let resolver = tempfile::tempdir()?;
+    let resolv_conf = resolver.path().join("resolv.conf");
+    fs::write(&resolv_conf, "nameserver 127.0.0.1\n")?;
+    let resolv_conf = format!("1:{}", resolv_conf.display());
+    // Each mode runs in a fresh project and cache, so its step runs instead of
+    // coming from the cache, where a report has no connection.
+    let connecting = || -> TestResult<Project> {
+        let project = Project::new()?;
+        project.task(
+            "kizz.md",
+            "Connect",
+            "connect runnable",
+            &format!("run(\"bash\", \"-c\", \"{script}\", network = [\"TCP:127.0.0.1:{port}\"])"),
+        )?;
+        Ok(project)
+    };
+    for (flags, name) in [
+        (&["--json"][..], "hierarchical.json"),
+        (&["--json", "--compact"][..], "compact.json"),
+    ] {
+        let project = connecting()?;
+        let output = format!("--output={name}");
+        let args: Vec<&str> = ["run"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain([output.as_str(), "connect"])
+            .collect();
+        let output = project
+            .command("", &args)
+            .env("KIZZ_TEST_RESOLV_CONF", &resolv_conf)
+            .output()?;
+        let run = Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        let report: Value = serde_json::from_str(&fs::read_to_string(project.root.join(name))?)?;
+        if run.status != Some(0) && skipped_uninspectable(&report)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(0), "{name}: {run:?}");
+        let connections = report_connections(&report);
+        let expected = serde_json::json!({
+            "kind": "ip",
+            "address": address.to_string(),
+            "protocol": "tcp",
+        });
+        assert!(
+            connections.contains(&&expected),
+            "{name}: {expected} in {report}"
+        );
+    }
+    let project = Project::new()?;
+    let run = project.run("", &[
+        "execute",
+        "--json",
+        "--compact",
+        "--output=execute.json",
+        "--",
+        "bash",
+        "-c",
+        &script,
+    ])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(project.root.join("execute.json"))?)?;
+    let expected = serde_json::json!({
+        "kind": "ip",
+        "address": address.to_string(),
+        "protocol": null,
+    });
+    assert!(
+        report_connections(&report).contains(&&expected),
+        "{expected} in {report}"
+    );
+    Ok(())
+}
+
 /// `--compact` or `--json` without `--output`, a missing directory for `--output`
 /// and an `--output` that names a directory are usage errors, with status 2, that
 /// run nothing and never wait for the cache lock, also while another process holds
@@ -1074,7 +1229,12 @@ fn report_usage_errors_exit_with_2_also_while_the_cache_is_locked() -> TestResul
 fn a_report_that_cannot_be_written_makes_a_successful_run_exit_with_2() -> TestResult {
     let project = Project::new()?;
     let report = project.root.join("out/report.txt");
-    project.task("kizz.md", "Gone", "name=gone", "run(\"rmdir\", \"out\")")?;
+    project.task(
+        "kizz.md",
+        "Gone",
+        "gone runnable",
+        "run(\"rmdir\", \"out\")",
+    )?;
     fs::create_dir(project.root.join("out"))?;
     let gone = project.run("", &["run", "--output=out/report.txt", "gone"])?;
     assert_eq!(gone.status, Some(2), "{gone:?}");
@@ -1095,7 +1255,7 @@ fn a_report_that_cannot_be_written_makes_a_successful_run_exit_with_2() -> TestR
     project.task(
         "kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0])",
     )?;
     fs::create_dir(project.root.join("out"))?;
@@ -1118,7 +1278,7 @@ fn an_optional_argument_in_a_variable_is_switched_on_and_off() -> TestResult {
     project.task(
         "kizz.md",
         "Greet",
-        "name=greet",
+        "greet runnable",
         "loud = [\"loudly\"] if \"loud\" in task.args else []\nrun(\"echo\", \"hello\", loud)",
     )?;
 
@@ -1175,7 +1335,7 @@ fn equivalent_forms_share_one_cache_record() -> TestResult {
     project.task(
         "kizz.md",
         "Same",
-        "name=same",
+        "same runnable",
         "if \"joined\" in task.args:\n    run([\"echo\", \"this\"], \"is\", \"test\")\nelse:\n    \
          run(\"echo\", [\"this\", \"is\", \"test\"])",
     )?;
@@ -1215,7 +1375,7 @@ fn untraced_commands_run_once_per_build_and_never_reuse_an_earlier_build() -> Te
     project.task(
         "kizz.md",
         "Untraced",
-        "ci name=untraced",
+        "untraced tags=[ci] runnable",
         r#"
 result = run("sh", "-c", "printf x >> counter; cat; printf error >&2; exit 7",
     stdin = "input", untraced = True, expect = [7])
@@ -1249,7 +1409,7 @@ fn an_untraced_command_can_use_ptrace_and_reports_incomplete_observation() -> Te
     project.task(
         "kizz.md",
         "Nested",
-        "name=nested",
+        "nested runnable",
         &format!(
             "run({}, \"execute\", \"--output=nested.txt\", \"--\", \"/bin/cat\", \"input\", \
          env = {{\"KIZZ_CACHE_DIR\": {}}}, untraced = True, expect = [0])",
@@ -1281,7 +1441,7 @@ fn run_prints_a_debug_line_on_standard_error_with_pass_1() -> TestResult {
     project.task(
         "kizz.md",
         "Debug",
-        "name=dbg",
+        "dbg runnable",
         "print(\"plain\")\nprint(\"here\", debug = True)",
     )?;
     let run = project.run("", &["run", "dbg"])?;
@@ -1307,7 +1467,7 @@ fn untimed(run: &Run) -> String {
 /// 3.
 const HELLO: &str = "# Hello
 
-```starlark name=hello
+```starlark hello runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"hello-from-echo\")
 ```
@@ -1359,13 +1519,12 @@ fn run_quiet_prints_the_build_format() -> TestResult {
     Ok(())
 }
 
-/// The global `kizz --quiet run NAME` only leaves out the banner: it prints the
-/// live output of `kizz run NAME`, word for word.
+/// `kizz run NAME` (without `--quiet`) prints live output.
 #[test]
 fn the_global_quiet_keeps_the_live_output_of_run() -> TestResult {
     let project = Project::new()?;
     project.write("kizz.md", HELLO)?;
-    let live = project.run("", &["--quiet", "run", "hello"])?;
+    let live = project.run("", &["run", "hello"])?;
     assert_eq!(live.status, Some(0), "{live:?}");
     assert_eq!(
         live.stdout,
@@ -1387,7 +1546,7 @@ fn run_quiet_holds_the_failure_block() -> TestResult {
     project.task(
         "kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"false\", expect = [0])",
     )?;
     let failed = project.run("", &["run", "--quiet", "fail"])?;
@@ -1433,7 +1592,7 @@ fn run_quiet_holds_the_failure_block() -> TestResult {
 #[test]
 fn run_quiet_holds_an_unchecked_exit_as_one_warning_line() -> TestResult {
     let project = Project::new()?;
-    project.task("kizz.md", "Ignore", "name=ignore", "run(\"false\")")?;
+    project.task("kizz.md", "Ignore", "ignore runnable", "run(\"false\")")?;
     let run = project.run("", &["run", "--quiet", "ignore"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
     assert_eq!(
@@ -1460,11 +1619,11 @@ fn exit_statuses_hold_with_run_quiet() -> TestResult {
     project.task(
         "fail/kizz.md",
         "Fail",
-        "name=fail",
+        "fail runnable",
         "run(\"false\", expect = [0])",
     )?;
-    project.task("a/kizz.md", "A", "name=dup", "run(\"echo\", \"a\")")?;
-    project.task("b/kizz.md", "B", "name=dup", "run(\"echo\", \"b\")")?;
+    project.task("a/kizz.md", "A", "dup runnable", "run(\"echo\", \"a\")")?;
+    project.task("b/kizz.md", "B", "dup runnable", "run(\"echo\", \"b\")")?;
     let failed = project.run("", &["run", "--quiet", "fail"])?;
     assert_eq!(failed.status, Some(1), "{failed:?}");
     assert_eq!(

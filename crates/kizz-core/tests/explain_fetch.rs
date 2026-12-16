@@ -81,6 +81,7 @@ impl Tracer for FakeTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -245,7 +246,7 @@ impl Harness {
     ) -> TestResult<Built> {
         self.write(
             "kizz.md",
-            &format!("# Fetch\n\n```starlark ci\n{block}```\n"),
+            &format!("# Fetch\n\n```starlark task-1 tags=[ci]\n{block}```\n"),
         )?;
         let file = self.path("kizz.md");
         let parsed = parse_tasks(&file, Path::new("kizz.md"), &fs::read_to_string(&file)?);

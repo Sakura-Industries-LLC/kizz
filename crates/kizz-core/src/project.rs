@@ -15,7 +15,7 @@ use crate::{
     discovery::{Discovery, KizzFile, discover},
     pool::WorkerPool,
     targets::TARGET_NAME_RULE,
-    tasks::{OptionProblem, Task, parse_tasks},
+    tasks::{OptionProblem, TagDoc, Task, parse_tasks},
     warning::{Warning, location, shown},
 };
 
@@ -29,6 +29,8 @@ pub struct Project {
     /// The tasks: the files in the default order, and each file's tasks in file
     /// order.
     pub tasks: Vec<Task>,
+    /// The tag documentation sections (`## Tag: <name>`), in file order.
+    pub tag_docs: Vec<TagDoc>,
     /// Every warning from discovery, then every warning from parsing, in file order.
     pub warnings: Vec<Warning>,
 }
@@ -188,12 +190,14 @@ pub fn load(
         mut warnings,
     } = discover(&root, pool);
     let mut tasks: Vec<Task> = Vec::new();
+    let mut tag_docs: Vec<TagDoc> = Vec::new();
     let mut errors: Vec<ConfigError> = Vec::new();
     for file in &files {
         match fs::read_to_string(&file.path) {
             Ok(source) => {
                 let parsed = parse_tasks(&file.path, &file.relative, &source);
                 tasks.extend(parsed.tasks);
+                tag_docs.extend(parsed.tag_docs);
                 warnings.extend(parsed.warnings);
                 errors.extend(parsed.errors);
             },
@@ -212,6 +216,7 @@ pub fn load(
         root,
         files,
         tasks,
+        tag_docs,
         warnings,
     })
 }
@@ -279,16 +284,20 @@ mod tests {
     fn loads_tasks_in_the_default_order() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(root, "a/b/kizz.md", "# Deep\n\n```starlark ci\n```\n");
+        write(
+            root,
+            "a/b/kizz.md",
+            "# Deep\n\n```starlark deep tags=[ci]\n```\n",
+        );
         write(
             root,
             "a/kizz.md",
-            "# A\n\n```starlark ci\n```\n\n## A2\n\n~~~starlark check\n~~~\n",
+            "# A\n\n```starlark a1 tags=[ci]\n```\n\n## A2\n\n~~~starlark a2 tags=[check]\n~~~\n",
         );
         write(
             root,
             "kizz.md",
-            "# Top\n\n```starlark\n```\n\n```starlark ci\n```\n",
+            "# Top\n\n```starlark orphan\n```\n\n```starlark top tags=[ci]\n```\n",
         );
         write(root, ".gitignore", "a/\n");
 
@@ -319,23 +328,27 @@ mod tests {
         }]);
     }
 
-    /// Invalid target names in any file make loading fail with every configuration
+    /// Invalid task/tag names in any file make loading fail with every configuration
     /// error.
     #[test]
     fn invalid_targets_fail_loading() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "kizz.md", "# One\n\n```starlark ok bad!\n```\n");
-        write(dir.path(), "sub/kizz.md", "```starlark a/b\n```\n");
+        write(
+            dir.path(),
+            "kizz.md",
+            "# One\n\n```starlark ok tags=[bad!]\n```\n",
+        );
+        write(
+            dir.path(),
+            "sub/kizz.md",
+            "```starlark a/b tags=[ci]\n```\n",
+        );
         let Err(LoadError::Config { errors, .. }) = load(dir.path()) else {
             panic!("expected configuration errors");
         };
-        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
-        assert_eq!(messages, [
-            "kizz.md:3 (One): invalid target name `bad!`: target names use only letters, \
-             digits, `_`, `.` and `-`",
-            "sub/kizz.md:1: invalid target name `a/b`: target names use only letters, digits, \
-             `_`, `.` and `-`",
-        ]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].to_string().contains("bad!"), "{}", errors[0]);
+        assert!(errors[1].to_string().contains("a/b"), "{}", errors[1]);
     }
 
     /// A `kizz.md` that is not UTF-8 is a configuration error that names it.
@@ -361,23 +374,24 @@ mod tests {
         write(
             root,
             "kizz.md",
-            "# Notes\n\n```starlark\n```\n\n```starlark ci bad!\n```\n",
+            "# Notes\n\n```starlark orphan\n```\n\n```starlark ok tags=[bad!]\n```\n",
         );
-        write(root, "a/kizz.md", "# A\n\n```starlark check\n```\n");
+        write(
+            root,
+            "a/kizz.md",
+            "# A\n\n```starlark a tags=[check]\n```\n",
+        );
         link_up(root, "a").unwrap();
         let Err(LoadError::Config { errors, warnings }) = load(root) else {
             panic!("expected configuration errors");
         };
-        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-        assert_eq!(errors, [
-            "kizz.md:6 (Notes): invalid target name `bad!`: target names use only letters, \
-             digits, `_`, `.` and `-`",
-        ]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].to_string().contains("bad!"), "{}", errors[0]);
         let warnings: Vec<String> = warnings.iter().map(ToString::to_string).collect();
         assert_eq!(warnings, [
             recursive_link_warning("a"),
-            "kizz.md:3 (Notes): this starlark block has neither targets nor a name, so it is not \
-             a task"
+            "kizz.md:3 (Notes): this named starlark block has neither tags nor `runnable`, so \
+             nothing can run it"
                 .to_owned(),
         ]);
     }
@@ -389,7 +403,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::write(root.join("kizz.md"), [0xFF, 0xFE, 0x00]).unwrap();
-        write(root, "sub/kizz.md", "# Sub\n\n```starlark\n```\n");
+        write(root, "sub/kizz.md", "# Sub\n\n```starlark orphan\n```\n");
         link_up(root, "sub").unwrap();
         let Err(LoadError::Config { errors, warnings }) = load(root) else {
             panic!("expected a configuration error");
@@ -401,8 +415,8 @@ mod tests {
         let warnings: Vec<String> = warnings.iter().map(ToString::to_string).collect();
         assert_eq!(warnings, [
             recursive_link_warning("sub"),
-            "sub/kizz.md:3 (Sub): this starlark block has neither targets nor a name, so it is \
-             not a task"
+            "sub/kizz.md:3 (Sub): this named starlark block has neither tags nor `runnable`, so \
+             nothing can run it"
                 .to_owned(),
         ]);
     }

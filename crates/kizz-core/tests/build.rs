@@ -25,6 +25,14 @@
 //! * `list:PATH` lists a directory;
 //! * `interrupt` requests cancellation, as Ctrl-C does, and a signal kills the command;
 //! * `tracer-fail` makes the run fail with a tracer failure, `TRACER_FAILED`;
+//! * `connect` connects to `127.0.0.1:9`: as the Linux tracer does, a request with
+//!   [`NetworkAccess::Deny`], or until the tracer checks allow-lists with
+//!   [`NetworkAccess::Allow`], gets the denial of the call and a command killed by
+//!   `SIGKILL`, and one with [`NetworkAccess::AllowAll`] records the connection;
+//! * `connect-interrupted` does the same after it requests cancellation, as an interrupt
+//!   at the same moment would, and `connect-if:PATH` does the same as `connect` only when
+//!   the file exists;
+//! * `unix` connects to the Unix socket `/run/fake.sock`, which is only recorded;
 //!
 //! and any other argument does nothing. Relative paths are relative to the
 //! command's working directory, the task directory. As the Linux tracer does, the
@@ -65,9 +73,9 @@ use kizz_store::{
     RunReason, StepRecord, Store, TaskId, TaskLabel, TaskRecord, Verdict, Writer,
 };
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CapturedOutput, EchoSink,
-    FirstReads, MachineState, Memory, OutputStream, ProcessTree, RunRequest, RunResult,
-    Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CapturedOutput, Connection,
+    DenialReason, EchoSink, FirstReads, MachineState, Memory, NetworkAccess, NetworkDenial,
+    OutputStream, ProcessTree, RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -87,6 +95,10 @@ const TRACER_FAILED: &str = "the fake tracer failed";
 
 /// What a run of `request` does to real files and reports, as the module
 /// documentation describes; `cancel` is the build's cancellation flag.
+#[allow(
+    clippy::too_many_lines,
+    reason = "test code: one arm for each operation of the module documentation"
+)]
 fn script(
     request: &RunRequest,
     cancel: &Cancellation,
@@ -97,6 +109,8 @@ fn script(
     first_reads.note_at(&request.program, &accesses);
     accesses.record(request.program.clone(), AccessKind::Exec);
     let mut termination = Termination::Exited(0);
+    let mut connections = BTreeSet::new();
+    let mut denial = None;
     // `before` is the state of the path before a write, read before the write.
     let mut record =
         |path: PathBuf, kind: AccessKind, before: Option<BeforeWrite>| -> Result<(), TraceError> {
@@ -161,6 +175,34 @@ fn script(
                     source: None,
                 });
             },
+            "connect" | "connect-interrupted" | "connect-if" => {
+                if op == "connect-if" && !path.exists() {
+                    continue;
+                }
+                if op == "connect-interrupted" {
+                    cancel.cancel();
+                }
+                let destination = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+                if request.network != NetworkAccess::AllowAll {
+                    denial = Some(NetworkDenial {
+                        system_call: "connect".to_owned(),
+                        protocol: None,
+                        destination: Some(destination),
+                        peer: None,
+                        program: Some(request.program.clone()),
+                        pid: 42,
+                        reason: DenialReason::NotAllowed,
+                    });
+                    termination = Termination::Signaled(9);
+                    break;
+                }
+                connections.insert(Connection::Ip(destination, None));
+            },
+            "unix" => {
+                let socket =
+                    AbsolutePath::new("/run/fake.sock").map_err(|error| tracer_failure(&error))?;
+                connections.insert(Connection::UnixPath(socket));
+            },
             _ => {},
         }
     }
@@ -174,7 +216,8 @@ fn script(
         incomplete: None,
         first_reads,
         unknown_system_calls: BTreeSet::new(),
-        connections: BTreeSet::new(),
+        connections,
+        denial,
     })
 }
 
@@ -401,8 +444,9 @@ impl Fixture {
         tasks: &[(&str, &str)],
     ) -> TestResult {
         let mut markdown = String::from("# Tasks\n");
-        for (heading, program) in tasks {
-            let block = ["```starlark ci", "env.inherit(\"PATH\")", program, "```"].join("\n");
+        for (index, (heading, program)) in tasks.iter().enumerate() {
+            let fence = format!("```starlark task-{index} tags=[ci]");
+            let block = [fence.as_str(), "env.inherit(\"PATH\")", program, "```"].join("\n");
             write!(markdown, "\n## {heading}\n\n{block}\n")?;
         }
         let file = if dir.is_empty() {
@@ -2256,11 +2300,11 @@ fn every_command_of_a_cache_never_task_runs_in_each_build() -> TestResult {
         "kizz.md",
         &format!(
             "# Tasks\n\n{}\n{}",
-            block("Count", "ci cache=never", &[
+            block("Count", "count tags=[ci] cache=never", &[
                 "read:in.txt",
                 "read:other.txt"
             ]),
-            block("Plain", "ci", &["read:in.txt"])
+            block("Plain", "plain tags=[ci]", &["read:in.txt"])
         ),
     )?;
     let tracer = FakeTracer::default();
@@ -2329,18 +2373,18 @@ fn a_named_task_without_targets_is_never_built() -> TestResult {
         "kizz.md",
         &format!(
             "# Tasks\n\n{}\n{}",
-            block("Deploy", "name=deploy", &["write:deployed.txt=yes"]),
-            block("Check", "ci", &["read:in.txt"])
+            block("Deploy", "deploy runnable", &["write:deployed.txt=yes"]),
+            block("Check", "check tags=[ci]", &["read:in.txt"])
         ),
     )?;
     let project = load(fixture.project.path(), &WorkerPool::new()?)?;
     assert!(project.warnings.is_empty(), "{:?}", project.warnings);
-    let named: Vec<(Option<&str>, usize)> = project
+    let named: Vec<(&str, usize)> = project
         .tasks
         .iter()
-        .map(|task| (task.options.name.as_deref(), task.targets.len()))
+        .map(|task| (task.name.as_str(), task.targets.len()))
         .collect();
-    assert_eq!(named, [(Some("deploy"), 0), (None, 1)]);
+    assert_eq!(named, [("deploy", 0), ("check", 1)]);
     let selected: Vec<Option<String>> = fixture
         .tasks()?
         .into_iter()
@@ -2376,9 +2420,9 @@ fn adding_task_options_changes_no_step_key() -> TestResult {
     let tracer = FakeTracer::default();
     let mut keys = Vec::new();
     for (info, runs) in [
-        ("ci", 1_usize),
-        ("ci name=count", 1),
-        ("name=count ci cache=never", 2),
+        ("count tags=[ci]", 1_usize),
+        ("count tags=[ci] runnable", 1),
+        ("count tags=[ci] runnable cache=never", 2),
     ] {
         fixture.write(
             "kizz.md",
@@ -2424,7 +2468,8 @@ fn failure_of(
 /// The project's `kizz.md` with the task `Bare` of target `ci`, whose `run("tool")`
 /// has no `PATH`, because its program inherits nothing, then the blocks `others`.
 fn bare_project(others: &[String]) -> String {
-    let mut markdown = "# Tasks\n\n## Bare\n\n```starlark ci\nrun(\"tool\")\n```\n".to_owned();
+    let mut markdown =
+        "# Tasks\n\n## Bare\n\n```starlark task-2 tags=[ci]\nrun(\"tool\")\n```\n".to_owned();
     for other in others {
         markdown.push('\n');
         markdown.push_str(other);
@@ -2476,7 +2521,7 @@ fn a_run_without_path_does_not_keep_a_build_from_settling() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(
         "kizz.md",
-        &bare_project(&[block("Make", "ci", &["write:out.txt=made"])]),
+        &bare_project(&[block("Make", "make tags=[ci]", &["write:out.txt=made"])]),
     )?;
     let tracer = FakeTracer::default();
     let report = fixture.build(&tracer)?.report;
@@ -2884,5 +2929,239 @@ fn a_write_to_a_device_is_no_output() -> TestResult {
         "no step record holds the write to {}",
         device.display()
     );
+    Ok(())
+}
+
+/// The denial of the build outcome `outcome`, or an error for any other outcome.
+fn denial_of(outcome: &BuildOutcome) -> TestResult<&kizz_core::StepDenial> {
+    match outcome {
+        BuildOutcome::Denied { denial } => Ok(denial),
+        other => Err(format!("not denied: {other:?}").into()),
+    }
+}
+
+/// A renderer with the project `base`.
+fn render_in(base: &std::path::Path) -> Render {
+    Render {
+        base: base.to_path_buf(),
+        home: None,
+        verbose: false,
+    }
+}
+
+/// A step whose command's network call the tracer denies stops the build: the
+/// outcome is `Denied` with the step's command and rules, no later step of its
+/// task and no later task starts, the step's status is `denied`, no learned order
+/// is stored, and the run stores no record, so the older record of the key stays
+/// as it was, and the next build runs the step again.
+#[test]
+fn a_denied_network_call_stops_the_build_and_stores_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        (
+            "First",
+            "run(\"tool\", \"read:flag.txt\", \"connect-if:flag.txt\")\nrun(\"tool\", \
+             \"read:flag.txt\", \"write:never.txt=1\")",
+        ),
+        (
+            "Second",
+            "run(\"tool\", \"read:flag.txt\", \"write:second.txt=1\")",
+        ),
+    ])?;
+    let tracer = FakeTracer::default();
+    let quiet = fixture.build(&tracer)?.report;
+    assert_eq!(quiet.outcome, BuildOutcome::Succeeded);
+    let older = step_records(&fixture)?;
+    assert_eq!(older.len(), 3, "{older:?}");
+    fs::remove_file(fixture.path("never.txt"))?;
+    fs::remove_file(fixture.path("second.txt"))?;
+    let learned = fixture.learned(&fixture.id("", 1))?;
+
+    // The flag makes every step run again, and the first one connect.
+    fixture.write("flag.txt", "1")?;
+    let before = tracer.runs().len();
+    let report = fixture.build(&tracer)?.report;
+    let denial = denial_of(&report.outcome)?;
+    assert_eq!(denial.command, "tool read:flag.txt connect-if:flag.txt");
+    assert_eq!(denial.rules, "network=False");
+    assert_eq!(denial.position, 0);
+    assert!(
+        denial
+            .task
+            .as_ref()
+            .is_some_and(|task| is_task(task, "First"))
+    );
+    assert_eq!(
+        denial.denial.destination,
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9)))
+    );
+    assert_eq!(
+        tracer.runs().get(before..),
+        Some(&lines(&["tool read:flag.txt connect-if:flag.txt"])[..])
+    );
+    assert_eq!(passes(&report), vec![lines(&["First ran failed"])]);
+    assert!(!fixture.path("never.txt").exists());
+    assert!(!fixture.path("second.txt").exists());
+    let first = task_in(&report, 1, "First")?;
+    assert_eq!(first.failed_step, Some(0));
+    assert_eq!(
+        kizz_core::progress::task_status(&render_in(fixture.project.path()), first),
+        "denied"
+    );
+    assert_eq!(
+        kizz_core::progress::verdict(&report.outcome),
+        "build failed"
+    );
+    let message = first
+        .result
+        .as_ref()
+        .err()
+        .ok_or("the task did not fail")?
+        .to_string();
+    assert!(
+        message.contains("network call denied: connect to 127.0.0.1:9")
+            && message.contains("the step's network rules: network=False"),
+        "{message}"
+    );
+    assert_eq!(fixture.learned(&fixture.id("", 1))?, learned);
+    // The denied run stored no record, and the older record of its key is
+    // still there, unchanged.
+    assert_eq!(step_records(&fixture)?, older);
+    let store = fixture.store()?;
+    let kept = store.read()?.get::<StepRecord>(&denial.key)?;
+    store.close()?;
+    assert!(
+        kept.as_ref().is_some_and(|record| older.contains(record)),
+        "{kept:?}"
+    );
+
+    // The next build runs the denied step again, since nothing was stored.
+    let next = fixture.build(&tracer)?.report;
+    assert!(denial_of(&next.outcome).is_ok());
+    assert_eq!(
+        tracer.runs().get(before..),
+        Some(
+            &lines(&[
+                "tool read:flag.txt connect-if:flag.txt",
+                "tool read:flag.txt connect-if:flag.txt"
+            ])[..]
+        )
+    );
+    Ok(())
+}
+
+/// A denial that comes with an interrupt is still a denial: the outcome is
+/// `Denied`, never `Interrupted`.
+#[test]
+fn a_denial_wins_over_a_simultaneous_interrupt() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Net", "run(\"tool\", \"connect-interrupted\")"),
+        ("Later", "run(\"tool\", \"write:later.txt=1\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer)?.report;
+    assert!(denial_of(&report.outcome).is_ok(), "{:?}", report.outcome);
+    assert_eq!(tracer.runs(), lines(&["tool connect-interrupted"]));
+    assert!(!fixture.path("later.txt").exists());
+    Ok(())
+}
+
+/// Until the tracer enforces allow-lists, a step with a list of rules is as strict
+/// as `network=False`: its command's IP call is denied, even to a listed
+/// destination, the build stops, and the denial names the rules in full. The
+/// rules name addresses only, since this engine has no resolver.
+#[test]
+fn a_step_with_rules_is_denied_like_network_false() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        (
+            "Net",
+            "run(\"tool\", \"connect\", network = [\"tcp:127.0.0.1:9\", \"UDP:127.0.0.2:53\"])",
+        ),
+        ("Later", "run(\"tool\", \"write:later.txt=1\")"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer)?.report;
+    let denial = denial_of(&report.outcome)?;
+    assert_eq!(denial.command, "tool connect");
+    assert_eq!(
+        denial.rules,
+        "network=[\"TCP:127.0.0.1:9\", \"UDP:127.0.0.2:53\"]"
+    );
+    assert_eq!(tracer.runs(), lines(&["tool connect"]));
+    assert!(!fixture.path("later.txt").exists());
+    assert_eq!(step_records(&fixture)?, Vec::new());
+    Ok(())
+}
+
+/// Build the tasks of target `ci` of `fixture` once with `tracer`, and return the
+/// report with the runs that the engine kept for the connection warning.
+fn build_connections(
+    fixture: &Fixture,
+    tracer: &FakeTracer,
+) -> TestResult<(BuildReport, Vec<kizz_core::StepConnections>)> {
+    let tasks = fixture.tasks()?;
+    let caller: BTreeMap<String, String> = [(
+        "PATH".to_owned(),
+        fixture.path("bin").to_string_lossy().into_owned(),
+    )]
+    .into();
+    let store = fixture.store()?;
+    let engine = Engine::new(
+        tracer,
+        &store,
+        &NoEcho,
+        Cancellation::new(),
+        None,
+        &WorkerPool::new()?,
+    );
+    let report = build(
+        &engine,
+        &tasks,
+        &[],
+        None,
+        &caller,
+        &NoPrint,
+        &Events::default(),
+    )?;
+    let connections = engine.connections()?;
+    drop(engine);
+    store.close()?;
+    Ok((report, connections))
+}
+
+/// A Unix socket connection of a step without `network` still warns, and its
+/// result is still cached; with `network=True`, an IP connection is allowed,
+/// recorded and warns about nothing.
+#[test]
+fn only_unix_socket_connections_warn() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Unix", "run(\"tool\", \"unix\")"),
+        ("Net", "run(\"tool\", \"connect\", network = True)"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let (report, connections) = build_connections(&fixture, &tracer)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    let [made] = connections.as_slice() else {
+        return Err(format!("{connections:?}").into());
+    };
+    assert!(made.cached);
+    assert_eq!(made.connections, [kizz_store::Connection::UnixPath {
+        path: PathBuf::from("/run/fake.sock"),
+    }]);
+    let recorded: usize = step_records(&fixture)?
+        .iter()
+        .map(|record| record.connections.len())
+        .sum();
+    assert_eq!(recorded, 2);
+
+    // Both results were cached: the next build runs nothing.
+    let before = tracer.runs().len();
+    let (again, connections) = build_connections(&fixture, &tracer)?;
+    assert_eq!(again.outcome, BuildOutcome::Succeeded);
+    assert_eq!(tracer.runs().len(), before);
+    assert_eq!(connections, Vec::new());
     Ok(())
 }

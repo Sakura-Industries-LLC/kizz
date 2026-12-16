@@ -32,14 +32,15 @@ use std::{
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, SystemTime},
 };
 
 use kizz_core::{
-    Engine, PrintSink, ProgramHash, StepConnections, StepExecutor, StepOutcome, StepSpec, TaskInfo,
-    TaskProgram, UnknownCalls, WorkerPool, observe::listing, parse_tasks, step_key,
+    Engine, NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepConnections, StepExecutor,
+    StepOutcome, StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool, observe::listing,
+    parse_tasks, step_key,
 };
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, Connection as StoredConnection, ContentHash,
@@ -47,9 +48,10 @@ use kizz_store::{
     PathState, PathType, RunReason, StepExit, StepKey, StepRecord, Store, Times,
 };
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Connection,
-    EchoSink, ExtendedAttributes, FirstReads, IncompleteReason, OutputStream, ProcessTree,
-    RunRequest, RunResult, Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, Cancellation,
+    CaptureMode, CapturedOutput, Connection, EchoSink, ExtendedAttributes, FirstReads,
+    IncompleteReason, NetworkAccess, OutputStream, ProcessTree, RunRequest, RunResult, Termination,
+    TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -253,6 +255,7 @@ fn finished(
         first_reads,
         unknown_system_calls: BTreeSet::new(),
         connections: BTreeSet::new(),
+        denial: None,
     })
 }
 
@@ -402,7 +405,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -468,6 +471,46 @@ impl Fixture {
         steps: &[&StepSpec],
     ) -> TestResult<Built> {
         self.build_with(tracer, Cancellation::new(), steps)
+    }
+
+    /// Run `steps` in one build with `tracer`, as one run of a task that then
+    /// finishes, as `kizz build` ends a task's run, which counts its cache hits.
+    fn build_finished(
+        &self,
+        tracer: &FakeTracer,
+        steps: &[&StepSpec],
+    ) -> TestResult<Vec<Result<StepOutcome, kizz_core::StepError>>> {
+        let store = self.store()?;
+        let engine = Engine::new(
+            tracer,
+            &store,
+            &NoEcho,
+            Cancellation::new(),
+            None,
+            &WorkerPool::new()?,
+        );
+        let task = engine.task(PROGRAM, self.dir()?);
+        let results = steps.iter().map(|step| task.execute(step)).collect();
+        task.finish(true)?;
+        drop(task);
+        drop(engine);
+        store.close()?;
+        Ok(results)
+    }
+
+    /// The record of `step`, the first occurrence in its task run, with the stamp
+    /// of its envelope.
+    fn stamped_record(
+        &self,
+        step: &StepSpec,
+    ) -> TestResult<(kizz_store::Stamp, StepRecord)> {
+        let store = self.store()?;
+        let record = store
+            .read()?
+            .get_stamped::<StepRecord>(&step_key(PROGRAM, step, 0)?)?
+            .ok_or("no record")?;
+        store.close()?;
+        Ok(record)
     }
 
     /// The record of `step`, the first occurrence in its task run.
@@ -701,12 +744,76 @@ fn a_touched_file_with_unchanged_content_is_a_hit_with_new_metadata() -> TestRes
     assert_eq!(observation(&after, &data)?.state, read_state(&data)?);
     assert!(after.recorded_at_nanos > before.recorded_at_nanos);
     assert_eq!(after.reason, before.reason);
-    assert_eq!(after.ran_at_nanos, before.ran_at_nanos);
+    assert_eq!(after.run_finished, before.run_finished);
+    assert_eq!(after.total_runs, before.total_runs);
+    assert_eq!(after.total_hits, before.total_hits + 1);
+    assert!(after.last_hit > Some(before.run_finished));
 
     let again = fixture.build(&tracer, &[&step])?;
     assert!(again.cached(0)?);
     assert_eq!(again.hashed, 0);
     assert_eq!(fixture.record(&step)?, Some(after));
+    Ok(())
+}
+
+/// A step that ran twice and was hit three times counts 2 runs and 3 hits, its
+/// cumulative run time is the sum of the two rounded durations, its second run
+/// finished after its first, its last hit came after its last run, and the stamp of
+/// its record's envelope is always the later of its last run and its last hit.
+#[test]
+fn runs_and_hits_are_counted_and_stamp_the_record() -> TestResult {
+    let fixture = Fixture::new()?;
+    let data = fixture.write_old("data.txt", "one")?;
+    let tracer = FakeTracer::reading(vec![data.clone()]);
+    let step = fixture.step(&["tool"])?;
+    let check_stamp = |(stamp, record): &(kizz_store::Stamp, StepRecord)| {
+        assert_eq!(
+            *stamp,
+            record
+                .last_hit
+                .map_or(record.run_finished, |hit| { hit.max(record.run_finished) })
+        );
+    };
+
+    fixture.build_finished(&tracer, &[&step])?;
+    let first = fixture.stamped_record(&step)?;
+    check_stamp(&first);
+    assert_eq!((first.1.total_runs, first.1.total_hits), (1, 0));
+    assert_eq!(first.1.last_hit, None);
+
+    fixture.write_old("data.txt", "second")?;
+    fixture.build_finished(&tracer, &[&step])?;
+    assert_eq!(tracer.runs(), 2);
+    let second = fixture.stamped_record(&step)?;
+    check_stamp(&second);
+    assert!(second.1.run_finished > first.1.run_finished);
+    assert_eq!(
+        second.1.cumulative_run_time,
+        kizz_store::run_millis(first.1.duration_nanos)
+            + kizz_store::run_millis(second.1.duration_nanos)
+    );
+
+    let mut hits = Vec::new();
+    for _ in 0..3 {
+        let results = fixture.build_finished(&tracer, &[&step])?;
+        let result = results.first().ok_or("no result")?;
+        assert!(result.as_ref().map_err(ToString::to_string)?.cached);
+        let hit = fixture.stamped_record(&step)?;
+        check_stamp(&hit);
+        hits.push(hit);
+    }
+    assert_eq!(tracer.runs(), 2);
+    let (stamp, last) = hits.last().ok_or("no hit")?;
+    assert_eq!(last.total_runs, 2);
+    assert_eq!(last.total_hits, 3);
+    assert_eq!(last.cumulative_run_time, second.1.cumulative_run_time);
+    assert_eq!(last.run_finished, second.1.run_finished);
+    assert!(last.last_hit > Some(last.run_finished));
+    assert_eq!(Some(*stamp), last.last_hit);
+    assert!(
+        hits.windows(2)
+            .all(|pair| matches!(pair, [earlier, later] if earlier.0 < later.0))
+    );
     Ok(())
 }
 
@@ -840,7 +947,7 @@ env.inherit("PATH", "MODE")
 r = run("tool", flag(), env.caller("ARG", "a"))
 print(r.cached)
 "#;
-    let markdown = |block: &str| format!("# Build\n\n```starlark ci\n{block}```\n");
+    let markdown = |block: &str| format!("# Build\n\n```starlark task-1 tags=[ci]\n{block}```\n");
     fixture.write("kizz.md", &markdown(block))?;
     fixture.write("lib.star", "def flag():\n    return \"--fast\"\n")?;
     let tracer = FakeTracer::reading(Vec::new());
@@ -1305,7 +1412,7 @@ fn a_hit_replays_the_exit_status_and_output_exactly() -> TestResult {
                  \"merged\")\nprint(r.rc, r.signal, r.cached)\nprint(r.output)\n";
     fixture.write(
         "kizz.md",
-        &format!("# Show\n\n```starlark ci\n{block}```\n"),
+        &format!("# Show\n\n```starlark Show tags=[ci]\n{block}```\n"),
     )?;
     let shown: Vec<Vec<String>> = (0..2)
         .map(|_| show(&fixture, &tracer))
@@ -1717,21 +1824,24 @@ fn an_incomplete_run_with_unknown_system_calls_keeps_its_reason() -> TestResult 
 }
 
 /// The connections that the outcome tracer's `connect` runs make in the task
-/// directory `dir`: the IPv4 address 127.0.0.1 on port 8080, twice, the IPv6
-/// address `::1` on port 443, the Unix socket `run/s.sock` in `dir`, and the
-/// abstract Unix socket `kizz` followed by a zero byte.
+/// directory `dir`: the IPv4 address 127.0.0.1 on port 8080, twice, once with an
+/// unknown protocol and once over TCP, which a record keeps as one, since it
+/// never stores the protocol; the IPv6 address `::1` on port 443, the Unix
+/// socket `run/s.sock` in `dir`, and the abstract Unix socket `kizz` followed by
+/// a zero byte.
 fn connections_made(dir: &AbsolutePath) -> BTreeSet<Connection> {
     [
-        Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080))),
+        Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080)), None),
         Connection::UnixAbstract(b"kizz\0".to_vec()),
         Connection::UnixPath(dir.join("run/s.sock")),
-        Connection::Ip(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            443,
-            0,
-            0,
-        ))),
-        Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080))),
+        Connection::Ip(
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0)),
+            None,
+        ),
+        Connection::Ip(
+            SocketAddr::from(([127, 0, 0, 1], 8080)),
+            Some(kizz_trace::Protocol::Tcp),
+        ),
     ]
     .into_iter()
     .collect()
@@ -1759,10 +1869,26 @@ fn connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
     ]
 }
 
+/// The Unix socket connections of [`connections_recorded`], the only ones that
+/// warn: an IPv4 or IPv6 connection of a step without `network=True` is denied
+/// by a real tracer, and this fake one, which ignores the policy, only shows that
+/// the engine never warns about one.
+fn unix_connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
+    connections_recorded(fixture)
+        .into_iter()
+        .filter(|connection| {
+            matches!(
+                connection,
+                StoredConnection::UnixPath { .. } | StoredConnection::UnixAbstract { .. }
+            )
+        })
+        .collect()
+}
+
 /// A run that made connections is cached: its record lists each connection once,
-/// sorted, and has no marker, and the engine keeps the run for the warning as
-/// cached. The next build finds the record a cache hit and keeps nothing for a
-/// warning, so a cache hit does not warn.
+/// sorted, and has no marker, and the engine keeps the run's Unix socket
+/// connections for the warning as cached. The next build finds the record a cache
+/// hit and keeps nothing for a warning, so a cache hit does not warn.
 #[test]
 fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1777,7 +1903,7 @@ fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult 
     assert_eq!(first.unknown, Vec::new());
     assert_eq!(first.connections, [StepConnections {
         key,
-        connections: connections_recorded(&fixture),
+        connections: unix_connections_recorded(&fixture),
         cached: true,
     }]);
     let record = fixture.record(&step)?.ok_or("no record")?;
@@ -1794,8 +1920,9 @@ fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult 
 }
 
 /// A run that made connections and is also incompletely traced keeps that reason,
-/// and its marker still lists the connections; the engine keeps the run for the
-/// warning as not cached, and the next build runs it again and warns again.
+/// and its marker still lists the connections; the engine keeps the run's Unix
+/// socket connections for the warning as not cached, and the next build runs it
+/// again and warns again.
 #[test]
 fn an_incomplete_run_with_connections_keeps_its_reason() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1813,7 +1940,7 @@ fn an_incomplete_run_with_connections_keeps_its_reason() -> TestResult {
             built.connections,
             [StepConnections {
                 key,
-                connections: connections_recorded(&fixture),
+                connections: unix_connections_recorded(&fixture),
                 cached: false,
             }],
             "{build}"
@@ -2389,6 +2516,75 @@ fn stamped(step: &StepSpec) -> StepSpec {
         timestamps: true,
         ..step.clone()
     }
+}
+
+/// The network policy changes no schema: `network` is in no step key, so the
+/// same step with `network=True` and without it has one key, and the record of a
+/// run with `network=True` is a cache hit for the step without it, which then
+/// runs nothing and is neither checked nor denied.
+#[test]
+fn network_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    let outcome = fixture.write_old("outcome", "connect")?;
+    let tracer = outcome_tracer(outcome);
+    let denied = fixture.step(&["tool"])?;
+    let allowed = StepSpec {
+        network: NetworkPolicy::AllowAll,
+        ..denied.clone()
+    };
+    assert_eq!(
+        step_key(PROGRAM, &denied, 0)?,
+        step_key(PROGRAM, &allowed, 0)?
+    );
+    let first = fixture.build(&tracer, &[&allowed])?;
+    assert!(!first.cached(0)?);
+    assert_eq!(first.connections, Vec::new());
+    let hit = fixture.build(&tracer, &[&denied])?;
+    assert!(hit.cached(0)?);
+    assert_eq!(hit.connections, Vec::new());
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
+}
+
+/// A list of rules is in no step key either: a step that ran with one list, whose
+/// request carried that list's addresses, is a cache hit with another list. The hit
+/// looks no name up, so the changed step neither runs nor fails, although this
+/// engine has no resolver that could resolve its name.
+#[test]
+fn a_changed_list_of_rules_leaves_the_step_cached() -> TestResult {
+    let fixture = Fixture::new()?;
+    let outcome = fixture.write_old("outcome", "ok")?;
+    let tracer = outcome_tracer(outcome);
+    let plain = fixture.step(&["tool"])?;
+    let listed = StepSpec {
+        network: NetworkPolicy::Rules(vec![NetworkRule::parse("TCP:10.0.0.1:22")?]),
+        ..plain.clone()
+    };
+    let changed = StepSpec {
+        network: NetworkPolicy::Rules(vec![NetworkRule::parse("a.example")?]),
+        ..plain
+    };
+    assert_eq!(
+        step_key(PROGRAM, &listed, 0)?,
+        step_key(PROGRAM, &changed, 0)?
+    );
+    let ran = fixture.build(&tracer, &[&listed])?;
+    assert!(!ran.cached(0)?);
+    let requests = tracer.requests();
+    let request = requests.first().ok_or("no request")?;
+    assert_eq!(
+        request.network,
+        NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry::host(
+            "10.0.0.1".parse()?,
+            22,
+            AllowedProtocol::Tcp,
+        )])))
+    );
+    let hit = fixture.build(&tracer, &[&changed])?;
+    assert!(hit.cached(0)?);
+    hit.outcome(0)?;
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
 }
 
 /// With `timestamps = True`, a read file whose modification time changes while its

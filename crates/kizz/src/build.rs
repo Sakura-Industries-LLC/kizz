@@ -4,13 +4,17 @@
 
 //! The `kizz build` command: build the tasks that a target expression selects in the
 //! current directory and below, with the Linux tracer ("Command line", "Order of
-//! execution", "Failure and interruption", "Lock file").
+//! execution", "Failure and interruption", "Lock file", "Cache clones").
 //!
 //! Without a target, the command lists the available targets and exits with
-//! [`USAGE_ERROR`]. Otherwise it takes the cache lock, saying what it waits for while
-//! another process holds it; opens the store; discovers and selects the tasks; and
-//! runs the build of `kizz_core` with the Linux tracer, which only this binary wires
-//! in. At the end it closes the database, then releases and deletes the lock file.
+//! [`USAGE_ERROR`]. Otherwise it starts a session on a private clone of the cache
+//! database (the `session` module): it takes the cache lock only to recover the clones
+//! that crashed runs left and to clone the database, saying what it waits for while
+//! another process holds it; discovers and selects the tasks; and runs the build of
+//! `kizz_core` with the Linux tracer, which only this binary wires in, against the
+//! clone. At the end it closes the clone's database, takes the cache lock again,
+//! merges the clone into the cache, and releases and deletes the lock file; a merge
+//! that fails prints a notice and leaves the exit status as the build's own.
 //!
 //! Output ("Output of a build", [`kizz_core::progress`]): when a run of a task that
 //! ran ends, its task line, `task  file:line  [pass N]  status  OK|FAIL  time`,
@@ -104,7 +108,7 @@
 //! output. `kizz run` without `--quiet` prints its warnings as they come, on
 //! standard error, and repeats them in a summary.
 //!
-//! Preload file ([`kizz_core::preload`]): under the cache lock, the build reads
+//! Preload file ([`kizz_core::preload`]): against its clone, the build reads
 //! the run directory's `.kizz.json` and uses the list for the current target
 //! expression to order selected tasks whose dependencies are unknown to that
 //! expression's cache. Errors in the file produce warnings.
@@ -119,13 +123,15 @@
 //! cannot be used, and [`INTERRUPTED`] when interrupted. On Ctrl-C (`SIGINT`) the
 //! build starts nothing new, and the tracer interrupts the running command, which
 //! receives `SIGINT` exactly once, and kills whatever of it still runs 2 seconds
-//! later; its result is not cached, however it ends. Kizz then closes the
-//! database, releases and deletes the lock file, and exits with [`INTERRUPTED`].
+//! later; its result is not cached, however it ends. Kizz then closes the clone's
+//! database, merges it into the cache under the lock, which it then releases and
+//! deletes, and exits with [`INTERRUPTED`].
 //!
 //! Threads ("Kizz never panics"): the thread that handles Ctrl-C starts through
 //! `kizz_threads`, which waits and retries while the system cannot start a thread for
 //! the moment; when it still cannot start, kizz prints the error, which names the
-//! thread and the system's error, releases and deletes the lock file, and exits with
+//! thread and the system's error, merges its clone, releases and deletes the lock
+//! file, and exits with
 //! [`USAGE_ERROR`]. Discovery and the build's parallel work run on one
 //! [`WorkerPool`], whose workers start the same way; a pool that cannot start is an
 //! error with the same status. A thread of a command's tracer that cannot start fails
@@ -150,6 +156,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -165,8 +172,8 @@ use kizz_core::{
     task_id, task_label,
 };
 use kizz_store::{
-    CacheLock, LockDetails, NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict,
-    cache_dir_from_env, system_call_numbers,
+    NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict, cache_dir_from_env,
+    system_call_numbers,
 };
 use kizz_threads::{LockError, StartError};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
@@ -180,12 +187,14 @@ use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
     fetchers,
+    resolvers::ResolverSet,
+    session,
     signals::InteractiveSignals,
     ui,
 };
 
 /// What `kizz build` prints beyond the lines of the tasks that ran.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Options {
     /// Print the full reason for every command, cached ones included.
     pub explain: bool,
@@ -198,7 +207,7 @@ pub(crate) struct Options {
 
 /// The `kizz build` options that change what the engine does: none is in any
 /// step key or record.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct EngineOptions {
     /// Cache the results of commands that made system calls that the tracer does
     /// not know, `--cache-unknown-syscalls`.
@@ -209,6 +218,25 @@ pub(crate) struct EngineOptions {
     /// Never check upstream for kizz's own fetches, and use what the fetch store
     /// holds, `--offline`.
     pub offline: bool,
+    /// The resolvers of the engine's name lookups, from `--dns-server` and
+    /// `KIZZ_DNS_SERVERS` ([`crate::resolvers`]); none starts until the engine
+    /// asks for them. The set also gives the nameservers of `/etc/resolv.conf`,
+    /// whose port 53 every list of rules allows.
+    pub resolvers: Arc<dyn ResolverSet>,
+}
+
+impl std::fmt::Debug for EngineOptions {
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        formatter
+            .debug_struct("EngineOptions")
+            .field("cache_unknown_syscalls", &self.cache_unknown_syscalls)
+            .field("fail_unchecked", &self.fail_unchecked)
+            .field("offline", &self.offline)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where `kizz build` writes its records ("Machine format",
@@ -248,10 +276,10 @@ struct RecordSink {
     file: Option<PathBuf>,
 }
 
-/// Build the tasks that `targets` selects under the current directory, and return
+/// Build the tasks that `tags` selects under the current directory, and return
 /// the exit status.
 pub(crate) fn run(
-    targets: Option<&str>,
+    tags: &[String],
     options: Options,
     records: &Records,
     preload: Preload,
@@ -273,16 +301,16 @@ pub(crate) fn run(
         Some(Err(message)) => return failure(&message),
         None => None,
     };
-    let Some(targets) = targets else {
+    if tags.is_empty() {
         return missing_target(&cwd);
-    };
-    let expression = match targets.parse::<TargetExpr>() {
+    }
+    let expression = match TargetExpr::from_tags(tags) {
         Ok(expression) => expression,
         Err(error) => return failure(&error.to_string()),
     };
     let sink = (records.json || file.is_some()).then(|| {
         RecordSink {
-            targets: targets.to_owned(),
+            targets: expression.to_string(),
             json: records.json,
             file,
         }
@@ -291,48 +319,47 @@ pub(crate) fn run(
         Ok(cache) => cache,
         Err(error) => return failure(&error.to_string()),
     };
-    let lock = match CacheLock::acquire(&cache, &LockDetails::current(), |holder| {
-        ui::print_waiting(&holder.to_string());
-    }) {
-        Ok(lock) => lock,
-        Err(error) => return failure(&error.to_string()),
+    let session = match session::start(&cache) {
+        Ok(session) => session,
+        Err(message) => return failure(&message),
     };
     // From here on, Ctrl-C cancels the build instead of killing kizz, so kizz can
-    // close the database and delete the lock file. The tracer forwards the
-    // interrupt to the running command, which runs in a process group of its own,
-    // so a terminal's Ctrl-C reaches it only this way; another Ctrl-C sets the same
-    // flag again and sends nothing more.
+    // close the clone's database and merge it into the cache. The tracer forwards
+    // the interrupt to the running command, which runs in a process group of its
+    // own, so a terminal's Ctrl-C reaches it only this way; another Ctrl-C sets the
+    // same flag again and sends nothing more.
     let signals = match interrupt_signals(SIGINT) {
         Ok(signals) => signals,
         Err(error) => {
-            drop(lock);
-            return failure(&format!("cannot handle Ctrl-C: {error}"));
+            ui::print_error(&format!("cannot handle Ctrl-C: {error}"));
+            return ExitCode::from(session.end(USAGE_ERROR));
         },
     };
     let cancel = Cancellation::new();
-    // When the signal thread cannot start, the build never runs: dropping it
-    // releases the lock and deletes its file, and kizz exits with
+    // When the signal thread cannot start, the build never runs: the session still
+    // ends, so its clone is merged and deleted, and kizz exits with
     // [`USAGE_ERROR`], its status for its own errors.
+    let mut pending = Some(session);
     let status = match with_interrupts(signals, &cancel, || {
-        let mut status = with_store(
-            &cache,
-            &cwd,
-            &expression,
-            options,
-            preload,
-            sink.as_ref(),
-            &cancel,
-        );
-        if let Err(error) = lock.release() {
-            ui::print_error(&error.to_string());
-            status = worse(status);
-        }
-        status
+        pending.take().map_or(USAGE_ERROR, |session| {
+            let status = build_selected(
+                session.store(),
+                &cwd,
+                &expression,
+                options,
+                preload,
+                sink.as_ref(),
+                &cancel,
+            );
+            session.end(status)
+        })
     }) {
         Ok(status) => status,
         Err(error) => {
             ui::print_error(&error.to_string());
-            USAGE_ERROR
+            pending
+                .take()
+                .map_or(USAGE_ERROR, |session| session.end(USAGE_ERROR))
         },
     };
     ExitCode::from(status)
@@ -444,33 +471,6 @@ pub(crate) const fn worse(status: u8) -> u8 {
     if status == 0 { USAGE_ERROR } else { status }
 }
 
-/// Open the store in `cache`, build the tasks that `expression` selects under `cwd`,
-/// writing the build's records to `sink`, if any, and close the store; return the
-/// exit status.
-fn with_store(
-    cache: &Path,
-    cwd: &Path,
-    expression: &TargetExpr,
-    options: Options,
-    preload: Preload,
-    sink: Option<&RecordSink>,
-    cancel: &Cancellation,
-) -> u8 {
-    let store = match Store::open(cache) {
-        Ok(store) => store,
-        Err(error) => {
-            ui::print_error(&error.to_string());
-            return USAGE_ERROR;
-        },
-    };
-    let mut status = build_selected(&store, cwd, expression, options, preload, sink, cancel);
-    if let Err(error) = store.close() {
-        ui::print_error(&error.to_string());
-        status = worse(status);
-    }
-    status
-}
-
 /// Discover the tasks under `cwd`, select those of `expression`, and build them with
 /// `store`, writing the build's records to `sink`, if any; return the exit status.
 fn build_selected(
@@ -516,6 +516,8 @@ fn build_selected(
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     let tracer = LinuxTracer::new();
+    // The options move into the output below, while the engine borrows the set.
+    let resolvers = Arc::clone(&options.engine.resolvers);
     let engine = Engine::new(
         &tracer,
         store,
@@ -529,7 +531,9 @@ fn build_selected(
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
+    .with_name_lookups(&*resolvers)
+    .with_system_nameservers(&*resolvers);
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),
@@ -763,7 +767,7 @@ fn missing_target(cwd: &Path) -> ExitCode {
     };
     let warnings = print_warnings(&project.warnings);
     ui::print_error(&format!(
-        "no target given; give one target, or several joined with `+`; {}",
+        "no tag given; give one or more tags, such as `kizz build fix ci`; {}",
         available_targets(&project)
     ));
     ui::print_warning_summary(&warnings);
@@ -778,10 +782,10 @@ fn available_targets(project: &Project) -> String {
         .flat_map(|task| task.targets.iter().map(String::as_str))
         .collect();
     if targets.is_empty() {
-        "there is no task under `.`".to_owned()
+        "there is no build task under `.`".to_owned()
     } else {
         let targets: Vec<&str> = targets.into_iter().collect();
-        format!("the available targets are: {}", targets.join(", "))
+        format!("the available tags are: {}", targets.join(", "))
     }
 }
 
@@ -1527,7 +1531,7 @@ impl Output<'_> {
                 .all(|fetch| fetch.changed_files() == 0);
         let task_status = progress::task_status(&self.render, result);
         for decision in steps {
-            let carries = !bare || self.render.status(&decision.verdict) != task_status;
+            let carries = !bare || progress::decision_status(&self.render, decision) != task_status;
             ui::print_progress(
                 &progress::step_line_with(&self.render, decision, result.failed_step, carries),
                 self.screen,
@@ -1955,6 +1959,13 @@ impl Output<'_> {
         let status = match &report.outcome {
             BuildOutcome::Succeeded => 0,
             BuildOutcome::Failed { .. } | BuildOutcome::NotSettled { .. } => TASK_FAILED,
+            BuildOutcome::Denied { .. } => {
+                ui::print_error(&format!(
+                    "the {noun} stopped at a denied network call: it started nothing new, \
+                     and the denied run was not recorded"
+                ));
+                TASK_FAILED
+            },
             BuildOutcome::Interrupted => {
                 ui::print_error(&format!(
                     "the {noun} was interrupted: it started nothing new, the running command \
@@ -2017,7 +2028,11 @@ impl Output<'_> {
     ) -> u8 {
         let result = &report.result;
         self.task_finished(1, result);
-        let outcome = if report.interrupted {
+        let outcome = if let Some(denial) = &report.denial {
+            BuildOutcome::Denied {
+                denial: Box::new(denial.clone()),
+            }
+        } else if report.interrupted {
             BuildOutcome::Interrupted
         } else if let Err(failure) = &result.result {
             BuildOutcome::Failed {
@@ -2203,7 +2218,7 @@ mod tests {
         collections::BTreeSet,
         panic::{self, AssertUnwindSafe},
         path::PathBuf,
-        sync::mpsc,
+        sync::{Arc, mpsc},
         thread,
         time::{Duration, Instant},
     };
@@ -2332,7 +2347,7 @@ mod tests {
                 relative_file: "kizz.md".into(),
                 line: 3,
                 index: 0,
-                name: None,
+                name: "build".to_owned(),
                 heading: Some("Build".to_owned()),
                 targets: vec!["ci".to_owned()],
                 selected: vec!["ci".to_owned()],
@@ -2360,6 +2375,7 @@ mod tests {
                         previous_duration_nanos: None,
                         rewritten: Vec::new(),
                         interactive: false,
+                        denied: false,
                     }
                 })
                 .collect(),
@@ -2507,6 +2523,7 @@ mod tests {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
                     offline: false,
+                    resolvers: Arc::new(crate::resolvers::NoResolvers),
                 },
             },
             engine,

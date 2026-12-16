@@ -1,0 +1,2497 @@
+// Copyright (c) 2026 Sakura Industries LLC.
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Linux tracer checks the IPv4 and IPv6 network calls of the processes it
+//! starts as the request's network access says: with `Deny`, a `connect`,
+//! `sendto`, `sendmsg` or `sendmmsg` to an IPv4 or IPv6 destination is skipped,
+//! the whole tree is killed at once, and the result names the denial with the
+//! socket's protocol; with `Allow`, such a call runs only when the list allows
+//! every destination of it on the socket's protocol, and is denied the same way
+//! otherwise, except that a UDP `connect`, which sends nothing, passes as the
+//! probe of glibc's `getaddrinfo` when the list allows its address on any port
+//! for any protocol and the port is one of those ports or 0, and the tracer then
+//! shuts its socket down for writing before the call runs, so that a socket
+//! connected only as such a probe sends nothing; with `AllowAll`, the
+//! same calls run and are recorded; Unix sockets,
+//! `bind` and `listen` are never denied; and the untraced runner checks nothing.
+//!
+//! Each test opens a listener or a receiver on a loopback address in the test
+//! process, which no tracer follows, and runs this test executable again in a
+//! helper mode that connects or sends to it: [`helper_process`] does nothing in a
+//! normal test run, and does the work of its mode when the tracer starts the
+//! executable with the helper variable set in the request's explicit environment.
+//! No test sends a packet off the machine.
+//!
+//! A test of IPv6 needs the loopback address `::1`; where the test process cannot
+//! listen on it, the test is skipped with a notice that starts with `NOTICE:`.
+//!
+//! A seccomp filter installed before kizz's own can refuse a non-native system
+//! call before the tracer sees it. The test of a non-native network call fails
+//! with a message that names [`SKIP_VARIABLE`] when the tracer never saw the call,
+//! unless that variable is `1` in the test's environment, when it is skipped with
+//! a notice. Such a filter can also refuse the tracer's own `pidfd_getfd`, with
+//! which it learns a socket's protocol: then a denial names no protocol, and an
+//! allowed call is denied as one whose socket could not be inspected; the tests
+//! accept that, with a notice, only when that variable is `1`.
+
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "test code: the tests assert and print, and helper processes print"
+)]
+
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Read as _, Write as _},
+    mem,
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    os::{
+        fd::AsRawFd as _,
+        unix::net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::Duration,
+};
+
+use kizz_trace::{
+    AbsolutePath, AllowEntry, AllowList, AllowedProtocol, Cancellation, CaptureMode,
+    CapturedOutput, Connection, DenialReason, NetworkAccess, NetworkDenial, Protocol, RunRequest,
+    RunResult, StdioEcho, Termination, TraceError, Tracer,
+};
+use kizz_trace_linux::LinuxTracer;
+
+/// The variable that selects the helper mode of this test executable.
+const HELPER_VARIABLE: &str = "KIZZ_TRACE_TEST_HELPER";
+/// The variable that gives a socket helper the address that it connects or sends
+/// to.
+const TARGET_VARIABLE: &str = "KIZZ_TRACE_TEST_TARGET";
+/// The variable that gives the `sendmmsg` helper of two destinations its second.
+const SECOND_TARGET_VARIABLE: &str = "KIZZ_TRACE_TEST_SECOND_TARGET";
+/// The variable that names the file to which a helper writes its process ID.
+const PID_FILE_VARIABLE: &str = "KIZZ_TRACE_TEST_PID_FILE";
+/// The search path of the shell commands in these tests.
+const SEARCH_PATH: &str = "/usr/bin:/bin";
+/// The variable that, set to `1` in the environment of the test process, makes
+/// the test of a non-native call skip it, with a notice, when the tracer never saw
+/// it, because a seccomp filter installed before kizz's own may have refused it;
+/// and makes the tests of the protocol accept a socket that the tracer could not
+/// inspect, because such a filter may refuse `pidfd_getfd`.
+const SKIP_VARIABLE: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
+/// How long a test waits for a datagram or a connection that must not arrive.
+const QUIET: Duration = Duration::from_millis(200);
+/// The x32 bit of a system call number.
+const X32_SYSCALL_BIT: libc::c_long = 0x4000_0000;
+
+/// The result of a test helper.
+type Outcome<T> = Result<T, Box<dyn Error>>;
+
+/// A temporary directory, known by its canonical path.
+struct Workspace {
+    /// The directory, removed when the workspace is dropped.
+    _dir: tempfile::TempDir,
+    /// The canonical path of the directory.
+    root: PathBuf,
+}
+
+impl Workspace {
+    /// A new empty workspace.
+    fn new() -> Outcome<Self> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        Ok(Self { _dir: dir, root })
+    }
+
+    /// The path of `relative` in the workspace.
+    fn path(
+        &self,
+        relative: &str,
+    ) -> PathBuf {
+        self.root.join(relative)
+    }
+}
+
+/// The arguments that run this test executable in a helper mode.
+const HELPER_ARGS: [&str; 6] = [
+    "network",
+    "--exact",
+    "helper_process",
+    "--nocapture",
+    "--test-threads=1",
+    "--quiet",
+];
+
+/// A request to run `program` with `args` in `cwd` under `network`, with only
+/// `PATH` set.
+fn request(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    network: NetworkAccess,
+) -> Outcome<RunRequest> {
+    Ok(RunRequest {
+        program: AbsolutePath::new(program)?,
+        args: args.iter().map(OsString::from).collect(),
+        env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
+        cwd: AbsolutePath::new(cwd)?,
+        stdin: None,
+        capture: CaptureMode::Split,
+        echo: false,
+        tree: false,
+        terminal: false,
+        network,
+    })
+}
+
+/// A request to run this test executable in the helper mode `mode` in `cwd` under
+/// `network`, with `target` in [`TARGET_VARIABLE`].
+fn helper(
+    mode: &str,
+    cwd: &Path,
+    target: &str,
+    network: NetworkAccess,
+) -> Outcome<RunRequest> {
+    let executable = std::env::current_exe()?;
+    let mut request = request(&executable, &HELPER_ARGS, cwd, network)?;
+    request.env = BTreeMap::from([
+        (OsString::from(HELPER_VARIABLE), OsString::from(mode)),
+        (OsString::from(TARGET_VARIABLE), OsString::from(target)),
+    ]);
+    Ok(request)
+}
+
+/// Run a request with the tracer, without echo or cancellation.
+fn run(request: &RunRequest) -> Result<RunResult, TraceError> {
+    LinuxTracer::new().run(request, &StdioEcho, &Cancellation::new())
+}
+
+/// The path of this test executable, as `/proc/<pid>/exe` names it.
+fn this_executable() -> Outcome<AbsolutePath> {
+    Ok(AbsolutePath::new(fs::read_link("/proc/self/exe")?)?)
+}
+
+/// The connections of `result`, as text, in order.
+fn connections(result: &RunResult) -> Vec<String> {
+    result.connections.iter().map(ToString::to_string).collect()
+}
+
+/// Check that `result` is a run that the tracer killed for a denial of
+/// `system_call` on a socket of `protocol` to `destination` by this test
+/// executable, and return the denial.
+///
+/// When the tracer could not learn the protocol, because a seccomp filter
+/// installed before kizz's own refused `pidfd_getfd`, the denial names no
+/// protocol; that is accepted only when [`SKIP_VARIABLE`] is `1`.
+fn assert_denied(
+    result: &RunResult,
+    system_call: &str,
+    protocol: Protocol,
+    destination: SocketAddr,
+) -> Outcome<NetworkDenial> {
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.clone().ok_or("the run names no denial")?;
+    assert_eq!(denial.system_call, system_call);
+    assert_eq!(denial.destination, Some(destination));
+    assert_protocol(&denial, protocol)?;
+    assert_eq!(denial.peer, None);
+    assert_eq!(denial.reason, DenialReason::NotAllowed);
+    assert_eq!(denial.program, Some(this_executable()?));
+    assert_ne!(denial.pid, 0);
+    Ok(denial)
+}
+
+/// Check that `denial` names `protocol`; when it names none, because a seccomp
+/// filter installed before kizz's own refused `pidfd_getfd`, accept it only when
+/// [`SKIP_VARIABLE`] is `1`, with a notice.
+fn assert_protocol(
+    denial: &NetworkDenial,
+    protocol: Protocol,
+) -> io::Result<()> {
+    if denial.protocol.is_none() && skip_mode() {
+        write_notice(&format!(
+            "NOTICE: the denial `{denial}` names no protocol, as when a seccomp filter installed \
+             before kizz's own refuses `pidfd_getfd`, so {SKIP_VARIABLE}=1 skipped its check"
+        ))
+    } else {
+        assert_eq!(denial.protocol, Some(protocol), "{denial}");
+        Ok(())
+    }
+}
+
+/// The protocol of `denial` as its text shows it before the destination, such
+/// as `TCP `, or nothing when it names none.
+fn protocol_word(denial: &NetworkDenial) -> String {
+    denial
+        .protocol
+        .map_or_else(String::new, |protocol| format!("{protocol} "))
+}
+
+/// A UDP receiver on 127.0.0.1 that waits [`QUIET`] for a datagram.
+fn receiver() -> Outcome<UdpSocket> {
+    let receiver = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    receiver.set_read_timeout(Some(QUIET))?;
+    Ok(receiver)
+}
+
+/// Whether `receiver` got no datagram within [`QUIET`].
+fn received_nothing(receiver: &UdpSocket) -> bool {
+    let mut datagram = [0_u8; 16];
+    matches!(
+        receiver.recv(&mut datagram),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    )
+}
+
+/// Whether `listener` has no connection waiting to be accepted.
+fn accepted_nothing(listener: &TcpListener) -> Outcome<bool> {
+    listener.set_nonblocking(true)?;
+    Ok(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+    ))
+}
+
+/// Whether a process has exited: it no longer exists, or it is a zombie that only
+/// waits for its parent to collect it.
+fn has_exited(pid: i32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next());
+    matches!(state, Some('Z' | 'X'))
+}
+
+/// The work of a helper mode, run by this test executable when the tracer starts
+/// it with [`HELPER_VARIABLE`] set. In a normal test run it does nothing.
+#[test]
+fn helper_process() {
+    let Some(mode) = std::env::var_os(HELPER_VARIABLE) else {
+        return;
+    };
+    match mode.to_str().unwrap() {
+        "tcp_connect" => helper_tcp_connect().unwrap(),
+        "udp_sendto" => helper_udp_sendto().unwrap(),
+        "udp_sendmsg" => helper_udp_sendmsg().unwrap(),
+        "udp_sendmmsg" => helper_udp_sendmmsg().unwrap(),
+        "unix_stream" => helper_unix_stream().unwrap(),
+        "bind_listen" => helper_bind_listen().unwrap(),
+        "x32_connect" => helper_x32_connect().unwrap(),
+        "unread_connect" => helper_unread_connect().unwrap(),
+        "unspecified_sendto" => helper_unspecified_sendto().unwrap(),
+        "unspecified_connect" => helper_unspecified_connect().unwrap(),
+        "udp_sendto_mapped" => helper_udp_sendto_mapped().unwrap(),
+        "udp_sendmmsg_pair" => helper_udp_sendmmsg_pair().unwrap(),
+        "unshared_sendto" => helper_unshared_sendto().unwrap(),
+        "tcp_connect_nonblocking" => helper_tcp_connect_nonblocking(0).unwrap(),
+        "tcp_connect_nonblocking_refused" => {
+            helper_tcp_connect_nonblocking(libc::ECONNREFUSED).unwrap();
+        },
+        "tcp_connect_refused" => helper_tcp_connect_refused().unwrap(),
+        "udp_connect" => helper_udp_connect().unwrap(),
+        "racing_connect" => helper_racing_connect().unwrap(),
+        "udp_probe" => helper_udp_probe().unwrap(),
+        "udp_probe_send" => helper_udp_probe_send().unwrap(),
+        "getaddrinfo" => helper_getaddrinfo().unwrap(),
+        other => panic!("unknown helper mode {other}"),
+    }
+}
+
+/// The address that [`TARGET_VARIABLE`] gives.
+fn target() -> Outcome<SocketAddr> {
+    Ok(std::env::var(TARGET_VARIABLE)?.parse()?)
+}
+
+/// Write the process ID of this helper to the file that [`PID_FILE_VARIABLE`]
+/// names, if it names one.
+fn write_pid() -> Outcome<()> {
+    if let Some(file) = std::env::var_os(PID_FILE_VARIABLE) {
+        fs::write(file, format!("{}\n", std::process::id()))?;
+    }
+    Ok(())
+}
+
+/// Connect over TCP to the target, which must succeed.
+fn helper_tcp_connect() -> Outcome<()> {
+    write_pid()?;
+    TcpStream::connect(target()?)?;
+    Ok(())
+}
+
+/// Connect over TCP to the target from a non-blocking socket: the `connect`
+/// returns 0 or `EINPROGRESS`, and once the socket is writable, its pending
+/// error must be `expected`, 0 for a connection that succeeded.
+fn helper_tcp_connect_nonblocking(expected: libc::c_int) -> Outcome<()> {
+    let (name, length) = sockaddr_of(target()?)?;
+    let family = libc::c_int::from(name.ss_family);
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    // SAFETY: `name` is a valid socket address of `length` bytes.
+    let ret = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            (&raw const name).cast::<libc::sockaddr>(),
+            length,
+        )
+    };
+    if ret != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(error.into());
+        }
+    }
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid `pollfd`.
+    if unsafe { libc::poll(&raw mut poll, 1, 10_000) } != 1 {
+        return Err("the socket did not become writable".into());
+    }
+    let mut error: libc::c_int = 0;
+    let mut size = libc::socklen_t::try_from(mem::size_of::<libc::c_int>())?;
+    // SAFETY: `error` is writable memory of `size` bytes, and `size` is
+    // writable too.
+    let ret = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut error).cast(),
+            &raw mut size,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if error != expected {
+        return Err(format!("the connection ended with error {error}, not {expected}").into());
+    }
+    Ok(())
+}
+
+/// Connect over TCP to the target, which must refuse the connection.
+fn helper_tcp_connect_refused() -> Outcome<()> {
+    match TcpStream::connect(target()?) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err("the connection was not refused".into()),
+    }
+}
+
+/// Connect a UDP socket on the loopback address of the target's family to the
+/// target, and send the datagram `kizz` on it without an address.
+fn helper_udp_connect() -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    socket.connect(target)?;
+    socket.send(b"kizz")?;
+    Ok(())
+}
+
+/// Connect a UDP socket on the loopback address of the target's family to the
+/// target, and send nothing: the probe that glibc's `getaddrinfo` makes.
+fn helper_udp_probe() -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    socket.connect(target)?;
+    Ok(())
+}
+
+/// Connect a UDP socket on the loopback address of the target's family to the
+/// target, and then try to send the datagram `kizz` on it without an address,
+/// with `send`, `write`, `sendmsg` and `sendmmsg`: each must fail with `EPIPE`,
+/// since the tracer shut the socket down for writing.
+fn helper_udp_probe_send() -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    socket.connect(target)?;
+    match socket.send(b"kizz") {
+        Err(error) if error.raw_os_error() == Some(libc::EPIPE) => {},
+        other => return Err(format!("`send` returned {other:?}, not EPIPE").into()),
+    }
+    // SAFETY: the buffer is 4 readable bytes, and the descriptor is the socket's.
+    let ret = unsafe { libc::write(socket.as_raw_fd(), b"kizz".as_ptr().cast(), 4) };
+    expect_epipe("write", ret)?;
+    let mut bytes = *b"kizz";
+    let mut payload = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let header = message(ptr::null_mut::<libc::sockaddr_in>(), 0, &mut payload);
+    // SAFETY: the header points to one valid buffer and no address, which live
+    // until the call returns.
+    let ret = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const header, 0) };
+    expect_epipe("sendmsg", ret)?;
+    let mut messages = [libc::mmsghdr {
+        msg_hdr: message(ptr::null_mut::<libc::sockaddr_in>(), 0, &mut payload),
+        msg_len: 0,
+    }];
+    // SAFETY: the header points to one valid buffer and no address, which live
+    // until the call returns.
+    let ret = unsafe { libc::sendmmsg(socket.as_raw_fd(), messages.as_mut_ptr(), 1, 0) };
+    expect_epipe("sendmmsg", ret.try_into()?)?;
+    Ok(())
+}
+
+/// Check that the call `call` returned `ret`, -1, with the error `EPIPE`, which
+/// the last error of this thread holds.
+fn expect_epipe(
+    call: &str,
+    ret: isize,
+) -> Outcome<()> {
+    let error = io::Error::last_os_error();
+    if ret != -1 || error.raw_os_error() != Some(libc::EPIPE) {
+        return Err(format!("`{call}` returned {ret} ({error}), not EPIPE").into());
+    }
+    Ok(())
+}
+
+/// The variable that gives the `getaddrinfo` helper the service it asks for;
+/// without it, the helper asks for no service.
+const SERVICE_VARIABLE: &str = "KIZZ_TRACE_TEST_SERVICE";
+/// The name that the test's own hosts data gives two addresses.
+const PROBED_NAME: &str = "kizz-probe.test";
+/// The line that the `getaddrinfo` helper prints, and then stops, when it cannot
+/// give itself the test's hosts data, because it may not make a mount
+/// namespace.
+const NO_NAMESPACE: &str = "no mount namespace";
+
+/// Bind the file `source` over `target` with `mount`.
+fn bind_over(
+    source: &Path,
+    target: &str,
+) -> Outcome<()> {
+    let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let target = std::ffi::CString::new(target)?;
+    // SAFETY: both paths are valid strings; the other arguments may be null.
+    let ret = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            libc::MS_BIND,
+            ptr::null(),
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Give this process a mount namespace of its own, in a new user namespace when
+/// it may not make one otherwise, in which nothing propagates to the parent's;
+/// return whether it could.
+fn own_mount_namespace() -> bool {
+    // SAFETY: `unshare` takes plain flags and touches no memory.
+    let unshared = unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0
+        // SAFETY: as above.
+        || unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } == 0;
+    // SAFETY: the paths are valid strings; the other arguments may be null.
+    unshared
+        && unsafe {
+            libc::mount(
+                c"none".as_ptr(),
+                c"/".as_ptr(),
+                ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                ptr::null(),
+            )
+        } == 0
+}
+
+/// Call the real `getaddrinfo` of the C library for [`PROBED_NAME`], with the
+/// service of [`SERVICE_VARIABLE`] or without one, then connect over TCP to the
+/// target, which must succeed.
+///
+/// The work runs in a child process, which has a single thread, as `unshare`
+/// needs: it binds the files `hosts` and `nsswitch.conf` of its working
+/// directory over those of `/etc`, in a mount namespace of its own, so that the
+/// test's own hosts data give the name two addresses; glibc then sorts them with
+/// its UDP probe, a `connect` to each address with the port of the service, or
+/// with port 0 without one.
+fn helper_getaddrinfo() -> Outcome<()> {
+    io::stdout().flush()?;
+    // SAFETY: the child only makes system calls and calls the C library before
+    // it ends with `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if pid == 0 {
+        let status = match resolve_in_own_namespace() {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("getaddrinfo helper: {error}");
+                1
+            },
+        };
+        // SAFETY: `_exit` ends the child at once, without running the parent's
+        // exit handlers.
+        unsafe { libc::_exit(status) };
+    }
+    let mut status = 0;
+    // SAFETY: `status` is writable.
+    if unsafe { libc::waitpid(pid, &raw mut status, 0) } != pid {
+        return Err(io::Error::last_os_error().into());
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        return Err(format!("the child ended with status {status:#x}").into());
+    }
+    Ok(())
+}
+
+/// The work of [`helper_getaddrinfo`] in its child process.
+fn resolve_in_own_namespace() -> Outcome<()> {
+    let target = target()?;
+    let cwd = std::env::current_dir()?;
+    if !own_mount_namespace() {
+        let error = io::Error::last_os_error();
+        let mut stdout = io::stdout();
+        writeln!(stdout, "{NO_NAMESPACE}: {error}")?;
+        stdout.flush()?;
+        return Ok(());
+    }
+    bind_over(&cwd.join("hosts"), "/etc/hosts")?;
+    bind_over(&cwd.join("nsswitch.conf"), "/etc/nsswitch.conf")?;
+    let node = std::ffi::CString::new(PROBED_NAME)?;
+    let service = std::env::var_os(SERVICE_VARIABLE)
+        .map(|service| std::ffi::CString::new(service.into_encoded_bytes()))
+        .transpose()?;
+    // SAFETY: `addrinfo` is plain data, for which all zeros is a valid value.
+    let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
+    hints.ai_family = libc::AF_UNSPEC;
+    let mut results: *mut libc::addrinfo = ptr::null_mut();
+    // SAFETY: `node` and `service` are valid strings or null, `hints` is a
+    // valid `addrinfo`, and `results` is writable.
+    let ret = unsafe {
+        libc::getaddrinfo(
+            node.as_ptr(),
+            service
+                .as_ref()
+                .map_or(ptr::null(), |service| service.as_ptr()),
+            &raw const hints,
+            &raw mut results,
+        )
+    };
+    if ret != 0 {
+        return Err(format!("getaddrinfo failed with {ret}").into());
+    }
+    // SAFETY: `results` is the list that `getaddrinfo` returned.
+    unsafe { libc::freeaddrinfo(results) };
+    TcpStream::connect(target)?;
+    Ok(())
+}
+
+/// A `struct sockaddr_in` whose port one thread rewrites while the kernel reads
+/// it for another thread's `connect`.
+#[repr(C)]
+struct RacingName {
+    /// `AF_INET`.
+    family: libc::sa_family_t,
+    /// The port, in network byte order.
+    port: AtomicU16,
+    /// The IPv4 address, in network byte order.
+    address: libc::in_addr,
+    /// The padding of a `struct sockaddr_in`.
+    zero: [u8; 8],
+}
+
+/// Connect over TCP, again and again, to an IPv4 address whose port another
+/// thread flips without pause between the target's and that of
+/// [`SECOND_TARGET_VARIABLE`], so that the tracer may read one port at the
+/// entry of a `connect` and the kernel the other one after it. Each connection
+/// is closed at once; the helper stops after a bounded number of them.
+fn helper_racing_connect() -> Outcome<()> {
+    let allowed = target()?;
+    let other: SocketAddr = std::env::var(SECOND_TARGET_VARIABLE)?.parse()?;
+    let plain = sockaddr_in(allowed)?;
+    let name = Arc::new(RacingName {
+        family: plain.sin_family,
+        port: AtomicU16::new(plain.sin_port),
+        address: plain.sin_addr,
+        zero: plain.sin_zero,
+    });
+    let length = sockaddr_in_length()?;
+    let (first, second) = (allowed.port().to_be(), other.port().to_be());
+    let flipped = Arc::clone(&name);
+    // The thread holds its own reference, so the address outlives it; the
+    // process ends while it still runs.
+    std::thread::spawn(move || {
+        loop {
+            flipped.port.store(second, Ordering::Relaxed);
+            flipped.port.store(first, Ordering::Relaxed);
+        }
+    });
+    for _ in 0..16 {
+        // SAFETY: `socket` takes plain integers and touches no memory.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        let socket = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        // SAFETY: `name` is a `struct sockaddr_in` of `length` bytes, which
+        // `name` keeps alive during the call; the kernel only reads it.
+        let ret = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                Arc::as_ptr(&name).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+/// Send the datagram `kizz` with `sendto` from a UDP socket on the loopback
+/// address of the target's family, 127.0.0.1 or `::1`, to the target.
+fn helper_udp_sendto() -> Outcome<()> {
+    let target = target()?;
+    let local: SocketAddr = if target.is_ipv4() {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
+    };
+    let socket = UdpSocket::bind(local)?;
+    socket.send_to(b"kizz", target)?;
+    Ok(())
+}
+
+/// Send the datagram `kizz` with `sendto` from an IPv6 UDP socket bound to `::`,
+/// which also sends to IPv4 destinations, to the IPv4-mapped IPv6 address of the
+/// target, an IPv4 address.
+fn helper_udp_sendto_mapped() -> Outcome<()> {
+    let SocketAddr::V4(target) = target()? else {
+        return Err("the target is not an IPv4 address".into());
+    };
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
+    let mapped = SocketAddr::from((target.ip().to_ipv6_mapped(), target.port()));
+    socket.send_to(b"kizz", mapped)?;
+    Ok(())
+}
+
+/// The loopback address of the family of `target`, 127.0.0.1 or `::1`, with
+/// any port.
+fn loopback_like(target: SocketAddr) -> SocketAddr {
+    if target.is_ipv4() {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
+    }
+}
+
+/// The socket address of `address`, IPv4 or IPv6, for the raw socket calls, with
+/// its length.
+fn sockaddr_of(address: SocketAddr) -> Outcome<(libc::sockaddr_storage, libc::socklen_t)> {
+    // SAFETY: `sockaddr_storage` is plain data, for which all zero bytes are a
+    // valid value.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let length = match address {
+        SocketAddr::V4(_) => {
+            let name = sockaddr_in(address)?;
+            // SAFETY: `sockaddr_storage` is larger than `sockaddr_in` and
+            // aligned for it.
+            unsafe { ptr::write((&raw mut storage).cast::<libc::sockaddr_in>(), name) };
+            mem::size_of::<libc::sockaddr_in>()
+        },
+        SocketAddr::V6(v6) => {
+            // SAFETY: `sockaddr_in6` is plain data, for which all zero bytes are
+            // a valid value.
+            let mut name: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+            name.sin6_family = libc::sa_family_t::try_from(libc::AF_INET6)?;
+            name.sin6_port = v6.port().to_be();
+            name.sin6_addr.s6_addr = v6.ip().octets();
+            // SAFETY: `sockaddr_storage` is larger than `sockaddr_in6` and
+            // aligned for it.
+            unsafe { ptr::write((&raw mut storage).cast::<libc::sockaddr_in6>(), name) };
+            mem::size_of::<libc::sockaddr_in6>()
+        },
+    };
+    Ok((storage, libc::socklen_t::try_from(length)?))
+}
+
+/// Send two messages with one `sendmmsg` from a UDP socket on the loopback
+/// address of the target's family: the first to the target, the second to the
+/// address that [`SECOND_TARGET_VARIABLE`] gives.
+fn helper_udp_sendmmsg_pair() -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    let (mut first_name, first_length) = sockaddr_of(target)?;
+    let (mut second_name, second_length) =
+        sockaddr_of(std::env::var(SECOND_TARGET_VARIABLE)?.parse()?)?;
+    let mut first = *b"kizz";
+    let mut second = *b"kizz";
+    let mut first_payload = libc::iovec {
+        iov_base: first.as_mut_ptr().cast(),
+        iov_len: first.len(),
+    };
+    let mut second_payload = libc::iovec {
+        iov_base: second.as_mut_ptr().cast(),
+        iov_len: second.len(),
+    };
+    let mut messages = [
+        libc::mmsghdr {
+            msg_hdr: message(&raw mut first_name, first_length, &mut first_payload),
+            msg_len: 0,
+        },
+        libc::mmsghdr {
+            msg_hdr: message(&raw mut second_name, second_length, &mut second_payload),
+            msg_len: 0,
+        },
+    ];
+    // SAFETY: both headers point to valid addresses and buffers, which live
+    // until the call returns.
+    let sent = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            u32::try_from(messages.len())?,
+            0,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Send the datagram `kizz` with `sendto` to the target from a thread that gave
+/// itself a descriptor table of its own with `unshare(CLONE_FILES)` and then
+/// opened its socket, so the descriptor of the socket in the thread's table is
+/// not the same in the table of the process's leading thread, from which
+/// `pidfd_getfd` copies.
+fn helper_unshared_sendto() -> Outcome<()> {
+    let target = target()?;
+    let thread = std::thread::spawn(move || -> Result<(), String> {
+        // SAFETY: `unshare` with `CLONE_FILES` only copies the calling thread's
+        // descriptor table, and touches no memory.
+        if unsafe { libc::unshare(libc::CLONE_FILES) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|error| error.to_string())?;
+        socket
+            .send_to(b"kizz", target)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    thread.join().map_err(|_| "the thread panicked")??;
+    Ok(())
+}
+
+/// The IPv4 socket address of `address`, for the raw socket calls.
+fn sockaddr_in(address: SocketAddr) -> Outcome<libc::sockaddr_in> {
+    let SocketAddr::V4(address) = address else {
+        return Err("the target is not an IPv4 address".into());
+    };
+    Ok(libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET)?,
+        sin_port: address.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(address.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    })
+}
+
+/// The length of a `struct sockaddr_in`.
+fn sockaddr_in_length() -> Outcome<libc::socklen_t> {
+    Ok(libc::socklen_t::try_from(
+        mem::size_of::<libc::sockaddr_in>(),
+    )?)
+}
+
+/// A message header for `payload`, sent to `name` when it is not null.
+fn message<T>(
+    name: *mut T,
+    name_length: libc::socklen_t,
+    payload: &mut libc::iovec,
+) -> libc::msghdr {
+    // SAFETY: `msghdr` is plain data, for which all zero bytes are a valid value.
+    let mut header: libc::msghdr = unsafe { mem::zeroed() };
+    header.msg_name = name.cast();
+    header.msg_namelen = name_length;
+    header.msg_iov = ptr::from_mut(payload);
+    header.msg_iovlen = 1;
+    header
+}
+
+/// Send the datagram `kizz` with `sendmsg` from a UDP socket on 127.0.0.1 to the
+/// target.
+fn helper_udp_sendmsg() -> Outcome<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let mut name = sockaddr_in(target()?)?;
+    let mut bytes = *b"kizz";
+    let mut payload = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let header = message(&raw mut name, sockaddr_in_length()?, &mut payload);
+    // SAFETY: the header points to a valid address and one valid buffer, which
+    // live until the call returns.
+    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const header, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Send two messages with one `sendmmsg` from a UDP socket on 127.0.0.1: the
+/// first without an address, the second to the target.
+fn helper_udp_sendmmsg() -> Outcome<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let mut name = sockaddr_in(target()?)?;
+    let mut first = *b"kizz";
+    let mut second = *b"kizz";
+    let mut first_payload = libc::iovec {
+        iov_base: first.as_mut_ptr().cast(),
+        iov_len: first.len(),
+    };
+    let mut second_payload = libc::iovec {
+        iov_base: second.as_mut_ptr().cast(),
+        iov_len: second.len(),
+    };
+    let mut messages = [
+        libc::mmsghdr {
+            msg_hdr: message(ptr::null_mut::<libc::sockaddr_in>(), 0, &mut first_payload),
+            msg_len: 0,
+        },
+        libc::mmsghdr {
+            msg_hdr: message(&raw mut name, sockaddr_in_length()?, &mut second_payload),
+            msg_len: 0,
+        },
+    ];
+    // SAFETY: both headers point to valid buffers, and the second to a valid
+    // address, which live until the call returns.
+    let sent = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            u32::try_from(messages.len())?,
+            0,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Connect to the Unix socket `server.sock` that the test listens on, and read a
+/// file.
+fn helper_unix_stream() -> Outcome<()> {
+    UnixStream::connect("server.sock")?;
+    fs::read("data.txt")?;
+    Ok(())
+}
+
+/// Bind a TCP listener and a UDP socket to 127.0.0.1, and listen on the first.
+fn helper_bind_listen() -> Outcome<()> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    writeln!(
+        io::stdout(),
+        "bound {} and {}",
+        listener.local_addr()?,
+        socket.local_addr()?
+    )?;
+    Ok(())
+}
+
+/// Make a `connect` to the target through the x32 interface, and report what it
+/// returned.
+fn helper_x32_connect() -> Outcome<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let name = sockaddr_in(target()?)?;
+    // SAFETY: the address is valid for its length until the call returns; the
+    // kernel either runs the call or rejects the x32 number with `ENOSYS`.
+    let returned = unsafe {
+        libc::syscall(
+            X32_SYSCALL_BIT | libc::SYS_connect,
+            socket.as_raw_fd(),
+            &raw const name,
+            sockaddr_in_length()?,
+        )
+    };
+    writeln!(io::stderr(), "x32 connect returned {returned}")?;
+    Ok(())
+}
+
+/// The address of the first page above the null pointer, which is never mapped:
+/// a socket address there cannot be read, by the tracer or the kernel.
+const UNMAPPED_ADDRESS: usize = 0x1000;
+
+/// Make a `connect` whose socket address is not mapped, and report what it
+/// returned: the kernel fails it with `EFAULT` when it runs.
+fn helper_unread_connect() -> Outcome<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    // SAFETY: the kernel reads the address itself and fails with `EFAULT` on
+    // memory that is not mapped; nothing in this process is touched.
+    let returned = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            ptr::without_provenance(UNMAPPED_ADDRESS),
+            sockaddr_in_length()?,
+        )
+    };
+    writeln!(
+        io::stderr(),
+        "connect returned {returned}: {}",
+        io::Error::last_os_error()
+    )?;
+    Ok(())
+}
+
+/// The socket address of `address` with the unspecified family (`AF_UNSPEC`)
+/// instead of `AF_INET`, which an IPv4 UDP socket sends to as an IPv4 address.
+fn unspecified_sockaddr(address: SocketAddr) -> Outcome<libc::sockaddr_in> {
+    let mut name = sockaddr_in(address)?;
+    name.sin_family = libc::sa_family_t::try_from(libc::AF_UNSPEC)?;
+    Ok(name)
+}
+
+/// Send the datagram `kizz` with `sendto` from a UDP socket on 127.0.0.1 to the
+/// target, named with the family `AF_UNSPEC`, which must succeed.
+fn helper_unspecified_sendto() -> Outcome<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let name = unspecified_sockaddr(target()?)?;
+    let bytes = *b"kizz";
+    // SAFETY: the buffer and the address are valid for the lengths given, and
+    // live until the call returns.
+    let sent = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+            (&raw const name).cast(),
+            sockaddr_in_length()?,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Disconnect a UDP socket with a `connect` to an address of the family
+/// `AF_UNSPEC`, as glibc does, which must succeed.
+fn helper_unspecified_connect() -> Outcome<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let name = unspecified_sockaddr(target()?)?;
+    // SAFETY: the address is valid for the length given, and lives until the
+    // call returns.
+    let returned = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            (&raw const name).cast(),
+            sockaddr_in_length()?,
+        )
+    };
+    if returned < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Write `notice`, which starts with `NOTICE:`, to the standard error of this
+/// process through [`io::stderr`], which the test harness does not capture, so
+/// the output of a passing run shows it.
+fn write_notice(notice: &str) -> io::Result<()> {
+    writeln!(io::stderr(), "{notice}")
+}
+
+/// A TCP `connect` to a listener on 127.0.0.1 under `Deny` never reaches it: the
+/// tracer kills the command and names the call, the address and the program.
+#[test]
+fn a_tcp_connect_over_ipv4_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    let denial = assert_denied(&result, "connect", Protocol::Tcp, address).unwrap();
+    assert!(
+        denial.to_string().starts_with(&format!(
+            "connect to {}{address} by ",
+            protocol_word(&denial)
+        )),
+        "{denial}"
+    );
+    assert!(accepted_nothing(&listener).unwrap());
+}
+
+/// The network access of an allow-list of one entry: `protocol` to `address`.
+fn allow(
+    protocol: AllowedProtocol,
+    address: SocketAddr,
+) -> NetworkAccess {
+    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry::host(
+        address.ip(),
+        address.port(),
+        protocol,
+    )])))
+}
+
+/// A TCP listener and a UDP receiver on the same port of `ip`, or `None` when
+/// the test process cannot listen on `ip` or finds no such port.
+fn listener_and_receiver(ip: IpAddr) -> Option<(TcpListener, UdpSocket)> {
+    for _ in 0..32 {
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        if let Ok(receiver) = UdpSocket::bind(SocketAddr::new(ip, port)) {
+            receiver.set_read_timeout(Some(QUIET)).ok()?;
+            return Some((listener, receiver));
+        }
+    }
+    None
+}
+
+/// Whether `receiver` got the datagram `kizz` within [`QUIET`].
+fn received_kizz(receiver: &UdpSocket) -> bool {
+    let mut datagram = [0_u8; 16];
+    receiver
+        .recv(&mut datagram)
+        .is_ok_and(|length| datagram.get(..length) == Some(&b"kizz"[..]))
+}
+
+/// Whether `test` must stop because the tracer could not inspect the socket of
+/// the run's call, as when a seccomp filter installed before kizz's own refuses
+/// `pidfd_getfd`, and [`SKIP_VARIABLE`] says to skip it, with a notice.
+fn skipped_uninspectable(
+    test: &str,
+    result: &RunResult,
+) -> Outcome<bool> {
+    let Some(NetworkDenial {
+        reason: DenialReason::UninspectableSocket { detail },
+        ..
+    }) = &result.denial
+    else {
+        return Ok(false);
+    };
+    if !skip_mode() {
+        return Ok(false);
+    }
+    write_notice(&format!(
+        "NOTICE: {test}: the tracer could not inspect the socket ({detail}), as when a seccomp \
+         filter installed before kizz's own refuses `pidfd_getfd`, so {SKIP_VARIABLE}=1 \
+         skipped the test"
+    ))?;
+    Ok(true)
+}
+
+/// Check that `result` is a run that ended normally, with no denial, and that
+/// recorded the connection to `destination` with the protocol of its socket,
+/// which a run with a list learns; or return `false` when
+/// [`skipped_uninspectable`] skips `test`.
+fn assert_allowed(
+    test: &str,
+    result: &RunResult,
+    destination: SocketAddr,
+) -> Outcome<bool> {
+    if skipped_uninspectable(test, result)? {
+        return Ok(false);
+    }
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+    assert!(
+        result.connections.iter().any(|connection| {
+            matches!(connection, Connection::Ip(address, Some(_)) if *address == destination)
+        }),
+        "{result:?}"
+    );
+    Ok(true)
+}
+
+/// The checks of a list that holds only `TCP:<ip>:<port>`: a TCP `connect` to
+/// that port reaches the listener, the command goes on, and the connection
+/// carries TCP; a UDP `sendto` to the same port is denied as UDP and delivers
+/// nothing; a TCP `connect` to another port of `ip` is denied as TCP and reaches
+/// nothing.
+fn check_a_tcp_rule(
+    test: &str,
+    ip: IpAddr,
+) -> Outcome<()> {
+    let Some((listener, receiver)) = listener_and_receiver(ip) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let address = listener.local_addr()?;
+    let network = allow(AllowedProtocol::Tcp, address);
+    let target = address.to_string();
+    let request = helper("tcp_connect", &workspace.root, &target, network.clone())?;
+    let result = run(&request)?;
+    if !assert_allowed(test, &result, address)? {
+        return Ok(());
+    }
+    assert!(!accepted_nothing(&listener)?);
+    assert!(
+        result
+            .connections
+            .contains(&Connection::Ip(address, Some(Protocol::Tcp))),
+        "{result:?}"
+    );
+
+    let request = helper("udp_sendto", &workspace.root, &target, network.clone())?;
+    let result = run(&request)?;
+    let denial = assert_denied(&result, "sendto", Protocol::Udp, address)?;
+    assert!(
+        denial
+            .to_string()
+            .starts_with(&format!("sendto to UDP {address} by ")),
+        "{denial}"
+    );
+    assert!(received_nothing(&receiver));
+
+    let other = TcpListener::bind(SocketAddr::new(ip, 0))?;
+    let other_address = other.local_addr()?;
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &other_address.to_string(),
+        network,
+    )?;
+    let result = run(&request)?;
+    assert_denied(&result, "connect", Protocol::Tcp, other_address)?;
+    assert!(accepted_nothing(&other)?);
+    Ok(())
+}
+
+/// With `TCP:127.0.0.1:<port>`, a TCP `connect` to the port passes, and a UDP
+/// send to it and a TCP `connect` to another port are denied.
+#[test]
+fn a_tcp_rule_allows_tcp_to_its_port_only_over_ipv4() {
+    check_a_tcp_rule(
+        "a_tcp_rule_allows_tcp_to_its_port_only_over_ipv4",
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .unwrap();
+}
+
+/// With `TCP:[::1]:<port>`, the same over IPv6.
+#[test]
+fn a_tcp_rule_allows_tcp_to_its_port_only_over_ipv6() {
+    check_a_tcp_rule(
+        "a_tcp_rule_allows_tcp_to_its_port_only_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// The network access of an allow-list of one block: `protocol` to
+/// `address/prefix` on `port`.
+fn allow_block(
+    protocol: AllowedProtocol,
+    address: IpAddr,
+    prefix: u8,
+    port: u16,
+) -> NetworkAccess {
+    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry {
+        address,
+        prefix,
+        port,
+        protocol,
+    }])))
+}
+
+/// With `TCP:127.0.0.0/8:<port>`, a TCP `connect` to 127.0.0.1 on the port
+/// passes; with `TCP:10.0.0.0/8:<port>`, which does not hold 127.0.0.1, it is
+/// denied and reaches nothing; with `TCP:[::1/128]:<port>`, a TCP `connect` to
+/// `::1` on the port passes.
+#[test]
+fn a_block_rule_allows_the_addresses_in_it_only() {
+    let test = "a_block_rule_allows_the_addresses_in_it_only";
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let target = address.to_string();
+    let inside = allow_block(
+        AllowedProtocol::Tcp,
+        IpAddr::from([127, 0, 0, 0]),
+        8,
+        address.port(),
+    );
+    let request = helper("tcp_connect", &workspace.root, &target, inside).unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(!accepted_nothing(&listener).unwrap());
+
+    let outside = allow_block(
+        AllowedProtocol::Tcp,
+        IpAddr::from([10, 0, 0, 0]),
+        8,
+        address.port(),
+    );
+    let request = helper("tcp_connect", &workspace.root, &target, outside).unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "connect", Protocol::Tcp, address).unwrap();
+    assert!(accepted_nothing(&listener).unwrap());
+
+    let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on ::1, skipped")).unwrap();
+        return;
+    };
+    let address = listener.local_addr().unwrap();
+    let network = allow_block(
+        AllowedProtocol::Tcp,
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        128,
+        address.port(),
+    );
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        network,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(!accepted_nothing(&listener).unwrap());
+}
+
+/// With `UDP:127.0.0.0/8:<port>`, a UDP `sendto` to 127.0.0.1 on the port
+/// arrives; with `UDP:10.0.0.0/8:<port>`, which does not hold 127.0.0.1, it is
+/// denied and the receiver gets nothing; with the block `UDP:127.0.0.0/8` on
+/// another port, it is denied too.
+#[test]
+fn a_udp_block_rule_allows_the_addresses_in_it_only() {
+    let test = "a_udp_block_rule_allows_the_addresses_in_it_only";
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let target = address.to_string();
+    let inside = allow_block(
+        AllowedProtocol::Udp,
+        IpAddr::from([127, 0, 0, 0]),
+        8,
+        address.port(),
+    );
+    let request = helper("udp_sendto", &workspace.root, &target, inside).unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(received_kizz(&receiver));
+
+    for (ip, port) in [
+        (IpAddr::from([10, 0, 0, 0]), address.port()),
+        (IpAddr::from([127, 0, 0, 0]), address.port().wrapping_add(1)),
+    ] {
+        let outside = allow_block(AllowedProtocol::Udp, ip, 8, port);
+        let request = helper("udp_sendto", &workspace.root, &target, outside).unwrap();
+        let result = run(&request).unwrap();
+        assert_denied(&result, "sendto", Protocol::Udp, address).unwrap();
+        assert!(received_nothing(&receiver), "{ip}:{port}");
+    }
+}
+
+/// The checks of a list that holds only `UDP:<ip>:<port>`: a UDP `sendto` to the
+/// port arrives; a TCP `connect` to it is denied as TCP and reaches nothing.
+fn check_a_udp_rule(
+    test: &str,
+    ip: IpAddr,
+) -> Outcome<()> {
+    let Some((listener, receiver)) = listener_and_receiver(ip) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let address = receiver.local_addr()?;
+    let network = allow(AllowedProtocol::Udp, address);
+    let target = address.to_string();
+    let request = helper("udp_sendto", &workspace.root, &target, network.clone())?;
+    let result = run(&request)?;
+    if !assert_allowed(test, &result, address)? {
+        return Ok(());
+    }
+    assert!(received_kizz(&receiver));
+
+    let request = helper("tcp_connect", &workspace.root, &target, network)?;
+    let result = run(&request)?;
+    assert_denied(&result, "connect", Protocol::Tcp, address)?;
+    assert!(accepted_nothing(&listener)?);
+    Ok(())
+}
+
+/// With `UDP:127.0.0.1:<port>`, a UDP `sendto` to the port arrives, and a TCP
+/// `connect` to it is denied.
+#[test]
+fn a_udp_rule_allows_udp_to_its_port_only_over_ipv4() {
+    check_a_udp_rule(
+        "a_udp_rule_allows_udp_to_its_port_only_over_ipv4",
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .unwrap();
+}
+
+/// With `UDP:[::1]:<port>`, the same over IPv6.
+#[test]
+fn a_udp_rule_allows_udp_to_its_port_only_over_ipv6() {
+    check_a_udp_rule(
+        "a_udp_rule_allows_udp_to_its_port_only_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// The checks of a list that holds only `ANY:<ip>:<port>`: both a TCP `connect`
+/// and a UDP `sendto` to the port arrive, and both are recorded.
+fn check_an_any_rule(
+    test: &str,
+    ip: IpAddr,
+) -> Outcome<()> {
+    let Some((listener, receiver)) = listener_and_receiver(ip) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let address = listener.local_addr()?;
+    let network = allow(AllowedProtocol::Any, address);
+    let target = address.to_string();
+    let request = helper("tcp_connect", &workspace.root, &target, network.clone())?;
+    let result = run(&request)?;
+    if !assert_allowed(test, &result, address)? {
+        return Ok(());
+    }
+    assert!(!accepted_nothing(&listener)?);
+    let request = helper("udp_sendto", &workspace.root, &target, network)?;
+    let result = run(&request)?;
+    assert!(assert_allowed(test, &result, address)?);
+    assert!(received_kizz(&receiver));
+    Ok(())
+}
+
+/// With `ANY:127.0.0.1:<port>`, both a TCP `connect` and a UDP `sendto` to the
+/// port arrive, and both are recorded.
+#[test]
+fn an_any_rule_allows_tcp_and_udp_to_its_port() {
+    check_an_any_rule(
+        "an_any_rule_allows_tcp_and_udp_to_its_port",
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .unwrap();
+}
+
+/// With `ANY:[::1]:<port>`, the same over IPv6.
+#[test]
+fn an_any_rule_allows_tcp_and_udp_to_its_port_over_ipv6() {
+    check_an_any_rule(
+        "an_any_rule_allows_tcp_and_udp_to_its_port_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// A UDP receiver on `ip` that waits [`QUIET`] for a datagram, or `None` when
+/// the test process cannot listen on `ip`.
+fn receiver_on(ip: IpAddr) -> Option<UdpSocket> {
+    let receiver = UdpSocket::bind(SocketAddr::new(ip, 0)).ok()?;
+    receiver.set_read_timeout(Some(QUIET)).ok()?;
+    Some(receiver)
+}
+
+/// The checks of a `sendmmsg` on `ip` whose first message goes to an allowed
+/// destination and whose second goes to one that the list does not hold: it is
+/// denied as a whole, on the refused destination, and delivers neither message.
+fn check_a_sendmmsg_with_one_refused_destination(
+    test: &str,
+    ip: IpAddr,
+) -> Outcome<()> {
+    let (Some(allowed), Some(refused)) = (receiver_on(ip), receiver_on(ip)) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let allowed_address = allowed.local_addr()?;
+    let refused_address = refused.local_addr()?;
+    let mut request = helper(
+        "udp_sendmmsg_pair",
+        &workspace.root,
+        &allowed_address.to_string(),
+        allow(AllowedProtocol::Any, allowed_address),
+    )?;
+    request.env.insert(
+        OsString::from(SECOND_TARGET_VARIABLE),
+        OsString::from(refused_address.to_string()),
+    );
+    let result = run(&request)?;
+    if skipped_uninspectable(test, &result)? {
+        return Ok(());
+    }
+    assert_denied(&result, "sendmmsg", Protocol::Udp, refused_address)?;
+    assert!(received_nothing(&allowed));
+    assert!(received_nothing(&refused));
+    Ok(())
+}
+
+/// A `sendmmsg` over IPv4 with one allowed and one refused destination is denied
+/// as a whole and delivers neither message.
+#[test]
+fn a_sendmmsg_with_one_refused_destination_delivers_nothing() {
+    check_a_sendmmsg_with_one_refused_destination(
+        "a_sendmmsg_with_one_refused_destination_delivers_nothing",
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .unwrap();
+}
+
+/// The same `sendmmsg` over IPv6.
+#[test]
+fn a_sendmmsg_with_one_refused_destination_delivers_nothing_over_ipv6() {
+    check_a_sendmmsg_with_one_refused_destination(
+        "a_sendmmsg_with_one_refused_destination_delivers_nothing_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// A UDP `sendto` from an IPv6 socket to the IPv4-mapped address of a receiver on
+/// 127.0.0.1 matches the IPv4 entry `UDP:127.0.0.1:<port>`, and arrives.
+#[test]
+fn an_ipv4_mapped_destination_matches_an_ipv4_entry() {
+    let test = "an_ipv4_mapped_destination_matches_an_ipv4_entry";
+    let dual_stack = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).is_ok()
+        && fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+            .is_ok_and(|value| value.trim() == "0");
+    if !dual_stack {
+        write_notice(&format!(
+            "NOTICE: {test}: IPv6 sockets cannot send to IPv4 addresses here, skipped"
+        ))
+        .unwrap();
+        return;
+    }
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let request = helper(
+        "udp_sendto_mapped",
+        &workspace.root,
+        &address.to_string(),
+        allow(AllowedProtocol::Udp, address),
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    let SocketAddr::V4(v4) = address else {
+        panic!("the receiver is not on an IPv4 address");
+    };
+    let mapped = SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port()));
+    if !assert_allowed(test, &result, mapped).unwrap() {
+        return;
+    }
+    assert!(received_kizz(&receiver));
+}
+
+/// A `sendto` from a thread whose descriptor table is its own, whose socket the
+/// tracer therefore cannot copy from the process's table, fails closed under an
+/// allow-list that holds its destination: it is denied as a socket that could
+/// not be inspected, with its destination and no protocol, and delivers nothing.
+#[test]
+fn a_socket_that_cannot_be_inspected_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let request = helper(
+        "unshared_sendto",
+        &workspace.root,
+        &address.to_string(),
+        allow(AllowedProtocol::Udp, address),
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.expect("the run names a denial");
+    assert_eq!(denial.system_call, "sendto");
+    assert_eq!(denial.destination, Some(address));
+    assert_eq!(denial.protocol, None);
+    assert_eq!(denial.program, Some(this_executable().unwrap()));
+    match &denial.reason {
+        DenialReason::UninspectableSocket { detail } => {
+            assert!(detail.contains("descriptor"), "{detail}");
+        },
+        other => panic!("expected a socket that could not be inspected, got {other:?}"),
+    }
+    assert!(
+        denial
+            .to_string()
+            .starts_with(&format!("sendto to {address} by ")),
+        "{denial}"
+    );
+    assert!(received_nothing(&receiver));
+}
+
+/// A TCP `connect` to a listener on `::1` under `Deny` is denied the same way.
+#[test]
+fn a_tcp_connect_over_ipv6_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        write_notice("NOTICE: a_tcp_connect_over_ipv6_is_denied: cannot listen on ::1, skipped")
+            .unwrap();
+        return;
+    };
+    let address = listener.local_addr().unwrap();
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "connect", Protocol::Tcp, address).unwrap();
+    assert!(accepted_nothing(&listener).unwrap());
+}
+
+/// A UDP `sendto` to a receiver on 127.0.0.1 under `Deny` delivers nothing.
+#[test]
+fn a_udp_sendto_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let request = helper(
+        "udp_sendto",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "sendto", Protocol::Udp, address).unwrap();
+    assert!(received_nothing(&receiver));
+}
+
+/// A UDP `sendmsg` to a receiver on 127.0.0.1 under `Deny` delivers nothing.
+#[test]
+fn a_udp_sendmsg_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let request = helper(
+        "udp_sendmsg",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "sendmsg", Protocol::Udp, address).unwrap();
+    assert!(received_nothing(&receiver));
+}
+
+/// A `sendmmsg` whose second message has an IP destination under `Deny` is denied
+/// as a whole, and delivers nothing.
+#[test]
+fn a_sendmmsg_with_one_ip_destination_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let request = helper(
+        "udp_sendmmsg",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_denied(&result, "sendmmsg", Protocol::Udp, address).unwrap();
+    assert!(received_nothing(&receiver));
+}
+
+/// A denial in a grandchild kills the whole tree: a sleeping sibling and the root
+/// are dead when the run returns, and the process tree attributes the denial to
+/// the grandchild's program.
+#[test]
+fn a_denial_in_a_grandchild_kills_the_whole_tree() {
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let mut script_args = vec![
+        "sh",
+        "-c",
+        r#"sleep 30 & echo $! > sibling.pid; sh -c '"$@"; true' sh "$@"; wait"#,
+        "sh",
+    ];
+    let executable_text = executable.to_str().unwrap().to_owned();
+    script_args.push(&executable_text);
+    script_args.extend_from_slice(&HELPER_ARGS);
+    let mut request = request(
+        Path::new("/bin/sh"),
+        &script_args,
+        &workspace.root,
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    request.tree = true;
+    request.env.extend([
+        (
+            OsString::from(HELPER_VARIABLE),
+            OsString::from("tcp_connect"),
+        ),
+        (
+            OsString::from(TARGET_VARIABLE),
+            OsString::from(address.to_string()),
+        ),
+        (
+            OsString::from(PID_FILE_VARIABLE),
+            workspace.path("helper.pid").into_os_string(),
+        ),
+    ]);
+    let result = run(&request).unwrap();
+    let denial = assert_denied(&result, "connect", Protocol::Tcp, address).unwrap();
+    let sibling: i32 = fs::read_to_string(workspace.path("sibling.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(has_exited(sibling), "the sibling {sibling} survived");
+    let helper: u32 = fs::read_to_string(workspace.path("helper.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(denial.pid, helper);
+    let tree = result.tree.as_ref().expect("the run kept its tree");
+    let denied: Vec<(&AbsolutePath, Option<&NetworkDenial>)> = tree
+        .processes
+        .iter()
+        .flat_map(|process| &process.programs)
+        .filter(|program| program.denial.is_some())
+        .map(|program| (&program.path, program.denial.as_ref()))
+        .collect();
+    assert_eq!(denied, [(&this_executable().unwrap(), Some(&denial))]);
+    assert!(
+        tree.processes
+            .iter()
+            .all(|process| process.status != Some(Termination::Exited(0))),
+        "{tree:?}"
+    );
+    assert!(accepted_nothing(&listener).unwrap());
+}
+
+/// A command that connects to a Unix socket and reads a file under `Deny` runs as
+/// before: the connection is recorded, and nothing is denied.
+#[test]
+fn a_unix_socket_connect_is_recorded_and_not_denied() {
+    let workspace = Workspace::new().unwrap();
+    fs::write(workspace.path("data.txt"), b"data").unwrap();
+    let listener = UnixListener::bind(workspace.path("server.sock")).unwrap();
+    let request = helper("unix_stream", &workspace.root, "", NetworkAccess::Deny).unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+    assert_eq!(connections(&result), [format!(
+        "Unix socket {}",
+        workspace.path("server.sock").display()
+    )]);
+    let mut nothing = Vec::new();
+    let (mut accepted, _) = listener.accept().unwrap();
+    accepted.read_to_end(&mut nothing).unwrap();
+}
+
+/// `bind` and `listen` on 127.0.0.1 under `Deny` are not denied.
+#[test]
+fn bind_and_listen_are_not_denied() {
+    let workspace = Workspace::new().unwrap();
+    let request = helper("bind_listen", &workspace.root, "", NetworkAccess::Deny).unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+    assert_eq!(connections(&result), Vec::<String>::new());
+}
+
+/// The same TCP `connect` under `AllowAll` reaches the listener and is recorded,
+/// and nothing is denied.
+#[test]
+fn a_tcp_connect_under_allow_all_succeeds_and_is_recorded() {
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::AllowAll,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+    assert_eq!(
+        result.connections,
+        [Connection::Ip(address, None)].into_iter().collect()
+    );
+    assert!(!accepted_nothing(&listener).unwrap());
+}
+
+/// The untraced runner ignores `Deny`: the command connects.
+#[test]
+fn an_untraced_run_under_deny_connects() {
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = LinuxTracer::new()
+        .run_untraced(&request, &StdioEcho, &Cancellation::new())
+        .unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+    assert!(!accepted_nothing(&listener).unwrap());
+}
+
+/// Whether this test process skips a non-native call that the tracer never saw:
+/// only when [`SKIP_VARIABLE`] is `1`.
+fn skip_mode() -> bool {
+    std::env::var_os(SKIP_VARIABLE).as_deref() == Some(OsStr::new("1"))
+}
+
+/// The checks of a `connect` through the x32 interface to a UDP receiver on
+/// 127.0.0.1 under the network access that `network` gives for its address: a
+/// denial with the reason `NonNativeCall` and no protocol, which kills the
+/// command, unless an outer filter refused the call before the tracer saw it and
+/// [`SKIP_VARIABLE`] says to skip it.
+fn check_a_non_native_connect(
+    test: &str,
+    network: impl FnOnce(SocketAddr) -> NetworkAccess,
+) -> Outcome<()> {
+    let workspace = Workspace::new()?;
+    let receiver = receiver()?;
+    let address = receiver.local_addr()?;
+    let request = helper(
+        "x32_connect",
+        &workspace.root,
+        &address.to_string(),
+        network(address),
+    )?;
+    let result = run(&request)?;
+    if result.denial.is_none() && result.incomplete.is_none() {
+        assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+        assert!(
+            skip_mode(),
+            "{test}: the tracer never saw the x32 `connect`; if a seccomp filter installed \
+             before kizz refuses it, set {SKIP_VARIABLE}=1"
+        );
+        write_notice(&format!(
+            "NOTICE: {test}: the tracer never saw the x32 `connect`, which a seccomp filter \
+             installed before kizz's own may have refused, so {SKIP_VARIABLE}=1 skipped its \
+             checks"
+        ))?;
+        return Ok(());
+    }
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.ok_or("the run names no denial")?;
+    assert_eq!(denial.system_call, "connect");
+    assert_eq!(denial.program, Some(this_executable()?));
+    // The loop does not read the arguments of a non-native call, so the
+    // destination and the socket are unknown, and the denial says so instead of
+    // making them up.
+    assert_eq!(denial.destination, None);
+    assert_eq!(denial.protocol, None);
+    assert!(
+        denial
+            .to_string()
+            .starts_with("connect to an unknown destination by "),
+        "{denial}"
+    );
+    match denial.reason {
+        DenialReason::NonNativeCall { detail } => {
+            assert!(detail.contains("x32 interface"), "{detail}");
+            assert!(
+                detail.contains(&format!("system call {}", libc::SYS_connect)),
+                "{detail}"
+            );
+        },
+        other => return Err(format!("expected a non-native call, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+/// A `connect` through the x32 interface under `Deny` is a denial with the reason
+/// `NonNativeCall`, and kills the command.
+#[test]
+fn a_non_native_connect_is_denied() {
+    check_a_non_native_connect("a_non_native_connect_is_denied", |_| NetworkAccess::Deny).unwrap();
+}
+
+/// The same x32 `connect` under an allow-list that holds its destination on any
+/// protocol is denied the same way: kizz does not check a non-native call, so it
+/// never lets one run.
+#[test]
+fn a_non_native_connect_is_denied_under_an_allow_list() {
+    check_a_non_native_connect(
+        "a_non_native_connect_is_denied_under_an_allow_list",
+        |address| allow(AllowedProtocol::Any, address),
+    )
+    .unwrap();
+}
+
+/// A `connect` whose socket address the tracer cannot read under `Deny` fails
+/// closed: it is denied with the reason that the destination was not read, with
+/// no destination, and kills the command. Under `AllowAll` it runs, and the
+/// kernel fails it.
+#[test]
+fn a_connect_whose_destination_cannot_be_read_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let request = helper(
+        "unread_connect",
+        &workspace.root,
+        "127.0.0.1:9",
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.expect("the run names a denial");
+    assert_eq!(denial.system_call, "connect");
+    assert_eq!(denial.destination, None);
+    assert_eq!(denial.program, Some(this_executable().unwrap()));
+    assert_protocol(&denial, Protocol::Udp).unwrap();
+    assert!(
+        denial.to_string().starts_with(&format!(
+            "connect to an unknown {}destination by ",
+            protocol_word(&denial)
+        )),
+        "{denial}"
+    );
+    match denial.reason {
+        DenialReason::UnreadDestination { detail } => {
+            assert!(detail.contains("0x1000"), "{detail}");
+        },
+        other => panic!("expected an unread destination, got {other:?}"),
+    }
+    let request = helper(
+        "unread_connect",
+        &workspace.root,
+        "127.0.0.1:9",
+        NetworkAccess::AllowAll,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+}
+
+/// A UDP `sendto` to a receiver on 127.0.0.1 named with the family `AF_UNSPEC`,
+/// which the kernel delivers as an IPv4 destination, fails closed under `Deny`:
+/// it is denied with the reason that the family is unspecified, with no
+/// destination, delivers nothing and kills the command. Under `AllowAll` the
+/// datagram arrives, which shows that the kernel does send it.
+#[test]
+fn a_sendto_with_the_unspecified_family_is_denied() {
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let request = helper(
+        "unspecified_sendto",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.expect("the run names a denial");
+    assert_eq!(denial.system_call, "sendto");
+    assert_eq!(denial.destination, None);
+    assert_eq!(denial.reason, DenialReason::UnspecifiedFamily);
+    assert_eq!(denial.program, Some(this_executable().unwrap()));
+    assert_protocol(&denial, Protocol::Udp).unwrap();
+    assert!(
+        denial.to_string().starts_with(&format!(
+            "sendto to an unknown {}destination by ",
+            protocol_word(&denial)
+        )),
+        "{denial}"
+    );
+    assert!(received_nothing(&receiver));
+    let request = helper(
+        "unspecified_sendto",
+        &workspace.root,
+        &address.to_string(),
+        NetworkAccess::AllowAll,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+    let mut datagram = [0_u8; 16];
+    let length = receiver.recv(&mut datagram).unwrap();
+    assert_eq!(datagram.get(..length), Some(&b"kizz"[..]));
+}
+
+/// A `connect` to an address of the family `AF_UNSPEC`, which disconnects the
+/// socket, is not denied under `Deny`.
+#[test]
+fn a_connect_with_the_unspecified_family_is_not_denied() {
+    let workspace = Workspace::new().unwrap();
+    let request = helper(
+        "unspecified_connect",
+        &workspace.root,
+        "127.0.0.1:9",
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+    assert_eq!(result.denial, None);
+}
+
+/// The checks of the allowed connects on `ip` under `ANY:<ip>:<port>`: a
+/// blocking TCP `connect`, a non-blocking one and a UDP `connect` all pass the
+/// check of the socket's peer after the call, and the command goes on.
+fn check_allowed_connects_pass_the_peer_check(
+    test: &str,
+    ip: IpAddr,
+) -> Outcome<()> {
+    let Some((listener, receiver)) = listener_and_receiver(ip) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let address = listener.local_addr()?;
+    let network = allow(AllowedProtocol::Any, address);
+    let target = address.to_string();
+    for mode in ["tcp_connect", "tcp_connect_nonblocking"] {
+        let request = helper(mode, &workspace.root, &target, network.clone())?;
+        let result = run(&request)?;
+        if !assert_allowed(test, &result, address)? {
+            return Ok(());
+        }
+        assert!(!accepted_nothing(&listener)?, "{mode}");
+        listener.set_nonblocking(true)?;
+        while listener.accept().is_ok() {}
+        listener.set_nonblocking(false)?;
+    }
+    let request = helper("udp_connect", &workspace.root, &target, network)?;
+    let result = run(&request)?;
+    if !assert_allowed(test, &result, address)? {
+        return Ok(());
+    }
+    assert!(received_kizz(&receiver));
+    Ok(())
+}
+
+/// Over IPv4, an allowed blocking TCP `connect`, a non-blocking one and a UDP
+/// `connect` pass the check of the peer.
+#[test]
+fn allowed_connects_pass_the_peer_check() {
+    check_allowed_connects_pass_the_peer_check(
+        "allowed_connects_pass_the_peer_check",
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .unwrap();
+}
+
+/// The same over IPv6.
+#[test]
+fn allowed_connects_pass_the_peer_check_over_ipv6() {
+    check_allowed_connects_pass_the_peer_check(
+        "allowed_connects_pass_the_peer_check_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    )
+    .unwrap();
+}
+
+/// A refused TCP `connect` to an allowed address, blocking or not, is no
+/// denial: the blocking one fails with `ECONNREFUSED`, and the socket of the
+/// non-blocking one has no peer after its `EINPROGRESS`, which proves nothing.
+#[test]
+fn a_refused_connect_to_an_allowed_address_is_no_denial() {
+    let workspace = Workspace::new().unwrap();
+    let address = {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        listener.local_addr().unwrap()
+    };
+    let network = allow(AllowedProtocol::Tcp, address);
+    for mode in ["tcp_connect_refused", "tcp_connect_nonblocking_refused"] {
+        let request = helper(mode, &workspace.root, &address.to_string(), network.clone()).unwrap();
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(
+            "a_refused_connect_to_an_allowed_address_is_no_denial",
+            &result,
+        )
+        .unwrap()
+        {
+            return;
+        }
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(result.denial, None, "{mode}");
+    }
+}
+
+/// The check of a `connect` that reaches another peer than the destination
+/// that the tracer allowed: the allow-list names the unspecified address of
+/// `loopback`'s family on the port of a listener on `loopback`, and the helper
+/// connects to that unspecified address, which the kernel connects to the
+/// loopback address instead. The `connect` succeeds, so the check after it sees
+/// the loopback peer, denies it with both addresses, and kills the command.
+fn check_a_connect_to_the_unspecified_address_reaches_another_peer(
+    test: &str,
+    loopback: IpAddr,
+    unspecified: IpAddr,
+) -> Outcome<()> {
+    let Ok(listener) = TcpListener::bind(SocketAddr::new(loopback, 0)) else {
+        write_notice(&format!(
+            "NOTICE: {test}: cannot listen on {loopback}, skipped"
+        ))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let peer = listener.local_addr()?;
+    let destination = SocketAddr::new(unspecified, peer.port());
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &destination.to_string(),
+        allow(AllowedProtocol::Tcp, destination),
+    )?;
+    let result = run(&request)?;
+    if skipped_uninspectable(test, &result)? {
+        return Ok(());
+    }
+    assert_eq!(
+        result.termination,
+        Termination::Signaled(libc::SIGKILL),
+        "{result:?}"
+    );
+    let denial = result.denial.clone().ok_or("the run names no denial")?;
+    assert_eq!(denial.system_call, "connect");
+    assert_eq!(denial.reason, DenialReason::PeerMismatch, "{denial:?}");
+    assert_eq!(denial.destination, Some(destination));
+    assert_eq!(denial.peer, Some(peer));
+    assert_eq!(denial.protocol, Some(Protocol::Tcp));
+    assert_eq!(denial.program, Some(this_executable()?));
+    let shown = denial.to_string();
+    assert!(
+        shown.starts_with(&format!(
+            "connect to TCP {destination} (reached {peer}) by "
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("peer not the allowed destination"),
+        "{shown}"
+    );
+    Ok(())
+}
+
+/// Over IPv4: an allowed `connect` to 0.0.0.0 reaches 127.0.0.1 and is denied.
+#[test]
+fn a_connect_to_the_unspecified_address_reaches_another_peer() {
+    check_a_connect_to_the_unspecified_address_reaches_another_peer(
+        "a_connect_to_the_unspecified_address_reaches_another_peer",
+        IpAddr::from([127, 0, 0, 1]),
+        IpAddr::from([0, 0, 0, 0]),
+    )
+    .unwrap();
+}
+
+/// Over IPv6: an allowed `connect` to `::` reaches `::1` and is denied.
+#[test]
+fn a_connect_to_the_unspecified_address_reaches_another_peer_over_ipv6() {
+    check_a_connect_to_the_unspecified_address_reaches_another_peer(
+        "a_connect_to_the_unspecified_address_reaches_another_peer_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        IpAddr::from(Ipv6Addr::UNSPECIFIED),
+    )
+    .unwrap();
+}
+
+/// How many runs of the racing helper the test of a raced peer makes before it
+/// gives up with a notice.
+const RACE_RUNS: usize = 20;
+
+/// A `connect` whose socket reaches another peer than the destination that the
+/// tracer allowed, because another thread rewrote the port between the tracer's
+/// read at the entry and the kernel's, is denied with both addresses, and kills
+/// the command. A run in which the tracer read the other port at the entry ends
+/// in an ordinary denial of that port, and one in which no `connect` raced ends
+/// normally; both are tried again. Whether the race happens depends on the
+/// machine's CPUs and load, not on the tracer, so when no run hits it, the test
+/// writes a notice and passes; the deterministic tests above cover the denial.
+#[test]
+fn a_connect_that_reaches_another_peer_is_denied() {
+    let test = "a_connect_that_reaches_another_peer_is_denied";
+    let workspace = Workspace::new().unwrap();
+    let allowed = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let other = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let allowed_address = allowed.local_addr().unwrap();
+    let other_address = other.local_addr().unwrap();
+    for listener in [&allowed, &other] {
+        listener.set_nonblocking(true).unwrap();
+    }
+    let mut request = helper(
+        "racing_connect",
+        &workspace.root,
+        &allowed_address.to_string(),
+        allow(AllowedProtocol::Tcp, allowed_address),
+    )
+    .unwrap();
+    request.env.insert(
+        OsString::from(SECOND_TARGET_VARIABLE),
+        OsString::from(other_address.to_string()),
+    );
+    for _ in 0..RACE_RUNS {
+        let result = run(&request).unwrap();
+        for listener in [&allowed, &other] {
+            while listener.accept().is_ok() {}
+        }
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        let Some(denial) = result.denial.clone() else {
+            assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+            continue;
+        };
+        assert_eq!(
+            result.termination,
+            Termination::Signaled(libc::SIGKILL),
+            "{result:?}"
+        );
+        assert_eq!(denial.system_call, "connect");
+        if denial.reason == DenialReason::NotAllowed {
+            assert_eq!(denial.destination, Some(other_address));
+            assert_eq!(denial.peer, None);
+            continue;
+        }
+        assert_eq!(denial.reason, DenialReason::PeerMismatch, "{denial:?}");
+        assert_eq!(denial.destination, Some(allowed_address));
+        assert_eq!(denial.peer, Some(other_address));
+        assert_eq!(denial.protocol, Some(Protocol::Tcp));
+        assert_eq!(denial.program, Some(this_executable().unwrap()));
+        assert!(
+            denial.to_string().starts_with(&format!(
+                "connect to TCP {allowed_address} (reached {other_address}) by "
+            )),
+            "{denial}"
+        );
+        assert!(
+            denial
+                .to_string()
+                .ends_with("peer not the allowed destination"),
+            "{denial}"
+        );
+        return;
+    }
+    write_notice(&format!(
+        "NOTICE: {test}: no run of {RACE_RUNS} hit the race, skipped"
+    ))
+    .unwrap();
+}
+
+/// A request for the UDP probe helper, which connects a UDP socket to
+/// `destination` and sends nothing, under `network`.
+fn probe(
+    cwd: &Path,
+    destination: SocketAddr,
+    network: NetworkAccess,
+) -> Outcome<RunRequest> {
+    helper("udp_probe", cwd, &destination.to_string(), network)
+}
+
+/// The checks of the probe of glibc's `getaddrinfo` under `TCP:<ip>:<port>`,
+/// with `unnamed` an address of the same family that no rule names: a UDP
+/// `connect`, which sends nothing, to the port and to port 0 of `ip` is allowed;
+/// a UDP `sendto` to the port is denied; a UDP `connect` to another non-zero
+/// port of `ip`, and one to port 0 or to the port of `unnamed`, is denied; and
+/// a TCP `connect` to port 0 of `ip` is denied.
+fn check_the_probe_under_a_tcp_rule(
+    test: &str,
+    ip: IpAddr,
+    unnamed: IpAddr,
+) -> Outcome<()> {
+    let Some((listener, receiver)) = listener_and_receiver(ip) else {
+        write_notice(&format!("NOTICE: {test}: cannot listen on {ip}, skipped"))?;
+        return Ok(());
+    };
+    let workspace = Workspace::new()?;
+    let address = listener.local_addr()?;
+    let network = allow(AllowedProtocol::Tcp, address);
+    for destination in [address, SocketAddr::new(ip, 0)] {
+        let result = run(&probe(&workspace.root, destination, network.clone())?)?;
+        if !assert_allowed(test, &result, destination)? {
+            return Ok(());
+        }
+    }
+
+    let request = helper(
+        "udp_sendto",
+        &workspace.root,
+        &address.to_string(),
+        network.clone(),
+    )?;
+    let result = run(&request)?;
+    assert_denied(&result, "sendto", Protocol::Udp, address)?;
+    assert!(received_nothing(&receiver));
+
+    let other = UdpSocket::bind(SocketAddr::new(ip, 0))?;
+    let other_address = other.local_addr()?;
+    for destination in [
+        other_address,
+        SocketAddr::new(unnamed, 0),
+        SocketAddr::new(unnamed, address.port()),
+    ] {
+        let result = run(&probe(&workspace.root, destination, network.clone())?)?;
+        assert_denied(&result, "connect", Protocol::Udp, destination)?;
+    }
+
+    let port_zero = SocketAddr::new(ip, 0);
+    let request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &port_zero.to_string(),
+        network,
+    )?;
+    let result = run(&request)?;
+    assert_denied(&result, "connect", Protocol::Tcp, port_zero)?;
+    Ok(())
+}
+
+/// With `TCP:127.0.0.1:<port>`: the UDP probe to the port and to port 0 is
+/// allowed; a UDP send to the port, the probe to another port and the probe to
+/// 127.0.0.2 are denied, and so is a TCP `connect` to port 0.
+#[test]
+fn a_tcp_rule_allows_the_getaddrinfo_probe_over_ipv4() {
+    check_the_probe_under_a_tcp_rule(
+        "a_tcp_rule_allows_the_getaddrinfo_probe_over_ipv4",
+        IpAddr::from([127, 0, 0, 1]),
+        IpAddr::from([127, 0, 0, 2]),
+    )
+    .unwrap();
+}
+
+/// With `TCP:[::1]:<port>`, the same over IPv6, with `::2` as the address that
+/// no rule names.
+#[test]
+fn a_tcp_rule_allows_the_getaddrinfo_probe_over_ipv6() {
+    check_the_probe_under_a_tcp_rule(
+        "a_tcp_rule_allows_the_getaddrinfo_probe_over_ipv6",
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        IpAddr::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2)),
+    )
+    .unwrap();
+}
+
+/// With `TCP:127.0.0.1:<p>` and `UDP:127.0.0.1:<q>`, the UDP probe to either
+/// port is allowed, since the port of any rule for the address counts.
+#[test]
+fn the_probe_may_use_the_port_of_any_rule_for_the_address() {
+    let test = "the_probe_may_use_the_port_of_any_rule_for_the_address";
+    let workspace = Workspace::new().unwrap();
+    let tcp = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let udp = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let tcp_address = tcp.local_addr().unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    let network = NetworkAccess::Allow(Arc::new(AllowList::new([
+        AllowEntry::host(tcp_address.ip(), tcp_address.port(), AllowedProtocol::Tcp),
+        AllowEntry::host(udp_address.ip(), udp_address.port(), AllowedProtocol::Udp),
+    ])));
+    for destination in [tcp_address, udp_address] {
+        let request = probe(&workspace.root, destination, network.clone()).unwrap();
+        let result = run(&request).unwrap();
+        if !assert_allowed(test, &result, destination).unwrap() {
+            return;
+        }
+    }
+}
+
+/// With `TCP:127.0.0.1:<p>` and a UDP receiver on that port, a UDP socket that
+/// the probe rule alone let connect, to `<p>` or to port 0, can send nothing
+/// afterwards: its `send`, `write`, `sendmsg` and `sendmmsg` without an address
+/// fail with `EPIPE` (which the helper checks), the run ends normally, and the
+/// receiver gets nothing.
+#[test]
+fn a_probe_socket_cannot_send() {
+    let test = "a_probe_socket_cannot_send";
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let (listener, receiver) = listener_and_receiver(ip).unwrap();
+    let workspace = Workspace::new().unwrap();
+    let address = listener.local_addr().unwrap();
+    let network = allow(AllowedProtocol::Tcp, address);
+    for destination in [address, SocketAddr::new(ip, 0)] {
+        let request = helper(
+            "udp_probe_send",
+            &workspace.root,
+            &destination.to_string(),
+            network.clone(),
+        )
+        .unwrap();
+        let result = run(&request).unwrap();
+        if !assert_allowed(test, &result, destination).unwrap() {
+            return;
+        }
+        assert!(received_nothing(&receiver), "{destination}");
+    }
+}
+
+/// With `UDP:127.0.0.1:<q>`, which matches exactly, a UDP socket connected to
+/// `<q>` still sends: the datagram reaches the receiver.
+#[test]
+fn an_exact_udp_rule_lets_a_connected_socket_send() {
+    let test = "an_exact_udp_rule_lets_a_connected_socket_send";
+    let workspace = Workspace::new().unwrap();
+    let receiver = receiver().unwrap();
+    let address = receiver.local_addr().unwrap();
+    let network = allow(AllowedProtocol::Udp, address);
+    let request = helper(
+        "udp_connect",
+        &workspace.root,
+        &address.to_string(),
+        network,
+    )
+    .unwrap();
+    let result = run(&request).unwrap();
+    if !assert_allowed(test, &result, address).unwrap() {
+        return;
+    }
+    assert!(received_kizz(&receiver));
+}
+
+/// A program that calls the real `getaddrinfo` of the C library for a name
+/// that the test's own hosts data give the addresses 127.0.0.1 and 127.0.0.2,
+/// once with the listener's port as its service and once without a service,
+/// and then connects over TCP to the listener on 127.0.0.1, runs to its end
+/// under `TCP:` rules for both addresses and the port. The UDP probe with which
+/// glibc sorts the two addresses goes to the port of the service, and to port 0
+/// without a service. (glibc makes no probe for a numeric address, which has
+/// only one address to sort.) Each connection carries the protocol of its
+/// socket, so the UDP probe and the TCP connect to the same address and port are
+/// two connections.
+#[test]
+fn getaddrinfo_runs_under_tcp_rules() {
+    let test = "getaddrinfo_runs_under_tcp_rules";
+    let workspace = Workspace::new().unwrap();
+    fs::write(
+        workspace.path("hosts"),
+        format!("127.0.0.1 {PROBED_NAME}\n127.0.0.2 {PROBED_NAME}\n"),
+    )
+    .unwrap();
+    fs::write(workspace.path("nsswitch.conf"), "hosts: files\n").unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let address = listener.local_addr().unwrap();
+    let second = SocketAddr::from(([127, 0, 0, 2], address.port()));
+    let network = NetworkAccess::Allow(Arc::new(AllowList::new([address, second].map(
+        |destination| AllowEntry::host(destination.ip(), destination.port(), AllowedProtocol::Tcp),
+    ))));
+    let port = address.port().to_string();
+    for service in [Some(port.as_str()), None] {
+        let mut request = helper(
+            "getaddrinfo",
+            &workspace.root,
+            &address.to_string(),
+            network.clone(),
+        )
+        .unwrap();
+        if let Some(service) = service {
+            request
+                .env
+                .insert(OsString::from(SERVICE_VARIABLE), OsString::from(service));
+        }
+        let result = run(&request).unwrap();
+        let stdout = match &result.output {
+            CapturedOutput::Split { stdout, .. } => String::from_utf8_lossy(stdout).into_owned(),
+            CapturedOutput::Merged { output } => String::from_utf8_lossy(output).into_owned(),
+        };
+        if let Some(line) = stdout.lines().find(|line| line.starts_with(NO_NAMESPACE)) {
+            write_notice(&format!("NOTICE: {test}: {line}, skipped")).unwrap();
+            return;
+        }
+        if !assert_allowed(test, &result, address).unwrap() {
+            return;
+        }
+        let expected = match service {
+            Some(_) => {
+                vec![
+                    format!("TCP {address}"),
+                    format!("UDP {address}"),
+                    format!("UDP {second}"),
+                ]
+            },
+            None => {
+                vec![
+                    "UDP 127.0.0.1:0".to_owned(),
+                    format!("TCP {address}"),
+                    "UDP 127.0.0.2:0".to_owned(),
+                ]
+            },
+        };
+        let made: Vec<String> = result
+            .connections
+            .iter()
+            .map(|connection| {
+                match connection {
+                    Connection::Ip(destination, Some(protocol)) => {
+                        format!("{protocol} {destination}")
+                    },
+                    other => format!("unknown protocol {other}"),
+                }
+            })
+            .collect();
+        assert_eq!(made, expected, "service {service:?}");
+        assert!(!accepted_nothing(&listener).unwrap());
+        listener.set_nonblocking(false).unwrap();
+    }
+}

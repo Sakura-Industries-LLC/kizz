@@ -58,6 +58,8 @@ pub struct TaskIdentity {
     pub id: TaskId,
     /// The line of the block's opening fence, counting from 1.
     pub line: u32,
+    /// The task's name, if any.
+    pub name: Option<String>,
     /// The nearest heading above the block, if there is one.
     pub heading: Option<String>,
     /// The targets on the block, in the order written.
@@ -81,6 +83,7 @@ impl TaskIdentity {
                 index: task.index,
             },
             line: u32::try_from(task.line).unwrap_or(u32::MAX),
+            name: Some(task.name.clone()),
             heading: task.heading.clone(),
             targets: task.targets.clone(),
             program: program.hash(),
@@ -120,6 +123,7 @@ impl TaskIdentity {
             block: ContentHash(self.parts.block),
             modules: self.parts.modules.clone(),
             fetches,
+            name: self.name.clone(),
         }
     }
 }
@@ -150,6 +154,9 @@ pub struct StepDecision {
     /// that it has the terminal while it runs; `kizz run` handles signals for it as
     /// `kizz execute` does.
     pub interactive: bool,
+    /// Whether the tracer denied a network call of the command in its run of this
+    /// decision, so the step's status is `denied` and the run stored no record.
+    pub denied: bool,
 }
 
 /// A file that a run rewrote itself after it first read it, with the access kinds
@@ -743,7 +750,7 @@ mod tests {
         TaskRecord {
             program_hash: [1; 32],
             succeeded: true,
-            build: BuildId(1),
+            build: BuildId::from_millis(1),
             steps: 1,
             line: 1,
             heading: None,
@@ -755,6 +762,7 @@ mod tests {
                 remote("https://h/r.star", 6, "\"1\""),
             ],
             fetches: Vec::new(),
+            name: Some("old".to_owned()),
         }
     }
 
@@ -951,7 +959,7 @@ mod tests {
         };
         let ran = StepPosition {
             step: StepKey([1; 32]),
-            build: BuildId(1),
+            build: BuildId::from_millis(1),
             verdict: Verdict::Ran(Explanation {
                 reasons: vec![Reason::InputsChanged {
                     inputs: vec![input],
@@ -960,21 +968,24 @@ mod tests {
             }),
             carried: vec![PathBuf::from("/w/older")],
         };
-        assert_eq!(carried_from(Some(&ran), BuildId(2)), [PathBuf::from(
-            "/w/cache"
-        )]);
-        assert_eq!(carried_from(Some(&ran), BuildId(1)), [PathBuf::from(
-            "/w/older"
-        )]);
+        assert_eq!(carried_from(Some(&ran), BuildId::from_millis(2)), [
+            PathBuf::from("/w/cache")
+        ]);
+        assert_eq!(carried_from(Some(&ran), BuildId::from_millis(1)), [
+            PathBuf::from("/w/older")
+        ]);
         let cached = StepPosition {
             verdict: Verdict::Cached,
             ..ran
         };
         assert_eq!(
-            carried_from(Some(&cached), BuildId(2)),
+            carried_from(Some(&cached), BuildId::from_millis(2)),
             Vec::<PathBuf>::new()
         );
-        assert_eq!(carried_from(None, BuildId(2)), Vec::<PathBuf>::new());
+        assert_eq!(
+            carried_from(None, BuildId::from_millis(2)),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]

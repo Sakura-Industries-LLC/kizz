@@ -26,12 +26,12 @@ use std::{
     process::ExitCode,
 };
 
-use kizz_core::{Render, task_lines, why, why_at};
+use kizz_core::{Render, WhyNameLookup, task_lines, why, why_at, why_by_name};
 use kizz_store::{CacheLock, LockDetails, Store, Verdict, cache_dir_from_env};
 
 use crate::{cli::USAGE_ERROR, ui};
 
-/// What the `PATH` argument of `kizz why` selects.
+/// What the `TARGET` argument of `kizz why` selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Selector {
     /// The tasks under a path, relative to the current directory.
@@ -39,45 +39,53 @@ enum Selector {
     /// The task of a `kizz.md`, relative to the current directory, whose block
     /// opens on a line.
     Line(PathBuf, u32),
+    /// A task selected by `<name>` or `<subdir>/<name>`.
+    Name(String),
 }
 
-/// What `path`, relative to `cwd`, selects: a path that exists as written, colon
-/// included, is a path; otherwise text ending in `:<digits>` is a `kizz.md` and a
-/// line, and text ending in `:` and anything else is a usage error.
+/// Classify `arg` relative to `cwd`:
+/// - An existing directory or `kizz.md` file selects by path.
+/// - `<file>:<digits>` selects by file and line number.
+/// - Otherwise, `<name>` or `<subdir>/<name>` selects by task name.
 fn selector(
     path: &Path,
     cwd: &Path,
 ) -> Result<Selector, String> {
     let whole = Selector::Path(path.to_path_buf());
-    if cwd.join(path).symlink_metadata().is_ok() {
+    if let Ok(meta) = cwd.join(path).symlink_metadata()
+        && (meta.is_dir() || path.file_name().is_some_and(|n| n == "kizz.md"))
+    {
         return Ok(whole);
     }
     let bytes = path.as_os_str().as_bytes();
-    let Some(colon) = bytes.iter().rposition(|&byte| byte == b':') else {
-        return Ok(whole);
-    };
-    let (file, line) = (
-        bytes.get(..colon).unwrap_or_default(),
-        bytes.get(colon.saturating_add(1)..).unwrap_or_default(),
-    );
-    let line = std::str::from_utf8(line)
-        .ok()
-        .filter(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|line| line.parse::<u32>().ok());
-    match (file.is_empty(), line) {
-        (false, Some(line)) => {
-            Ok(Selector::Line(
-                PathBuf::from(std::ffi::OsStr::from_bytes(file)),
-                line,
-            ))
-        },
-        _ => {
-            Err(format!(
-                "`{}` is neither an existing path nor `<kizz.md>:<line>` with a line number",
-                path.display()
-            ))
-        },
+    if let Some(colon) = bytes.iter().rposition(|&byte| byte == b':') {
+        let (file, line) = (
+            bytes.get(..colon).unwrap_or_default(),
+            bytes.get(colon.saturating_add(1)..).unwrap_or_default(),
+        );
+        let line = std::str::from_utf8(line)
+            .ok()
+            .filter(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|line| line.parse::<u32>().ok());
+        return match (file.is_empty(), line) {
+            (false, Some(line)) => {
+                Ok(Selector::Line(
+                    PathBuf::from(std::ffi::OsStr::from_bytes(file)),
+                    line,
+                ))
+            },
+            _ => {
+                Err(format!(
+                    "`{}` is neither an existing path nor `<kizz.md>:<line>` with a line number",
+                    path.display()
+                ))
+            },
+        };
     }
+    if let Some(name) = path.to_str() {
+        return Ok(Selector::Name(name.to_owned()));
+    }
+    Ok(whole)
 }
 
 /// `lines` as text: `3`, `3 and 10`, or `3, 10 and 17`.
@@ -114,13 +122,6 @@ pub(crate) fn run(
         Ok(selected) => selected.unwrap_or_else(|| Selector::Path(PathBuf::new())),
         Err(message) => return failure(&message),
     };
-    let (relative, line) = match &selected {
-        Selector::Path(path) => (path.as_path(), None),
-        Selector::Line(path, line) => (path.as_path(), Some(*line)),
-    };
-    let target = cwd.join(relative);
-    // A path that no longer exists may still have records, under its lexical form.
-    let target = target.canonicalize().unwrap_or(target);
     let cache = match cache_dir_from_env() {
         Ok(cache) => cache,
         Err(error) => return failure(&error.to_string()),
@@ -136,40 +137,16 @@ pub(crate) fn run(
         Err(error) => return failure(&error.to_string()),
     };
     let render = Render {
-        base: cwd,
+        base: cwd.clone(),
         home: env::var_os(kizz_store::location::HOME)
             .map(PathBuf::from)
             .filter(|home| home.is_absolute()),
         verbose,
     };
-    let read = match line {
-        Some(line) => why_at(&store, &target, line),
-        None => why(&store, &target),
-    };
-    let mut report = match read {
+    let mut report = match load_report(&store, &cwd, &selected, &render) {
         Ok(report) => report,
-        Err(error) => return failure(&format!("cannot read the cache: {error}")),
+        Err(message) => return close(store, lock, &message),
     };
-    if let Some(line) = line
-        && report.tasks.is_empty()
-    {
-        let message = match task_lines(&store, &target) {
-            Ok(lines) if lines.is_empty() => {
-                format!("no build has recorded a task of `{}`", render.path(&target))
-            },
-            Ok(lines) => {
-                format!(
-                    "no recorded task of `{}` opens on line {line}; its recorded tasks open on \
-                 line{} {}",
-                    render.path(&target),
-                    if lines.len() == 1 { "" } else { "s" },
-                    listed(&lines)
-                )
-            },
-            Err(error) => format!("cannot read the cache: {error}"),
-        };
-        return close(store, lock, &message);
-    }
     if let Some(cached) = cached {
         report.tasks.retain(|task| {
             let fully_cached = task
@@ -196,6 +173,72 @@ pub(crate) fn run(
         return failure(&error.to_string());
     }
     ExitCode::SUCCESS
+}
+
+/// Load the `WhyReport` for `selected` from `store`.
+fn load_report(
+    store: &Store,
+    cwd: &Path,
+    selected: &Selector,
+    render: &Render,
+) -> Result<kizz_core::WhyReport, String> {
+    match selected {
+        Selector::Name(name) => {
+            let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+            match why_by_name(store, &root, name) {
+                Ok(WhyNameLookup::Found(report)) => Ok(report),
+                Ok(WhyNameLookup::Ambiguous { name, selectors }) => {
+                    Err(format!(
+                        "multiple tasks named `{name}` under `.`; specify one of: {}",
+                        selectors.join(" ")
+                    ))
+                },
+                Ok(WhyNameLookup::NotFound {
+                    selector,
+                    available,
+                }) => {
+                    let tail = if available.is_empty() {
+                        "no recorded tasks under `.`".to_owned()
+                    } else {
+                        format!("recorded tasks: {}", available.join(", "))
+                    };
+                    Err(format!("no recorded task `{selector}` under `.`; {tail}"))
+                },
+                Err(error) => Err(format!("cannot read the cache: {error}")),
+            }
+        },
+        Selector::Line(path, line) => {
+            let target = cwd.join(path);
+            let target = target.canonicalize().unwrap_or(target);
+            match why_at(store, &target, *line) {
+                Ok(report) if report.tasks.is_empty() => {
+                    let message = match task_lines(store, &target) {
+                        Ok(lines) if lines.is_empty() => {
+                            format!("no build has recorded a task of `{}`", render.path(&target))
+                        },
+                        Ok(lines) => {
+                            format!(
+                                "no recorded task of `{}` opens on line {line}; its recorded \
+                                 tasks open on line{} {}",
+                                render.path(&target),
+                                if lines.len() == 1 { "" } else { "s" },
+                                listed(&lines)
+                            )
+                        },
+                        Err(error) => format!("cannot read the cache: {error}"),
+                    };
+                    Err(message)
+                },
+                Ok(report) => Ok(report),
+                Err(error) => Err(format!("cannot read the cache: {error}")),
+            }
+        },
+        Selector::Path(path) => {
+            let target = cwd.join(path);
+            let target = target.canonicalize().unwrap_or(target);
+            why(store, &target).map_err(|error| format!("cannot read the cache: {error}"))
+        },
+    }
 }
 
 /// Close `store`, release `lock`, then print `message` as an error and return the
@@ -247,14 +290,18 @@ mod tests {
             selector("./a/kizz.md:3".as_ref(), cwd)?,
             Selector::Line(PathBuf::from("./a/kizz.md"), 3)
         );
+        fs::create_dir_all(cwd.join("sub/dir"))?;
         assert_eq!(
             selector("sub/dir".as_ref(), cwd)?,
             Selector::Path(PathBuf::from("sub/dir"))
         );
-        fs::write(cwd.join("notes:7"), "")?;
         assert_eq!(
-            selector("notes:7".as_ref(), cwd)?,
-            Selector::Path(PathBuf::from("notes:7"))
+            selector("clippy".as_ref(), cwd)?,
+            Selector::Name("clippy".to_owned())
+        );
+        assert_eq!(
+            selector("crates/clippy".as_ref(), cwd)?,
+            Selector::Name("crates/clippy".to_owned())
         );
         for malformed in ["kizz.md:x", "kizz.md:", ":3", "kizz.md:-1"] {
             let error = selector(malformed.as_ref(), cwd);

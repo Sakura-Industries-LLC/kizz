@@ -18,6 +18,8 @@
 //! * `write:PATH=TEXT` writes `TEXT` to a file of the task directory;
 //! * `exit:N` makes the command exit with status `N`;
 //! * `unknown` reports a system call that the tracer does not know;
+//! * `connect` connects to `127.0.0.1:9`, which a request with [`NetworkAccess::Deny`]
+//!   gets denied, as the Linux tracer does, with the command killed by `SIGKILL`;
 //!
 //! and any other argument does nothing. Every echoed chunk and every step event
 //! goes into one log, in the order they happen.
@@ -46,8 +48,9 @@ use kizz_core::{
 };
 use kizz_store::{Explanation, Reason, RunReason, StepRecord, Store, Verdict};
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, EchoSink, ExtendedAttributes,
-    FirstReads, MachineState, OutputStream, RunRequest, RunResult, Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, DenialReason, EchoSink,
+    ExtendedAttributes, FirstReads, MachineState, NetworkAccess, NetworkDenial, OutputStream,
+    RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -110,6 +113,7 @@ impl StepEvents for LogEvents<'_> {
         let reasons = match &decision.verdict {
             Verdict::Ran(explanation) => format!("{:?}", explanation.reasons),
             Verdict::Cached => "cached".to_owned(),
+            Verdict::Restored { count } => format!("restored ({count})"),
         };
         self.0
             .push(format!("started {}: {reasons}", decision.command));
@@ -199,6 +203,7 @@ impl Tracer for FakeTracer {
         let mut stdout = Vec::new();
         let mut termination = Termination::Exited(0);
         let mut unknown = BTreeSet::new();
+        let mut denial = None;
         for arg in args.iter().skip(1) {
             let (op, rest) = arg.split_once(':').unwrap_or((arg, ""));
             match op {
@@ -223,6 +228,19 @@ impl Tracer for FakeTracer {
                 "unknown" => {
                     unknown.insert(999);
                 },
+                "connect" if request.network == NetworkAccess::Deny => {
+                    denial = Some(NetworkDenial {
+                        system_call: "connect".to_owned(),
+                        protocol: None,
+                        destination: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9))),
+                        peer: None,
+                        program: Some(request.program.clone()),
+                        pid: 42,
+                        reason: DenialReason::NotAllowed,
+                    });
+                    termination = Termination::Signaled(9);
+                    break;
+                },
                 _ => {},
             }
         }
@@ -238,6 +256,7 @@ impl Tracer for FakeTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: unknown,
             connections: BTreeSet::new(),
+            denial,
         })
     }
 
@@ -427,12 +446,15 @@ fn verdicts(report: &RunReport) -> Vec<Verdict> {
 fn the_nearest_task_wins_and_ties_and_unknown_names_fail() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("a/b/kizz.md", &[(
-        "name=pick",
+        "pick runnable",
         "run(\"tool\", \"out:deep\")",
     )])?;
-    fixture.kizz("c/kizz.md", &[("name=pick", "run(\"tool\", \"out:near\")")])?;
-    fixture.kizz("d/kizz.md", &[("name=same ci", "x = 1")])?;
-    fixture.kizz("e/kizz.md", &[("name=same", "x = 1")])?;
+    fixture.kizz("c/kizz.md", &[(
+        "pick runnable",
+        "run(\"tool\", \"out:near\")",
+    )])?;
+    fixture.kizz("d/kizz.md", &[("same tags=[ci] runnable", "x = 1")])?;
+    fixture.kizz("e/kizz.md", &[("same runnable", "x = 1")])?;
 
     let report = fixture.run("pick", Options::default())?;
     assert!(report.succeeded());
@@ -476,11 +498,11 @@ fn one_run_of_one_task_with_its_arguments() -> TestResult {
     fixture.kizz("kizz.md", &[
         ("ci", "run(\"tool\", \"out:other\")"),
         (
-            "name=greet",
+            "greet runnable",
             "print(task.args, task.selected)\nfs.write(\"gen.txt\", \"made\")\nrun(\"tool\", \
              \"out:fixed\")",
         ),
-        ("name=echo", "run(\"tool\", *task.args)"),
+        ("echo runnable", "run(\"tool\", *task.args)"),
     ])?;
 
     let printed = Printed::default();
@@ -534,7 +556,7 @@ impl Fixture {
 fn no_cache_runs_every_step_and_records_it() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[(
-        "name=two",
+        "two runnable",
         "run(\"tool\", \"out:one\")\nrun(\"tool\", \"out:two\")",
     )])?;
     let no_cache = Options {
@@ -580,10 +602,10 @@ fn always_and_cache_never_steps_run_without_the_option() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[
         (
-            "name=mixed",
+            "mixed runnable",
             "run(\"tool\", \"out:plain\")\nrun(\"tool\", \"out:always\", always = True)",
         ),
-        ("name=never cache=never", "run(\"tool\", \"out:never\")"),
+        ("never runnable cache=never", "run(\"tool\", \"out:never\")"),
     ])?;
     for options in [Options::default(), Options::default(), Options {
         no_cache: true,
@@ -622,7 +644,7 @@ fn always_and_cache_never_steps_run_without_the_option() -> TestResult {
 fn events_tell_when_a_step_starts_and_when_it_comes_from_the_cache() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[(
-        "name=say",
+        "say runnable",
         "run(\"tool\", \"out:hello\")\nrun(\"tool\", \"out:world\")",
     )])?;
 
@@ -648,7 +670,10 @@ fn events_tell_when_a_step_starts_and_when_it_comes_from_the_cache() -> TestResu
 #[test]
 fn unchecked_exits_warn_and_fail_unchecked_fails_the_task() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.kizz("kizz.md", &[("name=ignore", "run(\"tool\", \"exit:3\")")])?;
+    fixture.kizz("kizz.md", &[(
+        "ignore runnable",
+        "run(\"tool\", \"exit:3\")",
+    )])?;
 
     let warned = fixture.run("ignore", Options::default())?;
     assert!(warned.succeeded());
@@ -689,12 +714,62 @@ fn unchecked_exits_warn_and_fail_unchecked_fails_the_task() -> TestResult {
     Ok(())
 }
 
+/// A run whose step's network call is denied fails, is not interrupted, carries
+/// the denial with the step's command and rules, starts no later step, and stores
+/// no record of the denied step; the next run runs it again.
+#[test]
+fn a_denied_network_call_fails_the_run_and_stores_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("kizz.md", &[(
+        "net runnable",
+        "run(\"tool\", \"connect\")\nrun(\"tool\", \"write:never.txt=1\")",
+    )])?;
+    for attempt in 1..=2 {
+        let report = fixture.run("net", Options::default())?;
+        assert!(!report.succeeded(), "{attempt}");
+        assert!(!report.interrupted, "{attempt}");
+        let denial = report.denial.as_ref().ok_or("no denial")?;
+        assert_eq!(denial.command, "tool connect");
+        assert_eq!(denial.rules, "network=False");
+        assert_eq!(denial.position, 0);
+        assert_eq!(
+            denial.denial.destination,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9)))
+        );
+        let message = report
+            .result
+            .result
+            .as_ref()
+            .err()
+            .ok_or("the run did not fail")?
+            .to_string();
+        assert!(
+            message.contains("network call denied: connect to 127.0.0.1:9")
+                && message.contains("the step's network rules: network=False"),
+            "{message}"
+        );
+        assert!(
+            report
+                .result
+                .decisions
+                .first()
+                .is_some_and(|decision| decision.denied),
+            "{attempt}"
+        );
+        assert_eq!(report.unchecked(), Vec::new());
+        assert_eq!(fixture.tracer.take(), ["tool connect"], "{attempt}");
+        assert!(!fixture.path("never.txt").exists());
+        assert_eq!(fixture.records()?, Vec::new(), "{attempt}");
+    }
+    Ok(())
+}
+
 /// A run that made a system call that the tracer does not know is not cached, so
 /// it runs again, unless `--cache-unknown-syscalls` is given, which caches it.
 #[test]
 fn cache_unknown_syscalls_caches_a_run_with_an_unknown_call() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.kizz("kizz.md", &[("name=odd", "run(\"tool\", \"unknown\")")])?;
+    fixture.kizz("kizz.md", &[("odd runnable", "run(\"tool\", \"unknown\")")])?;
 
     fixture.run("odd", Options::default())?;
     let again = fixture.run("odd", Options::default())?;
@@ -721,7 +796,7 @@ fn cache_unknown_syscalls_caches_a_run_with_an_unknown_call() -> TestResult {
 fn a_run_without_path_counts_no_command() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz("kizz.md", &[(
-        "name=bare",
+        "bare runnable",
         "env.unset(\"PATH\")\nrun(\"tool\")",
     )])?;
     let expected = format!("run(): {}", NoPathError {

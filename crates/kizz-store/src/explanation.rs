@@ -33,15 +33,26 @@ use minicbor::{Decode, Encode};
 use crate::{
     machine::MachineChange,
     records::{ModuleName, TaskId},
+    stamp::Stamp,
     step::{AccessBits, Capture, Change, NotCachedReason, path_bytes, path_list},
 };
 
-/// The identity of one build: when it started, in nanoseconds since the Unix
-/// epoch, made larger than every earlier build of the same process. One process at
-/// a time uses a cache, so later builds have larger identities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Encode, Decode)]
+/// The identity of one build: a stamp, a `UUIDv7`, taken when the build started,
+/// from the process's generator, so it is larger than every earlier build of the
+/// same process, and two processes that build at once, each on its own clone, never
+/// share one. Later builds have larger identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
 #[cbor(transparent)]
-pub struct BuildId(#[n(0)] pub u64);
+pub struct BuildId(#[n(0)] pub Stamp);
+
+impl BuildId {
+    /// The build identity of the smallest stamp of the Unix millisecond `millis`, as
+    /// [`Stamp::from_millis`] makes it.
+    #[must_use]
+    pub fn from_millis(millis: u64) -> Self {
+        Self(Stamp::from_millis(millis))
+    }
+}
 
 /// A task as explanations name it: its identity, the line of its block, and its
 /// heading.
@@ -429,6 +440,14 @@ pub enum Verdict {
     /// this build was returned again.
     #[n(1)]
     Cached,
+    /// The step's inputs were unchanged and kizz restored `count` missing or modified
+    /// pure outputs from the output cache instead of running the command.
+    #[n(2)]
+    Restored {
+        /// Number of output entries restored on disk.
+        #[n(0)]
+        count: u64,
+    },
 }
 
 /// Unit tests for the encoding of explanations.
@@ -623,6 +642,7 @@ mod tests {
     fn verdicts_round_trip_with_stable_bytes() {
         let verdicts = [
             Verdict::Cached,
+            Verdict::Restored { count: 3 },
             Verdict::Ran(Explanation {
                 reasons: reasons(),
                 repeated: vec![PathBuf::from("/w/in\u{e9}"), PathBuf::from("/w/b")],

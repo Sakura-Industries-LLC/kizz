@@ -200,7 +200,7 @@ impl Fixture {
         &self,
         source: &str,
     ) -> TestResult<TaskInfo> {
-        let markdown = format!("# Task\n\n```starlark ci\n{source}```\n");
+        let markdown = format!("# Task\n\n```starlark Task tags=[ci]\n{source}```\n");
         let file = self.write("kizz.md", &markdown)?;
         let parsed = parse_tasks(&file, Path::new("kizz.md"), &markdown);
         if !parsed.errors.is_empty() {

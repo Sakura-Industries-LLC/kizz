@@ -34,8 +34,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, ProgramHash, ProgramParts, Render, StepDecision, StepExecutor as _, StepSpec,
-    TaskIdentity, TaskSteps, WorkerPool, why,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, Render, StepDecision, StepExecutor as _,
+    StepSpec, TaskIdentity, TaskSteps, WorkerPool, why,
 };
 use kizz_store::{
     DiskRecord, Explanation, FileSystemRecord, KernelRecord, LimitRecord, MachineChange,
@@ -48,6 +48,8 @@ use kizz_trace::{
     ProcessTree, ResourceLimit, RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
+
+mod support;
 
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -176,6 +178,7 @@ impl Tracer for FakeTracer {
             first_reads,
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -290,7 +293,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -308,6 +311,7 @@ impl Fixture {
                 index: 0,
             },
             line: 3,
+            name: Some("build".to_owned()),
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             program: ProgramHash::from_bytes([7; 32]),
@@ -365,12 +369,14 @@ impl Fixture {
         let store = Store::open(self.cache.path())?;
         let report = why(&store, self.project.path())?;
         store.close()?;
-        Ok(Render {
-            base: self.project.path().to_path_buf(),
-            home: None,
-            verbose,
-        }
-        .why(&report))
+        Ok(support::untimed_why(
+            &Render {
+                base: self.project.path().to_path_buf(),
+                home: None,
+                verbose,
+            }
+            .why(&report),
+        ))
     }
 }
 
@@ -666,6 +672,7 @@ fn machine_state_is_explained_and_shown_by_why() -> TestResult {
 kizz.md:3 (Build) [ci]
   step 1: `tool build`
     exit: 0
+    ran 2 times, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       the machine state changed:
         kernel release from 6.12.0 to 6.13.0

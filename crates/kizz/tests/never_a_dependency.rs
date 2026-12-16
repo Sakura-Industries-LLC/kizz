@@ -84,7 +84,7 @@ impl Project {
         for &(name, command) in tasks {
             write!(
                 content,
-                "# {name}\n\n```starlark ci name={name}\nenv.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \
+                "# {name}\n\n```starlark {name} tags=[ci] runnable\nenv.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \
                  {command:?})\n```\n\n"
             )?;
         }
@@ -99,7 +99,7 @@ impl Project {
     ) -> TestResult {
         self.write(
             "kizz.md",
-            &format!("# Program\n\n```starlark ci\n{source}```\n"),
+            &format!("# Program\n\n```starlark task-1 tags=[ci]\n{source}```\n"),
         )
     }
 
@@ -379,7 +379,7 @@ fn a_task_program_write_of_the_file_fails_the_task() -> TestResult {
 
     project.write(
         "kizz.md",
-        "# Write\n\n```starlark name=write\nfs.write(\".kizz.json\", \"x\")\n```\n",
+        "# Write\n\n```starlark write runnable\nfs.write(\".kizz.json\", \"x\")\n```\n",
     )?;
     fails_owned(&project, &["run", "write"], &absolute)?;
     assert_eq!(fs::read_to_string(&owned)?, "{}\n");

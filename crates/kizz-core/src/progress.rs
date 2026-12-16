@@ -203,7 +203,7 @@ pub fn step_line_with(
         command_text(&decision.command),
     ];
     if status {
-        fields.push(render.status(&decision.verdict));
+        fields.push(decision_status(render, decision));
     }
     fields.push(ok_text(failed_step == Some(decision.position)).to_owned());
     fields.extend(step_time_field(
@@ -263,6 +263,16 @@ const fn step_ran(decision: &StepDecision) -> bool {
     matches!(decision.verdict, Verdict::Ran(_))
 }
 
+/// Whether the decision `decision` restored cached outputs onto disk.
+const fn step_restored(decision: &StepDecision) -> bool {
+    matches!(decision.verdict, Verdict::Restored { .. })
+}
+
+/// Whether the decision `decision` ran a command or restored cached outputs.
+const fn step_active(decision: &StepDecision) -> bool {
+    step_ran(decision) || step_restored(decision)
+}
+
 /// The fetches of `result` that changed files, each with how long it took.
 pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u64)> {
     result
@@ -272,6 +282,21 @@ pub(crate) fn changed_fetches(result: &TaskResult) -> Vec<(&FetchExplanation, u6
         .filter(|(_, fetch)| fetch.changed_files() > 0)
         .map(|(index, fetch)| (fetch, result.fetch_nanos.get(index).copied().unwrap_or(0)))
         .collect()
+}
+
+/// The status of the step `decision` ("Statuses"): `denied` when the tracer
+/// denied a network call of its command, and otherwise the status of its verdict
+/// ([`Render::status`]).
+#[must_use]
+pub fn decision_status(
+    render: &Render,
+    decision: &StepDecision,
+) -> String {
+    if decision.denied {
+        "denied".to_owned()
+    } else {
+        render.status(&decision.verdict)
+    }
 }
 
 /// The status of a run of a task ("Statuses"): the status of its first step that
@@ -289,7 +314,14 @@ pub fn task_status(
     result: &TaskResult,
 ) -> String {
     if let Some(decision) = result.decisions.iter().find(|decision| step_ran(decision)) {
-        return render.status(&decision.verdict);
+        return decision_status(render, decision);
+    }
+    if let Some(decision) = result
+        .decisions
+        .iter()
+        .find(|decision| step_restored(decision))
+    {
+        return decision_status(render, decision);
     }
     if result.program_changed {
         return "program changed".to_owned();
@@ -307,7 +339,8 @@ pub fn task_status(
     }
     let replayed = result.failed_step.is_some_and(|position| {
         result.decisions.iter().any(|decision| {
-            decision.position == position && matches!(decision.verdict, Verdict::Cached)
+            decision.position == position
+                && matches!(decision.verdict, Verdict::Cached | Verdict::Restored { .. })
         })
     });
     if replayed {
@@ -407,12 +440,12 @@ pub fn bare_step(
     let shown: Vec<&StepDecision> = result
         .decisions
         .iter()
-        .filter(|decision| verbose || step_ran(decision))
+        .filter(|decision| verbose || step_active(decision))
         .collect();
     let [only] = shown.as_slice() else {
         return None;
     };
-    (render.status(&only.verdict) == task_status(render, result)).then_some(only.position)
+    (decision_status(render, only) == task_status(render, result)).then_some(only.position)
 }
 
 /// The lines of the run `result` of a task in pass `pass`, which ran, each with
@@ -466,12 +499,12 @@ pub fn task_block(
     for decision in result
         .decisions
         .iter()
-        .filter(|decision| verbose || step_ran(decision))
+        .filter(|decision| verbose || step_active(decision))
     {
         let carries = bare != Some(decision.position);
         lines.push(ProgressLine {
             kind: LineKind::Step {
-                ran: step_ran(decision),
+                ran: step_active(decision),
             },
             text: step_line_with(render, decision, result.failed_step, carries),
         });
@@ -552,6 +585,7 @@ pub fn run_has_line(
     earlier: &[&TaskFailure],
 ) -> bool {
     result.ran()
+        || result.restored()
         || result.changed_files()
         || result.fetches.iter().any(|fetch| fetch.changed_files() > 0)
         || result
@@ -649,7 +683,7 @@ impl BuildCounts {
 pub const fn verdict(outcome: &BuildOutcome) -> &'static str {
     match outcome {
         BuildOutcome::Succeeded => "build succeeded",
-        BuildOutcome::Failed { .. } => "build failed",
+        BuildOutcome::Failed { .. } | BuildOutcome::Denied { .. } => "build failed",
         BuildOutcome::NotSettled { .. } => "build did not settle",
         BuildOutcome::Interrupted => "build interrupted",
     }

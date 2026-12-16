@@ -32,8 +32,8 @@ use kizz_threads::{
     testing::{Failure, fail_starts_named},
 };
 use kizz_trace::{
-    AbsolutePath, Cancellation, CaptureMode, EchoSink, OutputStream, RunRequest, RunResult,
-    TraceError, Tracer,
+    AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, OutputStream, RunRequest,
+    RunResult, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -86,6 +86,7 @@ fn request(capture: CaptureMode) -> Outcome<RunRequest> {
         echo: false,
         tree: false,
         terminal: false,
+        network: NetworkAccess::AllowAll,
     })
 }
 

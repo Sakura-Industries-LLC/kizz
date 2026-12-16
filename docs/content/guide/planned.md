@@ -22,12 +22,11 @@ Today the command is parsed but not implemented: it prints that it is not wired 
 Planned: `kizz build --parallel` will run independent tasks at the same time, scheduled from the learned order.
 Today `--parallel` is an error that exits with status 2, and `--sequential`, the default, runs one task at a time.
 
-## Output restoration
+## Relocatable caches
 
-Planned: kizz will restore the files that a cached command wrote from the cache, instead of running the command again.
-Restoration will also let a project that moved to another path reuse its cache entries.
-Today a cache hit replays a command's exit status and captured output, but not the files it wrote.
-A command whose output files changed or disappeared runs again, and a moved project is built again.
+Planned: letting a project that moved to another path reuse its cache entries.
+Today step keys include the absolute working directory, so a moved project is built again;
+output restoration already restores deleted or modified pure outputs in place when inputs are unchanged.
 
 ## The aarch64 tracer
 

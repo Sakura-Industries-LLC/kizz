@@ -3,67 +3,73 @@ title = "kizz"
 weight = 0
 +++
 
-Kizz is a build engine for Linux.
-It runs small [Starlark][starlark-spec] programs that it finds in `kizz.md` files.
-It traces every command those programs run, and records what each command touched as that command's dependencies,
-apart from the `.kizz.json` that kizz keeps in the directory where it runs.
-So nobody writes dependency lists by hand: kizz observes them, and runs a command again only when it has a reason to.
+Kizz is a **positive-space build engine** for Linux.
+It runs [Starlark][starlark-spec] tasks defined inside `kizz.md` Markdown files,
+traces every command with Linux `ptrace` and seccomp-BPF, and records everything each command touches as its dependencies.
+
+You never write dependency lists by hand: kizz observes the real inputs and lets you carve out only what should be ignored.
 
 ## A first example
 
-A task is a fenced `starlark` block in a `kizz.md` file.
-The words after `starlark` are the targets that select it, such as `ci`, and options such as `name=`:
+Every task is a named fenced `starlark` block in a `kizz.md` file:
 
 ````markdown
 # Hello
 
-## Count the words
+## Tag: ci
 
-```starlark ci
+Runs all checks required for continuous integration.
+
+## Count words
+
+Counts the words in `notes.txt` and saves the total to `out/count.txt`.
+
+```starlark count-words tags=[ci] runnable
 env.inherit("PATH")
-count = run("wc", "-w", "notes.txt", expect = [0])
+count = run("wc", "-w", "notes.txt", expect=[0])
 fs.write("out/count.txt", count.stdout)
 ```
 
 ## Greet
 
-```starlark name=greet
+Greets the given name (or `world` if none is passed after `--`).
+
+```starlark greet runnable
 env.inherit("PATH")
 who = task.args[0] if task.args else "world"
-run("echo", "hello,", who, expect = [0])
+run("echo", "hello,", who, expect=[0])
 ```
 ````
 
-`kizz build ci` runs every task tagged `ci` in the current directory and below.
-The first build runs `wc`; the second finds that nothing `wc` touched has changed, and replays its recorded result:
+Build tagged tasks, run named tasks, and render their Markdown docs in the terminal:
 
 ```sh
-kizz build ci
-kizz build ci
+kizz list                       # Show runnable tasks and build tags
+kizz build ci                   # First run executes `wc`; second run hits cache
+kizz build ci --help            # Render `## Tag: ci` docs and its tasks
+kizz run greet -- kizz          # Run `greet` with `task.args = ["kizz"]`
+kizz run greet --help           # Render the Markdown docs for `greet`
+kizz why count-words            # Explain why `count-words` ran or was cached
 ```
 
-`kizz run greet` runs the one task named `greet`, and the words after `--` reach its program as `task.args`:
-
-```sh
-kizz run greet -- kizz
-```
-
-`kizz execute` runs any command, without a `kizz.md` and without the cache, and writes a report of what it touched:
+Or trace any one-off command without a `kizz.md` or cache:
 
 ```sh
 kizz execute --output=report.txt -- sh -c 'cat notes.txt | wc -w'
 ```
 
-## Where to read on
+## Where to go next
 
-* The [guide](@/guide/_index.md) explains [what kizz is](@/guide/what-is-kizz.md), how to [get started](@/guide/getting-started.md),
-  how to write [`kizz.md` files](@/guide/kizz-md.md), and how [caching](@/guide/caching.md), [`kizz execute`](@/guide/execute.md),
-  [`kizz run`](@/guide/run.md) and [fetching and vendoring](@/guide/fetching.md) work.
-* The [reference](@/reference/_index.md) describes the [command line](@/reference/command-line.md),
-  the [environment variables](@/reference/environment.md), the [report format](@/reference/execute-report.md),
-  the [`kizz.md` format](@/reference/kizz-md.md) and the [Starlark functions](@/reference/starlark.md) of kizz.
-* The [project](@/project/_index.md) section holds reports about kizz itself, such as its [measurements](@/project/measurements.md).
-* The [Rust API appendix](@/appendix/_index.md) contains the library reference generated from the workspace source.
-* [Planned features](@/guide/planned.md) lists what is planned but not built yet.
+* **Guide**: Start with [What kizz is](@/guide/what-is-kizz.md)
+  (including the positive-space mental model)
+  and [Getting started](@/guide/getting-started.md), then explore [Writing `kizz.md` files](@/guide/kizz-md.md),
+  [Caching](@/guide/caching.md), [Running one task](@/guide/run.md), [Observing commands](@/guide/execute.md),
+  [Fetching and vendoring](@/guide/fetching.md), and [Recommended usage](@/guide/recommended-usage.md).
+* **Reference**: Look up the [Command line](@/reference/command-line.md), [`kizz.md` format](@/reference/kizz-md.md),
+  [Starlark API](@/reference/starlark.md), [Environment variables](@/reference/environment.md),
+  [`.kizz.json`](@/reference/kizz-json.md), [Build records](@/reference/build-report.md),
+  and [Observation reports](@/reference/execute-report.md).
+* **Project**: Read [Measurements](@/project/measurements.md), [Planned features](@/guide/planned.md),
+  and the generated [Rust API appendix](@/appendix/_index.md).
 
 [starlark-spec]: https://github.com/bazelbuild/starlark/blob/master/spec.md "The Starlark language specification"

@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The cache database: `SurrealKV`, embedded, in the `db` directory of the cache.
+//! The cache database: `SurrealKV`, embedded, in the `db` directory of the cache, or
+//! in another database directory given to [`Store::open_at`].
 //!
 //! A [`Store`] is shared by the threads of one process. Every read and write goes
 //! through a [`Txn`], which sees a consistent snapshot; a write transaction changes
@@ -41,24 +42,64 @@
 //! `kizz cache reset --all` does, after asking, through [`Store::inventory`], which
 //! counts the entries of a cache of any schema version and reads its identity, and
 //! [`Store::wipe`].
+//!
+//! A store opened with [`Store::open_clone`] on the database of a cache clone
+//! journals: every commit also writes, in the same transaction, one entry of the
+//! `journal/` family for every key that the transaction put or deleted, with the
+//! stamp of that change, so a clone whose run crashed still knows what it changed.
+//! A store opened on the canonical database writes no journal entry.
+//! [`Store::open_existing_clone`] opens a clone's database for its merge and never
+//! creates one: a clone without a database directory, or whose database holds no
+//! schema version, is refused.
+//!
+//! Every value outside `meta/` is stored in an envelope, a CBOR array of its
+//! [`Stamp`] and its record: [`Txn::put`] takes the stamp from the process's
+//! generator, [`Txn::put_stamped`] takes the caller's, [`Txn::get_stamped`] returns
+//! it with the record, and [`Txn::get_raw`] returns the stamp and the record's bytes
+//! of any key without decoding the record. The `meta/` records, the schema version,
+//! the identity and the generation, are stored bare; the generation, a stamp
+//! written in the transaction that creates the database, tells a database from the
+//! one that `kizz cache reset --all` replaced.
+//!
+//! The canonical database also keeps markers, which a clone's merge reads as stamps
+//! of the canonical side: [`Txn::delete_marked`] deletes a key and leaves a delete
+//! marker, `deleted/<database key>`, with the stamp of the removal, and a path reset
+//! writes a reset marker, `reset/<absolute directory>`. A write of a key on the
+//! canonical database removes its delete marker in the same transaction.
+//! [`Store::marker_for`] gives the newest marker that applies to a key, and
+//! [`Store::prune_markers`] removes them all.
+//!
+//! [`Store::compact`] writes `meta/last-compacted` and compacts the whole database
+//! down to the last level, and [`Store::compact_if_due`] does so only when
+//! [`compaction_due`] says so; [`Store::table_counts`] gives the table counts and
+//! the size on disk that they report, read from the database's manifest.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
+use minicbor::{Decoder, Encoder};
 use surrealkv::{
-    ClockMode, Durability, LSMIterator as _, Mode, Options, ReadOptions, Transaction, Tree,
-    TreeBuilder,
+    ClockMode, CompactRangeOptions, Durability, LSMIterator as _, Mode, Options, ReadOptions,
+    Transaction, Tree, TreeBuilder, inspect::inspect_db_with_options,
 };
 
 use crate::{
+    clone::CLONES_DIR,
+    compaction::{CompactionCheck, CompactionReport, TableCounts, compaction_due},
     content::{ContentError, FETCH_DIR},
     identity::{CacheIdentity, IdentityDifference, IdentityKey, identity_differences_text},
+    outputs::OUTPUTS_DIR,
     records::{
-        Family, PositionKey, Record, RecordKey, SchemaKey, SchemaVersion, TaskId, database_key,
+        DeleteMarker, DeletedKey, Family, Generation, GenerationKey, JournalChange, JournalEntry,
+        JournalKey, LastCompacted, LastCompactedKey, PathKey, PositionKey, Record, RecordKey,
+        ResetMarker, SchemaKey, SchemaVersion, TaskId, database_key, path_prefix,
     },
+    stamp::{Stamp, StampError},
+    step::StepRecord,
 };
 
 /// The name of the database directory in the cache directory.
@@ -69,6 +110,12 @@ const WIPED_DIR: &str = "db.wiped";
 
 /// The name the fetch store's directory has while [`Store::wipe`] removes it.
 const WIPED_FETCH_DIR: &str = "fetch.wiped";
+
+/// The name the output CAS directory has while [`Store::wipe`] removes it.
+const WIPED_OUTPUTS_DIR: &str = "outputs.wiped";
+
+/// The name the clones' directory has while [`Store::wipe`] removes it.
+const WIPED_CLONES_DIR: &str = "clones.wiped";
 
 /// The number of immutable memory tables, and of level-0 files, at which `SurrealKV`
 /// would stall writes, as the store sets it: the largest number there is.
@@ -162,8 +209,16 @@ fn tree_options(path: PathBuf) -> Options {
 /// the files a run rewrote to its step record. Version 27 adds whether a command is
 /// interactive to the step specification, and the reason of an interactive command,
 /// which runs every time it is reached, to step records and to the explanations of
-/// step positions.
-pub const SCHEMA_VERSION: u32 = 28;
+/// step positions. Version 30 stores every value outside `meta/` in an envelope
+/// with the stamp, a `UUIDv7`, of when it was written, adds the generation,
+/// `meta/generation`, to the `meta/` family, and makes the build identity of step
+/// positions, task records and last writers a stamp taken when the build started.
+/// Version 31 adds the step metadata to every step record: when the last execution
+/// started, in Unix milliseconds, in place of the time the command ran, and the
+/// stamps of when it finished and of the last cache hit, the counts of executions
+/// and of hits, and the cumulative run time; the envelope's stamp of a step record
+/// is the later of its last execution and its last hit.
+pub const SCHEMA_VERSION: u32 = 31;
 
 /// Why a store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -257,6 +312,29 @@ pub enum StoreError {
         /// The database directory.
         path: PathBuf,
     },
+    /// The database has no schema version, and it was opened with
+    /// [`Store::open_existing_clone`], which never creates a database.
+    #[error("the cache clone's database at `{}` has no schema version", path.display())]
+    SchemaMissing {
+        /// The database directory.
+        path: PathBuf,
+    },
+    /// The database directory does not exist, and it was opened with
+    /// [`Store::open_existing_clone`], which never creates one.
+    #[error("the cache clone has no database directory at `{}`", path.display())]
+    DatabaseMissing {
+        /// The database directory that is missing.
+        path: PathBuf,
+    },
+    /// The size of the database directory could not be read.
+    #[error("cannot read the size of `{}` in the cache database", path.display())]
+    Size {
+        /// The file or directory that could not be read.
+        path: PathBuf,
+        /// The cause.
+        #[source]
+        source: io::Error,
+    },
     /// The database directory, or the fetch store's directory, could not be removed.
     #[error("cannot remove `{}` from the cache", path.display())]
     Wipe {
@@ -269,7 +347,35 @@ pub enum StoreError {
     /// The fetch store's content files could not be used.
     #[error(transparent)]
     Content(#[from] ContentError),
+    /// No stamp could be taken for a value.
+    #[error("cannot stamp a cache record")]
+    Stamp(#[from] StampError),
+    /// A stamp was asked of a key whose value carries none: a `meta/` key, or a key
+    /// of no family.
+    #[error(
+        "the cache database key `{}` holds no stamped value",
+        String::from_utf8_lossy(key)
+    )]
+    NotStamped {
+        /// The full database key.
+        key: Vec<u8>,
+    },
 }
+
+/// The stored value of a key outside `meta/`, as it is before its record is
+/// decoded: its stamp and the bytes of its record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawValue {
+    /// When the value was written.
+    pub stamp: Stamp,
+    /// The CBOR bytes of the record, without the envelope.
+    pub record: Vec<u8>,
+}
+
+/// The reset markers of a database, each directory with its stamp, as
+/// [`Txn::reset_markers`] read them once, for [`Txn::marker_with`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResetMarkers(Vec<(PathBuf, Stamp)>);
 
 /// How many entries of each family a set of cache entries holds, and how many tasks
 /// they belong to.
@@ -335,10 +441,15 @@ pub struct Store {
     tree: Tree,
     /// The runtime that drives the tree's commits and background work.
     runtime: StoreRuntime,
-    /// The database directory.
+    /// The database directory: `db` in the cache directory, or another directory
+    /// given to [`Store::open_at`].
     path: PathBuf,
-    /// The cache directory, which holds the database directory.
+    /// The cache directory, which holds `fetch/` and `outputs/`, and the canonical
+    /// database directory, `db`.
     cache_dir: PathBuf,
+    /// Whether every commit journals the keys it changed: true only for a store
+    /// opened with [`Store::open_clone`].
+    journaling: bool,
     /// Whether the tree has been closed.
     closed: bool,
 }
@@ -368,9 +479,285 @@ impl Store {
     /// identity, and another [`StoreError`] when the database cannot be created or
     /// opened.
     pub fn open(cache_dir: &Path) -> Result<Self, StoreError> {
-        let store = Self::open_tree(cache_dir)?;
-        store.check_stamp(&CacheIdentity::current())?;
+        Self::open_at(cache_dir, &cache_dir.join(DATABASE_DIR))
+    }
+
+    /// Opens the database in `database_dir`, creating it, with the current schema
+    /// version and the current [`CacheIdentity`], if it does not exist, and keeps
+    /// `cache_dir` as the root of the fetch store's directory, `fetch`, and of the
+    /// output files, `outputs`. [`Store::open`] is `open_at` with the `db` directory
+    /// of `cache_dir`; with another database directory, `open_at` does not create
+    /// `db` in `cache_dir`.
+    ///
+    /// The schema version and the identity are checked in `database_dir`, as
+    /// [`Store::open`] checks them.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::open`].
+    pub fn open_at(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        let store = Self::open_tree(cache_dir, database_dir)?;
+        store.check_stamp(&CacheIdentity::current(), true)?;
         Ok(store)
+    }
+
+    /// Opens the database of a cache clone in `database_dir`, as [`Store::open_at`]
+    /// does, and journals every later commit: each commit also writes, in the same
+    /// transaction, a `journal/<database key>` entry for every key it put or deleted,
+    /// with whether its last change was a write or a delete. The schema version and
+    /// the identity are checked before journaling starts, so a newly created
+    /// database journals neither.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::open`].
+    pub fn open_clone(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::open_at(cache_dir, database_dir)?;
+        store.journaling = true;
+        Ok(store)
+    }
+
+    /// Opens the database of an existing cache clone in `database_dir`, as
+    /// [`Store::open_clone`] does, but never creates a database: the merge of a clone
+    /// opens it with this. The schema version and the identity are checked as
+    /// [`Store::open`] checks them, and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::DatabaseMissing`] when `database_dir` is not a directory,
+    /// [`StoreError::SchemaMissing`] when the database holds no schema version, and
+    /// otherwise as for [`Store::open`].
+    pub fn open_existing_clone(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        if !database_dir.is_dir() {
+            return Err(StoreError::DatabaseMissing {
+                path: database_dir.to_path_buf(),
+            });
+        }
+        let mut store = Self::open_tree(cache_dir, database_dir)?;
+        store.check_stamp(&CacheIdentity::current(), false)?;
+        store.journaling = true;
+        Ok(store)
+    }
+
+    /// Whether this store journals its commits, because it was opened with
+    /// [`Store::open_clone`].
+    #[must_use]
+    pub const fn is_clone(&self) -> bool {
+        self.journaling
+    }
+
+    /// Every journal entry, by the full database key of the entry it names, with the
+    /// stamp of the change, in key order. A store that never journaled has none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// an entry cannot be decoded.
+    pub fn journal(&self) -> Result<Vec<(Vec<u8>, Stamp, JournalEntry)>, StoreError> {
+        Ok(self
+            .read()?
+            .scan_stamped::<JournalEntry>(&[])?
+            .into_iter()
+            .map(|(JournalKey(key), stamp, entry)| (key, stamp, entry))
+            .collect())
+    }
+
+    /// The generation of the database, `meta/generation`: the stamp written in the
+    /// transaction that created it. Every database of this schema version has one;
+    /// `None` only for a database that lacks it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// the generation cannot be decoded.
+    pub fn generation(&self) -> Result<Option<Stamp>, StoreError> {
+        Ok(self
+            .read()?
+            .get::<Generation>(&GenerationKey)?
+            .map(|generation| generation.stamp))
+    }
+
+    /// The newest stamp of the markers that apply to the full database key `key` on
+    /// this store, in a read transaction; see [`Txn::marker_for`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`Txn::marker_for`].
+    pub fn marker_for(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+    ) -> Result<Option<Stamp>, StoreError> {
+        self.read()?.marker_for(key, record)
+    }
+
+    /// Removes every delete marker and every reset marker, in one transaction, and
+    /// returns how many it removed. Its caller decides when no older value can
+    /// arrive any more: when no clone exists.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Conflict`] and [`StoreError::Database`] as for [`Txn::commit`];
+    /// then nothing is removed.
+    pub fn prune_markers(&self) -> Result<usize, StoreError> {
+        let mut txn = self.write()?;
+        let mut removed = 0_usize;
+        for family in [Family::Deleted, Family::Reset] {
+            for rest in txn.raw_keys(family)? {
+                let mut key = family.prefix().to_vec();
+                key.extend_from_slice(&rest);
+                txn.inner.delete(&key)?;
+                removed = removed.saturating_add(1);
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
+    }
+
+    /// The table counts of the database, from its manifest, and the size on disk of
+    /// every file in its directory.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the manifest cannot be read, and
+    /// [`StoreError::Size`] when a file's size cannot be.
+    pub fn table_counts(&self) -> Result<TableCounts, StoreError> {
+        let info = inspect_db_with_options(&self.path, &tree_options(self.path.clone()))?;
+        let level0 = info
+            .levels
+            .iter()
+            .find(|level| level.level == 0)
+            .map_or(0, |level| level.table_count);
+        Ok(TableCounts {
+            level0,
+            total: info.total_tables,
+            disk_bytes: disk_size(&self.path)?,
+        })
+    }
+
+    /// The number of tables of the top level, L0, of the database.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::table_counts`].
+    pub fn level0_tables(&self) -> Result<usize, StoreError> {
+        Ok(self.table_counts()?.level0)
+    }
+
+    /// The number of tables of every level of the database.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::table_counts`].
+    pub fn table_count(&self) -> Result<usize, StoreError> {
+        Ok(self.table_counts()?.total)
+    }
+
+    /// The bytes of every file in the database directory.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Size`] when a file's size cannot be read.
+    pub fn disk_size(&self) -> Result<u64, StoreError> {
+        disk_size(&self.path)
+    }
+
+    /// When the database was last compacted, `meta/last-compacted`, in Unix
+    /// milliseconds; `None` when it never was.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// the record cannot be decoded.
+    pub fn last_compacted(&self) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .read()?
+            .get::<LastCompacted>(&LastCompactedKey)?
+            .map(|last| last.unix_millis))
+    }
+
+    /// Compacts the whole database: writes `meta/last-compacted` with the current
+    /// time, then compacts every key down to the last level with the memory table
+    /// flushed first, so the write of `last-compacted` is compacted in and the space of
+    /// deleted keys is freed. Live clones keep reading their own links to the old
+    /// tables. Returns the table counts and sizes before and after, and the time it
+    /// took.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stamp`] when the clock cannot be read, [`StoreError::Conflict`]
+    /// and [`StoreError::Database`] when `last-compacted` cannot be written or the
+    /// compaction fails, and the errors of [`Store::table_counts`].
+    pub fn compact(&self) -> Result<CompactionReport, StoreError> {
+        let before = self.table_counts()?;
+        let started = Instant::now();
+        self.write_last_compacted(Stamp::now()?.millis())?;
+        let options = CompactRangeOptions {
+            flush_memtable: true,
+            target_level: None,
+            rewrite_bottommost: true,
+        };
+        // The compaction is blocking file I/O; it runs in the store's runtime so that
+        // any task it wakes has a runtime.
+        wait_for(&self.runtime, async {
+            self.tree.compact_range(None, None, &options)
+        })??;
+        let elapsed = started.elapsed();
+        Ok(CompactionReport {
+            before,
+            after: self.table_counts()?,
+            elapsed,
+        })
+    }
+
+    /// The compaction check of the merge path: first removes every marker, with
+    /// [`Store::prune_markers`], when `no_clone_exists` says that `<cache>/clones/`
+    /// holds no clone at all, because then no older value can arrive; then compacts,
+    /// with [`Store::compact`], when [`compaction_due`] says so for the L0 table count
+    /// and `meta/last-compacted`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Store::prune_markers`], [`Store::last_compacted`] and
+    /// [`Store::compact`].
+    pub fn compact_if_due(
+        &self,
+        no_clone_exists: bool,
+    ) -> Result<CompactionCheck, StoreError> {
+        let markers_pruned = if no_clone_exists {
+            self.prune_markers()?
+        } else {
+            0
+        };
+        let due = compaction_due(
+            self.level0_tables()?,
+            self.last_compacted()?,
+            Stamp::now()?.millis(),
+        );
+        let compaction = if due { Some(self.compact()?) } else { None };
+        Ok(CompactionCheck {
+            compaction,
+            markers_pruned,
+        })
+    }
+
+    /// Writes `meta/last-compacted` with `unix_millis`.
+    fn write_last_compacted(
+        &self,
+        unix_millis: u64,
+    ) -> Result<(), StoreError> {
+        let mut txn = self.write()?;
+        txn.put(&LastCompactedKey, &LastCompacted { unix_millis })?;
+        txn.commit()
     }
 
     /// Counts the entries of the database in the `db` directory of `cache_dir`,
@@ -389,7 +776,7 @@ impl Store {
                 ..Inventory::default()
             });
         }
-        let store = Self::open_tree(cache_dir)?;
+        let store = Self::open_tree(cache_dir, &cache_dir.join(DATABASE_DIR))?;
         let inventory = {
             let txn = store.read()?;
             let schema_version = txn
@@ -436,12 +823,14 @@ impl Store {
         Ok(inventory)
     }
 
-    /// Wipes the whole cache database in the `db` directory of `cache_dir`, whatever
-    /// its schema version and identity, and then the fetch store's directory,
-    /// `fetch`, with its content files and git repositories; the next
-    /// [`Store::open`] creates an empty database, stamped with the current identity.
-    /// The caller holds the cache lock, so no process has the database or the fetch
-    /// store open.
+    /// Wipes the whole cache: first the clones' directory, `clones`, unread, then
+    /// the database in the `db` directory of `cache_dir`, whatever its schema version
+    /// and identity, then the fetch store's directory, `fetch`, with its content
+    /// files and git repositories, and the output CAS, `outputs`; the next
+    /// [`Store::open`] creates an empty database, stamped with the current identity
+    /// and a new generation.
+    /// The caller holds `clones.lock` exclusively and the cache lock, so no clone is
+    /// live and no process has the database or the fetch store open.
     ///
     /// Each directory is first renamed, in one step, so a crash during the removal
     /// leaves no partial database or fetch store behind, only a directory that the
@@ -451,14 +840,26 @@ impl Store {
     ///
     /// [`StoreError::Wipe`] when a directory cannot be renamed or removed.
     pub fn wipe(cache_dir: &Path) -> Result<(), StoreError> {
+        wipe_dir(
+            &cache_dir.join(CLONES_DIR),
+            &cache_dir.join(WIPED_CLONES_DIR),
+        )?;
         wipe_dir(&cache_dir.join(DATABASE_DIR), &cache_dir.join(WIPED_DIR))?;
-        wipe_dir(&cache_dir.join(FETCH_DIR), &cache_dir.join(WIPED_FETCH_DIR))
+        wipe_dir(&cache_dir.join(FETCH_DIR), &cache_dir.join(WIPED_FETCH_DIR))?;
+        wipe_dir(
+            &cache_dir.join(OUTPUTS_DIR),
+            &cache_dir.join(WIPED_OUTPUTS_DIR),
+        )
     }
 
-    /// Opens the database in the `db` directory of `cache_dir`, creating it if it does
-    /// not exist, without checking or writing the schema version.
-    fn open_tree(cache_dir: &Path) -> Result<Self, StoreError> {
-        let path = cache_dir.join(DATABASE_DIR);
+    /// Opens the database in `database_dir`, creating it if it does not exist,
+    /// without checking or writing the schema version; `cache_dir` is the root of
+    /// `fetch` and `outputs`.
+    fn open_tree(
+        cache_dir: &Path,
+        database_dir: &Path,
+    ) -> Result<Self, StoreError> {
+        let path = database_dir.to_path_buf();
         fs::create_dir_all(&path).map_err(|source| {
             StoreError::CreateDir {
                 path: path.clone(),
@@ -482,17 +883,20 @@ impl Store {
             path,
             cache_dir: cache_dir.to_path_buf(),
             closed: false,
+            journaling: false,
         })
     }
 
-    /// The database directory.
+    /// The database directory: `db` in the cache directory, unless the store was
+    /// opened with another one by [`Store::open_at`].
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The cache directory, which holds the database directory and the fetch
-    /// store's directory.
+    /// The cache directory, which holds the fetch store's directory, the output
+    /// files and the canonical database directory, whatever directory this store's
+    /// database is in.
     #[must_use]
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
@@ -507,6 +911,7 @@ impl Store {
         Ok(Txn {
             store: self,
             inner: self.tree.begin_with_mode(Mode::ReadOnly)?,
+            changes: BTreeMap::new(),
         })
     }
 
@@ -519,6 +924,7 @@ impl Store {
         Ok(Txn {
             store: self,
             inner: self.tree.begin_with_mode(Mode::ReadWrite)?,
+            changes: BTreeMap::new(),
         })
     }
 
@@ -541,16 +947,32 @@ impl Store {
         Ok(())
     }
 
-    /// Writes the schema version and `current`, the identity of this process, into a
-    /// new database, in one transaction, or checks the version of an existing one
-    /// first and then its identity against `current`.
+    /// Hands the write-ahead log to the disk and waits until it is there, so every
+    /// committed record survives a crash of the machine; the merge of a clone syncs
+    /// the canonical database this way before it deletes the clone.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the log cannot be written or synced.
+    pub fn sync(&self) -> Result<(), StoreError> {
+        self.tree.flush_wal(true)?;
+        Ok(())
+    }
+
+    /// Writes the schema version, `current`, the identity of this process, and a new
+    /// generation into a new database, in one transaction, when `create` is true, or
+    /// checks the version of an existing one first and then its identity against
+    /// `current`.
     ///
     /// A database of this schema version always gets its identity in the transaction
     /// that creates it, so one that has none is refused: kizz cannot tell whose
-    /// cache it is, and only `kizz cache reset --all` makes it usable again.
+    /// cache it is, and only `kizz cache reset --all` makes it usable again. A
+    /// database without a schema version is refused with
+    /// [`StoreError::SchemaMissing`] when `create` is false, and nothing is written.
     fn check_stamp(
         &self,
         current: &CacheIdentity,
+        create: bool,
     ) -> Result<(), StoreError> {
         let mut txn = self.write()?;
         match txn.get::<SchemaVersion>(&SchemaKey)? {
@@ -564,11 +986,19 @@ impl Store {
                     expected: SCHEMA_VERSION,
                 });
             },
+            None if !create => {
+                return Err(StoreError::SchemaMissing {
+                    path: self.path.clone(),
+                });
+            },
             None => {
                 txn.put(&SchemaKey, &SchemaVersion {
                     version: SCHEMA_VERSION,
                 })?;
                 txn.put(&IdentityKey, current)?;
+                txn.put(&GenerationKey, &Generation {
+                    stamp: Stamp::now()?,
+                })?;
                 return txn.commit();
             },
         }
@@ -587,6 +1017,25 @@ impl Store {
             })
         }
     }
+}
+
+/// The bytes of every file under `path`, without following symbolic links;
+/// saturating.
+fn disk_size(path: &Path) -> Result<u64, StoreError> {
+    let size_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| StoreError::Size { path, source }
+    };
+    let metadata = fs::symlink_metadata(path).map_err(size_error(path))?;
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0_u64;
+    for entry in fs::read_dir(path).map_err(size_error(path))? {
+        let entry = entry.map_err(size_error(path))?;
+        total = total.saturating_add(disk_size(&entry.path())?);
+    }
+    Ok(total)
 }
 
 /// Removes the directory `path`, after renaming it to `wiped`, and first removes
@@ -634,6 +1083,9 @@ pub struct Txn<'s> {
     store: &'s Store,
     /// The `SurrealKV` transaction.
     inner: Transaction,
+    /// The last change of each key the transaction put or deleted, with its stamp, by
+    /// its full database key, which [`Txn::commit`] journals when the store journals.
+    changes: BTreeMap<Vec<u8>, (JournalChange, Stamp)>,
 }
 
 impl std::fmt::Debug for Txn<'_> {
@@ -660,30 +1112,132 @@ impl Txn<'_> {
     ) -> Result<Option<R>, StoreError> {
         self.inner
             .get(database_key::<R>(key))?
-            .map(|bytes| decode::<R>(&bytes))
+            .map(|bytes| decode_value::<R>(&bytes).map(|(_, record)| record))
+            .transpose()
+    }
+
+    /// The record of type `R` at `key`, if there is one, with the stamp of when it
+    /// was written.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a record of the `meta/` family, which carries
+    /// no stamp, [`StoreError::Database`] when the read fails, and
+    /// [`StoreError::Decode`] when the stored value cannot be decoded.
+    pub fn get_stamped<R: Record>(
+        &self,
+        key: &R::Key,
+    ) -> Result<Option<(Stamp, R)>, StoreError> {
+        let key = database_key::<R>(key);
+        if !R::FAMILY.is_stamped() {
+            return Err(StoreError::NotStamped { key });
+        }
+        self.inner
+            .get(key)?
+            .map(|bytes| {
+                let (stamp, record) = decode_value::<R>(&bytes)?;
+                stamp
+                    .map(|stamp| (stamp, record))
+                    .ok_or(StoreError::NotStamped { key: Vec::new() })
+            })
+            .transpose()
+    }
+
+    /// The stamp and the record's bytes of the value at the full database key
+    /// `key`, of any family outside `meta/`, if there is one, without decoding the
+    /// record, so a caller reads the stamp of any value without knowing its type.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a `meta/` key or a key of no family,
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// the envelope cannot be decoded.
+    pub fn get_raw(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<RawValue>, StoreError> {
+        let Some(family) = Family::of_key(key).filter(|family| family.is_stamped()) else {
+            return Err(StoreError::NotStamped { key: key.to_vec() });
+        };
+        self.inner
+            .get(key)?
+            .map(|bytes| {
+                let (stamp, record) = open_envelope(&bytes)
+                    .map_err(|source| StoreError::Decode { family, source })?;
+                Ok(RawValue {
+                    stamp,
+                    record: record.to_vec(),
+                })
+            })
             .transpose()
     }
 
     /// Writes `record` at `key`, replacing any record there, when the transaction
-    /// commits.
+    /// commits. A record outside `meta/` gets its own stamp ([`Record::own_stamp`])
+    /// when it holds one, and otherwise the next stamp of the process's generator.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Encode`] when the record cannot be encoded, and
-    /// [`StoreError::Database`] when the transaction is read-only.
+    /// [`StoreError::Stamp`] when no stamp can be taken, [`StoreError::Encode`] when
+    /// the record cannot be encoded, and [`StoreError::Database`] when the
+    /// transaction is read-only.
     pub fn put<R: Record>(
         &mut self,
         key: &R::Key,
         record: &R,
     ) -> Result<(), StoreError> {
-        let bytes = minicbor::to_vec(record).map_err(|error| {
-            StoreError::Encode {
-                family: R::FAMILY,
-                message: error.to_string(),
+        let stamp = if R::FAMILY.is_stamped() {
+            Some(match record.own_stamp() {
+                Some(stamp) => stamp,
+                None => Stamp::now()?,
+            })
+        } else {
+            None
+        };
+        self.put_value(key, record, stamp)
+    }
+
+    /// Writes `record` at `key` with the caller's `stamp`, replacing any record
+    /// there, when the transaction commits, as the merge and the step records do.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a record of the `meta/` family, which carries
+    /// no stamp, [`StoreError::Encode`] when the record cannot be encoded, and
+    /// [`StoreError::Database`] when the transaction is read-only.
+    pub fn put_stamped<R: Record>(
+        &mut self,
+        key: &R::Key,
+        record: &R,
+        stamp: Stamp,
+    ) -> Result<(), StoreError> {
+        if !R::FAMILY.is_stamped() {
+            return Err(StoreError::NotStamped {
+                key: database_key::<R>(key),
+            });
+        }
+        self.put_value(key, record, Some(stamp))
+    }
+
+    /// Writes `record` at `key`, in an envelope with `stamp` when there is one. On a
+    /// store that does not journal, the canonical database, the write also removes
+    /// the key's delete marker, if there is one, in the same transaction.
+    fn put_value<R: Record>(
+        &mut self,
+        key: &R::Key,
+        record: &R,
+        stamp: Option<Stamp>,
+    ) -> Result<(), StoreError> {
+        let bytes = encode_value(record, stamp)?;
+        let key = database_key::<R>(key);
+        self.inner.set(&key, bytes)?;
+        if !self.store.journaling && is_marked_family(R::FAMILY) {
+            let marker = database_key::<DeleteMarker>(&DeletedKey(key.clone()));
+            if self.inner.get(&marker)?.is_some() {
+                self.inner.delete(&marker)?;
             }
-        })?;
-        self.inner.set(database_key::<R>(key), bytes)?;
-        Ok(())
+        }
+        self.note(key, JournalChange::Written, stamp)
     }
 
     /// Deletes the record of type `R` at `key`, if there is one, when the transaction
@@ -691,12 +1245,271 @@ impl Txn<'_> {
     ///
     /// # Errors
     ///
-    /// [`StoreError::Database`] when the transaction is read-only.
+    /// [`StoreError::Database`] when the transaction is read-only, and, on a store
+    /// that journals, [`StoreError::Stamp`] when no stamp can be taken for the
+    /// delete.
     pub fn delete<R: Record>(
         &mut self,
         key: &R::Key,
     ) -> Result<(), StoreError> {
-        self.inner.delete(database_key::<R>(key))?;
+        let key = database_key::<R>(key);
+        self.inner.delete(&key)?;
+        self.note(key, JournalChange::Deleted, None)
+    }
+
+    /// Deletes the record of type `R` at `key`, as [`Txn::delete`] does, and on a
+    /// store that does not journal, the canonical database, writes the key's delete
+    /// marker, `deleted/<database key>`, with a new stamp, in the same transaction,
+    /// as `kizz cache clean` and a path reset do for every key they remove. A clone
+    /// writes no marker: its journal records the delete, and the merge writes the
+    /// marker of a delete it applies.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Stamp`] when no stamp can be taken, [`StoreError::Encode`] when
+    /// the marker cannot be encoded, and [`StoreError::Database`] when the
+    /// transaction is read-only.
+    pub fn delete_marked<R: Record>(
+        &mut self,
+        key: &R::Key,
+    ) -> Result<(), StoreError> {
+        let database_key = database_key::<R>(key);
+        self.delete::<R>(key)?;
+        if !self.store.journaling {
+            self.put_value(
+                &DeletedKey(database_key),
+                &DeleteMarker,
+                Some(Stamp::now()?),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The newest stamp of the markers that apply to the full database key `key`, or
+    /// `None` when none does: the key's own delete marker, and for a key of a family
+    /// keyed by absolute paths, the reset markers of the directories that a path
+    /// reset of theirs would remove the key for, as `kizz_core::cleanup::plan_reset`
+    /// selects them:
+    ///
+    /// * a step position, a task record or learned order, when the task's `kizz.md` is in
+    ///   the directory or under it, compared by path components;
+    /// * a last writer, when its path is under the directory, the directory itself
+    ///   excluded;
+    /// * a destination record, when its directory is the directory or under it;
+    /// * a step record, through its owners, when it has an owner and every owner is a
+    ///   task under the directory, read from `record`, the bytes of the step record whose
+    ///   key it is, such as a clone's value; without `record`, only its delete marker
+    ///   applies.
+    ///
+    /// No reset marker applies to the other families. `record` is read only for a
+    /// step record.
+    ///
+    /// It reads every reset marker of the database for each call; the merge, which
+    /// checks many keys while no reset marker can change, reads them once and checks
+    /// each key by the same rule.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, [`StoreError::MalformedKey`] when
+    /// a reset marker's key cannot be decoded, and [`StoreError::Decode`] when a
+    /// marker or `record` cannot be decoded.
+    pub fn marker_for(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+    ) -> Result<Option<Stamp>, StoreError> {
+        self.newest_marker(key, record, None)
+    }
+
+    /// Every reset marker of the database, with its directory and stamp, read once,
+    /// for [`Txn::marker_with`]. The list stays right only while no reset marker can
+    /// be written: a reset marker is written only under `kizz.lock`, so a caller
+    /// that holds `kizz.lock` for as long as it uses the list, as the merge does,
+    /// sees no change.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, [`StoreError::MalformedKey`] when
+    /// a reset marker's key cannot be decoded, and [`StoreError::Decode`] when a
+    /// marker cannot be decoded.
+    pub(crate) fn reset_markers(&self) -> Result<ResetMarkers, StoreError> {
+        Ok(ResetMarkers(
+            self.scan_stamped::<ResetMarker>(&[])?
+                .into_iter()
+                .map(|(PathKey(dir), stamp, ResetMarker)| (dir, stamp))
+                .collect(),
+        ))
+    }
+
+    /// As [`Txn::marker_for`], with the reset markers taken from `resets`, read
+    /// earlier by [`Txn::reset_markers`], instead of from the database; the key's
+    /// delete marker is still read from the database. When `resets` is empty, no
+    /// reset marker can apply, and a step record's `record` is not decoded.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] when the read fails, and [`StoreError::Decode`] when
+    /// the delete marker cannot be decoded, or `record` when it is read.
+    pub(crate) fn marker_with(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+        resets: &ResetMarkers,
+    ) -> Result<Option<Stamp>, StoreError> {
+        self.newest_marker(key, record, Some(resets))
+    }
+
+    /// The rule of [`Txn::marker_for`], with the reset markers from `resets` when
+    /// given, and else read from the database.
+    fn newest_marker(
+        &self,
+        key: &[u8],
+        record: Option<&[u8]>,
+        resets: Option<&ResetMarkers>,
+    ) -> Result<Option<Stamp>, StoreError> {
+        let mut newest = self
+            .get_stamped::<DeleteMarker>(&DeletedKey(key.to_vec()))?
+            .map(|(stamp, DeleteMarker)| stamp);
+        if resets.is_some_and(|resets| resets.0.is_empty()) {
+            return Ok(newest);
+        }
+        let Some(family) = Family::of_key(key) else {
+            return Ok(newest);
+        };
+        let rest = key.get(family.prefix().len()..).unwrap_or_default();
+        let covered: Box<dyn Fn(&Path) -> bool + '_> = match family {
+            Family::Position => {
+                let Some(position) = PositionKey::decode_key(rest) else {
+                    return Ok(newest);
+                };
+                Box::new(move |dir| position.task.file.starts_with(dir))
+            },
+            Family::Task | Family::Order => {
+                let Some(task) = TaskId::decode_key(rest) else {
+                    return Ok(newest);
+                };
+                Box::new(move |dir| task.file.starts_with(dir))
+            },
+            Family::Writer => Box::new(move |dir| rest.starts_with(&path_prefix(dir))),
+            Family::Destination => {
+                let Some(PathKey(path)) = PathKey::decode_key(rest) else {
+                    return Ok(newest);
+                };
+                Box::new(move |dir| path.starts_with(dir))
+            },
+            Family::Step => {
+                let Some(record) = record else {
+                    return Ok(newest);
+                };
+                let owners = decode::<StepRecord>(record)?.owners;
+                if owners.is_empty() {
+                    return Ok(newest);
+                }
+                Box::new(move |dir| owners.iter().all(|owner| owner.file.starts_with(dir)))
+            },
+            Family::Meta | Family::Source | Family::Journal | Family::Deleted | Family::Reset => {
+                return Ok(newest);
+            },
+        };
+        let mut consider = |dir: &Path, stamp: Stamp| {
+            if covered(dir) && newest.is_none_or(|newest| stamp > newest) {
+                newest = Some(stamp);
+            }
+        };
+        match resets {
+            Some(resets) => {
+                for (dir, stamp) in &resets.0 {
+                    consider(dir, *stamp);
+                }
+            },
+            None => {
+                for (PathKey(dir), stamp, ResetMarker) in self.scan_stamped::<ResetMarker>(&[])? {
+                    consider(&dir, stamp);
+                }
+            },
+        }
+        Ok(newest)
+    }
+
+    /// Writes `value`, a stamp and the bytes of a record as [`Txn::get_raw`] gives
+    /// them, at the full database key `key`, replacing any value there, and removes
+    /// the key's delete marker, if there is one, in the same transaction: a winning
+    /// write of a merge, which keeps the clone's stamp. It writes no journal entry.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a key of a family that the merge never writes:
+    /// `meta/`, the journal, the markers, or no family; [`StoreError::Encode`] when
+    /// the envelope cannot be encoded, and [`StoreError::Database`] when the
+    /// transaction is read-only.
+    pub(crate) fn put_raw(
+        &mut self,
+        key: &[u8],
+        value: &RawValue,
+    ) -> Result<(), StoreError> {
+        let family = merged_family(key)?;
+        let mut encoder = Encoder::new(Vec::new());
+        encoder
+            .array(2)
+            .and_then(|encoder| encoder.encode(value.stamp))
+            .map_err(|error| {
+                StoreError::Encode {
+                    family,
+                    message: error.to_string(),
+                }
+            })?;
+        let mut bytes = encoder.into_writer();
+        bytes.extend_from_slice(&value.record);
+        self.inner.set(key, bytes)?;
+        let marker = database_key::<DeleteMarker>(&DeletedKey(key.to_vec()));
+        if self.inner.get(&marker)?.is_some() {
+            self.inner.delete(&marker)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the value at the full database key `key`, if there is one, and
+    /// writes the key's delete marker with `stamp` in the same transaction: a
+    /// winning delete of a merge, which keeps the stamp of the clone's delete. It
+    /// writes no journal entry.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for a key of a family that the merge never
+    /// deletes, as for [`Txn::put_raw`]; [`StoreError::Encode`] when the marker
+    /// cannot be encoded, and [`StoreError::Database`] when the transaction is
+    /// read-only.
+    pub(crate) fn delete_raw(
+        &mut self,
+        key: &[u8],
+        stamp: Stamp,
+    ) -> Result<(), StoreError> {
+        merged_family(key)?;
+        self.inner.delete(key)?;
+        let marker = encode_value(&DeleteMarker, Some(stamp))?;
+        self.inner.set(
+            database_key::<DeleteMarker>(&DeletedKey(key.to_vec())),
+            marker,
+        )?;
+        Ok(())
+    }
+
+    /// Notes `change` as the last change of the full database key `key`, with
+    /// `stamp`, or a new stamp when there is none, for the journal of a store that
+    /// journals.
+    fn note(
+        &mut self,
+        key: Vec<u8>,
+        change: JournalChange,
+        stamp: Option<Stamp>,
+    ) -> Result<(), StoreError> {
+        if self.store.journaling {
+            let stamp = match stamp {
+                Some(stamp) => stamp,
+                None => Stamp::now()?,
+            };
+            self.changes.insert(key, (change, stamp));
+        }
         Ok(())
     }
 
@@ -711,6 +1524,49 @@ impl Txn<'_> {
         &self,
         prefix: &[u8],
     ) -> Result<Vec<(R::Key, R)>, StoreError> {
+        let mut records = Vec::new();
+        self.scan_values::<R>(prefix, |key, _, record| records.push((key, record)))?;
+        Ok(records)
+    }
+
+    /// Every record of type `R` outside `meta/` whose key, after the family prefix,
+    /// starts with `prefix`, with its stamp, in key order.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotStamped`] for the `meta/` family, and as for [`Txn::scan`].
+    pub fn scan_stamped<R: Record>(
+        &self,
+        prefix: &[u8],
+    ) -> Result<Vec<(R::Key, Stamp, R)>, StoreError> {
+        if !R::FAMILY.is_stamped() {
+            return Err(StoreError::NotStamped {
+                key: R::FAMILY.prefix().to_vec(),
+            });
+        }
+        let mut records = Vec::new();
+        let mut missing = false;
+        self.scan_values::<R>(prefix, |key, stamp, record| {
+            match stamp {
+                Some(stamp) => records.push((key, stamp, record)),
+                None => missing = true,
+            }
+        })?;
+        if missing {
+            return Err(StoreError::NotStamped {
+                key: R::FAMILY.prefix().to_vec(),
+            });
+        }
+        Ok(records)
+    }
+
+    /// Calls `each` with every key, stamp and record of type `R` whose key, after the
+    /// family prefix, starts with `prefix`, in key order.
+    fn scan_values<R: Record>(
+        &self,
+        prefix: &[u8],
+        mut each: impl FnMut(R::Key, Option<Stamp>, R),
+    ) -> Result<(), StoreError> {
         let family = R::FAMILY.prefix();
         let mut start = family.to_vec();
         start.extend_from_slice(prefix);
@@ -718,7 +1574,6 @@ impl Txn<'_> {
         options.set_iterate_upper_bound(prefix_end(&start));
         options.set_iterate_lower_bound(Some(start));
         let mut iter = self.inner.range_with_options(&options)?;
-        let mut records = Vec::new();
         let mut valid = iter.seek_first()?;
         while valid {
             let key = iter
@@ -727,11 +1582,11 @@ impl Txn<'_> {
                 .strip_prefix(family)
                 .and_then(R::Key::decode_key)
                 .ok_or(StoreError::MalformedKey { family: R::FAMILY })?;
-            let record = decode::<R>(&iter.value()?)?;
-            records.push((key, record));
+            let (stamp, record) = decode_value::<R>(&iter.value()?)?;
+            each(key, stamp, record);
             valid = iter.next()?;
         }
-        Ok(records)
+        Ok(())
     }
 
     /// The key of every entry of `family`, after the family prefix, in key order,
@@ -756,14 +1611,22 @@ impl Txn<'_> {
         Ok(keys)
     }
 
-    /// Commits every change of the transaction, or none of them.
+    /// Commits every change of the transaction, or none of them. On a store that
+    /// journals, the same commit writes a journal entry for every key the
+    /// transaction put or deleted, in an envelope with the stamp of its last change.
     ///
     /// # Errors
     ///
     /// [`StoreError::Conflict`] when a concurrent transaction committed a change to a
-    /// record this one wrote, and [`StoreError::Database`] when the commit fails; in
-    /// both cases nothing was written.
+    /// record this one wrote, [`StoreError::Encode`] when a journal entry cannot be
+    /// encoded, and [`StoreError::Database`] when the commit fails; in every case
+    /// nothing was written.
     pub fn commit(mut self) -> Result<(), StoreError> {
+        for (key, (change, stamp)) in std::mem::take(&mut self.changes) {
+            let bytes = encode_value(&JournalEntry { change }, Some(stamp))?;
+            self.inner
+                .set(database_key::<JournalEntry>(&JournalKey(key)), bytes)?;
+        }
         self.inner.set_durability(Durability::Eventual);
         match wait_for(&self.store.runtime, self.inner.commit())? {
             Ok(()) => {},
@@ -828,7 +1691,59 @@ fn wait_for<F: Future>(
     Ok(runtime.block_on(future))
 }
 
-/// Decodes a stored record of type `R`.
+/// Encodes `record` as it is stored: bare without a stamp, and in an envelope, a
+/// CBOR array of `stamp` and the record, with one.
+fn encode_value<R: Record>(
+    record: &R,
+    stamp: Option<Stamp>,
+) -> Result<Vec<u8>, StoreError> {
+    let encode = || {
+        let mut encoder = Encoder::new(Vec::new());
+        if let Some(stamp) = stamp {
+            encoder.array(2)?.encode(stamp)?;
+        }
+        encoder.encode(record)?;
+        Ok::<_, minicbor::encode::Error<std::convert::Infallible>>(encoder.into_writer())
+    };
+    encode().map_err(|error| {
+        StoreError::Encode {
+            family: R::FAMILY,
+            message: error.to_string(),
+        }
+    })
+}
+
+/// Decodes a stored value of type `R`: with the stamp of its envelope for a family
+/// outside `meta/`, and bare, with no stamp, for `meta/`.
+fn decode_value<R: Record>(bytes: &[u8]) -> Result<(Option<Stamp>, R), StoreError> {
+    if !R::FAMILY.is_stamped() {
+        return Ok((None, decode::<R>(bytes)?));
+    }
+    let (stamp, record) = open_envelope(bytes).map_err(|source| {
+        StoreError::Decode {
+            family: R::FAMILY,
+            source,
+        }
+    })?;
+    Ok((Some(stamp), decode::<R>(record)?))
+}
+
+/// The stamp of the envelope `bytes` and the bytes of the record in it.
+fn open_envelope(bytes: &[u8]) -> Result<(Stamp, &[u8]), minicbor::decode::Error> {
+    let mut decoder = Decoder::new(bytes);
+    if decoder.array()? != Some(2) {
+        return Err(minicbor::decode::Error::message(
+            "a stamped value is an array of a stamp and a record",
+        ));
+    }
+    let stamp: Stamp = decoder.decode()?;
+    let record = bytes
+        .get(decoder.position()..)
+        .ok_or_else(minicbor::decode::Error::end_of_input)?;
+    Ok((stamp, record))
+}
+
+/// Decodes a bare stored record of type `R`.
 fn decode<R: Record>(bytes: &[u8]) -> Result<R, StoreError> {
     minicbor::decode(bytes).map_err(|source| {
         StoreError::Decode {
@@ -849,6 +1764,23 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Whether a key of `family` can have a delete marker: the families that
+/// `kizz cache clean`, a path reset and a merge remove keys of.
+const fn is_marked_family(family: Family) -> bool {
+    !matches!(
+        family,
+        Family::Meta | Family::Journal | Family::Deleted | Family::Reset
+    )
+}
+
+/// The family of the full database key `key` when a merge writes or deletes keys of
+/// it: every family that can have a delete marker.
+fn merged_family(key: &[u8]) -> Result<Family, StoreError> {
+    Family::of_key(key)
+        .filter(|family| is_marked_family(*family))
+        .ok_or_else(|| StoreError::NotStamped { key: key.to_vec() })
 }
 
 /// Unit tests for the parts of the store that need no database.
@@ -1011,8 +1943,8 @@ mod tests {
             let mut txn = store.write().unwrap();
             txn.put(&IdentityKey, &stored).unwrap();
             txn.commit().unwrap();
-            store.check_stamp(&stored).unwrap();
-            let error = store.check_stamp(&current).unwrap_err();
+            store.check_stamp(&stored, true).unwrap();
+            let error = store.check_stamp(&current, true).unwrap_err();
             let message = error.to_string();
             match error {
                 StoreError::IdentityMismatch { path, differences } => {
@@ -1035,11 +1967,11 @@ mod tests {
         }
     }
 
-    /// Version 27 adds whether a command is interactive and the interactive reason,
-    /// after version 26 added the access kinds and the old and new values of changes.
+    /// Version 31 adds the step metadata to step records, after version 30 stored
+    /// every value outside `meta/` with a stamp and added the generation.
     #[test]
-    fn schema_version_27_records_the_interactive_flag_and_reason() {
-        assert_eq!(SCHEMA_VERSION, 28);
+    fn schema_version_31_adds_the_step_metadata() {
+        assert_eq!(SCHEMA_VERSION, 31);
     }
 
     /// The store's thresholds keep write pacing from running: `SurrealKV` paces a

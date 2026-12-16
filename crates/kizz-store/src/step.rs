@@ -24,6 +24,7 @@ use minicbor::{Decode, Decoder, Encode, Encoder, bytes::ByteArray, decode, encod
 use crate::{
     machine::{MachineChange, MachineStateRecord},
     records::{Family, Record, StepKey, TaskId},
+    stamp::Stamp,
 };
 
 /// Encodes and decodes a path as a CBOR byte string of its bytes.
@@ -1407,6 +1408,54 @@ pub enum RunReason {
     Interactive,
 }
 
+/// One pure output that a step created or wrote and that kizz can restore from
+/// the cache when inputs are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct RestorableOutput {
+    /// The absolute path of the output.
+    #[n(0)]
+    #[cbor(with = "path_bytes")]
+    pub path: PathBuf,
+    /// What kind of filesystem entry to restore and its content or metadata.
+    #[n(1)]
+    pub kind: OutputKind,
+}
+
+/// The content and metadata needed to restore a pure output.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum OutputKind {
+    /// A regular file whose bytes live in the output store under `hash`.
+    #[n(0)]
+    File {
+        /// The BLAKE3 hash of the file bytes stored in `<cache>/outputs/`.
+        #[n(0)]
+        hash: ContentHash,
+        /// The full `st_mode` recorded when the step finished (permission bits
+        /// `mode & 0o7777` are applied on restore).
+        #[n(1)]
+        mode: u32,
+        /// The file size in bytes.
+        #[n(2)]
+        size: u64,
+    },
+    /// A symbolic link pointing to `target`.
+    #[n(1)]
+    Symlink {
+        /// The symlink target path as raw bytes.
+        #[n(0)]
+        #[cbor(with = "path_bytes")]
+        target: PathBuf,
+    },
+    /// A directory created by the step.
+    #[n(2)]
+    Directory {
+        /// The full `st_mode` recorded when the step finished (permission bits
+        /// `mode & 0o7777` are applied on restore).
+        #[n(0)]
+        mode: u32,
+    },
+}
+
 /// What is recorded about one run of a step, by step key, and the tasks that own
 /// the record.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -1431,12 +1480,15 @@ pub struct StepRecord {
     /// The raw captured output.
     #[n(5)]
     pub output: RecordedOutput,
-    /// How long the command ran, in nanoseconds.
+    /// How long the command ran, in nanoseconds, measured with the monotonic clock.
     #[n(6)]
     pub duration_nanos: u64,
-    /// When the command ran, in nanoseconds since the Unix epoch.
+    /// When the command started, in Unix milliseconds: the time of
+    /// [`StepRecord::run_finished`] less the duration rounded up to a millisecond
+    /// ([`run_millis`]), or 0 when the duration is longer than the time since the
+    /// epoch.
     #[n(7)]
-    pub ran_at_nanos: u64,
+    pub run_started: u64,
     /// Why the step ran.
     #[n(8)]
     pub reason: RunReason,
@@ -1492,12 +1544,94 @@ pub struct StepRecord {
     /// sorted by path, each with whether its content changed.
     #[n(16)]
     pub rewritten: Vec<ChangedRead>,
+    /// The pure outputs captured for restoration, sorted by path, or `None` when
+    /// the step was not cached or was recorded before output capture existed.
+    #[n(17)]
+    pub outputs: Option<Vec<RestorableOutput>>,
+    /// The stamp of when the last execution of the step ended and its record was
+    /// written.
+    #[n(18)]
+    pub run_finished: Stamp,
+    /// The stamp of the last cache hit on the record, a restore included, or `None`
+    /// when it was never hit. Its execution carries it over.
+    #[n(19)]
+    pub last_hit: Option<Stamp>,
+    /// How many times the step executed under its key, saturating.
+    #[n(20)]
+    pub total_runs: u64,
+    /// The sum of the durations of every execution, each rounded up to a
+    /// millisecond and at least 1 ms ([`run_millis`]), in milliseconds, saturating.
+    #[n(21)]
+    pub cumulative_run_time: u64,
+    /// How many cache hits the record had, restores included, saturating.
+    #[n(22)]
+    pub total_hits: u64,
+}
+
+/// The milliseconds that a run of `duration_nanos` counts: the duration rounded up
+/// to a millisecond, and at least 1 ms.
+#[must_use]
+pub fn run_millis(duration_nanos: u64) -> u64 {
+    let whole = duration_nanos.checked_div(1_000_000).unwrap_or(0);
+    let part = duration_nanos.checked_rem(1_000_000).unwrap_or(0);
+    let millis = if part == 0 {
+        whole
+    } else {
+        whole.saturating_add(1)
+    };
+    millis.max(1)
+}
+
+impl StepRecord {
+    /// The stamp of the record's envelope: the later of
+    /// [`StepRecord::run_finished`] and [`StepRecord::last_hit`].
+    #[must_use]
+    pub fn stamp(&self) -> Stamp {
+        self.last_hit
+            .map_or(self.run_finished, |hit| hit.max(self.run_finished))
+    }
+
+    /// Sets the metadata of an execution that ended at `finished`, whose record
+    /// replaces `previous`: `run_finished` is `finished`, `run_started` is its time
+    /// less the duration, `total_runs` and `cumulative_run_time` add this run to
+    /// those of `previous`, and `last_hit` and `total_hits` carry over from it.
+    pub fn record_run(
+        &mut self,
+        previous: Option<&Self>,
+        finished: Stamp,
+    ) {
+        let millis = run_millis(self.duration_nanos);
+        self.run_finished = finished;
+        self.run_started = finished.millis().saturating_sub(millis);
+        self.total_runs = previous
+            .map_or(0, |previous| previous.total_runs)
+            .saturating_add(1);
+        self.cumulative_run_time = previous
+            .map_or(0, |previous| previous.cumulative_run_time)
+            .saturating_add(millis);
+        self.last_hit = previous.and_then(|previous| previous.last_hit);
+        self.total_hits = previous.map_or(0, |previous| previous.total_hits);
+    }
+
+    /// Sets the metadata of a cache hit at `hit`, a restore included: `last_hit` is
+    /// `hit`, and `total_hits` counts it.
+    pub fn record_hit(
+        &mut self,
+        hit: Stamp,
+    ) {
+        self.last_hit = Some(hit);
+        self.total_hits = self.total_hits.saturating_add(1);
+    }
 }
 
 impl Record for StepRecord {
     type Key = StepKey;
 
     const FAMILY: Family = Family::Step;
+
+    fn own_stamp(&self) -> Option<Stamp> {
+        Some(self.stamp())
+    }
 }
 
 /// The absolute path of a program that a step ran.
@@ -1672,7 +1806,7 @@ mod tests {
                 stderr: vec![0xFF],
             },
             duration_nanos: 10,
-            ran_at_nanos: 11,
+            run_started: 11,
             reason: RunReason::NeverRun,
             recorded_at_nanos: 12,
             failure: Some("program `cc` is not executable".to_owned()),
@@ -1696,6 +1830,31 @@ mod tests {
             connections: connections(),
             machine: machine_state(),
             rewritten: rewritten(),
+            outputs: Some(vec![
+                RestorableOutput {
+                    path: PathBuf::from("/p/out/dir"),
+                    kind: OutputKind::Directory { mode: 0o040_755 },
+                },
+                RestorableOutput {
+                    path: PathBuf::from("/p/out/file"),
+                    kind: OutputKind::File {
+                        hash: ContentHash([5; 32]),
+                        mode: 0o100_755,
+                        size: 42,
+                    },
+                },
+                RestorableOutput {
+                    path: PathBuf::from("/p/out/link"),
+                    kind: OutputKind::Symlink {
+                        target: PathBuf::from("file"),
+                    },
+                },
+            ]),
+            run_finished: Stamp::from_parts(1_000, 5).unwrap(),
+            last_hit: Some(Stamp::from_parts(2_000, 6).unwrap()),
+            total_runs: 13,
+            cumulative_run_time: 14,
+            total_hits: 15,
         }
     }
 
@@ -2031,6 +2190,84 @@ mod tests {
         }
     }
 
+    /// The step metadata round-trips: a record never hit, and one hit, with
+    /// counters at their largest values.
+    #[test]
+    fn the_step_metadata_round_trips() {
+        for last_hit in [None, Some(Stamp::from_parts(3_000, 1).unwrap())] {
+            let mut record = record();
+            record.last_hit = last_hit;
+            record.total_runs = u64::MAX;
+            record.cumulative_run_time = u64::MAX;
+            record.total_hits = u64::MAX;
+            let bytes = minicbor::to_vec(&record).unwrap();
+            assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+        }
+    }
+
+    /// A run counts its duration rounded up to a millisecond, and at least 1 ms.
+    #[test]
+    fn a_run_counts_whole_milliseconds_and_at_least_one() {
+        assert_eq!(run_millis(0), 1);
+        assert_eq!(run_millis(1), 1);
+        assert_eq!(run_millis(1_000_000), 1);
+        assert_eq!(run_millis(1_000_001), 2);
+        assert_eq!(run_millis(u64::MAX), u64::MAX.div_ceil(1_000_000));
+    }
+
+    /// Two runs and three hits: the runs add up, the hits carry over a run, and the
+    /// stamp is always the later of the last run and the last hit.
+    #[test]
+    fn runs_and_hits_count_up_and_the_stamp_is_the_later_of_both() {
+        let stamp = |millis| Stamp::from_parts(millis, 0).unwrap();
+        let mut first = record();
+        first.duration_nanos = 2_500_000;
+        first.record_run(None, stamp(10_000));
+        assert_eq!(first.run_finished, stamp(10_000));
+        assert_eq!(first.run_started, 9_997);
+        assert_eq!(first.total_runs, 1);
+        assert_eq!(first.cumulative_run_time, 3);
+        assert_eq!(first.last_hit, None);
+        assert_eq!(first.total_hits, 0);
+        assert_eq!(first.stamp(), stamp(10_000));
+        first.record_hit(stamp(11_000));
+        assert_eq!(first.stamp(), stamp(11_000));
+
+        let mut second = record();
+        second.duration_nanos = 0;
+        second.record_run(Some(&first), stamp(12_000));
+        assert_eq!(second.total_runs, 2);
+        assert_eq!(second.cumulative_run_time, 4);
+        assert_eq!(second.run_started, 11_999);
+        assert_eq!(second.last_hit, Some(stamp(11_000)));
+        assert_eq!(second.total_hits, 1);
+        assert_eq!(second.stamp(), stamp(12_000));
+        second.record_hit(stamp(13_000));
+        second.record_hit(stamp(14_000));
+        assert_eq!(second.total_hits, 3);
+        assert_eq!(second.last_hit, Some(stamp(14_000)));
+        assert_eq!(second.stamp(), stamp(14_000));
+        assert_eq!(second.own_stamp(), Some(stamp(14_000)));
+    }
+
+    /// Counters at `u64::MAX` stay there, and a duration longer than the time since
+    /// the epoch starts the run at 0, with no panic.
+    #[test]
+    fn counters_saturate_and_a_long_run_starts_at_zero() {
+        let mut full = record();
+        full.total_runs = u64::MAX;
+        full.cumulative_run_time = u64::MAX;
+        full.total_hits = u64::MAX;
+        let mut next = record();
+        next.duration_nanos = u64::MAX;
+        next.record_run(Some(&full), Stamp::from_parts(5, 0).unwrap());
+        assert_eq!(next.total_runs, u64::MAX);
+        assert_eq!(next.cumulative_run_time, u64::MAX);
+        assert_eq!(next.run_started, 0);
+        next.record_hit(Stamp::from_parts(6, 0).unwrap());
+        assert_eq!(next.total_hits, u64::MAX);
+    }
+
     /// A timestamp change names each time that changed, old and new, in seconds
     /// with nine decimals.
     #[test]
@@ -2246,12 +2483,27 @@ mod tests {
         assert_eq!(minicbor::decode::<StepRecord>(&first).unwrap(), record);
     }
 
+    /// The bytes of a record's last fields: the outputs, then the step metadata
+    /// (`run_finished`, `last_hit`, `total_runs`, `cumulative_run_time`,
+    /// `total_hits`).
+    fn outputs_and_metadata(record: &StepRecord) -> Vec<u8> {
+        [
+            minicbor::to_vec(&record.outputs).unwrap(),
+            minicbor::to_vec(record.run_finished).unwrap(),
+            minicbor::to_vec(record.last_hit).unwrap(),
+            minicbor::to_vec(record.total_runs).unwrap(),
+            minicbor::to_vec(record.cumulative_run_time).unwrap(),
+            minicbor::to_vec(record.total_hits).unwrap(),
+        ]
+        .concat()
+    }
+
     #[test]
     fn records_use_definite_lengths() {
         let bytes = minicbor::to_vec(record()).unwrap();
-        // A definite-length array of seventeen fields, then the specification as a
-        // definite-length array of sixteen.
-        assert_eq!(bytes.get(..2), Some(&[0x91, 0x90][..]));
+        // A definite-length array of twenty-three fields, then the specification as
+        // a definite-length array of sixteen.
+        assert_eq!(bytes.get(..2), Some(&[0x97, 0x90][..]));
         // The environment is a definite-length map of two entries, sorted by name
         // whatever the insertion order.
         let encoded_env = minicbor::to_vec(&record().spec.env).unwrap();
@@ -2282,6 +2534,7 @@ mod tests {
         let connections = minicbor::to_vec(&record.connections).unwrap();
         let machine = minicbor::to_vec(&record.machine).unwrap();
         let rewritten = minicbor::to_vec(&record.rewritten).unwrap();
+        let outputs = outputs_and_metadata(&record);
         assert!(
             bytes.ends_with(
                 &[
@@ -2289,7 +2542,8 @@ mod tests {
                     numbers.as_slice(),
                     connections.as_slice(),
                     machine.as_slice(),
-                    rewritten.as_slice()
+                    rewritten.as_slice(),
+                    outputs.as_slice(),
                 ]
                 .concat()
             )
@@ -2306,7 +2560,8 @@ mod tests {
                     numbers.as_slice(),
                     connections.as_slice(),
                     machine.as_slice(),
-                    rewritten.as_slice()
+                    rewritten.as_slice(),
+                    outputs.as_slice(),
                 ]
                 .concat()
             )
@@ -2462,8 +2717,9 @@ mod tests {
         let state = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();
         let mut record = record();
+        let outputs = outputs_and_metadata(&record);
         let bytes = minicbor::to_vec(&record).unwrap();
-        assert!(bytes.ends_with(&[state, rewritten].concat()));
+        assert!(bytes.ends_with(&[state, rewritten, outputs].concat()));
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
         record.machine = MachineStateRecord::default();
         let unknown = minicbor::to_vec(&record).unwrap();
@@ -2612,6 +2868,7 @@ mod tests {
         let connections = minicbor::to_vec(connections()).unwrap();
         let machine = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();
+        let outputs = outputs_and_metadata(&record());
         for not_cached in [Some(why), None] {
             let mut record = record();
             record.not_cached = not_cached;
@@ -2623,7 +2880,8 @@ mod tests {
                         numbers.as_slice(),
                         connections.as_slice(),
                         machine.as_slice(),
-                        rewritten.as_slice()
+                        rewritten.as_slice(),
+                        outputs.as_slice(),
                     ]
                     .concat()
                 )
@@ -2695,14 +2953,23 @@ mod tests {
         assert_eq!(listed.first(), Some(&0x84));
         let machine = minicbor::to_vec(machine_state()).unwrap();
         let rewritten = minicbor::to_vec(rewritten()).unwrap();
+        let outputs = outputs_and_metadata(&record());
         for not_cached in [Some(NotCachedReason::Signaled { signal: 9 }), None] {
             let mut record = record();
             record.not_cached = not_cached;
             let bytes = minicbor::to_vec(&record).unwrap();
             assert_eq!(bytes, minicbor::to_vec(&record).unwrap());
-            assert!(bytes.ends_with(
-                &[listed.as_slice(), machine.as_slice(), rewritten.as_slice()].concat()
-            ));
+            assert!(
+                bytes.ends_with(
+                    &[
+                        listed.as_slice(),
+                        machine.as_slice(),
+                        rewritten.as_slice(),
+                        outputs.as_slice(),
+                    ]
+                    .concat()
+                )
+            );
             let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
             assert_eq!(decoded, record);
             assert_eq!(decoded.connections, connections());
@@ -2710,7 +2977,17 @@ mod tests {
         let mut none = record();
         none.connections = Vec::new();
         let bytes = minicbor::to_vec(&none).unwrap();
-        assert!(bytes.ends_with(&[&[0x80][..], machine.as_slice(), rewritten.as_slice()].concat()));
+        assert!(
+            bytes.ends_with(
+                &[
+                    &[0x80][..],
+                    machine.as_slice(),
+                    rewritten.as_slice(),
+                    outputs.as_slice(),
+                ]
+                .concat()
+            )
+        );
         assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), none);
     }
 
@@ -2797,8 +3074,9 @@ mod tests {
         for files in [Vec::new(), rewritten()] {
             let mut record = record();
             record.rewritten = files.clone();
+            let outputs = outputs_and_metadata(&record);
             let bytes = minicbor::to_vec(&record).unwrap();
-            assert!(bytes.ends_with(&minicbor::to_vec(&files).unwrap()));
+            assert!(bytes.ends_with(&[minicbor::to_vec(&files).unwrap(), outputs].concat()));
             let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
             assert_eq!(decoded.rewritten, files);
             assert_eq!(decoded, record);

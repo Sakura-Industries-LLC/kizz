@@ -31,6 +31,13 @@
 //! [`RunResult::connections`], and the engine records it, warns about it and still
 //! caches the result.
 //!
+//! A request says with [`RunRequest::network`] which IPv4 and IPv6 network calls
+//! its command may make, in one of three modes: none ([`NetworkAccess::Deny`]),
+//! the destinations of a list of rules (an allow-list, which a later version adds),
+//! or all of them ([`NetworkAccess::AllowAll`]), which only records them as before.
+//! When a call is not allowed, the tracer skips it, kills the command's process
+//! tree and reports a [`NetworkDenial`] in [`RunResult::denial`].
+//!
 //! A request can also ask, with [`RunRequest::tree`], for the [`ProcessTree`] of the
 //! run, which the result then holds besides the combined accesses: each traced
 //! process, a thread group whose threads fold into it, with its number, its process
@@ -54,7 +61,9 @@
 //! a terminal's input and signals reach it as they would without kizz; nothing of
 //! its output is captured. In both ways the command starts with an empty signal
 //! mask and the default action for `SIGPIPE`, and every other disposition is
-//! inherited, so a signal that kizz ignores stays ignored in the command.
+//! inherited, except that a command of a build, which kizz interrupts with
+//! `SIGINT`, also starts with `SIGINT` at its default action. So a signal that
+//! kizz ignores stays ignored in the command, except `SIGINT` in a build.
 //!
 //! The caller can forward a termination [`Signal`] to a running request with
 //! [`Cancellation::forward`], which the tracer delivers once: to the command's first
@@ -96,7 +105,7 @@ use std::{
     ffi::OsString,
     fmt, fs,
     io::{self, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     ops::{BitOr, BitOrAssign},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
@@ -833,6 +842,9 @@ pub struct RunRequest {
     /// runs in a process group of its own, with pipes or `/dev/null` as its
     /// standard streams, and a terminal's Ctrl-C reaches only kizz.
     pub terminal: bool,
+    /// Which IPv4 and IPv6 network calls the command may make, as
+    /// [`NetworkAccess`] describes.
+    pub network: NetworkAccess,
 }
 
 /// The stream a chunk of live output came from.
@@ -1135,13 +1147,16 @@ impl fmt::Display for IncompleteReason {
 /// A connection that a process of the run made to a service outside the trace,
 /// whose answer is an input that the tracer cannot see.
 ///
-/// Connections are ordered by their kind, then by address or path, so a set of
-/// them is sorted and without repeats.
+/// Connections are ordered by their kind, then by address or path, then by
+/// protocol, so a set of them is sorted and without repeats.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Connection {
-    /// An IPv4 or IPv6 address and port. An IPv6 address keeps its scope, and its
-    /// flow information is zero, because it does not name a destination.
-    Ip(SocketAddr),
+    /// An IPv4 or IPv6 address and port, and the protocol of the socket when the
+    /// tracer learned it, which it does only when it checks the call against an
+    /// allow-list ([`NetworkAccess::Allow`]). An IPv6 address keeps its scope,
+    /// and its flow information is zero, because it does not name a destination.
+    /// The protocol is live data: it is reported, never stored.
+    Ip(SocketAddr, Option<Protocol>),
     /// A Unix socket by its path, absolute and normalized like every recorded
     /// path.
     UnixPath(AbsolutePath),
@@ -1159,12 +1174,497 @@ impl fmt::Display for Connection {
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
         match self {
-            Self::Ip(address) => write!(f, "{address}"),
+            Self::Ip(address, _) => write!(f, "{address}"),
             Self::UnixPath(path) => write!(f, "Unix socket {path}"),
             Self::UnixAbstract(name) => {
                 write!(f, "abstract Unix socket @{}", name.escape_ascii())
             },
         }
+    }
+}
+
+/// The transport protocol of a socket, as the kernel names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Protocol {
+    /// TCP, and MPTCP, which counts as TCP.
+    Tcp,
+    /// UDP.
+    Udp,
+    /// Any other protocol, by its kernel number.
+    Other(i32),
+}
+
+impl Protocol {
+    /// The kernel's number for MPTCP, `IPPROTO_MPTCP`.
+    const MPTCP: i32 = 262;
+    /// The kernel's number for TCP, `IPPROTO_TCP`.
+    const TCP: i32 = 6;
+    /// The kernel's number for UDP, `IPPROTO_UDP`.
+    const UDP: i32 = 17;
+
+    /// The protocol of the kernel's protocol number, such as `SO_PROTOCOL`
+    /// returns: 6 is TCP, 17 is UDP, MPTCP (262) counts as TCP, and any other
+    /// number is [`Protocol::Other`].
+    #[must_use]
+    pub const fn from_number(number: i32) -> Self {
+        match number {
+            Self::TCP | Self::MPTCP => Self::Tcp,
+            Self::UDP => Self::Udp,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    /// `TCP`, `UDP`, or `protocol` and the number, such as `protocol 132`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::Tcp => write!(f, "TCP"),
+            Self::Udp => write!(f, "UDP"),
+            Self::Other(number) => write!(f, "protocol {number}"),
+        }
+    }
+}
+
+/// Which IPv4 and IPv6 network calls the command of a request may make.
+///
+/// It governs only `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an
+/// address, to an IPv4 or IPv6 destination; Unix sockets are only recorded, in
+/// every mode. The engine asks for [`NetworkAccess::Deny`] for a step without
+/// `network`, for [`NetworkAccess::AllowAll`] for a step with `network=True`, and
+/// for [`NetworkAccess::Allow`] with the step's own [`AllowList`] for a step with
+/// a list of rules. A command run without a trace, an `untraced` one, is never
+/// checked.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NetworkAccess {
+    /// Every governed call is denied: the tracer skips it, kills the command's
+    /// process tree, and reports the [`NetworkDenial`] in
+    /// [`RunResult::denial`].
+    Deny,
+    /// Every call is allowed and only recorded in [`RunResult::connections`], with
+    /// no check: the tracer's behavior without a network policy.
+    AllowAll,
+    /// Only the calls that the allow-list allows ([`AllowList::allows`]); any
+    /// other governed call is denied as with [`NetworkAccess::Deny`].
+    Allow(Arc<AllowList>),
+}
+
+/// The protocols that an [`AllowEntry`] allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AllowedProtocol {
+    /// TCP only, MPTCP included.
+    Tcp,
+    /// UDP only.
+    Udp,
+    /// Every protocol.
+    Any,
+}
+
+impl AllowedProtocol {
+    /// Whether a socket of `protocol`, or of a protocol that the tracer did not
+    /// learn (`None`), is allowed: `Tcp` allows TCP (and MPTCP, which
+    /// [`Protocol::Tcp`] includes), `Udp` allows UDP, `Any` allows every protocol,
+    /// and any other protocol or an unknown one is allowed by `Any` only.
+    #[must_use]
+    pub const fn allows(
+        self,
+        protocol: Option<Protocol>,
+    ) -> bool {
+        matches!(
+            (self, protocol),
+            (Self::Any, _) | (Self::Tcp, Some(Protocol::Tcp)) | (Self::Udp, Some(Protocol::Udp))
+        )
+    }
+}
+
+impl fmt::Display for AllowedProtocol {
+    /// `TCP`, `UDP` or `ANY`, as a rule writes it.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Any => "ANY",
+        })
+    }
+}
+
+/// One destination of an [`AllowList`]: an address or a block of addresses, and a
+/// port, for the protocols of a rule. A block is written in CIDR form, an address
+/// and a prefix length; one address is a block whose prefix is the full length of
+/// its family, 32 or 128 ([`AllowEntry::host`]). Entries sort by address, then
+/// prefix, then port, then protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllowEntry {
+    /// The address, or the network address of the block. An IPv4-mapped IPv6
+    /// address, or a block inside `::ffff:0:0/96`, is kept as IPv4.
+    pub address: IpAddr,
+    /// The prefix length of the block: 32 or 128 for one address. An
+    /// [`AllowList`] clears the address bits after it, and caps it at the full
+    /// length.
+    pub prefix: u8,
+    /// The port.
+    pub port: u16,
+    /// The protocols allowed.
+    pub protocol: AllowedProtocol,
+}
+
+/// The full prefix length of the family of `address`: 32 or 128.
+#[must_use]
+pub const fn full_prefix(address: IpAddr) -> u8 {
+    match address {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+/// `address` with every bit after the first `prefix` bits cleared: the network
+/// address of its block of `prefix`. A prefix past the full length keeps every bit.
+#[must_use]
+pub fn network_address(
+    address: IpAddr,
+    prefix: u8,
+) -> IpAddr {
+    match address {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX
+                .checked_shl(32_u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            IpAddr::V4((u32::from(v4) & mask).into())
+        },
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX
+                .checked_shl(128_u32.saturating_sub(u32::from(prefix)))
+                .unwrap_or(0);
+            IpAddr::V6((u128::from(v6) & mask).into())
+        },
+    }
+}
+
+impl AllowEntry {
+    /// The entry of the one address `address`, with `port` and `protocol`.
+    #[must_use]
+    pub const fn host(
+        address: IpAddr,
+        port: u16,
+        protocol: AllowedProtocol,
+    ) -> Self {
+        Self {
+            address,
+            prefix: full_prefix(address),
+            port,
+            protocol,
+        }
+    }
+
+    /// Whether the entry is a block of more than one address.
+    #[must_use]
+    pub const fn is_block(&self) -> bool {
+        self.prefix < full_prefix(self.address)
+    }
+
+    /// Whether the entry's address or block holds `address`, which must already be
+    /// canonical ([`IpAddr::to_canonical`]): an IPv4 block holds IPv4 addresses
+    /// only, and an IPv6 block IPv6 addresses only.
+    #[must_use]
+    pub fn covers(
+        &self,
+        address: IpAddr,
+    ) -> bool {
+        self.address.is_ipv4() == address.is_ipv4()
+            && network_address(address, self.prefix) == self.address
+    }
+
+    /// The entry as an [`AllowList`] keeps it: an IPv4-mapped address or block as
+    /// IPv4, the prefix capped at the full length, and the bits after it cleared.
+    fn canonical(self) -> Self {
+        let (address, prefix) = match self.address {
+            IpAddr::V6(v6) if self.prefix >= 96 => {
+                v6.to_ipv4_mapped()
+                    .map_or((self.address, self.prefix), |v4| {
+                        (IpAddr::V4(v4), self.prefix.saturating_sub(96))
+                    })
+            },
+            address => (address, self.prefix),
+        };
+        let prefix = prefix.min(full_prefix(address));
+        Self {
+            address: network_address(address, prefix),
+            prefix,
+            ..self
+        }
+    }
+}
+
+impl fmt::Display for AllowEntry {
+    /// `PROTO:ADDRESS:PORT`, with an IPv6 address in brackets, such as
+    /// `TCP:[2001:db8::1]:22`; a block shows its prefix, inside the brackets for
+    /// IPv6, such as `TCP:140.82.112.0/20:22` and `UDP:[2a0a:a440::/29]:443`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        let protocol = self.protocol;
+        let port = self.port;
+        match (self.address, self.is_block()) {
+            (IpAddr::V4(address), false) => write!(f, "{protocol}:{address}:{port}"),
+            (IpAddr::V4(address), true) => {
+                write!(f, "{protocol}:{address}/{}:{port}", self.prefix)
+            },
+            (IpAddr::V6(address), false) => write!(f, "{protocol}:[{address}]:{port}"),
+            (IpAddr::V6(address), true) => {
+                write!(f, "{protocol}:[{address}/{}]:{port}", self.prefix)
+            },
+        }
+    }
+}
+
+/// The kind of a governed network call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallKind {
+    /// A `connect`.
+    Connect,
+    /// A `sendto`, `sendmsg` or `sendmmsg` with an address.
+    Send,
+}
+
+/// The destinations that one command may reach: the addresses of its own rules,
+/// each with its rule's protocol and port. It is built for one run and grants
+/// nothing beyond its entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct AllowList {
+    /// The entries, sorted and without repeats.
+    entries: BTreeSet<AllowEntry>,
+}
+
+impl AllowList {
+    /// The list of `entries`; an IPv4-mapped IPv6 address, or a block of them,
+    /// becomes IPv4, and the address of a block becomes its network address.
+    #[must_use]
+    pub fn new(entries: impl IntoIterator<Item = AllowEntry>) -> Self {
+        Self {
+            entries: entries.into_iter().map(AllowEntry::canonical).collect(),
+        }
+    }
+
+    /// The entries, sorted.
+    pub fn entries(&self) -> impl Iterator<Item = &AllowEntry> {
+        self.entries.iter()
+    }
+
+    /// Whether the list has no entry, so it allows nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether a call of kind `call` on a socket of `protocol` (`None` when the
+    /// tracer did not learn it) may reach `destination`; see [`Self::matches`].
+    #[must_use]
+    pub fn allows(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> bool {
+        self.matches(call, protocol, destination).is_some()
+    }
+
+    /// How a call of kind `call` on a socket of `protocol` (`None` when the
+    /// tracer did not learn it) to `destination` matches the list, or `None`
+    /// when it may not reach it.
+    ///
+    /// [`AllowMatch::Exact`]: some entry has the destination's address, or a block
+    /// that holds it, and its port, and allows the protocol
+    /// ([`AllowedProtocol::allows`]). An IPv4-mapped IPv6 destination matches as
+    /// its IPv4 address, and the scope of an IPv6 destination is ignored.
+    ///
+    /// [`AllowMatch::Probe`]: a UDP `connect` that no entry matches exactly is
+    /// matched more loosely, for the probe that glibc's `getaddrinfo` makes to
+    /// sort the addresses it found: it is allowed when some entry, of any
+    /// protocol, has the destination's address or a block that holds it, and the
+    /// port is either a port that such an entry allows or 0. Port 0 is allowed for a UDP
+    /// `connect` only; a send, and a connect of any other protocol, needs an
+    /// exact match. A socket connected only as a probe must send nothing: the
+    /// tracer shuts it down for writing before the `connect` runs.
+    #[must_use]
+    pub fn matches(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> Option<AllowMatch> {
+        let address = destination.ip().to_canonical();
+        let port = destination.port();
+        if self.entries.iter().any(|entry| {
+            entry.covers(address) && entry.port == port && entry.protocol.allows(protocol)
+        }) {
+            return Some(AllowMatch::Exact);
+        }
+        let probe = call == CallKind::Connect && protocol == Some(Protocol::Udp);
+        (probe
+            && self
+                .entries
+                .iter()
+                .any(|entry| entry.covers(address) && (port == 0 || entry.port == port)))
+        .then_some(AllowMatch::Probe)
+    }
+}
+
+/// How an allowed call matched an [`AllowList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AllowMatch {
+    /// An entry has the destination's address and port and allows the protocol.
+    Exact,
+    /// A UDP `connect` allowed only as glibc's `getaddrinfo` probe; its socket
+    /// must not send.
+    Probe,
+}
+
+impl fmt::Display for AllowList {
+    /// The entries, separated by `, `, such as `ANY:192.0.2.1:443,
+    /// TCP:10.0.0.1:22`, or `nothing` for an empty list.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        if self.entries.is_empty() {
+            return f.write_str("nothing");
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{entry}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `peer`, the peer that a socket reached after an allowed `connect`,
+/// is `approved`, the destination that the tracer allowed: the same address and
+/// port. An IPv4-mapped IPv6 address compares as its IPv4 address, and the scope
+/// and flow information of an IPv6 address are ignored, as
+/// [`AllowList::allows`] ignores them.
+#[must_use]
+pub fn same_peer(
+    approved: SocketAddr,
+    peer: SocketAddr,
+) -> bool {
+    approved.ip().to_canonical() == peer.ip().to_canonical() && approved.port() == peer.port()
+}
+
+/// Why the tracer denied a network call.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DenialReason {
+    /// The destination is not allowed.
+    NotAllowed,
+    /// The call was made through a non-native system call interface, such as
+    /// `int 0x80` or x32, which the tracer does not check while checks are on.
+    NonNativeCall {
+        /// What the call was, such as the interface and its number.
+        detail: String,
+    },
+    /// The tracer could not read the destination of a call that may be a
+    /// governed one, such as a socket address in memory that it could not read,
+    /// or the registers of a thread at a system call: the call is denied because
+    /// it may name a destination that is not allowed.
+    UnreadDestination {
+        /// What could not be read, and why.
+        detail: String,
+    },
+    /// A send call named a socket address of the unspecified family
+    /// (`AF_UNSPEC`), long enough for an IP socket, which the kernel sends to as
+    /// an IPv4 address on an IPv4 UDP or raw socket and as an IPv6 address on an
+    /// IPv6 raw socket: the tracer does not know the socket's family, so it
+    /// denies the call with no destination rather than make one up.
+    UnspecifiedFamily,
+    /// The tracer could not inspect the socket of the call, to learn its
+    /// protocol: it could not copy the descriptor, the copy was not the calling
+    /// thread's own descriptor, or it could not read the socket's protocol. The
+    /// call is denied because it may reach a destination that is not allowed.
+    UninspectableSocket {
+        /// What could not be done, and why.
+        detail: String,
+    },
+    /// After an allowed `connect` returned, the socket's peer was not the
+    /// destination that the tracer allowed, as when another thread rewrote the
+    /// address between the tracer's check and the kernel's read of it. The
+    /// denial names both: the destination, and the peer that the socket reached.
+    PeerMismatch,
+}
+
+impl fmt::Display for DenialReason {
+    /// `not allowed`, `non-native call` and its detail, `destination not read`
+    /// and its detail, `unspecified address family`, `socket not inspected` and
+    /// its detail, or `peer not the allowed destination`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::NotAllowed => write!(f, "not allowed"),
+            Self::NonNativeCall { detail } => write!(f, "non-native call ({detail})"),
+            Self::UnreadDestination { detail } => write!(f, "destination not read ({detail})"),
+            Self::UnspecifiedFamily => write!(f, "unspecified address family"),
+            Self::UninspectableSocket { detail } => write!(f, "socket not inspected ({detail})"),
+            Self::PeerMismatch => write!(f, "peer not the allowed destination"),
+        }
+    }
+}
+
+/// A network call that the tracer denied: it skipped the call, killed the
+/// command's process tree and reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkDenial {
+    /// The name of the system call, such as `connect`.
+    pub system_call: String,
+    /// The protocol of the socket, or `None` when the tracer did not learn it.
+    pub protocol: Option<Protocol>,
+    /// The destination of the call, or `None` when the tracer does not know it:
+    /// for a non-native call, whose arguments it does not read, and for a
+    /// destination that it could not read. It never makes one up.
+    pub destination: Option<SocketAddr>,
+    /// The peer that the socket reached instead of the approved destination, or
+    /// `None` when there is no such mismatch.
+    pub peer: Option<SocketAddr>,
+    /// The program that made the call, or `None` when the tracer could not tell.
+    pub program: Option<AbsolutePath>,
+    /// The process ID of the process that made the call.
+    pub pid: u32,
+    /// Why the call was denied.
+    pub reason: DenialReason,
+}
+
+impl fmt::Display for NetworkDenial {
+    /// One line, such as `connect to TCP 192.0.2.1:443 by /usr/bin/curl (process
+    /// 42): not allowed`; the protocol, the peer and the program appear only when
+    /// known, and a destination that the tracer does not know reads `an unknown
+    /// destination`, as in `connect to an unknown destination (process 42):
+    /// non-native call (…)`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(f, "{} to ", self.system_call)?;
+        match (self.protocol, self.destination) {
+            (Some(protocol), Some(destination)) => write!(f, "{protocol} {destination}")?,
+            (None, Some(destination)) => write!(f, "{destination}")?,
+            (Some(protocol), None) => write!(f, "an unknown {protocol} destination")?,
+            (None, None) => write!(f, "an unknown destination")?,
+        }
+        if let Some(peer) = self.peer {
+            write!(f, " (reached {peer})")?;
+        }
+        if let Some(program) = &self.program {
+            write!(f, " by {program}")?;
+        }
+        write!(f, " (process {}): {}", self.pid, self.reason)
     }
 }
 
@@ -1378,6 +1878,8 @@ pub struct Program {
     /// Every reason that the program made the trace incomplete, in the order the
     /// tracer found them.
     pub incomplete: Vec<IncompleteReason>,
+    /// The network call of the program that the tracer denied, or `None`.
+    pub denial: Option<NetworkDenial>,
 }
 
 impl Program {
@@ -1399,17 +1901,19 @@ impl Program {
             connections: BTreeSet::new(),
             unknown_system_calls: BTreeSet::new(),
             incomplete: Vec::new(),
+            denial: None,
         }
     }
 
     /// Whether nothing is attributed to the program: no observation, connection,
-    /// unknown system call or incomplete reason.
+    /// unknown system call, incomplete reason or denial.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.observations.is_empty()
             && self.connections.is_empty()
             && self.unknown_system_calls.is_empty()
             && self.incomplete.is_empty()
+            && self.denial.is_none()
     }
 }
 
@@ -1472,9 +1976,10 @@ impl ProcessTree {
     /// The tree of one process, the command of `request`, built from the run's
     /// whole `result`, as [`ProcessTree::of_request`] builds it from the result's
     /// accesses and termination, with the result's reason that the trace is
-    /// incomplete, when it has one, its unknown system calls and its connections
-    /// on the one program, where the Linux tracer puts them: on the program that
-    /// made them. So the tree carries everything that the run reports, and a report
+    /// incomplete, when it has one, its unknown system calls, its connections and
+    /// its network denial on the one program, where the Linux tracer puts them: on
+    /// the program that made them. So the tree carries everything that the run
+    /// reports, and a report
     /// built from it says what the run says. Fake tracers whose runs a test builds a
     /// report from build their trees with it; the tree of a failed start, which
     /// reports none of these, keeps the shape that `of_request` gives it.
@@ -1493,6 +1998,7 @@ impl ProcessTree {
                 program
                     .connections
                     .extend(result.connections.iter().cloned());
+                program.denial.clone_from(&result.denial);
             }
         }
         tree
@@ -1580,6 +2086,9 @@ pub struct RunResult {
     /// The process tree of the run when the request asked for it with
     /// [`RunRequest::tree`], and `None` otherwise.
     pub tree: Option<ProcessTree>,
+    /// The first network call that the tracer denied in the run, or `None` when it
+    /// denied none.
+    pub denial: Option<NetworkDenial>,
 }
 
 impl RunResult {
@@ -1873,11 +2382,12 @@ mod tests {
     };
 
     use super::{
-        AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
-        CapturedOutput, Connection, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
-        IncompleteReason, MachineState, NotAbsoluteError, Observations, Outcome, Process,
-        ProcessTree, Program, RunRequest, RunResult, Signal, Termination, TraceError, Tracer,
-        unnamed_error,
+        AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowMatch,
+        AllowedProtocol, BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput,
+        Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
+        IncompleteReason, MachineState, NetworkAccess, NetworkDenial, NotAbsoluteError,
+        Observations, Outcome, Process, ProcessTree, Program, Protocol, RunRequest, RunResult,
+        Signal, Termination, TraceError, Tracer, same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -2214,6 +2724,7 @@ mod tests {
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
             tree: None,
+            denial: None,
         };
         assert!(result.is_complete());
         result.incomplete = Some(IncompleteReason::NonNativeSystemCall {
@@ -2247,21 +2758,27 @@ mod tests {
         assert!(result.is_complete());
     }
 
-    /// Connections read as an address and port, or as a Unix socket by path or
-    /// abstract name with its unprintable bytes escaped, and sort by kind, then by
-    /// address, path or name, without repeats.
+    /// Connections read as an address and port, whatever their protocol, or as a
+    /// Unix socket by path or abstract name with its unprintable bytes escaped,
+    /// and sort by kind, then by address, path or name, then by protocol, without
+    /// repeats.
     #[test]
     fn connections_display_and_sort() {
-        let v4 = Connection::Ip("127.0.0.1:80".parse().unwrap());
-        let v6 = Connection::Ip(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            443,
-            0,
-            2,
-        )));
+        let v4 = Connection::Ip("127.0.0.1:80".parse().unwrap(), None);
+        let v4_tcp = Connection::Ip("127.0.0.1:80".parse().unwrap(), Some(Protocol::Tcp));
+        let v6 = Connection::Ip(
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                443,
+                0,
+                2,
+            )),
+            Some(Protocol::Udp),
+        );
         let unix = Connection::UnixPath(path("/run/kizz.sock"));
         let abstract_name = Connection::UnixAbstract(b"kizz\0x".to_vec());
         assert_eq!(v4.to_string(), "127.0.0.1:80");
+        assert_eq!(v4_tcp.to_string(), "127.0.0.1:80");
         assert_eq!(v6.to_string(), "[fe80::1%2]:443");
         assert_eq!(unix.to_string(), "Unix socket /run/kizz.sock");
         assert_eq!(
@@ -2272,11 +2789,13 @@ mod tests {
             abstract_name.clone(),
             unix.clone(),
             v6.clone(),
+            v4_tcp.clone(),
             v4.clone(),
             v4.clone(),
         ]);
         assert_eq!(set.into_iter().collect::<Vec<_>>(), [
             v4,
+            v4_tcp,
             v6,
             unix,
             abstract_name
@@ -2345,6 +2864,7 @@ mod tests {
             echo: false,
             tree: true,
             terminal: false,
+            network: NetworkAccess::AllowAll,
         }
     }
 
@@ -2552,9 +3072,18 @@ mod tests {
             detail: "the tracer lost a process".to_owned(),
         };
         let connections = BTreeSet::from([
-            Connection::Ip("127.0.0.1:80".parse().unwrap()),
+            Connection::Ip("127.0.0.1:80".parse().unwrap(), None),
             Connection::UnixAbstract(b"kizz".to_vec()),
         ]);
+        let denial = NetworkDenial {
+            system_call: "connect".to_owned(),
+            protocol: None,
+            destination: Some("192.0.2.1:443".parse().unwrap()),
+            peer: None,
+            program: Some(path("/bin/tool")),
+            pid: 42,
+            reason: DenialReason::NotAllowed,
+        };
         let result = RunResult {
             termination: Termination::Exited(4),
             output: CapturedOutput::empty(CaptureMode::Split),
@@ -2564,6 +3093,7 @@ mod tests {
             unknown_system_calls: BTreeSet::from([400, 1_000_000]),
             connections: connections.clone(),
             tree: None,
+            denial: Some(denial.clone()),
         };
         let tree = ProcessTree::of_run(&request, &result);
         assert_eq!(tree.accesses(), accesses);
@@ -2580,6 +3110,7 @@ mod tests {
             panic!("expected one program, got {process:?}");
         };
         assert_eq!(program.incomplete, vec![reason]);
+        assert_eq!(program.denial, Some(denial));
         for (_, kinds) in &program.observations {
             for outcomes in kinds.values() {
                 assert_eq!(outcomes, &BTreeSet::from([Outcome::Ok]));
@@ -2589,11 +3120,436 @@ mod tests {
             incomplete: None,
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
             ..result
         };
         assert_eq!(
             ProcessTree::of_run(&request, &plain),
             ProcessTree::of_request(&request, &accesses, Some(Termination::Exited(4)))
+        );
+    }
+
+    /// The kernel's protocol numbers map to TCP, UDP and MPTCP as TCP, and any
+    /// other number stays as it is, each with its display.
+    #[test]
+    fn protocols_come_from_the_kernel_numbers() {
+        assert_eq!(Protocol::from_number(6), Protocol::Tcp);
+        assert_eq!(Protocol::from_number(17), Protocol::Udp);
+        assert_eq!(Protocol::from_number(262), Protocol::Tcp);
+        assert_eq!(Protocol::from_number(132), Protocol::Other(132));
+        assert_eq!(Protocol::Tcp.to_string(), "TCP");
+        assert_eq!(Protocol::Udp.to_string(), "UDP");
+        assert_eq!(Protocol::Other(132).to_string(), "protocol 132");
+    }
+
+    /// The entry for `protocol`, `address` and `port`.
+    fn entry(
+        protocol: AllowedProtocol,
+        address: &str,
+        port: u16,
+    ) -> AllowEntry {
+        AllowEntry::host(address.parse().unwrap(), port, protocol)
+    }
+
+    /// The entry for `protocol`, the block `address/prefix` and `port`.
+    fn block(
+        protocol: AllowedProtocol,
+        address: &str,
+        prefix: u8,
+        port: u16,
+    ) -> AllowEntry {
+        AllowEntry {
+            address: address.parse().unwrap(),
+            prefix,
+            port,
+            protocol,
+        }
+    }
+
+    /// Whether `list` allows a connect on `protocol` to `destination`.
+    fn connects(
+        list: &AllowList,
+        protocol: Option<Protocol>,
+        destination: &str,
+    ) -> bool {
+        list.allows(CallKind::Connect, protocol, destination.parse().unwrap())
+    }
+
+    /// Whether `list` allows a send on `protocol` to `destination`.
+    fn sends(
+        list: &AllowList,
+        protocol: Option<Protocol>,
+        destination: &str,
+    ) -> bool {
+        list.allows(CallKind::Send, protocol, destination.parse().unwrap())
+    }
+
+    /// A `Tcp` entry allows TCP (MPTCP included) and no other protocol, a `Udp`
+    /// entry UDP only, and an `Any` entry every protocol, also one the tracer did not
+    /// learn; another protocol or an unknown one matches `Any` only.
+    #[test]
+    fn the_allow_list_matches_the_protocol() {
+        let list = AllowList::new([
+            entry(AllowedProtocol::Tcp, "10.0.0.1", 22),
+            entry(AllowedProtocol::Udp, "10.0.0.2", 53),
+            entry(AllowedProtocol::Any, "10.0.0.3", 443),
+        ]);
+        assert!(connects(&list, Some(Protocol::Tcp), "10.0.0.1:22"));
+        assert!(connects(
+            &list,
+            Some(Protocol::from_number(262)),
+            "10.0.0.1:22"
+        ));
+        assert!(!sends(&list, Some(Protocol::Udp), "10.0.0.1:22"));
+        assert!(!connects(&list, Some(Protocol::Other(132)), "10.0.0.1:22"));
+        assert!(!connects(&list, None, "10.0.0.1:22"));
+        assert!(connects(&list, Some(Protocol::Udp), "10.0.0.2:53"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "10.0.0.2:53"));
+        assert!(!connects(&list, None, "10.0.0.2:53"));
+        for protocol in [
+            Some(Protocol::Tcp),
+            Some(Protocol::Udp),
+            Some(Protocol::Other(132)),
+            None,
+        ] {
+            assert!(connects(&list, protocol, "10.0.0.3:443"), "{protocol:?}");
+            assert!(
+                list.allows(CallKind::Send, protocol, "10.0.0.3:443".parse().unwrap()),
+                "{protocol:?}"
+            );
+        }
+    }
+
+    /// The port and the address must both match an entry.
+    #[test]
+    fn the_allow_list_matches_the_port_and_the_address() {
+        let list = AllowList::new([entry(AllowedProtocol::Any, "10.0.0.1", 443)]);
+        assert!(connects(&list, Some(Protocol::Tcp), "10.0.0.1:443"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "10.0.0.1:80"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "10.0.0.2:443"));
+        assert!(!list.allows(
+            CallKind::Send,
+            Some(Protocol::Udp),
+            "10.0.0.1:444".parse().unwrap()
+        ));
+    }
+
+    /// An IPv4-mapped IPv6 destination matches an IPv4 entry, and a mapped entry
+    /// is kept as IPv4; IPv6 entries match IPv6 destinations whatever their scope.
+    #[test]
+    fn the_allow_list_matches_mapped_and_ipv6_destinations() {
+        let list = AllowList::new([
+            entry(AllowedProtocol::Tcp, "192.0.2.1", 443),
+            entry(AllowedProtocol::Udp, "::ffff:192.0.2.2", 53),
+            entry(AllowedProtocol::Any, "fe80::1", 22),
+            entry(AllowedProtocol::Tcp, "2001:db8::1", 22),
+        ]);
+        assert!(connects(
+            &list,
+            Some(Protocol::Tcp),
+            "[::ffff:192.0.2.1]:443"
+        ));
+        assert!(!sends(&list, Some(Protocol::Udp), "[::ffff:192.0.2.1]:443"));
+        assert!(connects(&list, Some(Protocol::Udp), "192.0.2.2:53"));
+        assert!(connects(
+            &list,
+            Some(Protocol::Udp),
+            "[::ffff:192.0.2.2]:53"
+        ));
+        assert!(connects(&list, Some(Protocol::Tcp), "[2001:db8::1]:22"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "[2001:db8::2]:22"));
+        let scoped = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            22,
+            0,
+            2,
+        ));
+        assert!(list.allows(CallKind::Connect, Some(Protocol::Tcp), scoped));
+        assert!(connects(&list, None, "[fe80::1]:22"));
+        assert!(
+            list.entries()
+                .any(|entry| entry.address.is_ipv4() && entry.port == 53)
+        );
+        assert_eq!(
+            list.to_string(),
+            "TCP:192.0.2.1:443, UDP:192.0.2.2:53, TCP:[2001:db8::1]:22, ANY:[fe80::1]:22"
+        );
+    }
+
+    /// A UDP `connect` sends nothing: it is allowed when an entry of any protocol
+    /// has the address and the port is a port of any entry for that address, or
+    /// 0 (glibc's `getaddrinfo` probe). Sends, and other connects, match exactly.
+    #[test]
+    fn a_udp_connect_is_matched_as_the_getaddrinfo_probe() {
+        let list = AllowList::new([
+            entry(AllowedProtocol::Tcp, "127.0.0.1", 8080),
+            entry(AllowedProtocol::Udp, "127.0.0.1", 9090),
+            entry(AllowedProtocol::Tcp, "::1", 22),
+        ]);
+        let udp = Some(Protocol::Udp);
+        let tcp = Some(Protocol::Tcp);
+        // The address allowed by another protocol's rule, at its own port.
+        assert!(connects(&list, udp, "127.0.0.1:8080"));
+        // The port of another rule for the same address.
+        assert!(connects(&list, udp, "127.0.0.1:9090"));
+        assert!(connects(&list, udp, "[::ffff:127.0.0.1]:8080"));
+        // Port 0.
+        assert!(connects(&list, udp, "127.0.0.1:0"));
+        assert!(connects(&list, udp, "[::1]:0"));
+        assert!(connects(&list, udp, "[::1]:22"));
+        // A port no rule names.
+        assert!(!connects(&list, udp, "127.0.0.1:7070"));
+        assert!(!connects(&list, udp, "[::1]:23"));
+        // An address no rule names, with port 0 or a named port.
+        assert!(!connects(&list, udp, "127.0.0.2:0"));
+        assert!(!connects(&list, udp, "127.0.0.2:8080"));
+        // A TCP connect to port 0, or to the UDP rule's port.
+        assert!(!connects(&list, tcp, "127.0.0.1:0"));
+        assert!(!connects(&list, tcp, "127.0.0.1:9090"));
+        assert!(connects(&list, tcp, "127.0.0.1:8080"));
+        // Another or an unknown protocol gets no probe allowance.
+        assert!(!connects(&list, None, "127.0.0.1:0"));
+        assert!(!connects(&list, Some(Protocol::Other(132)), "127.0.0.1:0"));
+        // Sends stay under the exact match.
+        assert!(!sends(&list, udp, "127.0.0.1:8080"));
+        assert!(!sends(&list, udp, "127.0.0.1:0"));
+        assert!(sends(&list, udp, "127.0.0.1:9090"));
+        // Only an exact match lets the socket send afterwards.
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let connect = |protocol, text| list.matches(CallKind::Connect, protocol, at(text));
+        assert_eq!(connect(udp, "127.0.0.1:9090"), Some(AllowMatch::Exact));
+        assert_eq!(connect(udp, "127.0.0.1:8080"), Some(AllowMatch::Probe));
+        assert_eq!(connect(udp, "127.0.0.1:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect(tcp, "127.0.0.1:8080"), Some(AllowMatch::Exact));
+        assert_eq!(connect(udp, "127.0.0.1:7070"), None);
+    }
+
+    /// A block allows every address in it, from the first to the last, with its
+    /// protocol and port, and not the address just below or just above it.
+    #[test]
+    fn a_block_matches_every_address_in_it() {
+        let list = AllowList::new([
+            block(AllowedProtocol::Tcp, "140.82.112.0", 20, 22),
+            block(AllowedProtocol::Udp, "2a0a:a440::", 29, 443),
+        ]);
+        let tcp = Some(Protocol::Tcp);
+        let udp = Some(Protocol::Udp);
+        for inside in ["140.82.112.0:22", "140.82.115.4:22", "140.82.127.255:22"] {
+            assert!(connects(&list, tcp, inside), "{inside}");
+        }
+        assert!(!connects(&list, tcp, "140.82.111.255:22"));
+        assert!(!connects(&list, tcp, "140.82.128.0:22"));
+        // Another port, or another protocol.
+        assert!(!connects(&list, tcp, "140.82.115.4:23"));
+        assert!(!sends(&list, udp, "140.82.115.4:22"));
+        assert!(!connects(&list, None, "140.82.115.4:22"));
+        // An IPv4-mapped destination matches as IPv4.
+        assert!(connects(&list, tcp, "[::ffff:140.82.115.4]:22"));
+        // IPv6.
+        for inside in [
+            "[2a0a:a440::]:443",
+            "[2a0a:a441::1]:443",
+            "[2a0a:a447:ffff:ffff:ffff:ffff:ffff:ffff]:443",
+        ] {
+            assert!(sends(&list, udp, inside), "{inside}");
+        }
+        assert!(!sends(
+            &list,
+            udp,
+            "[2a0a:a43f:ffff:ffff:ffff:ffff:ffff:ffff]:443"
+        ));
+        assert!(!sends(&list, udp, "[2a0a:a448::]:443"));
+        assert!(!sends(&list, tcp, "[2a0a:a441::1]:443"));
+        assert_eq!(
+            list.to_string(),
+            "TCP:140.82.112.0/20:22, UDP:[2a0a:a440::/29]:443"
+        );
+    }
+
+    /// `/32` and `/128` are one address, `/0` is every address of its family only,
+    /// a mapped block is kept as IPv4, and a block keeps only its network address.
+    #[test]
+    fn full_empty_and_mapped_prefixes() {
+        let tcp = Some(Protocol::Tcp);
+        let list = AllowList::new([
+            block(AllowedProtocol::Tcp, "192.0.2.1", 32, 80),
+            block(AllowedProtocol::Tcp, "2001:db8::1", 128, 80),
+        ]);
+        assert!(connects(&list, tcp, "192.0.2.1:80"));
+        assert!(!connects(&list, tcp, "192.0.2.2:80"));
+        assert!(!connects(&list, tcp, "192.0.2.0:80"));
+        assert!(connects(&list, tcp, "[2001:db8::1]:80"));
+        assert!(!connects(&list, tcp, "[2001:db8::2]:80"));
+        assert_eq!(list.to_string(), "TCP:192.0.2.1:80, TCP:[2001:db8::1]:80");
+        assert!(list.entries().all(|entry| !entry.is_block()));
+
+        let v4 = AllowList::new([block(AllowedProtocol::Any, "0.0.0.0", 0, 443)]);
+        assert!(connects(&v4, tcp, "0.0.0.0:443"));
+        assert!(connects(&v4, tcp, "255.255.255.255:443"));
+        assert!(connects(&v4, tcp, "[::ffff:10.1.2.3]:443"));
+        assert!(!connects(&v4, tcp, "[::1]:443"));
+        assert!(!connects(&v4, tcp, "10.1.2.3:444"));
+        assert_eq!(v4.to_string(), "ANY:0.0.0.0/0:443");
+
+        let v6 = AllowList::new([block(AllowedProtocol::Any, "::", 0, 443)]);
+        assert!(connects(&v6, tcp, "[2001:db8::7]:443"));
+        assert!(!connects(&v6, tcp, "10.1.2.3:443"));
+        assert!(!connects(&v6, tcp, "[::ffff:10.1.2.3]:443"));
+
+        let mapped = AllowList::new([
+            block(AllowedProtocol::Tcp, "::ffff:10.0.0.0", 104, 22),
+            block(AllowedProtocol::Tcp, "192.0.2.77", 24, 22),
+        ]);
+        assert_eq!(mapped.to_string(), "TCP:10.0.0.0/8:22, TCP:192.0.2.0/24:22");
+        assert!(connects(&mapped, tcp, "10.255.0.1:22"));
+        assert!(connects(&mapped, tcp, "192.0.2.200:22"));
+    }
+
+    /// The probe rule holds with blocks: a UDP `connect` to an address in a block
+    /// of any protocol is allowed at port 0 and at the port of an entry that holds
+    /// the address; a UDP send to port 0 stays denied.
+    #[test]
+    fn the_getaddrinfo_probe_matches_blocks() {
+        let list = AllowList::new([
+            block(AllowedProtocol::Tcp, "127.0.0.0", 8, 8080),
+            block(AllowedProtocol::Tcp, "::", 0, 22),
+        ]);
+        let udp = Some(Protocol::Udp);
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let connect = |text| list.matches(CallKind::Connect, udp, at(text));
+        assert_eq!(connect("127.9.9.9:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("127.9.9.9:8080"), Some(AllowMatch::Probe));
+        assert_eq!(connect("[::ffff:127.0.0.1]:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("[2001:db8::1]:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("[2001:db8::1]:22"), Some(AllowMatch::Probe));
+        assert_eq!(connect("127.9.9.9:22"), None);
+        assert_eq!(connect("128.0.0.1:0"), None);
+        assert!(!sends(&list, udp, "127.9.9.9:0"));
+        assert!(!sends(&list, udp, "127.9.9.9:8080"));
+        assert!(!connects(&list, Some(Protocol::Tcp), "127.9.9.9:0"));
+        assert!(connects(&list, Some(Protocol::Tcp), "127.9.9.9:8080"));
+    }
+
+    /// The peer of an allowed `connect` matches its destination only with the same
+    /// address and port; a mapped address compares as IPv4, and the scope of an
+    /// IPv6 address is ignored.
+    #[test]
+    fn a_peer_matches_its_destination_by_address_and_port() {
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        assert!(same_peer(at("127.0.0.1:443"), at("127.0.0.1:443")));
+        assert!(!same_peer(at("127.0.0.1:443"), at("127.0.0.1:444")));
+        assert!(!same_peer(at("127.0.0.1:443"), at("127.0.0.2:443")));
+        assert!(same_peer(at("127.0.0.1:443"), at("[::ffff:127.0.0.1]:443")));
+        assert!(same_peer(at("[::ffff:127.0.0.1]:443"), at("127.0.0.1:443")));
+        assert!(!same_peer(at("[::ffff:127.0.0.1]:443"), at("127.0.0.1:80")));
+        assert!(!same_peer(at("[::1]:22"), at("127.0.0.1:22")));
+        let scoped = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            22,
+            0,
+            2,
+        ));
+        assert!(same_peer(at("[fe80::1]:22"), scoped));
+    }
+
+    /// A peer mismatch shows the destination, the peer and its reason.
+    #[test]
+    fn a_peer_mismatch_shows_both_addresses() {
+        let denial = NetworkDenial {
+            system_call: "connect".to_owned(),
+            protocol: Some(Protocol::Tcp),
+            destination: Some("127.0.0.1:443".parse().unwrap()),
+            peer: Some("127.0.0.1:444".parse().unwrap()),
+            program: None,
+            pid: 42,
+            reason: DenialReason::PeerMismatch,
+        };
+        assert_eq!(
+            denial.to_string(),
+            "connect to TCP 127.0.0.1:443 (reached 127.0.0.1:444) (process 42): peer not the \
+             allowed destination"
+        );
+    }
+
+    /// The empty list allows nothing.
+    #[test]
+    fn the_empty_allow_list_allows_nothing() {
+        let list = AllowList::default();
+        assert!(list.is_empty());
+        assert!(!connects(&list, Some(Protocol::Tcp), "127.0.0.1:443"));
+        assert!(!connects(&list, None, "[::1]:443"));
+        assert_eq!(list.to_string(), "nothing");
+        assert_ne!(
+            NetworkAccess::Allow(std::sync::Arc::new(list)),
+            NetworkAccess::Deny
+        );
+    }
+
+    /// A denial displays on one line, with the protocol only when it is known,
+    /// for IPv4 and IPv6 destinations, and says when the destination is unknown,
+    /// never showing a made-up one.
+    #[test]
+    fn a_denial_displays_on_one_line() {
+        let mut denial = NetworkDenial {
+            system_call: "connect".to_owned(),
+            protocol: Some(Protocol::Tcp),
+            destination: Some("192.0.2.1:443".parse().unwrap()),
+            peer: None,
+            program: Some(path("/usr/bin/curl")),
+            pid: 42,
+            reason: DenialReason::NotAllowed,
+        };
+        assert_eq!(
+            denial.to_string(),
+            "connect to TCP 192.0.2.1:443 by /usr/bin/curl (process 42): not allowed"
+        );
+        denial.protocol = None;
+        assert_eq!(
+            denial.to_string(),
+            "connect to 192.0.2.1:443 by /usr/bin/curl (process 42): not allowed"
+        );
+        denial.system_call = "sendto".to_owned();
+        denial.destination = Some("[2001:db8::1]:53".parse().unwrap());
+        denial.protocol = Some(Protocol::Udp);
+        denial.program = None;
+        denial.reason = DenialReason::NonNativeCall {
+            detail: "int 0x80".to_owned(),
+        };
+        assert_eq!(
+            denial.to_string(),
+            "sendto to UDP [2001:db8::1]:53 (process 42): non-native call (int 0x80)"
+        );
+        denial.protocol = None;
+        denial.peer = Some("[2001:db8::2]:53".parse().unwrap());
+        assert_eq!(
+            denial.to_string(),
+            "sendto to [2001:db8::1]:53 (reached [2001:db8::2]:53) (process 42): non-native call \
+             (int 0x80)"
+        );
+        denial.system_call = "connect".to_owned();
+        denial.peer = None;
+        denial.destination = None;
+        assert_eq!(
+            denial.to_string(),
+            "connect to an unknown destination (process 42): non-native call (int 0x80)"
+        );
+        denial.protocol = Some(Protocol::Tcp);
+        denial.program = Some(path("/usr/bin/curl"));
+        denial.reason = DenialReason::UnreadDestination {
+            detail: "could not read memory at 0x1000".to_owned(),
+        };
+        assert_eq!(
+            denial.to_string(),
+            "connect to an unknown TCP destination by /usr/bin/curl (process 42): destination \
+             not read (could not read memory at 0x1000)"
+        );
+        denial.system_call = "sendto".to_owned();
+        denial.protocol = None;
+        denial.reason = DenialReason::UnspecifiedFamily;
+        assert_eq!(
+            denial.to_string(),
+            "sendto to an unknown destination by /usr/bin/curl (process 42): unspecified address \
+             family"
         );
     }
 

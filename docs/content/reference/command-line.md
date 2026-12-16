@@ -16,7 +16,8 @@ These are the commands:
 * [`kizz build`](#kizz-build) runs the tasks of one or more targets.
 * [`kizz why`](#kizz-why) prints why each command of the most recent build ran or was cached.
 * [`kizz list`](#kizz-list) lists the tasks that kizz discovers.
-* [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset) clean up the cache.
+* [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset) clean up the cache,
+  and [`kizz cache optimize`](#kizz-cache-optimize) compacts it.
 * [`kizz execute`](#kizz-execute) runs any program under the tracer and writes a report of what it touched.
 * [`kizz run`](#kizz-run) runs one task by its name.
 * [`kizz graph`](#kizz-graph) and [`kizz image`](#kizz-image) are planned: they are parsed, but not implemented yet.
@@ -56,7 +57,7 @@ A write that fails, such as one to a closed pipe, is dropped, and kizz goes on w
 Exit statuses that the commands share:
 
 * 0 on success;
-* 1 when a task fails, for `kizz build` and `kizz run`;
+* 1 when a task fails, for `kizz build` and `kizz run`, also when kizz denied a network call of a command;
 * 2 for a command-line error, a configuration error in a `kizz.md`, a cache that cannot be used, and the planned commands;
 * 130 when Ctrl-C interrupts `kizz build` or `kizz run`.
 
@@ -97,34 +98,10 @@ warning lines in yellow, and the header of each failure block bold, with `FAIL` 
 The option does not decide the banner or the live status line of `kizz build`, which need a terminal and not color:
 `--color always` on a pipe prints neither, and `--color never` on a terminal prints both.
 
-### `--quiet`
+### `--banner`
 
-Leaves out the banner on a terminal, as `--no-banner` does; output that is not a terminal never has it.
-It is off by default.
-Written before the command, it changes nothing else: `kizz --quiet run <name>` still prints the live output of `kizz run`.
-`kizz run --quiet`, written after `run`, is a different option of [`kizz run`](@/reference/command-line.md#kizz-run).
-
-### `--no-banner`
-
-Leaves out the banner, which every command except `kizz execute` prints to standard output before anything else,
-only when standard output is a terminal.
-It is off by default, so the banner is printed on a terminal.
-Output that is not a terminal, such as a pipe or a file, never has the banner, with or without this option,
-and `--color always` does not bring it back.
-Help, the version and command-line errors print no banner, and `kizz execute` never prints it.
-The banner is the name kizz in large letters, a line that says what kizz is, and a line with the version and commit:
-
-```text
-
- _    _
-| | _(_)________
-| |/ / |_  /_  /
-|   <| |/ / / /
-|_|\_\_/___/___|
-Traced, cached builds from kizz.md files
-v0.0.9 (d5186af) - Copyright (c) 2026, Sakura Industries LLC - AGPLv3 Only
-
-```
+Show the ASCII startup banner when writing to a terminal.
+Off by default.
 
 ### `-v`, `--verbose`
 
@@ -161,24 +138,32 @@ It works only before a command.
 Runs the tasks of the given targets that kizz discovers in the current directory and below, tracing and caching every command.
 
 ```text
-kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline]
+kizz build [--explain] [--cache-unknown-syscalls] [--fail-unchecked] [--offline] [--dns-server=<spec>]...
            [--json] [--output=<file>] [--no-preload] [--no-save-preload] [--max-passes=<N>]
            [--sequential | --parallel] <targets>
 ```
 
 1. Without a target, `kizz build` discovers the tasks, prints an error that lists the available targets, and exits with 2.
-2. It takes the cache lock.
+2. It takes the cache lock for a moment, not for the whole build.
    While another kizz command holds it, `kizz build` prints `waiting for the kizz cache, which is in use by` and the holder,
    and waits.
-3. It opens the cache, discovers every `kizz.md` under the current directory, and selects the tasks of the targets.
+   Under the lock it merges into the cache the results that crashed builds and runs left behind,
+   as described [below](#the-clone-and-the-merge), copies the cache database into a clone of its own under `<cache>/clones/`,
+   and releases the lock.
+3. It opens its clone, discovers every `kizz.md` under the current directory, and selects the tasks of the targets.
    It reads the [`.kizz.json`](@/reference/kizz-json.md) of the current directory, if there is one,
    for the order of the tasks that the cache does not know yet.
 4. It runs the selected tasks in passes until a pass runs no command and no task program changes a file,
    as [the kizz.md page](@/guide/kizz-md.md) explains.
    A failed task does not stop the build: every pass tries every selected task.
+   Every result goes to its clone; other builds and runs, and `kizz why`, do not see it yet.
 5. When the build succeeded, it saves the learned order in `.kizz.json` if the order differs from the file's.
 6. It prints the line that counts the fully cached tasks, the failure blocks, the warnings, and the final line,
-   then releases and deletes the lock file.
+   and writes the records file that `--output` names.
+7. It takes the cache lock again, merges its clone into the cache, deletes the clone, compacts the database when that is due,
+   and releases and deletes the lock file.
+   A build interrupted with Ctrl-C merges too.
+   A notice about the merge therefore comes after the final line, on standard error.
 
 A configuration error in any `kizz.md` under the current directory stops the build before any task runs.
 A target that selects no task is a warning, printed whole before the final line, that lists the available targets,
@@ -192,13 +177,35 @@ So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no ignore pattern turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the current directory included, is an ordinary file.
 
-### `TARGETS`
+### The clone and the merge
 
-One target, or several joined with `+`, such as `ci+check`.
-A target name uses only letters, digits, `_`, `.` and `-`, and a name given twice counts once.
-The build selects every task tagged with any of the targets, and a task tagged with several of them runs once.
-There is no default: without it, `kizz build` exits with 2 and lists the available targets.
-An empty part, as in `ci+`, or an invalid name is an error, with status 2.
+Builds and runs on one cache do not wait for each other while their tasks run:
+each holds the cache lock only to make its clone and to merge it back.
+Two builds in one worktree at the same time are still not safe, because their commands overwrite each other's files.
+
+* The merge takes, for each entry that the build wrote or deleted, the newer of the build's value and the cache's,
+  so the result that ran or was restored last wins, and a step record wins or loses whole.
+  An entry under a path that `kizz cache reset` reset after the clone was made is dropped.
+  A wrong pick costs only a rerun: a step record is used only when every recorded input matches the disk.
+* After the merge, the build's results are what `kizz why` shows and what later builds and runs start from.
+* A build or run that ends without merging, because it was killed or crashed, leaves its clone, and the next build or run merges it,
+  then deletes it.
+* When the merge fails, `this run's results were not merged into the cache yet:` with the reason goes to standard error,
+  and the clone stays for the next build or run to merge; after three failed attempts it is dropped with a notice.
+  The results of a clone of a cache that was since wiped by `kizz cache reset --all`,
+  or that changed its schema version or identity, are dropped, with a notice.
+  The exit status stays the build's own.
+* Recovered results that could not be merged or deleted get a notice on standard error, which names the clone's directory;
+  those merged and deleted get none.
+* With [`KIZZ_CACHE_TIMINGS=1`](@/reference/environment.md#kizz-cache-timings), the clone and the merge print how long they took.
+
+### `TAG`
+
+One or more build tags separated by spaces, such as `kizz build fix ci`.
+Tag names use ASCII letters, digits, `_`, and `-`, and match case-insensitively.
+Passing `--help` after one or more tags
+(`kizz build ci --help`) renders any `## Tag: <name>` Markdown documentation alongside the matching tasks.
+Without any tag, `kizz build` exits with status 2 and lists the available tags.
 
 ### `--explain`
 
@@ -237,7 +244,8 @@ The option is off by default; [the kizz.md page](@/guide/kizz-md.md) explains ho
 
 Stops kizz's own fetches, of remote modules and of `fetch()`, from asking upstream: no source is checked, `ttl` is ignored,
 and what the fetch store of the cache holds is used.
-It does not block the network access of commands: a command that connects still connects, and kizz records it as usual.
+It neither blocks nor allows the network access of commands,
+which their [`network`](@/reference/starlark.md#network) argument governs as in any build.
 
 * A source in the store is used with no request, so a build works offline only with content that this machine fetched before.
 * A `fetch()` of a source that the store does not hold uses an existing destination file or mirror directory read-only,
@@ -252,6 +260,33 @@ It does not block the network access of commands: a command that connects still 
 
 The option is off by default, and it is not part of a step's key.
 [Working offline](@/guide/fetching.md#working-offline) shows how to use it.
+
+### `--dns-server`
+
+`--dns-server=<spec>` adds DNS servers to the system resolver for kizz's own name lookups:
+the host names of the [`network`](@/reference/starlark.md#names-in-rules) rules of the steps that run.
+It is repeatable, and each value is a comma list, such as `--dns-server=doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`:
+
+* No prefix is plain DNS on port 53, over UDP, and over TCP when an answer is truncated; `udp:` and `tcp:` use only that one.
+* `dot:` is DNS over TLS, on port 853 by default.
+* `doh:` is DNS over HTTPS at `/dns-query`, on port 443 by default.
+* An IPv6 address with a port is written in brackets, `[2001:db8::1]:53`.
+* TLS verifies the server's certificate against its IP address, unless `#tls-name` names the host to verify instead,
+  such as `dot:9.9.9.9#dns.quad9.net`; a `#name` needs `dot:` or `doh:`.
+
+The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers):
+kizz uses the union of both sources, each server once, and always the system resolver besides,
+the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
+Neither the option nor the variable replaces anything.
+An invalid spec in either source, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names its source,
+`--dns-server` or `KIZZ_DNS_SERVERS`, before anything runs, also when the other source is valid.
+The servers serve kizz's own lookups only, never a command's: they are never added to the network access of any `run()`,
+so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
+A name that no resolver, the system resolver included, gives an address for fails the step that names it,
+as [failures](#failures) describes.
+Starting a resolver waits until kizz first looks a name up, so a build that looks up no name starts none.
+The option is not part of a step's key, so changing the servers never runs a cached step again.
 
 ### `--json`
 
@@ -410,6 +445,7 @@ It is the short status kind alone, or the kind with one count, and never a path,
 | `untraced` | The command runs untraced. |
 | `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that something other than the command changed while it ran, after the command read them, or of the system calls that the tracer does not know. |
 | `failed before` | The task fails again from the cache without running a command. |
+| `denied` | The tracer denied a network call of the command, which its `network` argument does not allow: the build stopped, and the run stored no record. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
 * The count is given whenever the reason has a list, in the singular for one, as in `changed (1 read)`.
@@ -571,6 +607,44 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
+A command whose network call kizz denied,
+under [`network = False`](@/reference/starlark.md#network) or outside the rules of its `network` list,
+has the status `denied` on its step and task lines, and its block ends with the denial, the step's network rules,
+and where the `run()` call is:
+
+```text
+━━ FAIL download  kizz.md:3  step 1 ━━
+command: bash -c exec 3<>/dev/tcp/127.0.0.1/9
+error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/bash (process 845362): not allowed
+  the step's network rules: network=False
+   --> kizz.md:5:1
+  <the Starlark stack>
+error: the build stopped at a denied network call: it started nothing new, and the denied run was not recorded
+build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
+```
+
+* The denial names the call, `connect` or a send, the socket's protocol, `TCP` or `UDP`, when kizz learned it, the address and port,
+  and the program with its process ID.
+  A denial where kizz failed closed reads `an unknown destination` and may name no program; it gives its reason,
+  `non-native call (…)`, `destination not read (…)`, `unspecified address family` or `socket not inspected (…)`,
+  where an ordinary denial gives `not allowed`, as [the reasons](@/reference/execute-report.md#denials) describe.
+  A `connect` whose socket reached another peer than the allowed destination names both,
+  as `connect to TCP 192.0.2.1:443 (reached 192.0.2.9:443)`, with the reason `peer not the allowed destination`.
+  Kizz killed the command's process tree, so the block has no `exit:` and no output.
+* A denial stops the whole build at once, unlike any other failure: the steps still running are cancelled,
+  no further step or pass starts, and the denied run stores no record, so the next build runs the step again.
+* The line `the build stopped at a denied network call: it started nothing new, and the denied run was not recorded` goes to
+  standard error, in place of the message of an interrupt; with `--json`, the `step` and `task` records have the status `denied`,
+  and the `failure` record's message is the denial.
+* The step's network rules are written in full, each `PROTO:HOST:PORT`,
+  such as `the step's network rules: network=["TCP:example.com:443", "ANY:[2001:db8::1]:443"]`, or as `network=False`.
+  They are the rules in their full form, not the addresses that their names resolved to.
+
+A step whose `network` list names a host that no resolver gave an address for fails before its command starts,
+as an ordinary failure, not a denial, so the build goes on with the other tasks: its error says that the command did not start,
+names each such host with what each resolver answered, and lists the resolvers asked,
+the system resolver and those of [`--dns-server`](@/reference/command-line.md#dns-server).
+
 A build that does not settle stops by one of two rules, and its first line says which.
 The tasks that a pass leaves unsettled are the tasks that do work in the next pass.
 The early stop: when pass K, for K of at least 3, did work in exactly the tasks that worked in pass K-1,
@@ -598,7 +672,7 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | Kind text | Warnings of the kind |
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
-| `network or socket connection(s)` | Each command with network or Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each address or socket on its own line, indented by two spaces. |
+| `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, a list allows the calls its rules match and denies the others, and `network = True` allows it. Only `network = True` suppresses the Unix socket warning. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
 | `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. The reason, with the count of files, ends with `:`, then each file is on its own line, indented by two spaces. |
@@ -619,16 +693,20 @@ build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached  0.1s
 ```
 
 On Ctrl-C, kizz starts nothing new, and the running command receives the interrupt once.
+A command of a build starts with the default action for `SIGINT`, even when kizz inherited it ignored,
+for example as a background job of a shell without job control, so the interrupt reaches it.
 For a traced command, kizz kills whatever still runs 2 seconds later, and the command's result is not cached.
 For an untraced step, the interrupt and kill target its original process group and the direct child;
 descendants that escaped the group cannot be found or killed by kizz.
 Output draining stops on cancellation, so inherited pipes cannot prevent exit.
-Kizz then closes the cache, releases and deletes the lock file, and exits with 130.
+Kizz then closes its clone, merges it into the cache as step 7 [above](#kizz-build) says, releases and deletes the lock file,
+and exits with 130.
 
 ### Exit statuses
 
 * 0 when the build succeeds, which a target that selects no task also gives.
-* 1 when a task fails in the pass that ends the build, or when the build does not settle.
+* 1 when a task fails in the pass that ends the build, when kizz denied a network call of a command,
+  or when the build does not settle.
 * 2 without a target, for an invalid target expression, for an invalid `--output`, for a configuration error, for `--parallel`,
   and for a cache that cannot be located, locked, opened or used, such as one that belongs to another machine or user.
   Kizz's own errors, such as a thread that it cannot start, also exit with 2.
@@ -745,8 +823,9 @@ its output, and what each of those tasks fetched.
 kizz why [--cached=<true|false>] [<path> | <kizz.md>:<line>]
 ```
 
-It runs no task, and it reads the cache under the cache lock, so it waits while a build runs, and says what it waits for.
-It reads only what the cache holds.
+It runs no task, and it reads the cache under the cache lock, so it waits only while another command holds that lock,
+and says what it waits for.
+It reads only what the cache holds: a build's or a run's results show once its [merge](#the-clone-and-the-merge) is done.
 
 ### `--cached`
 
@@ -757,17 +836,16 @@ Omit the option to see every task, including tasks with no commands, such as a t
 The option selects by commands only: a task's fetches are shown with it, and do not count as commands.
 It filters a task selected by `<kizz.md>:<line>` the same way.
 
-### `PATH`
+### `TARGET`
 
-The directory whose tasks to show, relative to the current directory; the default is the current directory.
-The tasks of every `kizz.md` in that directory or below it are shown; a path to a `kizz.md` shows the tasks of that file.
-A path that no longer exists still shows the tasks recorded under it.
+Selects which recorded tasks to explain:
 
-`<kizz.md>:<line>`, such as `kizz.md:10` or `sub/kizz.md:3`, selects the one task of that file whose block opens on that line,
-the line that the output of `kizz build` names, and shows the whole stored output of each of its steps.
-A path that exists as written, a colon included, is still taken as a path.
-Text after the last colon that is not a line number is a usage error, and so is a line on which no recorded task of the file opens:
-the error lists the lines on which its recorded tasks open.
+* Omitted: all tasks from the most recent build under the current directory.
+* `<name>`: the task named `<name>` in `./kizz.md` (or the unique match in a subdirectory), showing full stdout/stderr.
+  If multiple subdirectories define `<name>`, kizz exits with status 2 and lists `<subdir1>/<name> <subdir2>/<name>`.
+* `<subdir>/<name>`: the task named `<name>` in `<subdir>/kizz.md`, showing full stdout/stderr.
+* An existing directory or `kizz.md` path: all recorded tasks under that path.
+* `<kizz.md>:<line>`: the recorded task opening on `<line>`, showing full stdout/stderr.
 
 ### `-h`, `--help`
 
@@ -780,6 +858,12 @@ Prints the help of `kizz why` and exits with 0.
 * For each step: its command, then how it ended, `exit:` with its exit code, `signal:` with the signal that killed it,
   such as `signal: SIGKILL`, or `exit: none` with why it never started.
   The ending and the output come from the stored record, so a cached step shows those of the run that the cache replays.
+* The step metadata, on one line after the ending: when the step was hit, `cached;`, the number of hits and, as `last restored at`,
+  the time of the last hit; then how many times the step ran, when its last run ended and how long it took,
+  and its cumulative and average run time, such as
+  `cached; 37 hits, last restored at 1765707360.500000000; ran 4 times, last at 1765707300.000000000 taking 14.0s, 56.0s in total, 14.0s on average`.
+  The average is the cumulative time divided by the runs; a step that was never hit has no hit text and no restore time.
+  Times are seconds since the Unix epoch with nine decimals, and durations have the form of the build's lines.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
@@ -828,6 +912,7 @@ The most recent build ran 1 task under `.`.
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
     exit: 0
+    ran 2 times, last at 1765707300.512000000 taking 0.0s, 0.0s in total, 0.0s on average
     ran because:
       1 input changed:
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
@@ -849,6 +934,7 @@ The most recent build ran 1 task under `kizz.md:5`.
 kizz.md:5 (Count the words) [ci]
   step 1: `wc -w notes.txt`
     exit: 0
+    ran 2 times, last at 1765707300.512000000 taking 0.0s, 0.0s in total, 0.0s on average
     ran because:
       1 input changed:
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
@@ -880,19 +966,22 @@ No build has recorded a task under `sub`.
 
 ## `kizz list`
 
-Lists the tasks that kizz discovers in the current directory and below, with any discovery warnings.
+Lists runnable tasks and build tags discovered under the current directory,
+with one-line summaries from their Markdown documentation.
 
 ```text
-kizz list [<targets>]
+kizz list [--raw] [TAG...]
 ```
 
-It reads every `kizz.md` but runs no task, and it does not use the cache, so it runs while a build holds the cache lock.
+It reads `kizz.md` files without using the cache or taking the cache lock.
 
-### `TARGETS`
+### `--raw`
 
-Lists only the tasks of these targets: one target, or several joined with `+`, as for `kizz build`.
-By default, every task is listed, including tasks that have a name and no target.
-A target that selects no task is no error: no task is listed.
+Show the raw file, line number, matched heading, tags, and options for every discovered task instead of the grouped overview.
+
+### `TAG`
+
+Optional space-separated build tags to filter the listing (case-insensitive).
 
 ### `-h`, `--help`
 
@@ -960,23 +1049,29 @@ kizz.md:21 (Shell) [] name=shell interactive=true; runnable, interactive
 
 ## `kizz cache`
 
-The commands that clean up the shared cache: [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset).
+The commands that look after the shared cache: [`kizz cache clean`](#kizz-cache-clean),
+[`kizz cache reset`](#kizz-cache-reset) and [`kizz cache optimize`](#kizz-cache-optimize).
 
 ```text
 kizz cache clean
 kizz cache reset ...
+kizz cache optimize
 ```
 
-Both take the cache lock first, so neither runs during a build, and each waits and says what it waits for.
+`kizz cache clean` and `kizz cache reset` wait until no build or run is live, and then take the cache lock,
+so neither runs during a build; `kizz cache optimize` takes only the cache lock and runs while builds are live.
+Each waits and says what it waits for.
+`kizz cache clean` and `kizz cache reset` delete unread what crashed builds and runs left behind,
+and say `deleted N orphaned clones of the cache without merging`; they end with a compaction of the database.
 They change cache entries only, never project files, with one exception:
 `kizz cache reset --remove-mirrors` deletes the files of the mirrors whose records it removes.
 `kizz cache` without one of them is a command-line error, with status 2.
 [Caching](@/guide/caching.md) explains what the cache holds.
-Neither reads, writes nor deletes [`.kizz.json`](@/reference/kizz-json.md).
+None reads, writes or deletes [`.kizz.json`](@/reference/kizz-json.md).
 
 ### `-h`, `--help`
 
-Prints the two commands and exits with 0.
+Prints the three commands and exits with 0.
 
 ## `kizz cache clean`
 
@@ -1155,6 +1250,54 @@ Without a terminal and without `--yes`, a reset prints what it would remove, the
 error: refusing to reset the cache without a terminal to ask for confirmation; pass --yes to reset without asking
 ```
 
+## `kizz cache optimize`
+
+Merges the results that crashed runs left and compacts the cache database.
+
+```text
+kizz cache optimize
+```
+
+* It takes the cache lock, and waits and says what it waits for while another process holds it,
+  but it does not wait for live builds or runs: compacting the database is safe while they run.
+* It first merges the results that crashed builds and runs left behind into the cache, and deletes what they left,
+  as the next build would.
+* When no build or run is live and no crashed one left results behind,
+  it also removes the records that kizz keeps of deleted and reset entries for the merges of live builds; while any clone remains,
+  they stay.
+* It then compacts the whole database, which frees the space of deleted entries and reads faster.
+  Builds compact on their own from time to time; this command does it at once.
+* A cache without a database, or whose database holds no entry, has nothing to optimize.
+
+It takes no option or argument besides help.
+
+### `-h`, `--help`
+
+Prints the help of `kizz cache optimize` and exits with 0.
+
+### Output
+
+`cache optimized:`, then the number of tables of the database before and after, its size on disk before and after,
+and the time the compaction took.
+A notice on standard error for each crashed run's results that could not be merged or deleted.
+For a cache with nothing to optimize, `the cache at`, the cache directory, and `is empty; nothing to optimize`.
+
+### Exit statuses
+
+* 0 when the compaction finished, and when there was nothing to optimize.
+* 2 for a cache that cannot be located, locked, opened or compacted,
+  also one that kizz refuses because of its schema version or identity.
+
+### Examples
+
+```sh
+kizz --no-banner cache optimize
+```
+
+```text
+cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s
+```
+
 ## `kizz execute`
 
 Runs one program, traces its whole process tree, and writes an observation report of every path that it touched.
@@ -1299,11 +1442,12 @@ printing what `kizz build` prints.
 
 ```text
 kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-syscalls] [--offline]
-         [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
+         [--dns-server=<spec>]... [--output=<file>] [--compact] [--json] <name> [-- <arguments>...]
 ```
 
-1. It checks `--output`, `--compact` and `--json`, then takes the cache lock, waiting as `kizz build` does.
-2. It opens the cache and discovers every `kizz.md` under the current directory;
+1. It checks `--output`, `--compact` and `--json`, then takes the cache lock for a moment and makes its clone of the cache,
+   waiting as `kizz build` does.
+2. It opens its clone and discovers every `kizz.md` under the current directory;
    a configuration error in any of them fails the run with 2.
 3. It selects the task named `<name>` whose `kizz.md` is the fewest directory levels below the current directory.
    Two or more such tasks at that level are an error that lists each with its path,
@@ -1312,7 +1456,7 @@ kizz run [--no-cache] [--quiet] [--explain] [--fail-unchecked] [--cache-unknown-
    No other task runs, and no pass follows, even when the program changes a file.
    Under `kizz run`, `task.selected` is an empty list.
 5. It prints the unchecked exits, how the run ended and a summary, writes the report when `--output` is given,
-   and releases and deletes the lock file.
+   and [merges its clone](#the-clone-and-the-merge) into the cache, as `kizz build` does.
 
 A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build,
 except a command marked `interactive=True` in a task marked `interactive=true`, which has the terminal:
@@ -1393,6 +1537,15 @@ as for [`kizz build`](@/reference/command-line.md#offline).
 It does not block the network access of the task's commands.
 It is off by default.
 
+### `--dns-server`
+
+Adds DNS servers to the system resolver for kizz's own name lookups, as for [`kizz build`](@/reference/command-line.md#dns-server):
+repeatable, each value a comma list, with the same spec syntax.
+The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers),
+and the system resolver is always used besides; neither the option nor the variable replaces anything.
+An invalid spec in either source is a usage error with status 2 that quotes the spec and names its source, before anything runs.
+The servers are never added to the network access of the task's commands.
+
 ### `--output`
 
 Writes an observation report of the run's commands to this file once the run ends: `--output=<file>` or `--output <file>`.
@@ -1435,7 +1588,7 @@ Prints the help of `kizz run` and exits with 0.
 
 ### Interactive tasks
 
-A task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) runs only under `kizz run`.
+A task marked [`interactive=true`](@/reference/kizz-md.md#interactive) runs only under `kizz run`.
 Every command of such a task is untraced and runs every time,
 and its `run` line gives the reason `the task is interactive, so the command is untraced and runs every time`;
 the summary counts it among the commands that ran.
@@ -1531,10 +1684,29 @@ its result is not cached, and kizz exits with 130.
 While a command marked interactive runs, Ctrl-C belongs to that command instead,
 as [interactive tasks](@/reference/command-line.md#interactive-tasks) says.
 
+When kizz denies a network call of a command under [`network = False`](@/reference/starlark.md#network), or outside its list,
+the run stops as a build does: kizz kills the command's process tree, starts nothing new, stores no record,
+prints the failure with the denial and the step's network rules at once, and then, on standard error,
+`the run stopped at a denied network call: it started nothing new, and the denied run was not recorded`;
+the summary line is `run failed`, and kizz exits with 1:
+
+```text
+run `bash -c exec 3<>/dev/tcp/127.0.0.1/9` (step 1): never run: there is no record for this step
+error: kizz.md:3 (Download) failed:
+  <the Starlark stack>
+  error: run(): network call denied: connect to 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
+  the step's network rules: network=False
+   --> kizz.md:5:1
+error: the run stopped at a denied network call: it started nothing new, and the denied run was not recorded
+failed: kizz.md:3 (Download)
+  it looked for no path that is missing
+run failed: kizz.md:3 (Download); 1 command ran, 0 cached
+```
+
 ### Exit statuses
 
 * 0 when the task succeeds.
-* 1 when it fails, also when a task marked `interactive=true` fails the terminal check.
+* 1 when it fails, also when kizz denied a network call of a command or a task marked `interactive=true` fails the terminal check.
 * 2 for a command-line or configuration error, an unknown or ambiguous name, a cache that cannot be used,
   `--quiet` or `--output` for a task marked `interactive=true`, and a report that cannot be written after a run that succeeded.
   An overflow of kizz's stack, such as one in a task program that nests values too deeply, also exits with 2.
@@ -1674,6 +1846,25 @@ kizz --no-banner run --json greet
 ```text
 error: --compact and --json shape the report that --output writes, so they need --output
 ```
+
+## `kizz completions`
+
+Prints a dynamic shell tab-completion setup script for `kizz`.
+
+```text
+kizz completions <bash|zsh|fish|elvish>
+```
+
+The generated script calls `kizz` dynamically on `Tab` to complete build tags, runnable task names
+(with doc summaries), and `kizz why` task selectors (`<name>` and `<subdir>/<name>`).
+
+### `SHELL`
+
+Target shell: `bash`, `zsh`, `fish`, or `elvish`.
+
+### `-h`, `--help`
+
+Prints the help of `kizz completions` and exits with 0.
 
 ## `kizz graph`
 

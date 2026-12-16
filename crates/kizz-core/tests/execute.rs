@@ -166,6 +166,7 @@ fn finished(
         unknown_system_calls: reported.unknown,
         connections: reported.connections,
         tree: None,
+        denial: None,
     };
     if request.tree {
         result.tree = Some(ProcessTree::of_run(request, &result));
@@ -681,11 +682,12 @@ fn a_fake_run_with_a_reason_gives_an_incomplete_report() -> TestResult {
 }
 
 /// Decision 1: a fake run that reports a connection gives a report that lists it
-/// under process 1's program and among the compact report's connections.
+/// under process 1's program and among the compact report's connections; an IP
+/// connection whose protocol the tracer did not learn has a `null` protocol.
 #[test]
 fn a_fake_run_with_a_connection_lists_it() -> TestResult {
     let (_dir, root) = programs()?;
-    let connection = Connection::Ip("127.0.0.1:80".parse()?);
+    let connection = Connection::Ip("127.0.0.1:80".parse()?, None);
     let tracer = ending(Termination::Exited(0), Reported {
         connections: BTreeSet::from([connection.clone()]),
         ..Reported::default()
@@ -704,11 +706,16 @@ fn a_fake_run_with_a_connection_lists_it() -> TestResult {
         hierarchical["commands"][0]["processes"][0]["programs"][0]["connections"][0]["address"],
         Value::from("127.0.0.1:80")
     );
+    assert_eq!(
+        hierarchical["commands"][0]["processes"][0]["programs"][0]["connections"][0]["protocol"],
+        Value::Null
+    );
     let compact = json(&executed, ReportMode::Compact)?;
     assert_eq!(
         compact["connections"][0]["address"],
         Value::from("127.0.0.1:80")
     );
+    assert_eq!(compact["connections"][0]["protocol"], Value::Null);
     let text = executed.report.text(ReportMode::Compact);
     assert!(text.contains("connections:\n  ip 127.0.0.1:80\n"), "{text}");
     Ok(())

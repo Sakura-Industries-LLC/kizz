@@ -132,7 +132,9 @@ fn holds(
         return Holds::Other;
     };
     let mut hasher = blake3::Hasher::new();
-    if copy_in_parts(file, &mut hasher).is_err() || *hasher.finalize().as_bytes() != stored.blake3 {
+    if copy_in_parts(file, &mut hasher).is_err()
+        || *blake3::Hasher::finalize(&hasher).as_bytes() != stored.blake3
+    {
         return Holds::Other;
     }
     if is_executable(metadata.permissions().mode()) == stored.executable {
@@ -174,7 +176,7 @@ fn copy_in_parts(
 pub fn blake3_of_file(path: &Path) -> io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     copy_in_parts(fs::File::open(path)?, &mut hasher)?;
-    Ok(*hasher.finalize().as_bytes())
+    Ok(*blake3::Hasher::finalize(&hasher).as_bytes())
 }
 
 /// The SHA-256 hash of the content of the file at `path`, read in parts of

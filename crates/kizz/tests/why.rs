@@ -30,10 +30,12 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity, WorkerPool,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity,
+    WorkerPool, progress,
 };
 use kizz_store::{
-    CacheLock, FetchDecision, FetchExplanation, FetchKind, LockDetails, Store, TaskId,
+    CacheLock, FetchDecision, FetchExplanation, FetchKind, LockDetails, Stamp, StepPosition,
+    StepRecord, Store, TaskId, time_text,
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, Disk, EchoSink,
@@ -41,6 +43,8 @@ use kizz_trace::{
     RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
+
+mod support;
 
 /// The result of a test or a test helper.
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -63,6 +67,7 @@ const FIRST_REPORT: &str = "The most recent build ran 1 task under `.`.
 kizz.md:3 (Build) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
     exit: 0
+    ran 1 time, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses:
@@ -168,6 +173,7 @@ impl Tracer for FakeTracer {
             first_reads,
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -258,7 +264,10 @@ impl Fixture {
             root,
             cache: tempfile::tempdir()?,
         };
-        fixture.write("kizz.md", "# Build\n\n```starlark ci\nrun(\"tool\")\n```\n")?;
+        fixture.write(
+            "kizz.md",
+            "# Build\n\n```starlark task-1 tags=[ci]\nrun(\"tool\")\n```\n",
+        )?;
         fixture.write("in.txt", "one")?;
         fixture.write("bin/tool", "#!/bin/sh\n")?;
         fs::set_permissions(
@@ -306,7 +315,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec!["*.tmp".to_owned()],
             track: Vec::new(),
             timestamps: false,
@@ -370,6 +379,7 @@ impl Fixture {
                     index,
                 },
                 line: index.saturating_mul(7).saturating_add(3),
+                name: Some((*heading).to_owned()),
                 heading: Some((*heading).to_owned()),
                 targets: vec!["ci".to_owned()],
                 program: ProgramHash::from_bytes([7; 32]),
@@ -414,8 +424,24 @@ impl Fixture {
     }
 
     /// Run `kizz --color never --no-banner` with `global` options, then `why` with
-    /// `args`, in the directory `dir` of the project.
+    /// `args`, in the directory `dir` of the project; standard output has the times
+    /// of each step's metadata line replaced ([`support::untimed_why`]).
     fn why_in(
+        &self,
+        dir: &str,
+        global: &[&str],
+        args: &[&str],
+    ) -> TestResult<Run> {
+        let run = self.why_timed(dir, global, args)?;
+        Ok(Run {
+            stdout: support::untimed_why(&run.stdout),
+            ..run
+        })
+    }
+
+    /// Run `kizz --color never --no-banner` with `global` options, then `why` with
+    /// `args`, in the directory `dir` of the project, with every time as it is.
+    fn why_timed(
         &self,
         dir: &str,
         global: &[&str],
@@ -435,6 +461,57 @@ impl Fixture {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
+}
+
+/// `kizz why` after builds shows the step metadata that the canonical database
+/// holds: after a run and a cache hit, one hit with the time of the hit, one run
+/// with the time it ended and its duration, and its cumulative and average time,
+/// each as the step record holds it.
+#[test]
+fn why_shows_the_step_metadata_of_the_canonical_database() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.build(&[])?;
+    fixture.build(&[])?;
+    let run = fixture.why_timed("", &[], &[])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let store = Store::open(fixture.cache.path())?;
+    let txn = store.read()?;
+    let task = TaskId {
+        file: fixture.root.join("kizz.md"),
+        index: 0,
+    };
+    let positions = txn.scan::<StepPosition>(&task.key_prefix())?;
+    let key = &positions.first().ok_or("no step position")?.1.step;
+    let record = txn.get::<StepRecord>(key)?.ok_or("no step record")?;
+    drop(txn);
+    store.close()?;
+    assert_eq!((record.total_runs, record.total_hits), (1, 1), "{record:?}");
+    let hit = record.last_hit.ok_or("no hit")?;
+    let stamp = |stamp: Stamp| {
+        time_text(i64::try_from(stamp.millis().saturating_mul(1_000_000)).unwrap_or(i64::MAX))
+    };
+    let average = record.cumulative_run_time.saturating_mul(1_000_000);
+    let line = format!(
+        "    cached; 1 hit, last restored at {}; ran 1 time, last at {} taking {}, {} in total, \
+         {} on average\n",
+        stamp(hit),
+        stamp(record.run_finished),
+        progress::time(record.duration_nanos),
+        progress::time(average),
+        progress::time(average)
+    );
+    assert!(run.stdout.contains(&line), "{line}{run:?}");
+    assert_eq!(
+        support::untimed_why(&run.stdout),
+        FIRST_REPORT.replace(
+            "    ran 1 time, last at TIME taking TIME, TIME in total, TIME on average\n    ran \
+             because:\n      never run: there is no record for this step\n",
+            "    cached; 1 hit, last restored at TIME; ran 1 time, last at TIME taking TIME, TIME \
+             in total, TIME on average\n    cached: no recorded input changed\n"
+        ),
+        "{run:?}"
+    );
+    Ok(())
 }
 
 /// `kizz why` prints the reasons of the most recent build with each step's untracked
@@ -532,6 +609,7 @@ fn why_shows_environment_values_only_with_verbose() -> TestResult {
 kizz.md:3 (Build) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
     exit: 0
+    ran 1 time, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       the environment changed:
         {change}
@@ -610,7 +688,10 @@ fn why_waits_for_the_cache_lock() -> TestResult {
     let output = child.wait_with_output()?;
     let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
     assert_eq!(output.status.code(), Some(0), "{rest:?}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), FIRST_REPORT);
+    assert_eq!(
+        support::untimed_why(&String::from_utf8_lossy(&output.stdout)),
+        FIRST_REPORT
+    );
     assert_eq!(rest, Vec::<String>::new());
     Ok(())
 }
@@ -659,6 +740,7 @@ fn why_shows_fetches_and_a_task_that_only_fetches() -> TestResult {
 kizz.md:3 (Runs) [ci]
   step 1: `tool read:in.txt kernel:/proc/cpuinfo probe:/sys/kernel read:scratch.tmp`
     exit: 0
+    ran 1 time, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses:
@@ -728,6 +810,7 @@ fn task_report(
         "{label} [ci]
   step 1: `{command}`
     {exit}
+    ran 1 time, last at TIME taking TIME, TIME in total, TIME on average
     ran because:
       never run: there is no record for this step
     untracked /proc and /sys accesses: none
@@ -879,7 +962,8 @@ fn why_shows_split_output_exit_codes_and_signals() -> TestResult {
     assert_eq!(all.status, Some(0), "{all:?}");
     assert!(
         all.stdout.contains(
-            "    exit: 3\n    ran because:\n      never run: there is no record for this step\n"
+            "    exit: 3\n    ran 1 time, last at TIME taking TIME, TIME in total, TIME on \
+             average\n    ran because:\n      never run: there is no record for this step\n"
         ),
         "{all:?}"
     );
@@ -933,7 +1017,7 @@ fn why_selects_the_same_task_from_any_directory() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(
         "sub/kizz.md",
-        "# Sub\n\n```starlark ci\nrun(\"tool\")\n```\n",
+        "# Sub\n\n```starlark task-2 tags=[ci]\nrun(\"tool\")\n```\n",
     )?;
     let top = command_step(&fixture, &["top"], CaptureMode::Merged)?;
     let nested = command_step(&fixture, &["lines:1", "nested"], CaptureMode::Merged)?;
@@ -963,5 +1047,37 @@ fn why_selects_the_same_task_from_any_directory() -> TestResult {
     let from_sub = fixture.why_in("sub", &[], &["kizz.md:3"])?;
     assert_eq!(from_sub.status, Some(0), "{from_sub:?}");
     assert_eq!(from_sub.stdout, report("kizz.md"), "{from_sub:?}");
+    Ok(())
+}
+
+/// `kizz why <name>` selects the task in `./kizz.md` first, or disambiguates
+/// multiple subdirectory tasks as `<subdir1>/<name> <subdir2>/<name>`.
+#[test]
+fn why_by_task_name_and_subdir_disambiguation() -> TestResult {
+    let fixture = Fixture::new()?;
+    let step_a = command_step(&fixture, &["lines:1", "a"], CaptureMode::Merged)?;
+    let step_b = command_step(&fixture, &["lines:1", "b"], CaptureMode::Merged)?;
+    let step_top = command_step(&fixture, &["lines:1", "top"], CaptureMode::Merged)?;
+    fixture.build_tasks(&[("Top", &[step_top])])?;
+    fixture.build_in("subdir1/kizz.md", &[("dup", &[step_a], Vec::new())])?;
+    fixture.build_in("subdir2/kizz.md", &[("dup", &[step_b], Vec::new())])?;
+
+    // Root task by name (case-insensitive)
+    let top = fixture.why(&[], &["top"])?;
+    assert_eq!(top.status, Some(0), "{top:?}");
+    assert!(top.stdout.contains("tool lines:1 top"), "{top:?}");
+
+    // Ambiguous subdirectory task lists subdir1/dup subdir2/dup
+    let ambiguous = fixture.why(&[], &["dup"])?;
+    assert_eq!(ambiguous.status, Some(2), "{ambiguous:?}");
+    assert!(
+        ambiguous.stderr.contains("subdir1/dup subdir2/dup"),
+        "{ambiguous:?}"
+    );
+
+    // Explicit subdir1/dup selects the first one cleanly
+    let one = fixture.why(&[], &["subdir1/dup"])?;
+    assert_eq!(one.status, Some(0), "{one:?}");
+    assert!(one.stdout.contains("tool lines:1 a"), "{one:?}");
     Ok(())
 }

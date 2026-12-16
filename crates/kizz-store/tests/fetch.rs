@@ -291,7 +291,7 @@ fn a_file_larger_than_the_copy_buffer_is_streamed() {
         sha256.update(&chunk[..read]);
     }
     let hashes = ContentHashes {
-        blake3: ContentHash(*blake3.finalize().as_bytes()),
+        blake3: ContentHash(*blake3::Hasher::finalize(&blake3).as_bytes()),
         sha256: Sha256Hash(sha256.finalize().into()),
     };
 

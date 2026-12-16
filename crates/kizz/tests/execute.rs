@@ -795,7 +795,7 @@ fn no_banner_is_printed() -> TestResult {
     let fixture = Fixture::new()?;
     for args in [
         &["execute", "--output=report.txt", "--", "true"][..],
-        &["--quiet", "execute", "--output=report.txt", "--", "true"][..],
+        &["--banner", "execute", "--output=report.txt", "--", "true"][..],
         &[
             "--color",
             "always",

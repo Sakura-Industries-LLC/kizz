@@ -31,7 +31,8 @@ use std::{
 };
 
 use kizz_trace::{
-    Disk, ExtendedAttributes, FileMetadata, FileSystem, Kernel, MachineState, Memory, ResourceLimit,
+    AbsolutePath, Disk, ExtendedAttributes, FileMetadata, FileSystem, Kernel, MachineState, Memory,
+    ResourceLimit,
 };
 use libc::{c_int, c_long, c_uint, c_ulong, c_void, pid_t};
 
@@ -280,9 +281,9 @@ pub(crate) fn event_message(pid: pid_t) -> io::Result<c_ulong> {
     Ok(message)
 }
 
-/// Whether a tracee stopped with a signal is in a signal-delivery stop, which has
-/// signal information, rather than a group stop, which has none.
-pub(crate) fn has_signal_info(pid: pid_t) -> io::Result<bool> {
+/// The signal information of a tracee stopped with a signal when it is in a
+/// signal-delivery stop, which has it, and `None` in a group stop, which has none.
+pub(crate) fn signal_info(pid: pid_t) -> io::Result<Option<libc::siginfo_t>> {
     // SAFETY: `siginfo_t` is plain data, for which all zero bytes are a valid value.
     let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
     // SAFETY: `PTRACE_GETSIGINFO` writes one `siginfo_t`.
@@ -294,10 +295,30 @@ pub(crate) fn has_signal_info(pid: pid_t) -> io::Result<bool> {
         )
     };
     match result {
-        Ok(()) => Ok(true),
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        Ok(()) => Ok(Some(info)),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The signals that the process of the thread `tid` catches and the ones that it
+/// ignores, from the `SigCgt` and `SigIgn` lines of `/proc/<tid>/status`, each as
+/// a bit set in which signal N is the bit N - 1.
+pub(crate) fn signal_dispositions(tid: pid_t) -> io::Result<(u64, u64)> {
+    let status = fs::read_to_string(format!("/proc/{tid}/status"))?;
+    let set = |field: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+            .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the status of thread {tid} has no {field}"),
+                )
+            })
+    };
+    Ok((set("SigCgt")?, set("SigIgn")?))
 }
 
 /// The general-purpose registers of a tracee in a `ptrace` stop.
@@ -313,6 +334,31 @@ pub(crate) fn registers(pid: pid_t) -> io::Result<libc::user_regs_struct> {
         )?;
     }
     Ok(registers)
+}
+
+/// Write the general-purpose registers of a tracee in a `ptrace` stop, such as
+/// the ones that [`registers`] read, with changes.
+pub(crate) fn set_registers(
+    pid: pid_t,
+    registers: &libc::user_regs_struct,
+) -> io::Result<()> {
+    // SAFETY: `PTRACE_SETREGS` reads one `user_regs_struct` from the pointer, which
+    // points to one for the duration of the call, and writes nothing through it.
+    unsafe {
+        ptrace_pointer(
+            libc::PTRACE_SETREGS,
+            pid,
+            ptr::from_ref(registers).cast_mut().cast::<c_void>(),
+        )
+    }
+}
+
+/// The program that the process of the thread `tid` runs, the target of the link
+/// `/proc/<tid>/exe`, or `None` when it cannot be read or is not an absolute path.
+pub(crate) fn executable(tid: pid_t) -> Option<AbsolutePath> {
+    fs::read_link(format!("/proc/{tid}/exe"))
+        .ok()
+        .and_then(|path| AbsolutePath::new(path).ok())
 }
 
 /// Send `signal` to the process that contains the thread `pid`.
@@ -561,6 +607,149 @@ pub(crate) fn process_handle(pid: pid_t) -> io::Result<OwnedFd> {
     // SAFETY: a successful `pidfd_open` returned a new descriptor that nothing
     // else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// A copy, in this process, of the descriptor `fd` of the process that the
+/// process descriptor `process` names, made with `pidfd_getfd`; it is closed on
+/// `exec` and refers to the same open file as the original.
+///
+/// The kernel copies the descriptor from the descriptor table of the process's
+/// leading thread, which a thread created without `CLONE_FILES` does not share:
+/// [`same_object`] tells whether the copy is the thread's own descriptor.
+///
+/// # Errors
+///
+/// The error of `pidfd_getfd`, such as `EBADF` for a descriptor that the process
+/// does not have, `EPERM` when this process may not copy it, or the error of a
+/// seccomp filter that refuses the call.
+pub(crate) fn copy_descriptor(
+    process: &OwnedFd,
+    fd: c_int,
+) -> io::Result<OwnedFd> {
+    let flags: c_uint = 0;
+    // SAFETY: `pidfd_getfd` takes a process descriptor, a descriptor number and
+    // flags, and touches no memory of this process.
+    let ret = unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, flags) };
+    let copy =
+        c_int::try_from(ret).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    check(copy)?;
+    // SAFETY: a successful `pidfd_getfd` returned a new descriptor that nothing
+    // else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// Whether `copy` refers to the same object as the descriptor `fd` of the thread
+/// `tid`, as its link `/proc/<tid>/fd/<fd>` names it: the same device and inode.
+///
+/// # Errors
+///
+/// The error of `fstat` of the copy, or of `stat` of the link, such as `ENOENT`
+/// when the thread no longer has the descriptor.
+pub(crate) fn same_object(
+    copy: &OwnedFd,
+    tid: pid_t,
+    fd: c_int,
+) -> io::Result<bool> {
+    let mut status = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `status` is writable memory of the size of a `struct stat`, which
+    // `fstat` fills when it succeeds.
+    check(unsafe { libc::fstat(copy.as_raw_fd(), status.as_mut_ptr()) })?;
+    // SAFETY: the successful `fstat` above filled `status`.
+    let status = unsafe { status.assume_init() };
+    let original = fs::metadata(Thread(tid).link(fd))?;
+    Ok(original.dev() == status.st_dev && original.ino() == status.st_ino)
+}
+
+/// The protocol number of the socket `socket`, as `getsockopt` with
+/// `SO_PROTOCOL` gives it, such as 6 for TCP.
+///
+/// # Errors
+///
+/// The error of `getsockopt`, such as `ENOTSOCK` for a descriptor that is not a
+/// socket.
+pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
+    let mut protocol: c_int = 0;
+    let mut length = libc::socklen_t::try_from(mem::size_of::<c_int>())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: `protocol` is writable memory of `length` bytes, the size of the
+    // `int` that `SO_PROTOCOL` writes, and `length` is writable too.
+    check(unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PROTOCOL,
+            (&raw mut protocol).cast::<c_void>(),
+            &raw mut length,
+        )
+    })?;
+    Ok(protocol)
+}
+
+/// Stop the socket `socket` from sending, with `shutdown(SHUT_WR)`, so that
+/// every later send on it, also through another descriptor of the same socket,
+/// fails with `EPIPE`.
+///
+/// A UDP socket that is not connected yet answers `ENOTCONN` but is shut down
+/// for writing all the same, so that error counts as success.
+///
+/// # Errors
+///
+/// Any other error of `shutdown`, after which the socket may still send.
+pub(crate) fn stop_sending(socket: &OwnedFd) -> io::Result<()> {
+    // SAFETY: `shutdown` takes a descriptor, which `socket` owns, and a flag.
+    match check(unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_WR) }) {
+        Err(error) if error.raw_os_error() != Some(libc::ENOTCONN) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The peer of the socket `socket`, as `getpeername` gives it: `Some` for an
+/// IPv4 or IPv6 peer, and `None` for a peer of another family.
+///
+/// # Errors
+///
+/// The error of `getpeername`, such as `ENOTCONN` for a socket that has no peer
+/// yet, which a TCP socket whose connection is still in progress answers.
+pub(crate) fn peer_address(socket: &OwnedFd) -> io::Result<Option<std::net::SocketAddr>> {
+    // SAFETY: `sockaddr_storage` is plain data, for which all zero bytes are a
+    // valid value.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut length = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: `storage` is writable memory of `length` bytes, which bounds what
+    // `getpeername` writes, and `length` is writable too.
+    check(unsafe {
+        libc::getpeername(
+            socket.as_raw_fd(),
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut length,
+        )
+    })?;
+    let size = |value: usize| libc::socklen_t::try_from(value).unwrap_or(libc::socklen_t::MAX);
+    match c_int::from(storage.ss_family) {
+        libc::AF_INET if length >= size(mem::size_of::<libc::sockaddr_in>()) => {
+            // SAFETY: the kernel wrote a `struct sockaddr_in` of the family
+            // `AF_INET`, and `sockaddr_storage` is aligned for it.
+            let name = unsafe { &*(&raw const storage).cast::<libc::sockaddr_in>() };
+            let address = std::net::Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr));
+            Ok(Some(std::net::SocketAddr::from((
+                address,
+                u16::from_be(name.sin_port),
+            ))))
+        },
+        libc::AF_INET6 if length >= size(mem::size_of::<libc::sockaddr_in6>()) => {
+            // SAFETY: the kernel wrote a `struct sockaddr_in6` of the family
+            // `AF_INET6`, and `sockaddr_storage` is aligned for it.
+            let name = unsafe { &*(&raw const storage).cast::<libc::sockaddr_in6>() };
+            Ok(Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                name.sin6_addr.s6_addr.into(),
+                u16::from_be(name.sin6_port),
+                name.sin6_flowinfo,
+                name.sin6_scope_id,
+            ))))
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Wait for the process of `handle`, a process descriptor of a child of this

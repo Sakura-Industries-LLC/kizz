@@ -18,8 +18,11 @@ This page covers the variables that kizz itself reads, not those that a task giv
   whether a remote `load()` or a `fetch()` names them.
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
   together with whether standard output is a terminal.
+* `KIZZ_DNS_SERVERS` adds DNS servers for kizz's own name lookups in `kizz build` and `kizz run`.
+* `KIZZ_CACHE_TIMINGS` makes `kizz build` and `kizz run` print how long their clone of the cache and its merge took.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
-* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS` and `KIZZ_TEST_FAULT` are for the developers of kizz.
+* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`, `KIZZ_TEST_FAULT`,
+  `KIZZ_TEST_FAIL_MERGE` and `KIZZ_TEST_RESOLV_CONF` are for the developers of kizz.
 
 Kizz reads each variable from its own environment, which the command was started with.
 A task's commands see a variable only when the task program puts it into the task environment.
@@ -64,8 +67,12 @@ When it is unset or empty, kizz uses `$XDG_CACHE_HOME/kizz`, or else `~/.cache/k
 
 * `kizz build`, `kizz run`, `kizz why`, `kizz cache clean` and `kizz cache reset` read it,
   and create the directory when it does not exist.
+  `kizz cache optimize` reads it too, and creates no database: an empty cache has nothing to optimize.
 * `kizz list`, `kizz execute`, `kizz graph` and `kizz image` never use the cache, so they do not read it.
-* Two builds with different cache directories do not wait for each other, because each cache has its own lock.
+* Builds and runs on one cache do not wait for each other while their tasks run,
+  because each holds the cache's lock only to clone the cache and to merge its results back
+  ([the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
+  So parallel jobs on one host can share one cache.
 
 ```sh
 KIZZ_CACHE_DIR=/var/tmp/kizz-ci kizz build ci
@@ -153,6 +160,32 @@ Standard error is styled only when standard output is, whether or not standard e
 A value that is not valid UTF-8 counts as unset for each of the four.
 The test of each variable belongs to the terminal library that kizz uses, `console`.
 `TERM` does not decide the banner or the live status line, which show whenever standard output is a terminal.
+
+## `KIZZ_CACHE_TIMINGS`
+
+Prints the timings of the cache's clone and merge: when it is `1`, `kizz build` and `kizz run` print two lines on standard error.
+Any other value, an empty one included, and an unset variable print neither line; the output is then the same as without it.
+It is unset by default, and no other command reads it.
+
+* The clone's line, printed once the run has made its clone of the cache database:
+  `kizz cache timings: clone: method <method>, <n> files (<r> reflinked, <h> hard-linked, <c> copied), <time>`.
+  The method is the one in force when the copy ended, `reflink`, `hard-link` or `copy`,
+  and the time runs from the start of the clone to its completion.
+* The merge's line, printed once the run has merged its clone back:
+  `kizz cache timings: merge: <n> journal entries, <a> applied, <s> skipped, <d> dropped, <time>; after it <l> L0 tables, <t> tables in all; compacted: no`.
+  The time is that of the merge, the sync of the cache database and the deletion of the clone.
+  The tables are those of the cache database after the merge and the compaction check, before kizz closes it,
+  and L0 is its top level.
+  A compaction shows as `compacted: yes, L0 tables <a> → <b>, tables <c> → <d>, <time>`.
+  When the clone was not merged, the first part is `not merged`, with the time when the merge was tried;
+  tables that cannot be read show as `after it the tables are unknown`, and a compaction check that failed as `compacted: unknown`.
+
+Every time is in milliseconds with three decimals, such as `12.345 ms`.
+The lines are meant for measuring a busy cache; their form may change.
+
+```sh
+KIZZ_CACHE_TIMINGS=1 kizz build ci
+```
 
 ## `HTTPS_PROXY`
 
@@ -313,6 +346,27 @@ AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACC
 
 The URL of the S3 endpoint when `AWS_ENDPOINT_URL_S3` is not set, with the same rules.
 
+## `KIZZ_DNS_SERVERS`
+
+Extra DNS servers for kizz's own name lookups in `kizz build` and `kizz run`,
+the host names of the [`network`](@/reference/starlark.md#names-in-rules) rules of the steps that run,
+as a comma list with the syntax of [`--dns-server`](@/reference/command-line.md#dns-server),
+such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+It is unset by default, and an empty value names no server.
+
+The variable and the option add to each other: kizz uses the union of the servers of both, each server once,
+and always the system resolver besides, the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
+Neither the variable nor the option replaces anything.
+An invalid spec, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names `KIZZ_DNS_SERVERS`,
+before anything runs, also when `--dns-server` is valid; so is a value that is not valid UTF-8.
+The servers serve kizz's own lookups only and are never added to the network access of any command,
+so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
+They are not part of a step's key, so changing them never runs a cached step again.
+
+```sh
+KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
+```
+
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 
 For developers: only tests of the tracer read it, never the `kizz` command.
@@ -339,3 +393,24 @@ right after it installs its handler of stack overflows.
 That fault lies outside every stack guard, so the handler hands it on, and kizz dies of `SIGSEGV` without an error of its own.
 The end-to-end test of stack overflows sets it to show that kizz never swallows a real crash.
 Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+
+## `KIZZ_TEST_FAIL_MERGE`
+
+For developers: when it is set, to any value,
+the merge of a build's or a run's own clone into the cache stops before it applies its first journal entry,
+as a failure that may be temporary would.
+The build or the run then prints that its results were not merged into the cache yet, keeps its exit status, and leaves its clone,
+which the next build or run recovers.
+The end-to-end tests of cache clones set it to show that.
+Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+
+## `KIZZ_TEST_RESOLV_CONF`
+
+For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build` and `kizz run`,
+so that end-to-end tests can use host names in `network` rules without the machine's resolver or port 53.
+The system resolver then asks the nameservers of the `resolv.conf` file `FILE` at the port `PORT`, without `/etc/hosts`,
+and every list of rules allows UDP and TCP port 53 to the nameservers of `FILE` instead of those of `/etc/resolv.conf`.
+A file that cannot be read, or names no nameserver, leaves a system resolver that fails every name.
+Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+A value that is not a whole number from 0 to 65535, a colon and a file is ignored, and so is the variable when it is unset,
+the default.

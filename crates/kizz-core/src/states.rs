@@ -177,6 +177,14 @@ impl FileStates {
         self.entries.clear();
     }
 
+    /// Drop the cached file hash for `path`, if any.
+    pub fn forget_path(
+        &self,
+        path: &Path,
+    ) {
+        drop(self.entries.remove(path));
+    }
+
     /// Drop the entry of every path that `accesses` records a write to.
     pub fn forget_written(
         &self,

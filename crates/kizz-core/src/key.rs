@@ -27,11 +27,13 @@
 //! definite lengths throughout, and the environment as a map sorted by name. So the
 //! same step always produces the same key. `always`, `stream`, `expect`, and `network`
 //! are not in the key, because they change what kizz does with a step, not what the
-//! command does. `timestamps` is in the key, because a record made without it keeps the
-//! timestamps of its latest cache hit. The `machine` names are in the key, like the
-//! `track` patterns, because they decide what the cache check compares. `interactive`
-//! is in the key, because a record of an interactive run stores empty output: without
-//! the flag, a command that loses `interactive = True` could replay that output.
+//! command does: `network=False`, `network=True` and every list of rules give the
+//! same key, and no rule is hashed. `timestamps` is in the key, because a record made
+//! without it keeps the timestamps of its latest cache hit. The `machine` names are in
+//! the key, like the `track` patterns, because they decide what the cache check
+//! compares. `interactive` is in the key, because a record of an interactive run
+//! stores empty output: without the flag, a command that loses `interactive = True`
+//! could replay that output.
 
 use std::{collections::HashMap, convert::Infallible, os::unix::ffi::OsStrExt as _};
 
@@ -200,6 +202,7 @@ mod tests {
     use kizz_trace::AbsolutePath;
 
     use super::*;
+    use crate::network::{NetworkPolicy, NetworkRule};
 
     /// A step that runs `echo hi` in `/work`.
     fn spec() -> StepSpec {
@@ -213,7 +216,7 @@ mod tests {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -283,6 +286,24 @@ mod tests {
             step_key(program, &spec(), 2).unwrap(),
             StepKey(blake3::derive_key(STEP_KEY_CONTEXT, &bytes))
         );
+    }
+
+    /// `network=False`, `network=True` and two different lists of rules give the
+    /// same key.
+    #[test]
+    fn the_network_policy_is_not_in_the_key() {
+        let program = ProgramHash::from_bytes([5; 32]);
+        let key = step_key(program, &spec(), 0).unwrap();
+        for network in [
+            NetworkPolicy::AllowAll,
+            NetworkPolicy::Rules(Vec::new()),
+            NetworkPolicy::Rules(vec![NetworkRule::parse("dogs.com").unwrap()]),
+            NetworkPolicy::Rules(vec![NetworkRule::parse("udp:[::1]:53").unwrap()]),
+        ] {
+            let mut step = spec();
+            step.network = network;
+            assert_eq!(step_key(program, &step, 0).unwrap(), key);
+        }
     }
 
     #[test]

@@ -378,7 +378,7 @@ impl Fixture {
 /// The `kizz.md` of one task, `Use`, of target `ci` and name `use`, whose body
 /// follows `env.inherit("PATH")`.
 fn one_task(body: &str) -> String {
-    format!("# Use\n\n```starlark ci name=use\nenv.inherit(\"PATH\")\n{body}\n```\n")
+    format!("# Use\n\n```starlark use tags=[ci] runnable\nenv.inherit(\"PATH\")\n{body}\n```\n")
 }
 
 /// D11.2 and D5.5: after an online build, `kizz build --offline` and `kizz run
@@ -595,7 +595,7 @@ fn offline_verifies_a_vendored_tree_against_its_file() -> TestResult {
     fixture.commit(&[("docs/a.md", "a\n"), ("docs/sub/b.md", "b\n")])?;
     let url = fixture.tree_url();
     fixture.kizz_md(&format!(
-        "# Vendor\n\n```starlark name=vendor-docs\nfetch(\"{url}\", \"vendored/\", \
+        "# Vendor\n\n```starlark vendor-docs runnable\nfetch(\"{url}\", \"vendored/\", \
          vendor=True)\n```\n"
     ))?;
     let (status, output) = fixture.kizz(&["run", "vendor-docs"])?;

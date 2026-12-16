@@ -2,10 +2,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The cache lock file, `kizz.lock` in the cache directory.
+//! The cache lock file, `kizz.lock` in the cache directory, and the lock of the
+//! clones, `clones.lock`.
 //!
-//! A build holds an exclusive `flock` on the file for its whole run, through the
-//! locking of [`std::fs::File`], so only one process uses a cache at a time.
+//! A process holds an exclusive `flock` on the file, through the locking of
+//! [`std::fs::File`], while it works on the canonical database: a build or a run only
+//! to recover clones and clone the database, and again to merge back; a cache
+//! command for its whole work. So only one process uses the canonical database at a
+//! time.
 //!
 //! * The holder writes its [`LockDetails`] into the file.
 //! * A waiting process reports the holder's details at once, and again whenever a
@@ -26,6 +30,30 @@
 //! The holder's start time, which messages show in UTC, is converted with checked
 //! arithmetic, so no time read from another process's file can make an operator
 //! overflow and panic ("Kizz never panics").
+//!
+//! `clones.lock`, [`ClonesLock`]:
+//!
+//! * Every run that builds against a clone holds a shared `flock` on it from before it
+//!   takes `kizz.lock` to make its clone until its merge is done; `kizz cache clean` and
+//!   `kizz cache reset` take it exclusively, so they wait while any clone is live.
+//! * The file is created when missing and never deleted, so it needs no check that the
+//!   locked file is still the one at the path.
+//! * Taking it waits and polls as [`CacheLock`] does. While an exclusive locker waits, it
+//!   reports the holders of the live clones (from
+//!   [`live_clone_holders`](crate::clone::live_clone_holders)) at once, and again
+//!   whenever that set changes. A shared locker waits without a report: the exclusive
+//!   holder also holds, or is about to take, `kizz.lock`, whose waiting notice names it.
+//! * `flock` gives a waiting exclusive locker no priority, so it can wait as long as new
+//!   shared holders keep arriving.
+//!
+//! The lock order, which every caller keeps and nothing here enforces: `clones.lock`
+//! before `kizz.lock`, and never the other way round. A run takes `clones.lock`
+//! shared, then `kizz.lock`, makes its clone and takes the clone's own lock, releases
+//! `kizz.lock`, takes `kizz.lock` again to merge, and releases `clones.lock` only
+//! after its merge. `clean` and `reset` take `clones.lock` exclusively, then
+//! `kizz.lock`. Any other order deadlocks a finishing run, which needs `kizz.lock` to
+//! merge, against a `clean` that would hold `kizz.lock` while it waits for
+//! `clones.lock`.
 
 use std::{
     ffi::CStr,
@@ -42,6 +70,9 @@ use minicbor::{Decode, Encode};
 
 /// The name of the lock file in the cache directory.
 pub const LOCK_FILE_NAME: &str = "kizz.lock";
+
+/// The name of the lock file of the clones in the cache directory.
+pub const CLONES_LOCK_FILE_NAME: &str = "clones.lock";
 
 /// What a lock holder writes into the lock file, so that a waiting process can say
 /// what it is waiting for.
@@ -265,6 +296,158 @@ impl Drop for CacheLock {
     fn drop(&mut self) {
         // A failure to delete the file is harmless: the next process takes it over.
         let _ignored: Result<(), LockError> = self.release_inner();
+    }
+}
+
+/// How [`ClonesLock`] holds `clones.lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClonesLockMode {
+    /// Held by a run while its clone is live; any number coexist.
+    Shared,
+    /// Held by `clean` and `reset`, alone.
+    Exclusive,
+}
+
+/// A lock on `<cache>/clones.lock`, shared or exclusive, held until it is dropped.
+///
+/// Releasing it never deletes the file.
+#[derive(Debug)]
+pub struct ClonesLock {
+    /// The lock file.
+    path: PathBuf,
+    /// How the lock is held.
+    mode: ClonesLockMode,
+    /// The locked file; closing it releases the lock.
+    _file: File,
+}
+
+impl ClonesLock {
+    /// Takes `clones.lock` of the cache in `cache_dir` shared, creating the directory
+    /// and the file if needed, and waits while an exclusive locker holds it.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the directory or the lock file cannot be created or
+    /// locked.
+    pub fn shared(
+        cache_dir: &Path,
+        options: LockOptions,
+    ) -> Result<Self, LockError> {
+        Self::shared_with(cache_dir, options, |_| {})
+    }
+
+    /// Takes `clones.lock` shared, as [`ClonesLock::shared`] does.
+    ///
+    /// While an exclusive locker holds it, this waits, and calls `on_wait` with the
+    /// details in `kizz.lock` at once, and again whenever they change: the exclusive
+    /// holder (a cache command) takes `kizz.lock` next and writes its details there.
+    /// Nothing is reported while `kizz.lock` holds no readable details.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ClonesLock::shared`].
+    pub fn shared_with(
+        cache_dir: &Path,
+        options: LockOptions,
+        mut on_wait: impl FnMut(&LockDetails),
+    ) -> Result<Self, LockError> {
+        clones_lock(cache_dir, ClonesLockMode::Shared, options, &mut |holders| {
+            if let Some(holder) = holders.first() {
+                on_wait(holder);
+            }
+        })
+    }
+
+    /// Takes `clones.lock` of the cache in `cache_dir` exclusively, creating the
+    /// directory and the file if needed.
+    ///
+    /// While other processes hold it, this waits, and calls `on_wait` with the
+    /// details of the holders of the live clones at once, and again whenever that set
+    /// changes.
+    ///
+    /// # Errors
+    ///
+    /// As for [`ClonesLock::shared`].
+    pub fn exclusive(
+        cache_dir: &Path,
+        options: LockOptions,
+        mut on_wait: impl FnMut(&[LockDetails]),
+    ) -> Result<Self, LockError> {
+        clones_lock(cache_dir, ClonesLockMode::Exclusive, options, &mut on_wait)
+    }
+
+    /// The lock file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// How the lock is held.
+    #[must_use]
+    pub const fn mode(&self) -> ClonesLockMode {
+        self.mode
+    }
+}
+
+/// Takes `clones.lock` in `mode`, as [`ClonesLock::shared`] and
+/// [`ClonesLock::exclusive`] say.
+fn clones_lock(
+    cache_dir: &Path,
+    mode: ClonesLockMode,
+    options: LockOptions,
+    on_wait: &mut dyn FnMut(&[LockDetails]),
+) -> Result<ClonesLock, LockError> {
+    fs::create_dir_all(cache_dir).map_err(|source| {
+        LockError::CreateDir {
+            path: cache_dir.to_path_buf(),
+            source,
+        }
+    })?;
+    let path = cache_dir.join(CLONES_LOCK_FILE_NAME);
+    let lock_error = |source: io::Error| {
+        LockError::Lock {
+            path: path.clone(),
+            source,
+        }
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(lock_error)?;
+    let mut reported: Option<Vec<LockDetails>> = None;
+    loop {
+        let taken = match mode {
+            ClonesLockMode::Shared => file.try_lock_shared(),
+            ClonesLockMode::Exclusive => file.try_lock(),
+        };
+        match taken {
+            Ok(()) => {
+                return Ok(ClonesLock {
+                    path,
+                    mode,
+                    _file: file,
+                });
+            },
+            Err(TryLockError::WouldBlock) => {
+                let holders = match mode {
+                    ClonesLockMode::Exclusive => crate::clone::live_clone_holders(cache_dir),
+                    ClonesLockMode::Shared => {
+                        LockDetails::read(&cache_dir.join(LOCK_FILE_NAME))
+                            .into_iter()
+                            .collect()
+                    },
+                };
+                if reported.as_ref() != Some(&holders) {
+                    on_wait(&holders);
+                    reported = Some(holders);
+                }
+                thread::sleep(options.poll_interval);
+            },
+            Err(TryLockError::Error(source)) => return Err(lock_error(source)),
+        }
     }
 }
 

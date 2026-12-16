@@ -36,6 +36,12 @@ use crate::{
 /// The one-line reason of a step that was cached.
 pub const CACHED: &str = "cached: no recorded input changed";
 
+/// One-line description of a cache hit that restored `count` pure outputs.
+fn restored_line(count: u64) -> String {
+    let noun = if count == 1 { "output" } else { "outputs" };
+    format!("cached: restored {count} {noun} from cache")
+}
+
 /// The most entries of one list that `--verbose` prints under a progress line;
 /// `--explain` and `kizz why` print every entry.
 pub const VERBOSE_ENTRIES: usize = 20;
@@ -1270,6 +1276,7 @@ impl Render {
     ) -> String {
         match verdict {
             Verdict::Cached => CACHED.to_owned(),
+            Verdict::Restored { count } => restored_line(*count),
             Verdict::Ran(explanation) => {
                 let reasons: Vec<String> = explanation
                     .reasons
@@ -1291,6 +1298,7 @@ impl Render {
     ) -> String {
         match verdict {
             Verdict::Cached => "cached".to_owned(),
+            Verdict::Restored { count } => format!("restored ({count})"),
             Verdict::Ran(explanation) => Self::explanation_status(explanation),
         }
     }
@@ -1375,8 +1383,10 @@ impl Render {
         verdict: &Verdict,
         cap: Option<usize>,
     ) -> Vec<String> {
-        let Verdict::Ran(explanation) = verdict else {
-            return vec![CACHED.to_owned()];
+        let explanation = match verdict {
+            Verdict::Cached => return vec![CACHED.to_owned()],
+            Verdict::Restored { count } => return vec![restored_line(*count)],
+            Verdict::Ran(explanation) => explanation,
         };
         let mut lines = vec!["ran because:".to_owned()];
         for reason in &explanation.reasons {

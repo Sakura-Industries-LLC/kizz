@@ -24,8 +24,8 @@ a build in `crates/` uses `crates/.kizz.json`.
 A project commits the file of the directory where its CI runs.
 
 Only `kizz build` reads or writes the file.
-`kizz run` runs one task and neither reads nor writes it, and `kizz list`, `kizz why`, `kizz cache clean`,
-`kizz cache reset` and `kizz execute` never read, write or delete it.
+`kizz run` runs one task and neither reads nor writes it, and `kizz list`, `kizz why`, `kizz cache clean`, `kizz cache reset`,
+`kizz cache optimize` and `kizz execute` never read, write or delete it.
 A file named `kizz.preload.json`, an earlier name of this file, is neither read nor removed: it is an ordinary file.
 
 ## Never a dependency
@@ -120,7 +120,7 @@ Two options of [`kizz build`](@/reference/command-line.md#kizz-build) change how
 * [`--no-save-preload`](@/reference/command-line.md#no-save-preload) never writes the file.
   It is recommended in CI, so that a build never changes the checkout.
 
-[Recommended usage](@/guide/recommended-usage.md#commit-kizz-json) shows how to use them.
+[Recommended usage](@/guide/recommended-usage.md#other-good-habits) shows how to use them.
 
 ## JSON Schema
 

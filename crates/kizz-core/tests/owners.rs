@@ -35,8 +35,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity, TaskSteps,
-    WorkerPool, plan_reset,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity,
+    TaskSteps, WorkerPool, plan_reset,
 };
 use kizz_store::{
     EntryCounts, LearnedOrder, StepKey, StepPosition, StepRecord, Store, TaskId, TaskRecord,
@@ -113,6 +113,7 @@ impl Tracer for FakeTracer {
             first_reads,
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -252,7 +253,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -273,6 +274,7 @@ impl Fixture {
                 index,
             },
             line: 3,
+            name: Some(format!("task-{index}")),
             heading: None,
             targets: vec!["ci".to_owned()],
             program: ProgramHash::from_bytes(PROGRAM),

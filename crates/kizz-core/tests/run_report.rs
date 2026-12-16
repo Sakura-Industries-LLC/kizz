@@ -23,6 +23,10 @@
 //! * `read:PATH` reads a file of the task directory;
 //! * `unknown:N` reports the system call `N`, which the tracer does not know;
 //! * `reason:TEXT` reports that the trace is incomplete, with `TEXT` as the reason;
+//! * `deny:ADDRESS` reports that the tracer denied a `connect` to the socket address
+//!   `ADDRESS` by the program, process ID 4242, and killed the command;
+//! * `deny-no-tree:ADDRESS` does the same, but returns no tree even when the request asks
+//!   for one, as a tracer without a process tree does;
 //!
 //! and any other argument does nothing.
 
@@ -47,9 +51,10 @@ use kizz_core::{
 };
 use kizz_store::Store;
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, EchoSink, ExtendedAttributes,
-    FirstReads, IncompleteReason, MachineState, Observations, Outcome, OutputStream, ProcessTree,
-    RunRequest, RunResult, Termination, TraceError, Tracer, unnamed_error,
+    AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, DenialReason, EchoSink,
+    ExtendedAttributes, FirstReads, IncompleteReason, MachineState, NetworkDenial, Observations,
+    Outcome, OutputStream, ProcessTree, RunRequest, RunResult, Termination, TraceError, Tracer,
+    unnamed_error,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -120,6 +125,8 @@ impl Tracer for ReportTracer {
         let mut stdout = Vec::new();
         let mut unknown = BTreeSet::new();
         let mut incomplete = None;
+        let mut denial = None;
+        let mut no_tree = false;
         for arg in request.args.iter().skip(1) {
             let arg = arg.to_string_lossy().into_owned();
             let (op, rest) = arg.split_once(':').unwrap_or((arg.as_str(), ""));
@@ -134,11 +141,27 @@ impl Tracer for ReportTracer {
                         detail: rest.to_owned(),
                     });
                 },
+                "deny" | "deny-no-tree" => {
+                    no_tree = op == "deny-no-tree";
+                    denial = Some(NetworkDenial {
+                        system_call: "connect".to_owned(),
+                        protocol: None,
+                        destination: rest.parse().ok(),
+                        peer: None,
+                        program: Some(request.program.clone()),
+                        pid: 4242,
+                        reason: DenialReason::NotAllowed,
+                    });
+                },
                 _ => {},
             }
         }
         let mut result = RunResult {
-            termination: Termination::Exited(0),
+            termination: if denial.is_some() {
+                Termination::Signaled(9)
+            } else {
+                Termination::Exited(0)
+            },
             output: CapturedOutput::Split {
                 stdout,
                 stderr: Vec::new(),
@@ -149,8 +172,9 @@ impl Tracer for ReportTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: unknown,
             connections: BTreeSet::new(),
+            denial,
         };
-        if request.tree {
+        if request.tree && !no_tree {
             result.tree = Some(ProcessTree::of_run(request, &result));
         }
         Ok(result)
@@ -272,7 +296,7 @@ impl Fixture {
         };
         self.write(
             "kizz.md",
-            &format!("# Task\n\n```starlark name={name}\n{inherited}{body}\n```\n"),
+            &format!("# Task\n\n```starlark {name} runnable\n{inherited}{body}\n```\n"),
         )
     }
 
@@ -740,4 +764,91 @@ fn a_command_with_a_reason_makes_the_report_incomplete() -> TestResult {
         "the tracer lost a process",
         "other, process 1: the tracer lost a process",
     )
+}
+
+/// Check the report of a run of a task named `name`, whose first step's command
+/// is `run("tool", "OP:127.0.0.1:9")` with the operation `op` and whose second
+/// step would print: the run fails with its denial, the second step never runs,
+/// and the report's one command holds the denial, live from the run, with the
+/// loopback address and port, in both JSON modes, its process in a hierarchical
+/// report, and on one line of the text.
+fn check_denied(
+    name: &str,
+    op: &str,
+) -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.task(
+        name,
+        &format!("run(\"tool\", \"{op}:127.0.0.1:9\")\nrun(\"tool\", \"out:after\")"),
+        true,
+    )?;
+    let run = fixture.run(name, REPORT)?;
+    assert!(!run.succeeded());
+    assert!(run.denial.is_some());
+    let report = report_of(&run)?;
+    assert_eq!(report.commands.len(), 1, "{:?}", report.commands);
+    let tool = fixture.absolute("bin/tool")?;
+    for mode in [ReportMode::Hierarchical, ReportMode::Compact] {
+        let value = json(&report, mode)?;
+        let denial = at(&value, "/commands/0/denial")?;
+        assert_eq!(at(denial, "/system_call")?, "connect", "{mode:?}");
+        assert_eq!(at(denial, "/protocol")?, &Value::Null, "{mode:?}");
+        assert_eq!(at(denial, "/address")?, "127.0.0.1", "{mode:?}");
+        assert_eq!(at(denial, "/port")?, &Value::from(9), "{mode:?}");
+        assert_eq!(at(denial, "/peer_address")?, &Value::Null, "{mode:?}");
+        assert_eq!(at(denial, "/peer_port")?, &Value::Null, "{mode:?}");
+        assert_eq!(
+            at(denial, "/program")?,
+            &Value::from(tool.to_string()),
+            "{mode:?}"
+        );
+        assert_eq!(at(denial, "/pid")?, &Value::from(4242), "{mode:?}");
+        assert_eq!(at(denial, "/reason")?, "not_allowed", "{mode:?}");
+        assert_eq!(at(denial, "/detail")?, &Value::Null, "{mode:?}");
+        let process = (mode == ReportMode::Hierarchical).then(|| Value::from(1));
+        assert_eq!(denial.get("process"), process.as_ref(), "{mode:?}");
+        let head = if mode == ReportMode::Hierarchical {
+            "denied, process 1"
+        } else {
+            "denied"
+        };
+        let line =
+            format!("\n  {head}: connect to 127.0.0.1:9 by {tool} (process 4242): not allowed\n");
+        let text = report.text(mode);
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
+        assert_eq!(text.matches("\n  denied").count(), 1, "{text}");
+    }
+    Ok(())
+}
+
+/// A run whose step's command the tracer denied still keeps its report, whose
+/// command holds the denial that the tree's program carries.
+#[test]
+fn a_denied_command_holds_its_denial_in_the_report() -> TestResult {
+    check_denied("denied", "deny")
+}
+
+/// A denial that the run reports without a tree, as a tracer without a process
+/// tree reports it, is put on the command's one program, so the report holds it
+/// too.
+#[test]
+fn a_denial_without_a_tree_is_in_the_report_too() -> TestResult {
+    check_denied("flat", "deny-no-tree")
+}
+
+/// A run without a denial reports a `null` denial for each command, and no line
+/// of a denial in text.
+#[test]
+fn a_run_without_a_denial_reports_none() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.task("plain", "run(\"tool\", \"out:a\")", true)?;
+    let run = fixture.run("plain", REPORT)?;
+    assert!(run.succeeded());
+    let report = report_of(&run)?;
+    for mode in [ReportMode::Hierarchical, ReportMode::Compact] {
+        let value = json(&report, mode)?;
+        assert_eq!(at(&value, "/commands/0/denial")?, &Value::Null, "{mode:?}");
+        assert!(!report.text(mode).contains("\n  denied"), "{mode:?}");
+    }
+    Ok(())
 }

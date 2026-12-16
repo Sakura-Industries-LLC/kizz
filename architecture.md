@@ -2,7 +2,9 @@
 
 License: AGPL-3.0-only.
 Status: working plan for the first version, revised on 2026-10-23 from the original outline,
-and amended on 2026-11-25 with [network assets](#network-assets).
+amended on 2026-11-25 with [network assets](#network-assets),
+on 2026-12-13 with the [network policy of commands](#network-policy-of-commands),
+and on 2026-12-14 with [cache clones](#cache-clones).
 
 This plan turns the original outline into a design for the first version of kizz.
 It records every decision made so far and fills in the remaining design.
@@ -31,6 +33,12 @@ Anything marked *Proposed* has not been decided yet;
   and the directories it created.
 * Vendored tree: a mirror that the project commits,
   whose record is the `.kizz.vendor` file in its root instead of a destination record.
+* Canonical database: the database in `<cache>/db/`, which holds what every run has merged.
+* Clone: a private copy of the canonical database in `<cache>/clones/<uuid>/`,
+  which one `kizz build` or `kizz run` builds against and merges back when it ends; see [Cache clones](#cache-clones).
+* Journal: the keys that a clone wrote or deleted, which the clone records in its own database with each commit.
+* Stamp: a UUIDv7 that every stored value outside `meta/` carries, of when it was written;
+  the merge keeps the value with the newest stamp.
 
 ## Decision record
 
@@ -54,18 +62,18 @@ These decisions came out of the review of the original outline.
 | Cache scope | Builds started anywhere share the cache. Building deep in a tree and then several directories higher reuses the results already built below. The cache belongs to one machine and user: it is not portable between builders. |
 | Database | SurrealKV. |
 | Record encoding | CBOR, which suits binary data such as hashes and captured output, encoded with the `minicbor` library. |
-| Lock file | Two builds cannot use the cache together: the first wins and the other waits. The waiting build is told who and what it is waiting for. The lock cleans itself up when a build stops, even if the build does not stop cleanly. |
+| Lock file | Two builds never hold the cache lock together: the first wins and the other waits. The waiting build is told who and what it is waiting for. The lock cleans itself up when a build stops, even if the build does not stop cleanly. Since [cache clones](#cache-clones) a build or a run holds it only to clone the database and to merge back, so builds no longer wait for each other's whole run. |
 | No git | No git for discovery or build identity, and no idea of a repository there. A build starts in the current directory and collects every `kizz.md` below it. Git is one fetch transport, needed only by builds that use `git+` URLs. |
 | Ignored `kizz.md` | Discovery uses every `kizz.md`, including ones git ignores. The helper warning for those files is deferred; see the answers below. |
 | Other Markdown | Only `kizz.md` files are read. Every other Markdown file is documentation. |
 | Dependency management | No dependency resolution. Remote modules and fetched files are explicit network inputs that a task program declares by URL, and kizz fetches exactly what is named, without resolving versions or transitive dependencies. The other inputs users manage are environment variables, which cannot be handled automatically. |
 | Task program in the key | The task's Starlark source is part of every step key, because it decides which commands run and in what order. Editing it re-runs the task's commands. |
-| No sandbox | Task programs do I/O and run any command. Paths such as `../../../../common-file.txt` are allowed and are never treated as security violations. Users who want isolation run kizz in a container. |
+| No sandbox | Task programs do I/O and run any command. Paths such as `../../../../common-file.txt` are allowed and are never treated as security violations. Users who want isolation run kizz in a container. The one restriction, decided on 2026-12-13, is the [network policy of commands](#network-policy-of-commands): the IPv4 and IPv6 network access of a traced command is denied unless its `network` argument allows it. |
 | Missing files | A lookup that finds nothing (`ENOENT`) is a dependency, both so builds stay correct and so unexpected configuration-file lookups are visible. |
 | Directory listings | Directory listings are dependencies, including the order in which the file system returns the entries. |
 | Explanations | Kizz says exactly why it ran each command and which things changed. |
 | Hermeticity | Not a goal. The goal is fast, cacheable, reliable builds without hand-written dependency lists, which nobody can maintain accurately. |
-| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Kizz warns unless the step sets `network = True`, and the result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
+| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Since the decision of 2026-12-13, the IPv4 and IPv6 network access of a traced command is governed by its `network` argument, as [Network policy of commands](#network-policy-of-commands) says: by default it is denied, the build stops and the denial is reported; `network = True` allows any traffic and only records it; a list allows only the listed destinations. Kizz warns about Unix socket connections unless the step sets `network = True`, and that result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
 | Tool awareness | None. Tool caches are tracked at file level like any other files. A tool that makes itself uncacheable is uncacheable, and kizz reports exactly why, for example that something else changed a file while the command ran, or that the build changes a command's input on every build. Users may ignore a file, glob, or regular expression, or a set of them. Users drive exceptions, not dependencies. Kizz adds exactly one exception of its own: the run directory's `.kizz.json`, which is [never a dependency](#never-a-dependency) and is not configurable. |
 | Inputs | Anything read during the build is an input. To exclude a file, stop the tool from reading it, or add an exception. Kizz itself stays oblivious. |
 | Change detection | Different size: changed. Same size and same metadata: unchanged. Same size but different metadata: maybe changed, so compare hashes. A different type, permission bits or owner is always a change, whatever the content. A command run with `timestamps = True` also counts a different timestamp as a change. |
@@ -101,7 +109,7 @@ The open questions of earlier drafts were answered as follows:
 | Self-written inputs | Self-modification is not a problem: a command may read a file and write it. If the file's content (its hash) changed, kizz records the new state and the step runs again in another pass; if the bytes are the same, nothing changed and no pass follows. Content decides, never an open for writing or a touched timestamp. A file that something other than the command changed while it ran is a race, and the result stays uncacheable. |
 | Default order | Parent directories before subdirectories; the learned order overrides it. |
 | Pass limit | A build stops when no task is unsettled, and fails early when two consecutive passes leave the same tasks unsettled. `kizz build --max-passes=N`, N at least 1, bounds the passes; the default is 10 when the order of the selected tasks is learned, and otherwise the larger of 10 and one more than the number of selected tasks. The failure says which rule stopped the build and names the tasks and paths. |
-| Failures | No fail-fast, and no `--keep-going`: a build tries every task. Kizz cannot tell whether a failed task failed because something it looked for was missing (`ENOENT`) or for another reason, so when a path a failed task looked for appears, the task runs again, because that path is no longer missing. When a pass runs nothing and failures remain, the build stops and fails. This first version of the rule will be refined later. |
+| Failures | No fail-fast, and no `--keep-going`: a build tries every task. The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the build at once, as [Network policy of commands](#network-policy-of-commands) says. Kizz cannot tell whether a failed task failed because something it looked for was missing (`ENOENT`) or for another reason, so when a path a failed task looked for appears, the task runs again, because that path is no longer missing. When a pass runs nothing and failures remain, the build stops and fails. This first version of the rule will be refined later. |
 | Cached commands in output | Counted in the summary, and listed only with `--verbose`. |
 | Remote cache | Not wanted: a shared remote cache is more trouble than it is worth. |
 | `.kizz.json` | A project file that preloads kizz with what it would otherwise discover or infer, starting with the learned build order. The cache cannot be committed, so a CI run without one would lose the learned order and rediscover it over extra passes. The file is a hint and not configuration: an invalid file is ignored with a warning, and nothing in it can break or bound a build. Kizz reads and writes it only in the directory where kizz runs, because the directory a build starts in changes the discovered order, and that file is never a dependency of any step or task. See [Preload file](#preload-file). |
@@ -184,6 +192,42 @@ and ALL run's within it are not tracked or cached."
 | `kizz list` | Every task with a name ends its line with `; runnable, interactive` or `; runnable, not interactive`. |
 | Cost | The step key's context version and the store's schema version rise once, so every command runs once more after the upgrade, and a cache of an older kizz is refused. |
 
+The network policy of commands was decided on 2026-12-13,
+and [Network policy of commands](#network-policy-of-commands) describes it.
+The user agreed the design with the orchestrator on that day and then answered its open items:
+the option and the variable that name DNS servers add to each other,
+kizz's own commands get `network = True` only where they need the network and later allow-lists,
+and the UDP probe of `getaddrinfo` may use port 0.
+On 2026-12-15 the user added blocks of addresses in CIDR form to the rules, as the row "CIDR rules" says,
+made the name cache TTL aware, as the row "Name cache and activation" says, and decided that kizz is not service aware,
+as the row "Service knowledge" says.
+
+| Topic | Decision |
+| --- | --- |
+| Scope | Only commands that a task program starts with `run()` are checked; kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted. Only IPv4 and IPv6 are governed, and Unix sockets keep their record and their warning. An untraced command is not checked, by definition, and needs no `network = True`. There is no backward compatibility: no environment variable and no warn mode, and `network = False` now blocks. |
+| Three modes | `network = False`, the default, denies every IPv4 and IPv6 network call, DNS included: the call is skipped, the command's process tree is killed at once, the whole build is cancelled and the denial is reported. A list of rules allows only the listed destinations, protocol and port aware, plus UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`; anything else is denied the same way. `network = True` keeps the earlier behavior exactly: no checks, any traffic, and connections only recorded and shown by `kizz why`. |
+| Rule syntax | `[PROTO:]HOST[:PORT]`, with `TCP`, `UDP` or `ANY` in any case, by default `ANY`, and port 443 by default. IPv6 needs brackets with a port. An invalid rule, a wildcard domain included, is a Starlark error with its location. A TCP rule blocks UDP to its address and the reverse; MPTCP counts as TCP, other protocols match only `ANY`, and an IPv4-mapped IPv6 address matches as IPv4. DNS servers other than those of `/etc/resolv.conf` need rules of their own. A UDP `connect`, which sends nothing, is allowed when any rule allows its address for any protocol and its port is a port that a rule allows for that address, or 0. |
+| CIDR rules | Decided on 2026-12-15. `HOST` may be a block of addresses in CIDR form: `TCP:140.82.112.0/20:22`, `ANY:192.30.252.0/22` (port 443 by default), and IPv6 in brackets, `UDP:[2a0a:a440::/29]:443`, or bare without a port. A block matches every address in it, and an IPv4-mapped IPv6 destination matches as IPv4. A block whose host bits are set, a prefix longer than 32 or 128, a prefix on a host name, and a block of IPv4-mapped IPv6 addresses are Starlark errors; wildcard names stay rejected. The matching is in `AllowList`, and the probe rule and the port 53 allowance work with blocks too. A block is never looked up and never enters the name cache. |
+| Name cache and activation | One in-memory name cache per invocation, shared by all steps; concurrent requests for a name share the lookup in flight, and it grants nothing. The cache is TTL aware, as the user decided on 2026-12-15: a lookup gives each address with the TTL of its record, every TTL has a floor of 30 seconds, and a step that needs a name whose latest answer is older than half its TTL looks it up again. Old addresses stay valid until their own TTL has fully expired, so a step's list holds the union of all unexpired answers, which overlap. Only a step whose cache check missed warms its names or looks them up again, and an unresolved name fails that step before its command starts. The step's allow-list holds only its own rules' addresses, with their protocols and ports, is fixed when its command starts, and travels in its run request. A cache hit runs nothing: no lookup and no check. Nothing looks a name up in the background, and the cache is never stored. |
+| DNS servers | hickory-dns, on a tokio runtime on its own thread, with the system configuration, and DoT and DoH through `aws-lc-rs`, as the fetchers use it. The interface crate is `kizz-resolve`, and `kizz-dns` holds the hickory implementation, on which only the binary depends. The system resolver is always used. `--dns-server` on `kizz build` and `kizz run`, and `KIZZ_DNS_SERVERS`, add servers: the two are additive, kizz uses the union of both, and neither replaces the other. These servers serve kizz's own lookups only and are never allowed to a command. |
+| Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination. A non-native socket call is a denial. `AllowAll` takes the earlier path unchanged. |
+| Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. |
+| No database change | The policy is never in the step key, never stored, and in neither the step specification record nor the step record. It adds no change to the schema, connection records stay address and port, and changing a step's list or the DNS servers never invalidates a cached step. |
+| Service knowledge | Decided on 2026-12-15. Kizz is not service aware: it has no builtin that knows GitHub or any other service. Knowledge of services, such as the address blocks of GitHub's Meta API, lives in Starlark scripts under the repository's `stdlib/`, built only on kizz's generic primitives (`fetch()`, `fs.read_json()`, `json`), which a project loads as a local or remote module; they are not embedded in the binary. A service whose ranges are static just lists them. See [The standard library](#the-standard-library). |
+
+Cache clones were decided on 2026-12-14, in the agreed design "Kizz: per-run cache clones with merge-back",
+and [Cache clones](#cache-clones) describes them.
+
+| Topic | Decision |
+| --- | --- |
+| Clones | Parallel `kizz build` and `kizz run` invocations on one cache never wait for each other for a whole build, and never start from an empty cache. Each takes `kizz.lock` briefly, clones the canonical database into `<cache>/clones/<uuid>/`, builds against its clone, and merges its changes back under `kizz.lock` when it ends. `fetch/` and `outputs/` stay shared. |
+| Merge | For each key that the clone wrote or deleted, the value with the newest stamp wins, whole, with its metadata. Reset and delete markers count as stamps. The merge is idempotent. |
+| Failed merges | A permanent failure drops the clone with a notice; a possibly temporary one leaves it for the next lock holder, at most 3 attempts. A merge failure never changes the exit status of the build. |
+| Crashed runs | The next lock holder recovers the clones of crashed runs: `kizz build`, `kizz run` and `kizz cache optimize` merge them, `kizz cache clean` and `kizz cache reset` delete them unread. |
+| Compaction | After a merge, kizz compacts only when the top-level table count exceeds a limit or 6 hours have passed since the last compaction. `kizz cache optimize` compacts fully on demand. |
+| Step metadata | Step records carry when the step last ran and was last restored, its run and hit counts and its cumulative run time; `kizz why` shows them. |
+| Cost | The store's schema version rises, so a cache of an older kizz is refused. |
+
 ## Purpose and principles
 
 Kizz is a build engine for Linux.
@@ -193,7 +237,9 @@ Nobody declares dependencies; kizz observes them.
 
 * Builds are fast, cacheable and reliable without hand-written dependency lists.
 * Builds are not hermetic.
-  Kizz does not sandbox or constrain anything; containers are the answer when isolation is wanted.
+  Kizz does not sandbox or constrain anything, apart from the network access of traced commands,
+  which the [network policy of commands](#network-policy-of-commands) governs since 2026-12-13;
+  containers are the answer when isolation is wanted.
 * Anything read during the build is an input.
   Kizz is oblivious to why something was read.
 * Kizz has no knowledge of tools.
@@ -206,6 +252,8 @@ Nobody declares dependencies; kizz observes them.
 * Behavior kizz cannot observe (time, randomness, network, anything that is not a file access) is assumed absent.
   The user marks the commands that break that assumption.
   Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception.
+  A command's own IPv4 and IPv6 network access is not left to that assumption:
+  it is denied unless the command's `network` argument allows it, as [Network policy of commands](#network-policy-of-commands) says.
 
 ## Scope
 
@@ -227,7 +275,11 @@ These build on the core and come after it:
 
 * Container image building, including the layer reuse from the original outline, keyed on what each layer step read.
 * Parallel execution of independent tasks behind `kizz build --parallel`, scheduled from the learned dependency graph.
-* Restoring outputs from the cache instead of re-running commands, which would also let a moved project reuse its cache entries.
+* Relocatable caches, so a project that moved to another path can reuse its cache entries
+  (in-place output restoration is already implemented).
+  A smaller step toward this, deferred until a user has a concrete need for it: `kizz cache copy <src> <dst>`,
+  which copies the records under one path to another, such as a new Git worktree,
+  rewriting the path prefix in each record and its step key; `kizz cache reset <dst>` already removes them again.
 * An aarch64 tracer.
 * A working `kizz graph`, which is a stub in version 1.
 * A loud helper warning for `kizz.md` files that git might ignore.
@@ -262,13 +314,17 @@ Version 1 implements these commands:
   A task that matches several selected targets runs once.
   Without a target, `kizz build` exits with an error that lists the available targets.
   A build tries every task, even after a failure, and `--explain` prints the full reason for every command, cached ones included.
+  A denied network call of a command is the one failure that stops a build at once,
+  as [Network policy of commands](#network-policy-of-commands) says.
   `--sequential`, the default, runs one task at a time; `--parallel` exits with an error until parallel execution exists.
   `--fail-unchecked` fails a task whose command exited with a non-zero code that the task never checked
   (see [Exit codes and failure](#exit-codes-and-failure)).
   `--cache-unknown-syscalls` caches the results of commands that made a system call that the tracer does not know,
   which are not cached by default; kizz warns about them either way (see [The Linux tracer](#the-linux-tracer)).
   `--offline` stops kizz's own fetches from checking upstream: remote modules and `fetch()` use what the cache holds.
-  It never blocks the network access of commands (see [Working offline](#working-offline)).
+  It never blocks the network access of commands, and never allows it either (see [Working offline](#working-offline)).
+  `--dns-server SPEC` adds a DNS server for kizz's own lookups of the names in `network` lists; it is repeatable,
+  takes a comma list, and adds to `KIZZ_DNS_SERVERS` and the system resolver (see [DNS servers](#dns-servers)).
   `--json` writes the [machine format](#machine-format) to standard output in place of the text.
   `--output=<file>` writes the same records to `<file>`, while standard output keeps the text.
   `--no-preload` does not read the [preload file](#preload-file) `.kizz.json`, and `--no-save-preload` does not write it.
@@ -288,6 +344,8 @@ Version 1 implements these commands:
 * `kizz cache clean` removes stale entries from the shared cache, and `kizz cache reset` wipes the entries under a path,
   or the whole cache with `--all`, after confirmation (see [Cleaning up the cache](#cleaning-up-the-cache)).
   When a reset would leave mirrored files without a record, `--remove-mirrors` deletes them and `--keep-mirrors` keeps them.
+  `kizz cache optimize` merges the clones that crashed runs left and compacts the database
+  (see [Cleaning up the cache](#cleaning-up-the-cache)).
 * `kizz execute --output=<file> -- <program> [arguments...]` runs any program and reports what it touched in `<file>`.
   `--compact` combines the observations of every process, and `--json` writes JSON instead of text.
   It needs no `kizz.md` and no cache; see [Observing any command](#observing-any-command-with-kizz-execute).
@@ -296,8 +354,8 @@ Version 1 implements these commands:
   For an [interactive task](#interactive-tasks), the commands marked `interactive=True` get the terminal,
   and `--quiet` and `--output` are usage errors.
   `--quiet` prints in the format of a build instead, with no live output.
-  `--no-cache` runs every command, and `--explain`, `--fail-unchecked`,
-  `--cache-unknown-syscalls` and `--offline` work as for `kizz build`.
+  `--no-cache` runs every command, and `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`,
+  `--offline` and `--dns-server` work as for `kizz build`.
   It has neither `--no-preload` nor `--no-save-preload`: it neither reads nor writes `.kizz.json`.
   It has no `--max-passes`, because it runs its task once.
   See [Running one task with kizz run](#running-one-task-with-kizz-run).
@@ -308,6 +366,7 @@ Every command styles its output with `console`, and [Output of a build](#output-
 `kizz execute` never prints the banner, writes nothing to standard output, and writes only its fatal errors to standard error.
 
 Exit status: 0 on success, 1 when a task fails, 2 for usage or configuration errors, and 130 when interrupted.
+A build or run that a denied network call stopped exits with 1, never with 130, even when an interrupt came at the same time.
 `kizz execute` exits with its program's status instead, as [Observing any command](#observing-any-command-with-kizz-execute) says.
 
 ### Output of a build
@@ -418,6 +477,7 @@ A status is the short status kind alone, or the kind with one count in parenthes
 | `untraced` | The command runs untraced. |
 | `uncacheable`, `uncacheable (N files)`, `uncacheable (N system calls)` | The previous run could not be cached; the count is of the files that something other than the command changed while it ran, after the command read them, or of the system calls that the tracer does not know. |
 | `failed before` | The task fails again from the cache without running a command. |
+| `denied` | The tracer denied a network call of the command, which its `network` argument does not allow: the build stopped, and the run stored no record. |
 | `unchanged` (task), `cached` (step) | Nothing changed: the result comes from the cache. |
 
 * The count is present whenever the reason has a list, with the singular for one, such as `env changed (1 variable)`,
@@ -500,6 +560,9 @@ error: <the Starlark message and stack>
   Under either it names the tasks that did work in the last pass, and the paths that keep changing with their readers and writers,
   and the files that task programs changed.
   The final line `build did not settle: …`, the exit status and the outcome of the `build` record do not change with the rule.
+* A denied network call is the failure of its task, and the build stops after it.
+  The block shows the step's location and command, the program that made the call, the protocol when known, the address and port,
+  and the step's `network` rules.
 
 #### Warnings
 
@@ -510,7 +573,7 @@ warning: <N> <kind text>[; first: <file:line>]; details: kizz why <file:line>
 ```
 
 * unchecked non-zero exits, `(--fail-unchecked fails them)`;
-* network or socket connections;
+* network or socket connections, which since 2026-12-13 counts only Unix socket connections of steps without `network = True`;
 * self-inflicted reruns;
 * commands traced incompletely;
 * files changed by something else during a run;
@@ -535,6 +598,7 @@ build succeeded: T tasks, F failed, R ran, C cached[; intermediate failures: N] 
 ```
 
 * The verdict is `build succeeded`, `build failed`, `build did not settle` or `build interrupted`.
+  A build that a denied network call stopped ends `build failed`, also when an interrupt came at the same time.
 * T is the number of selected tasks, F those failing when the build ends, R those that ran in any pass, and C those fully cached;
   every count is of tasks.
 * `F failed` is always present, `0 failed` included, so the line has one shape; one task reads `1 task`.
@@ -608,6 +672,8 @@ The fields of each type, each list held in one constant in the code that the doc
   `missing_count`, `print`, `output`, `output_lines`.
 * `warning`: `kind`, `count`, `first_file`, `first_line`, `messages`.
 * `summary`: `verdict`, `tasks`, `failed`, `ran`, `cached`, `intermediate_failures`, `seconds`, `status` (the exit status).
+* A step whose network call was denied has the status `denied` in its `step` and `task` records,
+  and its `failure` record's `message` is the denial.
 
 A `task` record is written for every selected task, fully cached ones included, whatever `--verbose` says.
 A new field or record type may appear without a new `version`, so the `input` record keeps `build.version` at 1.
@@ -700,7 +766,7 @@ result = run(
     interactive=False,  # give this command the terminal; only in a task marked interactive=true
     always=False,  # run on every build, even when cached
     untraced=False,  # disable dependency tracing; run once per build
-    network=False,  # acknowledge expected socket activity
+    network=False,  # False: deny IP network calls; True: allow any; or a list of allowed destinations
     ignore=[],  # user exceptions: paths not recorded as dependencies of this step
     track=[],  # /proc and /sys files whose content counts as an input of this step
     timestamps=False,  # also compare the timestamps of what the step read, ran, listed or checked
@@ -736,6 +802,11 @@ result = run(
 * With `timestamps = True`, a new timestamp of a file or directory that the step used runs it again,
   even when the content is the same, for tools such as `tar` and `zip` that store timestamps.
   See [Cache check](#cache-check).
+* `network` is the step's [network policy](#network-policy-of-commands), decided on 2026-12-13.
+  `False`, the default, denies every IPv4 and IPv6 network call: kizz skips the call, kills the command and stops the build.
+  `True` allows any traffic and only records it, as before the decision.
+  A list of rules `[PROTO:]HOST[:PORT]` allows only those destinations.
+  `network` is not part of the step key, and an untraced command is never checked, whatever it says.
 
 ### Interactive commands
 
@@ -753,6 +824,8 @@ result = run(
   `untraced = True` and `always = True` on a `run()` of an interactive task are no error and change nothing.
   `network`, `ignore` and `track` mean what they mean for any untraced command,
   and so do `--cache-unknown-syscalls` and `--offline`; `--no-cache` changes nothing for these commands.
+  Being untraced, such a command's network access is never checked,
+  as [Network policy of commands](#network-policy-of-commands) says.
 * `stdin=` together with `interactive = True` is an error that fails the task.
 * The command gets kizz's standard input, output and error, and kizz captures nothing of it.
   When kizz's standard output or standard error is redirected, the command inherits what kizz has.
@@ -769,7 +842,7 @@ result = run(
   `rc`, `signal` and `expect` work as for any command, and `cached` is always `False`.
 * `stream`, `always` and `untraced` change nothing for it and are no error.
   `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
-  `ignore` and `track` as for any untraced command.
+  `ignore` and `track` as for any untraced command: its network access is never checked.
 * It differs from `stream = True`, which shows the output live while kizz captures it from a pipe:
   an interactive command sees a terminal, reads what the user types, and nothing of it is captured or stored.
 
@@ -821,6 +894,8 @@ The stored result is marked incomplete and cannot be reused as a cache hit.
 Only the engine's program lookup is observed; command dependencies and writes are not learned.
 The engine clears its file hash cache afterwards, including after a failed command, because its writes are unknown.
 The `untraced` flag is part of the step key and recorded specification.
+An untraced command's network access is never checked, whatever its `network` argument says, and it needs no `network = True`,
+as the [network policy of commands](#network-policy-of-commands) of 2026-12-13 says.
 
 The platform runner preserves the exact environment, working directory, input, captured output, live echo and exit status.
 An observation report explicitly says tracing was disabled and does not invent child observations.
@@ -931,6 +1006,21 @@ got = fetch(
 * Every module a task loads, directly or indirectly, local or remote, is part of the task program hash,
   so editing a shared function re-runs the commands of every task that loads it.
 
+### The standard library
+
+The repository's `stdlib/` directory holds reusable Starlark scripts, so that kizz itself stays unaware of services
+(decision record, "Service knowledge").
+
+* Each script is built only on kizz's generic primitives and the Starlark language; none needs a builtin of its own.
+* `stdlib/service/` holds scripts for services;
+  `stdlib/service/github.star` reads GitHub's Meta API with `fetch()` and `fs.read_json()`,
+  and turns its address blocks into [CIDR rules](#decision-record) for `network`.
+  Scripts for languages and other common things come later, in directories of their own.
+* A project loads a script like any module: by local path,
+  such as `load("../stdlib/service/github.star", ...)` from a file under `build/`, or as a remote module URL.
+  Kizz does not embed it in the binary.
+* `stdlib/README.md` describes each script and its functions.
+
 ### Task information
 
 These members of `task` describe the running task:
@@ -1000,11 +1090,15 @@ A request can also ask for the process tree, which [Processes and outcomes](#pro
 Through the same interface, the core reads what the standard library cannot: the extended attributes of a path,
 and the machine and process state that a command starts with.
 The core also asks it for the name of an error number, such as `ENOENT`, to report a failed check of its own.
+A request also carries the command's network access, `Deny`, `AllowAll`, or `Allow` with the step's allow-list,
+and the result carries the first denial of the run, as [Enforcement in the tracer](#enforcement-in-the-tracer) says.
 Version 1 has one tracer, for Linux, and tests use a fake one.
 Nothing in the core changes when the tracer does.
 Fetching keeps the same boundary.
 The core never opens a connection and never starts a process to fetch: it asks a fetcher, through the interface of `kizz-fetch`.
 The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
+Name lookups keep the boundary too: the core asks the resolvers of the `kizz-resolve` interface,
+and only the binary wires in `kizz-dns`.
 
 ### The Linux tracer
 
@@ -1022,6 +1116,15 @@ The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
   An [interactive command](#interactive-commands) keeps the terminal the same way, but through the untraced runner,
   because every command of an interactive task is untraced.
 * Every command starts with an empty signal mask and the default action for `SIGPIPE`, which kizz itself ignores.
+  A command of a build also starts with the default action for `SIGINT`, even when kizz inherited it ignored,
+  for example as a background job of a shell without job control: cancellation interrupts the command with `SIGINT`.
+  A command that keeps the terminal inherits an ignored `SIGINT`, as every other ignored signal.
+* Under `ptrace`, a signal that ends a process starts the process's exit only once the tracer delivers it to a thread.
+  When another thread's `exec` begins in that moment, Linux drops the signal and the new program runs.
+  So the tracer notes each signal it delivers that was sent to the whole process with `kill`,
+  whose default action ends the process and that the process neither catches nor ignores.
+  At an `exec` of that process, which proves the signal was dropped, it sends the signal again before the new program runs,
+  so cancellation's interrupt is never lost.
 * A signal that kizz forwards goes to the command's first process while it lives, and then to each process still running.
 * The tracer resumes a process that a stop signal stopped, since it cannot tell when `SIGCONT` would end the stop.
 * At each `exec` it also records what the kernel loads without another system call: the interpreter on a `#!` line,
@@ -1041,6 +1144,8 @@ The git fetcher in `kizz-fetch-net` starts the `git` helper, never the core.
   because `io_uring` operations would bypass the filter.
 * System calls made through a non-native interface
   (32-bit `int 0x80` or x32) mark the run as incompletely traced: the result is not cached and kizz warns loudly.
+  Under `network = False` or a list, a non-native socket call is a denial instead,
+  as [Enforcement in the tracer](#enforcement-in-the-tracer) says.
 * Paths are reported as absolute paths with `.` components and repeated separators removed.
   `..` components are kept, because collapsing them is wrong when part of the path is a symbolic link.
 * x86_64 comes first; aarch64 is a later extension.
@@ -1080,6 +1185,8 @@ so a missing socket is a dependency like a missing file.
 each IPv4 or IPv6 address and port whatever the outcome of the call, and each Unix socket, by path or abstract name,
 unless its path was not found.
 Other socket families, such as netlink, which talks to the kernel, are not recorded.
+Since the decision of 2026-12-13, the tracer also enforces the request's network access at the entry of `connect`, `sendto`,
+`sendmsg` and `sendmmsg`, as [Enforcement in the tracer](#enforcement-in-the-tracer) says; `AllowAll` changes nothing here.
 
 System calls that mark the run as incompletely traced, by x86_64 name:
 
@@ -1238,11 +1345,15 @@ Kizz's own network access, for remote modules and `fetch()`, is no such behavior
 checks it and stores what it gets, as [Network assets](#network-assets) says.
 
 Kizz detects connections to the network and to Unix sockets, because what comes back is an input it cannot see.
-It warns once per step when it sees unexpected socket activity, naming the destinations supplied to the system calls.
+Since the decision of 2026-12-13, a command's IPv4 and IPv6 network access is governed by its `network` argument,
+as [Network policy of commands](#network-policy-of-commands) says: by default it is denied,
+and `network = True` allows it and only records it.
+Unix socket connections are not governed: kizz warns once per step when it sees them,
+naming the destinations supplied to the system calls.
 An IP destination can appear even when a call fails or only selects a route, including when its supplied port is zero.
-`network = True` acknowledges expected network and Unix socket activity and suppresses this warning.
-The option affects only diagnostics and does not change the step key.
-The result is still cached, and `kizz why` lists the step's connections.
+`network = True` acknowledges expected Unix socket activity and suppresses this warning; `network = False` and a list do not.
+The option does not change the step key.
+A result with Unix socket connections is still cached, and `kizz why` lists the step's connections.
 Wherever the warning is printed whole, under `--verbose` and in a build's summary when warnings are not held,
 it is a [detail](#explaining-decisions): the command, the count of its targets and the rest of the reason, ended with `:`,
 then each address or socket on its own line, indented by two spaces.
@@ -1278,7 +1389,10 @@ Kizz adds no other exception.
   Running `kizz build ci` deep in a tree and then again four directories up reuses the results already built below.
 * Moving a project to a new path means building it again; keys that survive a move need output restoration,
   which is a later extension.
-* The cache only grows during builds; `kizz cache` cleans it up, as described in [Cleaning up the cache](#cleaning-up-the-cache).
+* The cache only grows during builds; `kizz cache` cleans it up and `kizz cache optimize` compacts it,
+  as described in [Cleaning up the cache](#cleaning-up-the-cache).
+* The cache directory holds the canonical database `db/`, the fetched content `fetch/`, the restorable outputs `outputs/`,
+  the lock file `kizz.lock`, and, for [cache clones](#cache-clones), the directory `clones/` and the lock file `clones.lock`.
 
 ### Cache identity
 
@@ -1293,12 +1407,13 @@ The kernel, resource limits, memory and the rest of the machine state are per st
 
 ### Database
 
-The cache is a key-value store: SurrealKV, embedded, in the `db` directory of the cache.
+The cache is a key-value store: SurrealKV, embedded, in the `db` directory of the cache, the canonical database.
+Each `kizz build` and `kizz run` works on a [clone](#cache-clones) of it and merges its changes back.
 Records are CBOR, encoded with `minicbor`; CBOR stores binary data such as hashes and captured output directly.
 The store holds these records:
 
 * step records, by step key: the full step specification for explanations, the observations with their recorded states,
-  the exit status, the captured output, the duration, when the step ran and why it ran,
+  the exit status, the captured output, the duration, the step metadata below, and why it ran,
   with the access kinds of each changed input and the old and new values of each change, and the self-written inputs of the run,
   sorted by path, each with whether its content changed (yes, no, or not compared, for a race file)
 * step positions: the step key each task used last time at each step position,
@@ -1320,8 +1435,43 @@ The store holds these records:
   and the directories it created
 * a schema version, which rises whenever a record changes its form, as it did for the access kinds of changed inputs,
   the old and new values of their changes, and the self-written inputs of a run with whether their content changed,
-  and again for the interactive flag of a step key
+  again for the interactive flag of a step key, and for the stamps of cache clones and the step metadata
 * the cache identity: the stamp of the machine and user that the cache belongs to
+* the generation, `meta/generation`: a UUIDv7 written when the database is created,
+  so a new one after `kizz cache reset --all` differs from the old
+* `meta/last-compacted`: when kizz last compacted the database (see [Cache clones](#cache-clones))
+* the journal, `journal/<database key>`, only in a clone: for each key that the clone wrote or deleted,
+  the stamp of its last change and whether it was a write or a delete
+* delete markers, `deleted/<database key>`, and reset markers, `reset/<absolute path>`, each with a stamp:
+  a key that `kizz cache clean`, a path reset or a merged delete removed, and a path that a path reset wiped
+
+Every stored value outside `meta/` carries a stamp, a UUIDv7: the value is stored in an envelope,
+a CBOR array of the stamp and the record, so the merge reads the stamp of any value without knowing its type.
+The `meta/` keys are never merged.
+Last writers, learned order, fetched sources, step positions, task records,
+destination records and the markers each carry one stamp, of when they were written.
+Stamps come from one generator that is strictly increasing within a process, by the counter method of RFC 9562.
+
+Step records carry this step metadata:
+
+| Field | Type | Set when |
+| --- | --- | --- |
+| `run_started` | ms timestamp | the step executes (the `run_finished` time minus the duration) |
+| `run_finished` | UUIDv7 | the step executes, when it ends and its record is written |
+| `last_hit` | UUIDv7 | a cache hit restores the step (re-stamp on hit) |
+| `total_runs` | counter | +1 for each execution |
+| `cumulative_run_time` | ms counter | + the execution's duration, measured with the monotonic clock, rounded up, at least 1 ms; a saturating `u64` |
+| `total_hits` | counter | +1 for each hit |
+
+* `run_started` replaces the time when the step ran.
+  The duration stays, and `run_started` is derived from it.
+  The time when kizz began writing the observations, before it read the state of any path, stays too,
+  as the base of the two-second rule of the [cache check](#cache-check).
+* A step record's stamp is the later of `run_finished` and `last_hit`.
+  A cache hit therefore writes its step record, in the transaction that ends its task.
+* The counters are metadata of the record: when a record wins the merge, its counters replace the other side's.
+  There is no additive merge, and a slight undercount under contention is accepted.
+* A record's owners belong to it: a record that loses the merge loses its owners too.
 
 The database is shared by concurrent threads within a build; SurrealKV provides concurrent transactions.
 The store's runtime runs SurrealKV's work on the threads that use the store and starts no thread of its own.
@@ -1348,23 +1498,147 @@ The records of the [fetch store](#the-fetch-store) are in the database, and its 
   The refs accumulate: `kizz cache clean` and a path reset keep the repositories, and only `kizz cache reset --all` removes them,
   with the rest of `<cache>/fetch/`.
 
-Everything under `fetch/` is used under the cache lock, as the database is.
+Live runs share `fetch/`: each run builds against its own [clone](#cache-clones) of the database,
+but the content files are written to a temporary file and renamed into place by content hash, which is safe concurrently.
+Two runs can fetch into the same git repository at once; git's own locking guards it,
+and a fetch that fails because of it follows the [failure policy](#failure-policy).
+
+Restorable outputs are files under `<cache>/outputs/`, named by content hash,
+which a step record's outputs name and a cache hit restores from.
+They follow the same rule: written through a temporary file and a rename, and shared by live runs.
 
 ### Lock file
 
 * The cache directory holds `kizz.lock`.
-  A build holds an exclusive lock on it (`flock`) for its whole run, so only one build uses a cache at a time.
-* `kizz run` holds the lock for its whole run, as a build does.
-* The first build wins and any other build waits.
+  A process holds an exclusive lock on it (`flock`) only for short work on the canonical database:
+  a build or a run holds it to recover crashed clones and to clone the database, and again to merge back,
+  as [Cache clones](#cache-clones) says; these holds take milliseconds.
+  No build or run holds it while its tasks run, so parallel builds do not wait for each other's whole run.
+* A cache command holds it for its whole work, and `kizz why` while it reads the canonical database.
+* The first process to ask for it wins, and any other waits for that short hold.
 * The holder writes its details into the file: process ID, user, host, working directory, command line and start time.
-* A waiting build prints those details at once, and prints them again if a different build takes the lock while it waits.
+* A waiting process prints those details at once, and prints them again if a different process takes the lock while it waits.
+  The notice applies to the short holds of builds and runs and to the cache commands.
 * The kernel releases the lock when the holding process exits for any reason, including a crash or `SIGKILL`,
   so a dead build never blocks another.
 * On a normal or interrupted exit, kizz also deletes the file, and a file left behind by a crash is taken over by the next build.
   It also deletes the file when a thread overflows its stack, as [Kizz never panics](#kizz-never-panics) says.
-* After taking the lock, a build checks that the file it locked is still the file at that path, and retries if not.
-  This closes the race between one build deleting the file and another build locking it.
-* Builds that need to run at the same time can use separate caches through `KIZZ_CACHE_DIR`.
+* After taking the lock, a process checks that the file it locked is still the file at that path, and retries if not.
+  This closes the race between one process deleting the file and another locking it.
+* The cache directory also holds `clones.lock`, which is never deleted and so needs no inode check.
+  Each running clone holds a shared lock on it; `kizz cache clean` and `kizz cache reset` take it exclusively.
+* The lock order: every process takes `clones.lock` before `kizz.lock`, and never the other way round.
+  A build or a run takes `clones.lock` shared, then `kizz.lock`;
+  it releases `kizz.lock` after cloning and keeps `clones.lock` until its merge is done.
+  `kizz cache clean` and `kizz cache reset` take `clones.lock` exclusively, then `kizz.lock`.
+  Any other order would deadlock a finishing run, which needs `kizz.lock` to merge, against a waiting `clean`.
+* Two builds in the same worktree at the same time are not made safe by clones: they overwrite each other's files.
+  Builds that must not share a cache can still use separate caches through `KIZZ_CACHE_DIR`.
+
+### Cache clones
+
+Each `kizz build` and `kizz run` builds against a private clone of the canonical database and merges its changes back when it ends,
+so parallel runs on one cache neither wait for each other's whole run nor start from an empty cache.
+
+The flow of every `kizz build` and `kizz run`:
+
+1. Take `clones.lock` shared, then `kizz.lock`, as [Lock file](#lock-file) says.
+2. Recover: merge, then delete, every clone under `<cache>/clones/` that no process holds a lock on, because its owner crashed;
+   print a notice for each clone that was dropped or left.
+3. Clone `db/` into `<cache>/clones/<uuid>/`, a sibling of `db/` and never inside it:
+   SurrealKV deletes unknown table files in its own directory, and the cache commands treat `db/` as a unit.
+   The canonical database is closed and nobody writes it while `kizz.lock` is held, so a file-by-file copy is consistent.
+4. Take an exclusive `flock` on the clone's directory, then release `kizz.lock`.
+5. Build against the clone.
+   The store takes the database directory separately from the cache root: the clone's database is private,
+   and `fetch/` and `outputs/` stay shared at the cache root, as [Fetched content](#fetched-content) says.
+6. Every commit syncs, and writes the keys it wrote or deleted into the journal in the same commit,
+   so a crashed clone still knows what it changed.
+7. At the end, on a normal exit and after a handled Ctrl-C, close the clone's database, take `kizz.lock` again and merge.
+   Only the handled interrupt merges: `SIGTERM`,
+   `SIGKILL` and a stack overflow end the process and leave a clone that the next lock holder recovers.
+8. Apply the journal, close and so sync the canonical database, and only then delete the clone.
+9. Check whether to compact, still under `kizz.lock`.
+10. Release `kizz.lock`, then `clones.lock`.
+
+The clone method:
+
+* Reflink each file (`FICLONE`) where the file system supports it.
+* Otherwise hard-link the table files, `sstables/*.sst`, which are immutable once written, as SurrealKV's own checkpoint does,
+  and copy the log (`wal/`), the manifest and the value log, which are appended or replaced in place and are never hard-linked.
+  A file whose hard link is refused is copied.
+* SurrealKV's `LOCK` file only holds a process ID; copying it is harmless.
+
+The layout of a clone:
+
+* `<cache>/clones/<uuid>/`, where `<uuid>` is a UUIDv7 in its usual text form, holds `db/`, the copy of the database, `holder`,
+  the run's lock details for waiting notices, and `merge-attempts`.
+* The `flock` of the run is on the directory `<cache>/clones/<uuid>/` itself.
+* A clone is built as `<cache>/clones/<uuid>.tmp/` and renamed when the copy is complete;
+  recovery deletes a `.tmp` directory unread.
+
+The merge, for each key in the journal:
+
+* The value with the newest stamp wins, and its metadata goes with it.
+  The canonical side's stamp is the newest of its value's stamp and of the markers that apply to the key.
+* A reset marker or a delete marker counts as a stamp: a record under a path that was reset after the clone was taken is dropped,
+  and a winning delete removes the canonical value and leaves a delete marker.
+* The comparison of a step key is the later of `run_finished` and `last_hit`; the larger wins,
+  and ties are broken by UUIDv7 byte order, the random bits.
+* Identical values are skipped, as an optimization only.
+* Records are never spliced: a step record wins or loses whole.
+* The merge is idempotent: applying a journal again gives the same result, wherever an earlier attempt stopped.
+* Markers are removed during a compaction check when `<cache>/clones/` holds no clone at all,
+  because then no older value can arrive.
+
+Failed merges:
+
+* A permanent failure, because the schema version, the identity or the generation differs
+  (a `kizz cache reset --all` happened since the clone was taken), deletes the clone and prints a notice.
+* A failure that may be temporary, such as an I/O error or a full disk, leaves the clone for the next lock holder to recover.
+  The process about to merge a clone, its owner or a recoverer, first increments its `merge-attempts`;
+  a clone whose count is already 3 is deleted with a notice.
+  A clone that cannot be opened at all counts as a temporary failure.
+* The run prints, for example, `this run's results were not merged into the cache yet: <reason>`.
+  The build's exit status is the build's own; a merge failure does not change it.
+
+Recovery and pruning of clones that crashed runs left, the clones nobody holds a lock on:
+
+| Command | What it does with them |
+| --- | --- |
+| `kizz build`, `kizz run` | merged, then deleted |
+| `kizz cache optimize` | merged, then deleted, then a full compaction |
+| `kizz cache clean` | deleted unread |
+| `kizz cache reset` | deleted unread |
+
+A live clone is never touched.
+
+The compaction check, after the merge and still under `kizz.lock`:
+
+* Compact when the top-level (L0) table count exceeds a hard-coded `COMPACT_TABLE_LIMIT` of 8,
+  or when more than a hard-coded `COMPACT_INTERVAL` of 6 hours has passed since `meta/last-compacted`.
+  A missing stamp is overdue, and a stamp in the future is due; the arithmetic is checked, because kizz never panics.
+* `meta/last-compacted` is written before compacting, with the memtable flushed, so its own write is compacted in.
+  The compaction is SurrealKV's `Tree::compact_range` over the whole key range.
+* Kizz does not compact at every merge: step keys are BLAKE3 hashes, so any compaction rewrites nearly the whole database,
+  and live clones keep old tables alive.
+
+Correctness:
+
+* Different worktrees and projects never collide: step keys include the absolute working directory,
+  and the path-keyed records use absolute paths.
+* In the same worktree the newest stamp wins.
+  A wrong pick only causes a cache miss, because a step record is reused only when every recorded input matches the disk,
+  and its outputs come from that one real run.
+* A restore from a record whose output file `kizz cache clean` removed is a miss, not an error.
+* Two concurrent builds in the same worktree are not made safe by this, because they overwrite each other's files;
+  that is out of scope.
+* `kizz why` reads the canonical database only, so a run's results are visible after its merge.
+
+With `KIZZ_CACHE_TIMINGS=1`, `kizz build` and `kizz run` print one line on standard error for the clone
+(its method, files and time)
+and one for the merge (journal entries, applied, skipped and dropped ones, its time, the L0 and total table counts after it,
+and whether it compacted and how long that took), so the cost of clones can be measured on a busy cache.
 
 ### Step keys
 
@@ -1390,6 +1664,8 @@ so the same step always produces the same key.
 
 `always`, `stream`, `expect` and `network` are not in the key, because they change what kizz does with a step,
 not what the command does.
+The `network` list, the addresses that kizz resolved for it and the DNS servers are not in the key either, and are never stored,
+as decided on 2026-12-13, so changing them never invalidates a cached step.
 `timestamps` is in the key, because a record made without it keeps the timestamps of its latest cache hit.
 `interactive` is in the key, so that the key of a marked command differs from the key of the same command unmarked.
 No record of an interactive task is ever reused, because each of its commands is untraced, so the flag guards no replay;
@@ -1403,6 +1679,7 @@ Adding the flag raised the version of the context string, so every step got a ne
 2. With a record, compare every recorded observation with the current file system, concurrently.
    If everything matches, the step is a cache hit.
    If anything differs, the step runs, and the explanation lists every difference.
+3. A hit whose restore needs an output file that is gone from `<cache>/outputs/` is a miss: the step runs, and it is no error.
 
 A regular file that was read is compared like this:
 
@@ -1537,8 +1814,23 @@ They change cache entries only, never project files, with one exception:
   It keeps source records and content, which are shared by URL and belong to no path.
 * Both resets show what they will remove, such as the number of tasks and records, and ask for confirmation first.
   `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.
-* Every cache command takes the cache lock, so none runs during a build, and a waiting command says what it is waiting for,
-  as a waiting build does.
+* `kizz cache clean` and `kizz cache reset` take `clones.lock` exclusively, then `kizz.lock`, as [Lock file](#lock-file) says,
+  so they run only when no clone is live; while they wait for live clones, the waiting notice names the clones' holders.
+  Because `flock` gives a waiting exclusive locker no priority, they can wait as long as new runs keep starting.
+  A reset asks its question while it holds both locks.
+* Both delete every orphaned clone unread before they read the database, and say how many when any.
+* `kizz cache clean` and a path reset write a delete marker for every key they remove,
+  and a path reset also writes the reset marker of its path; since no clone is live, they then remove the markers.
+  Both end with a full compaction and set `meta/last-compacted`.
+  `kizz cache reset --all` also removes `<cache>/clones/`, and the next database has a new generation.
+* `kizz cache optimize` takes `kizz.lock`, waiting with the notice like every cache command, and not `clones.lock`:
+  compacting the canonical database is safe while clones are live, because they hold their own links.
+  It merges and deletes the orphaned clones, writes `meta/last-compacted`, and compacts the whole database down to the last level,
+  with the memtable flushed, which frees the space of deletions.
+  It reports, for example, `cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s`.
+  It removes the markers only when no clone exists.
+  An empty or missing cache prints that there is nothing to optimize and exits with status 0.
+* A waiting cache command says what it is waiting for, as a waiting build does.
 
 A reset that removes destination records would leave the files of those mirrors without a record.
 "If they cache-reset which would leave dangling mirrored files they should opt in and say yes leave dangling mirrored files":
@@ -1569,9 +1861,10 @@ A reset that removes destination records would leave the files of those mirrors 
 
 Kizz reads two kinds of asset over the network itself: Starlark modules, through a remote `load()`, and files or trees of files,
 through `fetch()`.
-The network access of commands is only recorded; these assets are explicit inputs that a task program names by URL.
+Since the decision of 2026-12-13, the network access of commands is governed by the
+[network policy of commands](#network-policy-of-commands); these assets are explicit inputs that a task program names by URL.
 Kizz fetches them, stores them in its cache, checks them upstream as the program asks, and validates what it gets.
-`--offline` stops those checks, and it never blocks or changes the network access of commands.
+`--offline` stops those checks, and it neither blocks nor allows the network access of commands, which only `network` governs.
 
 ### Sources and URLs
 
@@ -1912,6 +2205,8 @@ fetch(
 * `--offline` is an option of `kizz build` and `kizz run` only.
   `kizz execute` has no task program and no cache, and the option would read as blocking its program's network, which it never does:
   "--offline doesn't mean block any commands that do network from doing network access."
+* `--offline` neither blocks nor allows a command's network access in a build or a run:
+  the command's `network` argument alone decides, as [Network policy of commands](#network-policy-of-commands) says.
 * Offline, kizz never checks upstream and ignores `ttl`, and it uses the content that the store holds.
 * Without a store entry, offline use is read-only.
   With `sha256=`, an existing file is checked against the hash: a match is used with no warning, and a mismatch fails,
@@ -1989,6 +2284,185 @@ fetch(
   through `http.lowSpeedLimit` and `http.lowSpeedTime`.
 * The HTTP client is blocking, and it and its name resolver start no thread of their own.
   Ctrl-C aborts a transfer within kizz's interruption grace of 2 seconds.
+
+## Network policy of commands
+
+The network policy of commands was decided on 2026-12-13, as the [decision record](#decision-record) says.
+It governs the IPv4 and IPv6 network access of the commands that a task program starts with `run()`.
+Phase 26 builds default-deny, and phase 27 the allow-lists.
+
+### Scope of the policy
+
+* Only commands that `run()` starts are checked.
+  Kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted.
+* Only IPv4 and IPv6 are governed.
+  Unix sockets keep their record and their warning, as [Behavior kizz cannot see](#behavior-kizz-cannot-see) says.
+* An untraced command, with `untraced = True` or in an interactive task, has no network checks, by definition.
+  It needs no `network = True`, and the documentation says so.
+* There is no backward compatibility: no environment variable and no warn mode.
+  `network = False` now blocks.
+
+### Modes
+
+`network` takes one of three values:
+
+| Value | Meaning |
+| --- | --- |
+| `False`, the default | Every IPv4 and IPv6 network call is denied: `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an address, DNS included. |
+| A list of strings | Only the listed destinations are allowed, protocol and port aware, plus UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`. Only this mode uses the name cache and the protocol and port checks. |
+| `True` | The earlier behavior exactly: no checks, any traffic, and connections only recorded and shown by `kizz why`. The tracer takes its earlier path unchanged. |
+
+* A denied call is skipped, the command's process tree is killed at once, the whole build is cancelled, and the denial is reported.
+  Running steps are cancelled, and no further step starts.
+* Loopback is governed like any other address.
+  Under `network = False`, a command that only resolves `localhost`, or talks to a local daemon over TCP, is killed.
+* A rule cannot name "any port".
+
+### Rules
+
+* A rule is `[PROTO:]HOST[:PORT]`.
+  `PROTO` is `TCP`, `UDP` or `ANY`, in any case, and by default `ANY`; `PORT` is by default 443.
+* `1.2.3.4` is `ANY:1.2.3.4:443`, `dogs.com` is `ANY:dogs.com:443`, and `UDP:1.1.2.3:1234` is UDP to port 1234.
+* An IPv6 address needs brackets with a port, as in `TCP:[2001:db8::1]:22`; a bare IPv6 address without a port is allowed.
+* `HOST` may be a block of addresses in CIDR form, as the user decided on 2026-12-15: `TCP:140.82.112.0/20:22`,
+  `ANY:192.30.252.0/22`, which is port 443, and `UDP:[2a0a:a440::/29]:443`.
+  An IPv6 block with a port needs brackets, with the prefix inside them; a bare IPv6 block without a port is allowed.
+  The prefix is 0 to 32 for IPv4 and 0 to 128 for IPv6,
+  so `/32` and `/128` are one address and `/0` is every address of that family on the rule's port.
+* A block matches every address in it, with its rule's protocol and port; an IPv4 block matches only IPv4 destinations,
+  an IPv4-mapped IPv6 destination included, and an IPv6 block only IPv6 destinations.
+* A block whose host bits are set is a Starlark error that names the block of that prefix,
+  so `140.82.112.1/20` suggests `140.82.112.0/20`.
+  So are a prefix that is not a number or is too long, a prefix on a host name, and a block of IPv4-mapped IPv6 addresses
+  (`::ffff:0:0/96` and the blocks inside it), whose error says to write the IPv4 block.
+  Wildcard names stay rejected.
+* A rule shows in full with its block, as in `TCP:140.82.112.0/20:22` and `UDP:[2a0a:a440::/29]:443`, also in a denial.
+* An invalid rule, a wildcard domain included, is a Starlark error when the program is evaluated, with its location.
+* A TCP rule blocks UDP to its address, and a UDP rule blocks TCP.
+  MPTCP counts as TCP, and other protocols match only `ANY`.
+* An IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`) matches as IPv4.
+  Matching ignores the IPv6 scope of a destination, which a rule cannot name.
+* DNS servers other than the nameservers of `/etc/resolv.conf` need explicit rules, such as `UDP:8.8.8.8:53` or `TCP:9.9.9.9:853`.
+  When the file is missing or names no server, there is no port 53 allowance.
+* The RFC 6724 UDP `connect()` probe of glibc's `getaddrinfo`, as the user restated the rule on 2026-12-13: a UDP `connect`,
+  which sends nothing, is allowed when any rule allows its address for any protocol and its port is either a port
+  that any rule allows for that address or 0.
+  A UDP send with an address stays under the ordinary protocol and port match, and a TCP `connect` to port 0 stays denied.
+  A socket connected only by this looser match must send nothing: the tracer shuts it down for writing before the `connect` runs,
+  for good, so it cannot send even after a later `connect` that a rule allows exactly; a shutdown that fails denies the call.
+
+### Names and activation
+
+* One in-memory name cache serves each `kizz build` or `kizz run` invocation, shared by all its steps.
+  Concurrent requests for the same name, a first lookup or a refetch, share the lookup in flight.
+  It is a lookup table and grants nothing, it lives in memory only, and it is never stored.
+* A resolver gives each address with the TTL of its A or AAAA record, before any floor: for an answer from hickory's own cache,
+  the time left, and for a name of `/etc/hosts`, hickory's fixed one day.
+* The cache is TTL aware, as the user decided on 2026-12-15.
+  Every TTL has a floor of 30 seconds: a shorter TTL, zero included, counts as 30 seconds.
+  Each address expires when its TTL, after the floor, has passed since the lookup that gave it;
+  an address that a later lookup gives again takes the later of its two expiries.
+  The age limit of an answer is half the smallest TTL among its addresses, after the floor, so at least 15 seconds;
+  there is no upper limit, since the cache lives only as long as the invocation.
+  The clock is monotonic, and tests give their own.
+* Warming a set of names skips IP literals, blocks, and names whose latest answer is younger than its age limit;
+  a block is never looked up.
+  It asks every resolver for every missing or due name in parallel, A and AAAA together,
+  waits for all of them within a timeout of 5 seconds for a batch, and merges the union of their answers into what the cache holds:
+  new addresses are added and expired ones dropped, so a name's addresses are the union of all its unexpired answers.
+* A refetch that gives no address keeps the unexpired addresses, and the name stays resolved while one is left;
+  the failed refetch counts as an answer with the floor TTL, so the next refetch is at least 15 seconds later.
+  A name is unresolved when no resolver returned any address and none is left;
+  it stays unresolved for the rest of the invocation and is not asked again.
+* Only when a step's cache check misses does kizz warm, and so refetch, the names of its rules.
+  Nothing looks a name up in the background.
+  An unresolved name fails that step before its command starts, naming the name and the resolvers asked.
+* The step's policy is then activated against the cache into an allow-list that holds only that step's rules' addresses unexpired at
+  that moment, each with its rule's protocol and port, one entry for each block, and the port 53 allowance.
+  The list is read once and is fixed when the command starts: a running command's list never changes.
+  A name whose addresses all expired between the warm and the activation fails the step as unresolved.
+  The list travels in that command's run request, and no step gains access through the shared cache.
+* A cache hit runs nothing: no lookup and no check.
+
+### DNS servers
+
+* Kizz resolves names with hickory-dns (`hickory-resolver`), on a tokio runtime on its own thread started through `kizz-threads`.
+  It uses the system configuration, and DoT and DoH through `rustls` with `aws-lc-rs`, the provider that the fetchers use.
+* The system resolver, `resolv.conf` and `/etc/hosts` read through hickory, is always used; extra servers add to it.
+* `--dns-server SPEC` on `kizz build` and `kizz run` is repeatable and takes a comma list.
+  `KIZZ_DNS_SERVERS` has the same syntax, such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+* A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`.
+  Without a prefix it is plain DNS on port 53, over UDP and over TCP on truncation; `dot` is port 853,
+  and `doh` port 443 with `/dns-query`.
+  TLS verifies the IP address unless `#name` is given.
+  An invalid spec, such as `9.9.9.9.9`, is a usage error that quotes it.
+* The option and the variable are additive, as the user decided on 2026-12-13: kizz uses the union of the servers of both,
+  without duplicates, plus the system resolver.
+  Neither replaces the other, so an invalid spec in either is an error even when both are given.
+* These servers serve kizz's own lookups only and are never added to any command's allow-list.
+
+### Enforcement in the tracer
+
+* `RunRequest` gains `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with the step's allow-list.
+  The matching is pure, in `kizz-trace`.
+* Under `Deny` and `Allow`, at the entry of a checked call,
+  the tracer copies the call's socket with `pidfd_getfd` and reads its protocol with `getsockopt(SO_PROTOCOL)`.
+* If any destination is not allowed, the call is skipped
+  (`orig_rax = -1`, result `EACCES`),
+  the command's tree is killed at once, and a denial names the protocol, the address, the port and the program.
+  For `sendmmsg`, one refused destination blocks the whole call.
+* A socket that cannot be inspected is a denial, with a reason that says so.
+* After an allowed `connect` returns, `EINPROGRESS` included,
+  `getpeername` on the copied socket must equal the approved destination;
+  a mismatch kills the tree and reports a denial with both addresses.
+  `ENOTCONN` and a failed `connect` prove no mismatch.
+  UDP sends without a peer are checked at entry only.
+* While checks are on, a non-native socket call (`int 0x80` or x32) is a denial.
+* `AllowAll` takes the earlier path unchanged, with no extra system call.
+* The program of a denial is the link `/proc/<pid>/exe` of the stopped thread; with a process tree,
+  the denial also belongs to the program that its process ran.
+
+### Engine and reporting
+
+* A denial kills the command and cancels the whole build through the existing cancellation path, and no further step runs.
+* The build ends failed: the final line is `build failed`, or `run failed`, and the exit status is 1, never the interrupt status.
+  A denial wins over a simultaneous interrupt.
+* The denied step's status is `denied`, and its task's failure block names the step, the program, the protocol,
+  the address and port, and the step's rules.
+* A denied run stores no record and leaves an older record of its key as it was, so the next build runs the step again.
+* The warning for network or socket connections now concerns Unix sockets only.
+  It is given under `network = False` and under a list; only `network = True` suppresses it.
+* The [observation report](#observation-report-fields) gains protocol and denial fields, as live data only.
+  `kizz execute` asks for `AllowAll` and has no network option.
+
+### Nothing about the policy is stored
+
+* The allow-list or policy is never in the step key, never stored, and in neither the step specification record nor the step record.
+* The policy adds no change to the schema, and connection records stay as they were: address and port.
+* Changing a step's list or the DNS servers never invalidates a cached step.
+
+### Limits of the policy
+
+* Enforcement is by resolved address, protocol and port, so a destination that shares addresses, such as a shared CDN,
+  is only as exclusive as its operator makes it.
+* The checks see `connect` and sends with an address.
+  A socket that arrives already connected, inherited or passed over a Unix socket, is not checked.
+* `bind` and listening are not governed.
+* A name whose addresses rotate between kizz's lookup and the command's own is denied.
+
+### Documentation and tests of the policy
+
+* The pages describe the policy: `starlark.md` the `network` argument; `command-line.md` the options, the variable,
+  the denial report and the warnings; `caching.md` that the allow-list is not a dependency;
+  `execute-report.md` the protocol and denial fields; and `fetching.md` that `fetch()` is unaffected.
+  They state the CDN sentence and the limits above plainly.
+* Kizz's own `run` steps pass under default-deny.
+  `network = True` goes only on the commands that actually need the network,
+  and once allow-lists work those commands get allow-lists instead, as a working demonstration of the principle.
+* Tests use loopback and the fake resolver only.
+  They cover blocked and allowed TCP and UDP, a protocol and a port mismatch, `sendmmsg`,
+  DNS to the system nameserver against another server, the glibc probe, that the build stops and nothing else runs,
+  per-step scoping, unresolved names failing their step, and several resolvers where one fails.
 
 ## Explaining decisions
 
@@ -2079,7 +2553,7 @@ ran because:
 For each step, it also shows how the command ended, its exit code or signal, and,
 when the task is selected by `<kizz.md>:<line>` or with `--verbose`, its whole stored output;
 otherwise it shows the number of output lines.
-It reads only what the store already holds.
+It reads only what the store already holds, and only the canonical database, so a run's results appear after its merge.
 `kizz why` also lists each step's untracked `/proc` and `/sys` accesses, one to a line with their access kinds,
 so the user can decide whether any should be tracked.
 It also lists each step's connections to the network and to Unix sockets, one to a line.
@@ -2087,6 +2561,10 @@ It also lists the system calls that a step made and that the tracer does not kno
 For every command of an interactive task, `kizz why` shows its command line, the reason that the task is interactive,
 so the command is untraced and runs every time, and how it ended, with no observed accesses.
 For a command marked `interactive = True` it also states that no output is stored because the command had the terminal.
+For each step, `kizz why` also shows its step metadata: the run duration, when the step last ran, when it was last restored,
+the total runs, the cumulative and the average run time, and the total hits,
+for example `cached; 37 hits, last restored at …; ran 4 times, 56s in total, 14s on average`.
+The average is the cumulative time divided by the runs; a step that was never hit shows no restore time.
 
 Kizz also records the fetches of each task's last run, remote modules included, with the task.
 When a task runs in several passes of a build, its record combines them:
@@ -2226,6 +2704,8 @@ what a change of it can mean for the command's result, and what an ignore patter
   Where the cache has learned nothing about a task, the edges of the [preload file](#preload-file) give its producers;
   the cache's learned order, when present, wins.
 * Every pass tries every selected task; a failed task does not stop the pass.
+  The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the pass and the build:
+  see [Network policy of commands](#network-policy-of-commands).
 * If any command ran during a pass, or a task program changed a file with `fs.write`, `fs.write_json` or `fetch()`,
   kizz checks every selected task again in another pass; a write to a device changes no file.
   A task whose recorded inputs changed runs again: one whose inputs a later task wrote,
@@ -2398,6 +2878,7 @@ No object forbids additional properties, so unknown sections and unknown `$` key
 ## Failure and interruption
 
 There is no fail-fast and no `--keep-going`: a build tries everything.
+The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the build at once.
 This is the first version of the rule, to be refined later.
 
 * A task fails when its program calls `fail()`, raises an error, calls `run()` with `expect` and gets an unexpected exit,
@@ -2408,6 +2889,8 @@ This is the first version of the rule, to be refined later.
   the Starlark stack and the captured output of the failing command in the task's [failure block](#failures),
   never while the build runs.
 * A failed task does not stop the build: the pass continues with every other task, including tasks that may consume its outputs.
+  The one exception, decided on 2026-12-13, is a denied network call of a command, which stops the pass and the build:
+  see [Network policy of commands](#network-policy-of-commands).
 * Kizz cannot tell why a task failed.
   If any of its commands looked for a path and did not find it (`ENOENT`), the task may have failed because that path was missing,
   or it may be failing for another reason.
@@ -2425,9 +2908,14 @@ This is the first version of the rule, to be refined later.
 * On Ctrl-C, kizz starts nothing new, the running command receives the interrupt, and its result is not cached.
   Kizz kills every process of the command that is still running 2 seconds after the interrupt.
   A fetch in progress is aborted within the same 2 seconds, and nothing partial is stored.
-  Kizz then releases and deletes the lock file, closes the database, and exits with status 130.
+  Kizz then closes the clone's database, merges it back into the canonical one, releases and deletes the lock file,
+  and exits with status 130, as [Cache clones](#cache-clones) says.
   While an [interactive command](#interactive-commands) runs, Ctrl-C belongs to that command and interrupts no run,
   as [Interactive tasks](#interactive-tasks) says.
+* A command whose network call its `network` argument does not allow is killed at once, and the build is cancelled:
+  running steps stop, nothing new starts, and no record of the denied run is stored.
+  The build fails with exit status 1, and the task's [failure block](#failures) shows the denial,
+  as [Network policy of commands](#network-policy-of-commands) says.
 
 ### Kizz never panics
 
@@ -2459,7 +2947,8 @@ The workspace lints forbid code that panics, and `clippy.toml` bans the library 
   It deletes the lock file when kizz holds one, and exits with the status of kizz's own errors: 2, or 125 for `kizz execute`.
   It hands every other fault to the handler that was there before, so a real crash is never swallowed.
   A command that kizz still traces dies with it, because the kernel kills a tracee whose tracer ends.
-  The cache stays as a crash leaves it, and the next build runs normally.
+  The cache stays as a crash leaves it, the run's clone becomes an orphan that the next lock holder recovers,
+  and the next build runs normally.
   When kizz cannot install the handler, it prints a warning and runs without it, so an overflow aborts kizz as before.
   A thread that cannot get its alternate stack or its guard region runs without them, and its overflow aborts kizz as before.
 
@@ -2469,6 +2958,7 @@ The workspace lints forbid code that panics, and `clippy.toml` bans the library 
 It needs no `kizz.md`, no repository and no cache.
 It shows what an existing build or tool touches, which helps to diagnose it before anything moves to kizz.
 It is a diagnostic tool: it never restricts the program, and it never caches anything, so every run executes the program.
+Its program's network access is allowed and recorded, as under `network = True`, and `kizz execute` has no network option.
 
 * Everything after the required `--` is the program and its arguments, and the program runs without a shell.
 * A program name without `/` is looked up in the caller's `PATH`, as `run()` looks one up in the task's.
@@ -2506,10 +2996,12 @@ Exit status:
 * The words after `--` are the task's arguments, which its program reads as `task.args`, and nothing else follows the name.
 * Under `kizz run`, `task.selected` is empty, because no target selected the task.
 * The task runs once: no other task runs, and no pass follows, even when its program changes a file.
-* It takes the cache lock, and it uses and updates the cache as a build does.
+* It uses and updates the cache as a build does: it takes the cache lock briefly, builds against a [clone](#cache-clones),
+  and merges it back when it ends.
 * `--no-cache` runs every command of the task, as if each had `always = True`, and still records each result.
 * No option forces caching: a command marked `always`, or of a task marked `cache=never`, always runs.
-* `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls` and `--offline` work as they do for `kizz build`.
+* `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`, `--offline` and `--dns-server` work as they do for `kizz build`.
+* A denied network call fails the run with `run failed` and exit status 1, as in a build.
 * A command's `stdin` is what its `run()` gives, or `/dev/null`, as in a build,
   unless it is an [interactive command](#interactive-commands), which has the terminal.
 * Without `--quiet`, kizz prints each command as it starts, then its output as it comes, as if every `run()` had `stream = True`.
@@ -2546,7 +3038,7 @@ The terminal check:
    Standard output and standard error are not checked.
 3. When a precondition fails, the task fails at once with exit status 1, as a failed task and not as a usage error.
    The message names the task, says that it is interactive and needs a terminal, and names the precondition that failed.
-4. Nothing of the task runs, no step record is stored, and kizz releases the lock.
+4. Nothing of the task runs, no step record is stored, and kizz closes its clone, merges it back and releases the locks.
 5. The check depends on the task's mark alone:
    an interactive task whose program would reach no interactive command fails the same way without a terminal.
    No second check is made when an interactive command is reached.
@@ -2556,9 +3048,9 @@ Options:
 
 * `--quiet`, written after `run`, and `--output=<file>` are usage errors, with exit status 2, for an interactive task.
   `--compact` and `--json` need `--output`, so they cannot be used.
-  Whether a task is interactive is known only after discovery, so these errors are found after kizz has taken the cache lock,
+  Whether a task is interactive is known only after discovery, so these errors are found after kizz has made its clone,
   unlike the other report-option errors, which are found before it.
-  Nothing of the task runs, and kizz releases the lock.
+  Nothing of the task runs, and kizz closes its clone, merges it back and releases the locks.
 * `--no-cache`, `--explain`, `--fail-unchecked`, `--cache-unknown-syscalls`,
   `--offline` and the global options work as for any task.
 
@@ -2571,8 +3063,8 @@ Signals while an interactive command runs are handled as `kizz execute` handles 
 * Kizz drops `SIGINT` and `SIGQUIT`, which the terminal delivers to the command itself, in kizz's process group.
   So Ctrl-C belongs to the command and does not interrupt the run.
 * Kizz forwards a `SIGTERM` or `SIGHUP` that it receives to the command once.
-  The run is then interrupted once that command has ended: nothing new starts, kizz closes the database, releases the lock,
-  and exits with 130.
+  The run is then interrupted once that command has ended: nothing new starts, kizz closes the clone's database, merges it back,
+  releases the lock, and exits with 130.
 * A signal that was ignored when kizz started stays ignored and is never forwarded.
 * Ctrl-Z stops kizz with the command, as for `kizz execute`.
 * A command that Ctrl-C killed is like any command that a signal killed: its result has `rc = None` and `signal = 2`,
@@ -2697,6 +3189,11 @@ A program has `path`, `args`, `inherited`, `observations` and `connections`.
 An observation has `path` and `access`, an object that maps each access kind of the path to its outcomes.
 An outcome is `ok`, an error name such as `ENOENT`, `errno` followed by a number, or `unknown`, and `ok` comes first.
 A connection has a `kind`, `ip`, `unix` or `abstract`, and an `address`, a `path` or a `name` to match.
+Since the decision of 2026-12-13, a connection of kind `ip` also has `protocol`: `TCP`, `UDP` or `protocol <n>`,
+or `null` when the tracer did not read it, as under `network = True`.
+A command also has `denial`: `null`, or an object with the system call, the `protocol` or `null`, the `address` and port,
+the `peer` of a mismatch or `null`, the `program`, the process and the reason.
+These fields are live data, never stored, and new fields of version 1.
 `task_program` has `task`, the task as output names it, and, in a hierarchical report, `observations`.
 `fetches` lists the task's fetches, remote modules included, in the order its program made them, and is the same in both forms.
 A fetch has these fields, in this order:
@@ -2723,8 +3220,12 @@ crates/
   kizz-fetch/        the fetch interface: the URL grammar and canonical form, fragment options and their expansion,
                      the fetcher trait, the scheme registry, validators, error classes and a fake fetcher
   kizz-fetch-net/    the fetchers for https and http, github, git and s3
-  kizz-store/        the cache location, the lock file, the SurrealKV store of typed records,
-                     and the content files of the fetch store
+  kizz-resolve/      the name lookup interface: host names, the resolver trait with a TTL for each address, the clock
+                     of the name cache, DNS server specs, the parser of resolv.conf nameservers, a fake resolver and
+                     a fake clock
+  kizz-dns/          the hickory-dns resolvers, for the system configuration and for each extra DNS server
+  kizz-store/        the cache location, the lock files, the SurrealKV store of typed records, stamps,
+                     cache clones, the merge and compaction, and the content files of the fetch store
   kizz-threads/      the one place that starts threads, waiting and retrying while the system cannot start one
   kizz-trace/        the tracer interface: the run request, the result, the process tree, access kinds,
                      the tracer trait and the platform queries of the core: extended attributes, machine state
@@ -2763,6 +3264,14 @@ Fetching follows the tracer's pattern:
 * The scheme registry, fixed when kizz is compiled, maps each scheme to its fetcher.
   An unknown scheme is an error that lists the supported schemes.
 
+Name lookups for the [network policy of commands](#network-policy-of-commands) follow the same pattern:
+
+* `kizz-resolve` is the interface and has no network dependency and no DNS library.
+* `kizz-dns` holds the hickory resolvers.
+  Only the binary depends on it, and it gives the resolvers to the engine.
+* `kizz-core` depends on `kizz-resolve`, never on `kizz-dns`; its tests use the fake resolver of `kizz-resolve`.
+* `kizz-trace` holds the network access of a request, the allow-list with its pure matching, and the denial.
+
 ## Technology
 
 Kizz is written in Rust, edition 2024, with a minimum Rust version of 1.100.
@@ -2794,6 +3303,8 @@ The command line and output use the same libraries as the cbork CLI: `bpaf` with
 | TLS trust store | kizz's own reader of `SSL_CERT_FILE`, `SSL_CERT_DIR` or the distribution's bundle, with the PEM parser of `ureq` | none |
 | HMAC, for SigV4 | `hmac` | 0.13.0 |
 | S3 listings | kizz's own reader of the small XML documents of S3 (a `ListObjectsV2` page and an error), in `kizz-fetch-net` | none |
+| DNS resolution, for `network` lists | `hickory-resolver`, with DoT and DoH through `rustls` and `aws-lc-rs` | chosen in phase 27 |
+| Runtime of the resolvers, on one thread of their own | `tokio`, current-thread | chosen in phase 27 |
 
 File locking uses `std::fs::File::lock`, which is `flock` on Linux.
 The fetch crates add only dependencies that start no thread of their own in the kizz process.
@@ -2870,6 +3381,9 @@ Phase 22 builds the [output of a build](#output-of-a-build).
 Phase 23 builds the [preload file](#preload-file).
 Phase 24 names the [access kinds](#access-kinds-of-a-changed-input) of each changed input in explanations,
 compares self-written inputs by content, and replaces the fixed pass limit with the settling rule and `--max-passes`.
+Phase 25 builds [interactive tasks](#interactive-tasks).
+Phases 26 and 27 build the [network policy of commands](#network-policy-of-commands): phase 26 default-deny,
+and phase 27 the allow-lists and kizz's own DNS lookups.
 
 ### Phase 0: workspace scaffold
 
@@ -2997,7 +3511,7 @@ Acceptance, end to end with the real tracer and a temporary cache:
 
 * Two tasks in the wrong order settle in two passes on the first build and in one pass on the second.
 * Building in a subdirectory and then in a parent directory reuses the subdirectory's results.
-* A second build waits for the first and reports what it is waiting for.
+* A second build that starts while the first holds the cache lock waits for that short hold and reports what it is waiting for.
 * An interrupted build leaves no lock file and no cache entry for the interrupted command.
 * A task that fails because a file it looks for does not exist yet runs again, and succeeds, once a later task creates it.
 * A task whose program a later task builds runs again once the program exists.
@@ -3023,7 +3537,7 @@ Acceptance, with a temporary cache:
 * Declining the confirmation changes nothing, and `kizz cache reset --all` empties the cache after confirmation.
 * `kizz cache clean` never asks for confirmation.
 * Without a terminal, a reset refuses to run unless `--yes` is given, and `--yes` skips the confirmation.
-* A cache command started during a build waits for the lock and says what it is waiting for.
+* A cache command started while a build holds the lock waits for it and says what it is waiting for.
 
 ### Phase 9: measurement and hardening
 
@@ -3313,7 +3827,8 @@ Acceptance, end to end with a loopback server:
   and a remote module fails the task.
 * A vendored tree offline warns only about mismatches with `.kizz.vendor`.
 * The next online build applies the mirror table.
-* A command still connects to the network under `--offline`, and its connection is recorded.
+* A command still connects to the network under `--offline`, and its connection is recorded;
+  since phase 26 this holds for a command whose `network` allows the connection.
 * `kizz execute --offline` is a usage error.
 
 ### Phase 20: reset and mirrors
@@ -3450,6 +3965,123 @@ In this order:
 Acceptance: every rule of [Interactive commands](#interactive-commands) and [Interactive tasks](#interactive-tasks) has a test,
 and an end-to-end test on a pseudo-terminal types input to an interactive command and sees its output live.
 
+### Phase 26: network policy, default-deny
+
+Depends on phase 25.
+
+In this order:
+
+1. `kizz-trace`: `Protocol`, `NetworkAccess` with `Deny` and `AllowAll`, the network access of a request,
+   and `NetworkDenial` on the result and on a program of the process tree.
+   Every request still asks for `AllowAll`, so nothing a user can see changes.
+2. The Linux tracer under `Deny`: a call with an IP destination is skipped with `EACCES`, the tree is killed,
+   and the denial names the call, the address and port and the program; a non-native socket call is a denial.
+   `AllowAll` and the untraced runner are unchanged.
+3. The engine and the binary: `network = False` asks for `Deny` and `network = True` for `AllowAll`.
+   A denial stores no record, cancels the build, gives the `denied` status,
+   with its row in the status table of [Statuses](#statuses), `build failed` and exit status 1,
+   and the warning for socket connections concerns Unix sockets only.
+   From here on, a user sees a command's IP network call with `network` unset stop the build with the denial.
+4. The observation report's denial fields, with their reference entries; `kizz run --output` of a denied task shows the denial.
+5. Kizz's own build under default-deny: `network = True` only on the commands that actually need the network,
+   each with the reason in `kizz.md`.
+6. The guide and reference pages of default-deny, with what `untraced` means for it.
+7. A test for every default-deny item of the design's test list.
+
+Acceptance:
+
+* A TCP connect and a UDP send to loopback under `network = False` reach nothing, every process of the command is dead,
+  and the denial names the address and port.
+* A build whose first task is denied starts no later task, ends `build failed` with exit status 1, and stores no record of the run.
+* `network = True` builds and records exactly as before, and an untraced command connects without a check.
+* A cache hit is neither checked nor denied, and a Unix socket connection still warns and is still cached.
+* The step key is the same for `network = False` and `network = True`, and the policy adds no change to the schema.
+* `kizz build fix+ci` passes with kizz's own build under default-deny.
+
+### Phase 27: network policy, allow-lists
+
+Depends on phase 26.
+
+In this order:
+
+1. The rule parser and `network` lists in Starlark, with errors at evaluation;
+   until item 6 a step with a list runs as strictly as `network = False`.
+2. `kizz-resolve`: host names, the resolver trait, DNS server specs and their parser, the parser of `resolv.conf` nameservers,
+   and a fake resolver.
+3. `kizz-dns`: the hickory resolvers, accepted by the dependency policy.
+4. `--dns-server` and `KIZZ_DNS_SERVERS`, additive, with their usage errors and reference entries,
+   and a resolver set that is built only when a step first needs it.
+   A user sees the option and the variable; a build without lists does not change.
+5. The shared name cache with single-flight lookups.
+6. The allow-list with its pure matching, `NetworkAccess::Allow`, the activation of each step's list, and the engine wiring:
+   an unresolved name fails its step, and a cache hit looks nothing up.
+7. The Linux tracer's protocol and port matching through `pidfd_getfd` and `SO_PROTOCOL`, the protocol in every denial,
+   and the denial of a socket that cannot be inspected.
+   From here on, a user sees a list allow exactly its destinations.
+8. The Linux tracer's `getpeername` check after an allowed `connect`.
+9. The port 53 allowance for the nameservers of `/etc/resolv.conf`.
+10. The glibc `getaddrinfo` UDP probe rule.
+11. The observation report's protocol of a connection, never stored.
+12. CIDR rules, decided on 2026-12-15: blocks in the rule parser and in the allow-list's matching,
+    the probe rule and the port 53 allowance with blocks, and a block never looked up.
+13. The TTL-aware name cache, decided on 2026-12-15: each address with its record's TTL from every resolver, a floor of 30 seconds,
+    a refetch at half the TTL, the union of unexpired answers, and a list fixed when its command starts.
+14. Kizz's own build with allow-lists in place of every `network = True`, as the working demonstration of the principle.
+15. The guide and reference pages of allow-lists and DNS servers, with the CDN sentence and the limits.
+16. A test for every item of the design's test list.
+
+Acceptance:
+
+* Under a list, an allowed TCP or UDP destination is reached, and a protocol or port mismatch, another address,
+  or a `sendmmsg` with one refused destination is denied with the protocol named.
+* Two steps with different lists are each denied the other's destination, although the name cache knows both.
+* An unresolved name fails its step before the command starts; one resolver failing while another answers resolves the name.
+* A name is looked up again at half its TTL and not before,
+  a later step's list holds the old and the new addresses while both are unexpired, and a list already activated does not change.
+* DNS to the system nameserver on port 53 is allowed under a list, and to another server only with a rule.
+* The glibc probe to port 0 or to a rule's port of an allowed address is allowed.
+* Changing a list or the DNS servers leaves a cached step cached, the stored record is unchanged,
+  and the policy adds no change to the schema.
+* `kizz build fix+ci` passes with kizz's own build on allow-lists.
+
+### Phase 28: cache clones
+
+Depends on phase 25.
+
+In this order:
+
+1. The store takes the database directory separately from the cache root.
+2. The stamp: a UUIDv7 generator, strictly increasing within a process.
+3. Clone creation: reflink, hard link and copy.
+4. The clone lock, `clones.lock`, and finding orphaned clones.
+5. The journal.
+6. Stamps on every value, the generation, and `BuildId` as a UUIDv7 taken at the start of the build; the schema version rises.
+7. The step metadata in step records, the re-stamp on a hit, and a restore with a missing output file as a miss;
+   the schema version rises again.
+8. Delete markers and reset markers.
+9. The merge.
+10. Finishing a clone, failed merges, and recovery.
+11. The compaction check and `meta/last-compacted`.
+12. `kizz build` and `kizz run` on clones.
+13. `kizz cache clean` and `kizz cache reset` with clones.
+14. `kizz cache optimize`.
+15. `kizz why` shows the step metadata.
+16. Measurement, with `KIZZ_CACHE_TIMINGS`.
+17. The guide and reference pages.
+
+Acceptance:
+
+* Two builds on one cache run at the same time, and neither waits for the other's whole run.
+* A build after a merged run reuses its results; a run's results are visible to `kizz why` after its merge.
+* A clone that a killed run left is merged by the next build or `kizz cache optimize`,
+  and deleted unread by `kizz cache clean` and `kizz cache reset`.
+* The merge keeps the newest stamp, never splices a record, honors the markers, and gives the same result when applied twice.
+* A permanent merge failure drops the clone with a notice; a temporary one leaves it, and the third attempt drops it;
+  neither changes the exit status.
+* `clean` and `reset` wait for live clones and name their holders; `kizz cache optimize` reports its tables, sizes and time.
+* A cache of the previous schema version is refused with the message that names both versions.
+* Every new command, option and environment variable has a reference entry, which the documentation test checks.
+
 ## Testing
 
 * Each crate has unit tests.
@@ -3480,6 +4112,16 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
   one types input to an interactive command and sees its output live, and others check Ctrl-C, a forwarded `SIGTERM`,
   and the terminal check with standard input that is not a terminal.
   No test depends on the standard input, output or error of the test process, because the gate may run without a terminal.
+* Clone tests use temporary caches.
+  A test that needs reflink passes where the file system lacks it, with a printed notice,
+  and the hard-link and copy methods are tested everywhere by naming the method explicitly.
+* Merge tests build the clone and canonical sides directly and check every rule of [Cache clones](#cache-clones): the newest stamp,
+  ties, markers, whole records, idempotence and a merge stopped part way.
+  Reset markers, delete markers and the generation check are tested at the store level by constructing the case directly,
+  because the lock order keeps a reset and a live clone apart.
+* Merge failures are injected through a test switch that release builds lack; no test depends on file permissions,
+  because the gate may run as root.
+* Concurrency tests run two `kizz build` processes on one temporary cache, and kill a run to leave an orphaned clone.
 * A documentation test requires a reference entry for every Starlark global and every member of `env`, `fs` and `task`.
   It also requires one for every `run()` and `fetch()` parameter and result attribute, task option,
   and environment variable that kizz reads.
@@ -3492,6 +4134,13 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
   Like every test that runs the engine, they set `KIZZ_CACHE_DIR` to a temporary directory, and they give each child process,
   the `git` helper included, an explicit environment.
 * A test binary of its own shows that the fetchers start no thread while they resolve host names, connect and transfer.
+* Tests of the network policy use loopback addresses only and never the machine's resolver configuration.
+  `kizz-core` tests use the fake resolver of `kizz-resolve`,
+  whose call log shows each lookup and whose answers carry TTLs and can change from one lookup to the next, with the fake clock,
+  which they advance instead of waiting for a TTL; `kizz-dns` tests use DNS servers that they start on loopback.
+  End-to-end tests with names replace the system resolver configuration through a developer variable of the `KIZZ_TEST_` family.
+  `kizz-trace-linux` tests check each rule of [Enforcement in the tracer](#enforcement-in-the-tracer) with real processes,
+  and each item of the design's test list has a test.
 * A site test builds the documentation site with `zola` into a temporary directory and reads the sidebar of every page.
   It requires a visible link to each command, Starlark global and member that the documentation test reads from the code.
   It also requires a link to every command option and `run()` parameter, inside a group that is closed by default.
@@ -3504,6 +4153,8 @@ and an end-to-end test on a pseudo-terminal types input to an interactive comman
   They are `file_getattr`, `file_setattr`, the `xattrat` calls, `open_tree_attr` and `fchroot`.
   The program first makes each one with arguments that cannot succeed, and a call that returns `ENOSYS` is unavailable.
   `ENOSYS` means that the kernel lacks the call, or that a seccomp filter installed before kizz's own refuses it.
+  `file_getattr` and `file_setattr` are also unavailable where the file system of the test's directory does not support them.
+  A valid `file_getattr` on the parent of that directory shows this: it fails with `EOPNOTSUPP` or `ENOTTY` there.
   Their expected entries name the call they need, and where it is available they are required like every other entry.
   Where it is unavailable, nothing may be recorded at their paths, and the test prints a notice that names the call.
   A `coverage-incomplete` step whose call is unavailable need not be marked as incompletely traced.

@@ -29,7 +29,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use kizz_store::LOCK_FILE_NAME;
+use kizz_store::{CLONES_DIR, LOCK_FILE_NAME};
 use tempfile::TempDir;
 
 /// The result of a test or a test helper.
@@ -93,8 +93,8 @@ impl Project {
         fs::write(
             root.join("kizz.md"),
             format!(
-                "# Deep\n\n```starlark deep name=deep\nnested = []\nfor _ in range({DEPTH}):\n    nested = \
-                 [nested]\nprint(\"built\")\n```\n\n# Ok\n\n```starlark ok name=ok\nprint(\"ok\", debug = True)\n```\n"
+                "# Deep\n\n```starlark deep tags=[deep] runnable\nnested = []\nfor _ in range({DEPTH}):\n    nested = \
+                 [nested]\nprint(\"built\")\n```\n\n# Ok\n\n```starlark ok tags=[ok] runnable\nprint(\"ok\", debug = True)\n```\n"
             ),
         )?;
         Ok(Self {
@@ -143,6 +143,15 @@ impl Project {
     fn lock_file(&self) -> PathBuf {
         self.cache.path().join(LOCK_FILE_NAME)
     }
+
+    /// How many entries `<cache>/clones/` holds; none when it does not exist.
+    fn clones(&self) -> TestResult<usize> {
+        let dir = self.cache.path().join(CLONES_DIR);
+        if !dir.exists() {
+            return Ok(0);
+        }
+        Ok(fs::read_dir(dir)?.count())
+    }
 }
 
 /// Require that `run` stopped cleanly after the overflow: status 2, not a signal,
@@ -162,8 +171,10 @@ fn assert_stopped_cleanly(run: &Run) {
 
 /// Require that `kizz build ok` in `project` succeeds after an overflow, and that
 /// its task printed: its debug line, on standard error, since a build holds a
-/// plain `print()` line.
+/// plain `print()` line. The overflow left the run's clone, an orphan, which that
+/// build recovers.
 fn assert_next_build_succeeds(project: &Project) -> TestResult {
+    assert_eq!(project.clones()?, 1, "the overflow left no clone");
     let next = project.kizz(&["build", "ok"], false)?;
     assert_eq!(next.status, Some(0), "{next:?}");
     assert!(
@@ -173,6 +184,7 @@ fn assert_next_build_succeeds(project: &Project) -> TestResult {
         "{next:?}"
     );
     assert!(!next.stdout.contains("ok: ok"), "{next:?}");
+    assert_eq!(project.clones()?, 0, "the orphan was not recovered");
     Ok(())
 }
 

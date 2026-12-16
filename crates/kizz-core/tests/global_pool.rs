@@ -91,6 +91,7 @@ impl Tracer for FakeTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -201,7 +202,7 @@ fn a_build_and_a_cleanup_never_start_the_global_pool() -> TestResult {
             root,
             &format!("{dir}kizz.md"),
             [
-                "# Tasks\n\n## Build\n\n```starlark ci",
+                "# Tasks\n\n## Build\n\n```starlark task-1 tags=[ci]",
                 "env.inherit(\"PATH\")",
                 format!(
                     "run(\"tool\", \"read:{}\", \"write:out.txt\")",

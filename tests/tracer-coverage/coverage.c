@@ -57,8 +57,18 @@
  * directory. A call that returns ENOSYS is unavailable: ENOSYS means that the
  * kernel lacks the call, or that a seccomp filter installed before kizz's own
  * refuses it. EINVAL means that the call is available; any other result is a
- * mismatch, and the call then counts as available. For each of the six, in the
- * order of TRACKED_SYSTEM_CALLS, the program prints "coverage: available: NAME" or
+ * mismatch, and the call then counts as available. file_getattr and file_setattr
+ * also need the support of the file system of the task directory: where the
+ * kernel has file_getattr, the program makes one valid file_getattr, which reads
+ * attributes only, on the parent of the task directory, outside it and taken to be
+ * on the same file system, named by its absolute path (getcwd without the last
+ * component; the tracer would record ".." under the task directory). A result of
+ * 0 means available; EOPNOTSUPP, ENOTTY
+ * and ENOSYS mean that the file system does not support the call, so it is
+ * unavailable; any other result is a mismatch, and the call then counts as
+ * available. file_setattr is available only where its kernel check passes and
+ * file_getattr is available. For each of the six, in the order of
+ * TRACKED_SYSTEM_CALLS, the program prints "coverage: available: NAME" or
  * "coverage: unavailable: NAME" before its summary line. It makes the calls of a
  * group, and creates its files, only where every gated call that the group needs
  * is available: the group of file_setattr needs file_getattr too, because it sets
@@ -1437,7 +1447,8 @@ static int gated_available[GATED_CALLS];
  * Make the gated call `call` once on CHECKED_PATH with arguments that the kernel
  * rejects with EINVAL before it looks the path up, where it has the call: a
  * structure size of 0, or a flag that the call does not accept. The call can
- * neither succeed nor change anything.
+ * neither succeed nor change anything. It shows the kernel's support only, not
+ * the file system's, which file_system_supports_file_getattr checks.
  */
 static long check_call(enum gated_call call)
 {
@@ -1464,11 +1475,67 @@ static long check_call(enum gated_call call)
 }
 
 /*
- * Check whether each gated call is available: ENOSYS means that the kernel lacks
- * the call, or that a seccomp filter installed before kizz's own refuses it, so the
- * call is unavailable, and EINVAL that it is available; any other result is a
- * mismatch, and the call then counts as available. Print one line for each, in
- * order.
+ * The file system check of file_getattr is made on the parent directory of the
+ * task directory, outside it. It is taken to be on the file system of the task
+ * directory, which holds in the tests' temporary copies of it. The parent is
+ * named by its absolute path, the working directory from getcwd without its last
+ * component, never by "..": the tracer does not normalize "..", so it would record
+ * "<task directory>/..", which the comparisons count as under the task directory.
+ * With the absolute path the tracer records the real parent, outside it.
+ */
+
+/*
+ * Whether the file system of the task directory supports file_getattr: make a
+ * valid file_getattr, with a real structure size and no flags, on the absolute
+ * path of the parent of the task directory. It reads attributes only, so it
+ * creates and changes nothing. A result of 0 means supported; EOPNOTSUPP, ENOTTY
+ * and ENOSYS mean unsupported. Any other result is a mismatch, and the call then
+ * counts as supported; so is a failing getcwd, or a working directory with no
+ * parent to cut to.
+ */
+static int file_system_supports_file_getattr(void)
+{
+    char parent[PATH_MAX];
+    errno = 0;
+    if (getcwd(parent, sizeof parent) == NULL) {
+        check("getcwd", ".", -1, errno, 0);
+        return 1;
+    }
+    char *last = strrchr(parent, '/');
+    if (last == NULL || last[1] == '\0') {
+        check("getcwd", parent, -1, ENOENT, 0);
+        return 1;
+    }
+    if (last == parent) {
+        last[1] = '\0';
+    } else {
+        *last = '\0';
+    }
+    struct file_attr_argument attributes;
+    memset(&attributes, 0, sizeof attributes);
+    errno = 0;
+    long result = syscall(SYS_file_getattr, AT_FDCWD, parent, &attributes, sizeof attributes, 0);
+    int error = errno;
+    if (result >= 0) {
+        return 1;
+    }
+    if (error == EOPNOTSUPP || error == ENOTTY || error == ENOSYS) {
+        return 0;
+    }
+    check("file_getattr", parent, result, error, 0);
+    return 1;
+}
+
+/*
+ * Check whether each gated call is available. First the kernel check: ENOSYS
+ * means that the kernel lacks the call, or that a seccomp filter installed before
+ * kizz's own refuses it, so the call is unavailable, and EINVAL that it is
+ * available; any other result is a mismatch, and the call then counts as
+ * available. Then, for the two file attribute calls, the file system check:
+ * where the kernel has file_getattr, it is unavailable too when the file system
+ * of the task directory does not support it, which a valid file_getattr on its
+ * parent shows; file_setattr is available only where file_getattr is, because
+ * its group needs file_getattr. Print one line for each, in order.
  */
 static void check_availability(void)
 {
@@ -1480,6 +1547,12 @@ static void check_availability(void)
         if (gated_available[index]) {
             check(gated_names[index], CHECKED_PATH, result, error, EINVAL);
         }
+    }
+    if (gated_available[GATED_FILE_GETATTR]) {
+        gated_available[GATED_FILE_GETATTR] = file_system_supports_file_getattr();
+    }
+    if (!gated_available[GATED_FILE_GETATTR]) {
+        gated_available[GATED_FILE_SETATTR] = 0;
     }
     for (int index = 0; index < GATED_CALLS; index++) {
         printf("coverage: %s: %s\n", gated_available[index] ? "available" : "unavailable",

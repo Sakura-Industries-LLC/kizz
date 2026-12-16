@@ -33,9 +33,13 @@
 # A platform may carry a mark: a `/` and the gated calls that the entry's group needs, joined with `+`, each
 # once, such as linux/getxattrat or linux/file_getattr+file_setattr.
 # The gated calls are file_getattr, getxattrat, listxattrat, setxattrat, removexattrat and file_setattr, which
-# Linux 6.13 and 6.17 added, so a kernel that runs the test may lack them.
-# coverage.c first makes each with arguments that cannot succeed, prints whether it is available, and makes a
-# group's calls only where every call that its mark names is available.
+# Linux 6.13 and 6.17 added, so a kernel that runs the test may lack them; file_getattr and file_setattr also need
+# the support of the file system of the task directory, which may lack it.
+# coverage.c first makes each on / with arguments that cannot succeed, which shows the kernel's support; where the
+# kernel has file_getattr, it then makes a valid file_getattr on the parent of the task directory, named by its
+# absolute path (the working directory without its last component) and never by .., which shows the file
+# system's support of file_getattr and file_setattr. It prints whether each is available, and makes a group's
+# calls only where every call that its mark names is available.
 # An entry is expected where its platform is current and every call that its mark names is available; where a
 # call is unavailable, nothing may be recorded at the paths of the entries that name it.
 # Only the entries of the gated calls' groups carry a mark, and each entry with a source of a gated call names it.

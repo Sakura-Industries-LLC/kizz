@@ -6,14 +6,18 @@
 //! and the cache, showing each command and its output live ("Running one task
 //! with `kizz run`").
 //!
-//! The command takes the cache lock, saying what it waits for while another
-//! process holds it, as `kizz build` does; opens the store; discovers the tasks
-//! under the current directory, where a configuration error anywhere fails it with
+//! The command starts a session on a private clone of the cache database, as
+//! `kizz build` does: it takes the cache lock only to recover the clones that
+//! crashed runs left and to clone the database, saying what it waits for while
+//! another process holds it. It then discovers the tasks under the current
+//! directory, where a configuration error anywhere fails it with
 //! [`USAGE_ERROR`]; selects the task named on the command line, the nearest one
 //! winning, with an error for an unknown name or a tie; and runs it once through
-//! `kizz_core::run`, with its arguments in `task.args`. No other task runs, and no
-//! pass follows. At the end it closes the database, then releases and deletes the
-//! lock file.
+//! `kizz_core::run` against the clone, with its arguments in `task.args`. No other
+//! task runs, and no pass follows. At the end it closes the clone's database, takes
+//! the cache lock again, merges the clone into the cache, and releases and deletes
+//! the lock file; a merge that fails prints a notice and leaves the exit status as
+//! the run's own.
 //!
 //! Output: for each command as it starts, a line tagged `run` with
 //! `` `COMMAND` (step N): REASON ``, then its output live, as if every `run()` had
@@ -63,13 +67,13 @@
 //! [`USAGE_ERROR`] for usage and configuration errors, an unknown name, a tie, and
 //! a cache that cannot be used, and [`INTERRUPTED`] when interrupted. Ctrl-C works
 //! as in a build: the running command receives the interrupt once, nothing new
-//! starts, its result is not cached, and kizz releases the lock and exits with
-//! [`INTERRUPTED`]. Every line goes through the `ui` helpers, which drop a write
-//! that fails ("Kizz never panics").
+//! starts, its result is not cached, and kizz merges its clone, releases the lock
+//! and exits with [`INTERRUPTED`]. Every line goes through the `ui` helpers, which drop a
+//! write that fails ("Kizz never panics").
 //!
 //! Interactive tasks ("Interactive tasks"): for a task marked `interactive=true`,
 //! `--quiet` and then `--output` are usage errors, with [`USAGE_ERROR`], found
-//! once the task is selected, after the cache lock is taken, and before anything
+//! once the task is selected, after the session has started, and before anything
 //! of the task runs; the global `kizz --quiet` is allowed. Then the engine checks
 //! that kizz's standard input is a terminal, and fails the task with
 //! [`TASK_FAILED`] before its program starts when it is not. While a command
@@ -90,7 +94,7 @@ use kizz_core::{
     BuildEvents, Engine, Render, ReportFormat, ReportMode, RunReport, StepDecision, StepError,
     StepEvents, StepOutcome, Task, TaskInfo, detail_lines, select_by_name, task_label,
 };
-use kizz_store::{CacheLock, LockDetails, Store, cache_dir_from_env};
+use kizz_store::{Store, cache_dir_from_env};
 use kizz_trace::{AbsolutePath, Cancellation, CapturedOutput, StdioEcho};
 use kizz_trace_linux::LinuxTracer;
 use signal_hook::consts::SIGINT;
@@ -102,7 +106,7 @@ use crate::{
     },
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
-    fetchers,
+    fetchers, session,
     signals::InteractiveSignals,
     ui,
 };
@@ -201,42 +205,47 @@ pub(crate) fn run(options: &Options) -> ExitCode {
         Ok(cache) => cache,
         Err(error) => return failure(&error.to_string()),
     };
-    let lock = match CacheLock::acquire(&cache, &LockDetails::current(), |holder| {
-        ui::print_waiting(&holder.to_string());
-    }) {
-        Ok(lock) => lock,
-        Err(error) => return failure(&error.to_string()),
+    let session = match session::start(&cache) {
+        Ok(session) => session,
+        Err(message) => return failure(&message),
     };
     // From here on, Ctrl-C cancels the run instead of killing kizz, so kizz can
-    // close the database and delete the lock file, as a build does.
+    // close the clone's database and merge it into the cache, as a build does.
     let signals = match interrupt_signals(SIGINT) {
         Ok(signals) => signals,
         Err(error) => {
-            drop(lock);
-            return failure(&format!("cannot handle Ctrl-C: {error}"));
+            ui::print_error(&format!("cannot handle Ctrl-C: {error}"));
+            return ExitCode::from(session.end(USAGE_ERROR));
         },
     };
     let cancel = Cancellation::new();
     // Ctrl-C while a command marked interactive runs belongs to that command
     // ("Interactive tasks"), which this tells the signal thread.
     let interactive = InteractiveSignals::new();
-    // When the signal thread cannot start, the run never starts: dropping it
-    // releases the lock and deletes its file.
+    // When the signal thread cannot start, the run never starts: the session still
+    // ends, so its clone is merged and deleted.
+    let mut pending = Some(session);
     let status = match with_interrupts_unless(signals, &cancel, &interactive, || {
-        let mut status = with_store(&cache, &cwd, options, destination.as_ref(), Stops {
-            cancel: &cancel,
-            interactive: &interactive,
-        });
-        if let Err(error) = lock.release() {
-            ui::print_error(&error.to_string());
-            status = worse(status);
-        }
-        status
+        pending.take().map_or(USAGE_ERROR, |session| {
+            let status = run_named(
+                session.store(),
+                &cwd,
+                options,
+                destination.as_ref(),
+                Stops {
+                    cancel: &cancel,
+                    interactive: &interactive,
+                },
+            );
+            session.end(status)
+        })
     }) {
         Ok(status) => status,
         Err(error) => {
             ui::print_error(&error.to_string());
-            USAGE_ERROR
+            pending
+                .take()
+                .map_or(USAGE_ERROR, |session| session.end(USAGE_ERROR))
         },
     };
     ExitCode::from(status)
@@ -250,31 +259,6 @@ struct Stops<'s> {
     cancel: &'s Cancellation,
     /// Which signals belong to a running command marked interactive.
     interactive: &'s InteractiveSignals,
-}
-
-/// Open the store in `cache`, run the task that `options` names under `cwd`,
-/// writing its report to `destination`, if any, and close the store; return the
-/// exit status.
-fn with_store(
-    cache: &Path,
-    cwd: &Path,
-    options: &Options,
-    destination: Option<&Destination>,
-    stops: Stops<'_>,
-) -> u8 {
-    let store = match Store::open(cache) {
-        Ok(store) => store,
-        Err(error) => {
-            ui::print_error(&error.to_string());
-            return USAGE_ERROR;
-        },
-    };
-    let mut status = run_named(&store, cwd, options, destination, stops);
-    if let Err(error) = store.close() {
-        ui::print_error(&error.to_string());
-        status = worse(status);
-    }
-    status
 }
 
 /// Discover the tasks under `cwd`, select the one that `options` names, run it
@@ -338,7 +322,9 @@ fn run_named(
     .with_echo_every_step(!options.quiet)
     .with_command_name("kizz run")
     .with_report(destination.is_some())
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
+    .with_name_lookups(&*options.build.engine.resolvers)
+    .with_system_nameservers(&*options.build.engine.resolvers);
     let render = Render {
         base: cwd.to_path_buf(),
         home,
@@ -351,7 +337,7 @@ fn run_named(
     };
     let output = Output::new(
         render.clone(),
-        options.build,
+        options.build.clone(),
         &engine,
         store,
         warnings,
@@ -531,6 +517,12 @@ fn finish(
     }
     for step in report.unchecked() {
         output.warn(output.unchecked(&step));
+    }
+    if report.denial.is_some() {
+        ui::print_error(
+            "the run stopped at a denied network call: it started nothing new, and the denied \
+             run was not recorded",
+        );
     }
     let (verdict, status) = if report.interrupted {
         ui::print_error(
@@ -714,6 +706,7 @@ mod tests {
                     cache_unknown_syscalls: false,
                     fail_unchecked: false,
                     offline: false,
+                    resolvers: std::sync::Arc::new(crate::resolvers::NoResolvers),
                 },
             },
         }
@@ -773,6 +766,7 @@ mod tests {
             previous_duration_nanos: None,
             rewritten: Vec::new(),
             interactive: false,
+            denied: false,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

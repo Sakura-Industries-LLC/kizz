@@ -117,7 +117,7 @@ use kizz_store::{
 use kizz_trace::{AbsolutePath, AccessKind, Accesses};
 
 use crate::{
-    engine::{Engine, NoStepEvents, NoTerminal, StepEvents, TaskSteps},
+    engine::{Engine, NoStepEvents, NoTerminal, StepDenial, StepEvents, TaskSteps},
     explain::{StepDecision, TaskIdentity},
     observe::is_device,
     run::RunObservations,
@@ -263,16 +263,25 @@ impl TaskResult {
             .any(|decision| matches!(decision.verdict, Verdict::Ran(_)))
     }
 
+    /// Whether a command of the run restored cached outputs onto disk.
+    #[must_use]
+    pub fn restored(&self) -> bool {
+        self.decisions
+            .iter()
+            .any(|decision| matches!(decision.verdict, Verdict::Restored { .. }))
+    }
+
     /// Whether the task program changed a file in the run.
     #[must_use]
     pub const fn changed_files(&self) -> bool {
         !self.changed.is_empty()
     }
 
-    /// Whether the run did work: a command ran, or the program changed a file.
+    /// Whether the run did work: a command ran, restored outputs, or the program
+    /// changed a file.
     #[must_use]
     pub fn did_work(&self) -> bool {
-        self.ran() || self.changed_files()
+        self.ran() || self.restored() || self.changed_files()
     }
 
     /// Whether the task failed.
@@ -386,6 +395,13 @@ pub enum BuildOutcome {
     },
     /// Cancellation was requested, so the build started nothing new.
     Interrupted,
+    /// The tracer denied a network call of a step's command, which cancelled the
+    /// build: the build started nothing new and failed. A denial wins over an
+    /// interrupt that came at the same time.
+    Denied {
+        /// The denied call, with its step.
+        denial: Box<StepDenial>,
+    },
 }
 
 /// The rule that stopped a build that did not settle.
@@ -433,7 +449,9 @@ impl BuildReport {
                     .find(|pass| pass.did_work())
                     .map_or(1, |pass| pass.number)
             },
-            BuildOutcome::NotSettled { .. } | BuildOutcome::Interrupted => self.passes.len(),
+            BuildOutcome::NotSettled { .. }
+            | BuildOutcome::Interrupted
+            | BuildOutcome::Denied { .. } => self.passes.len(),
         }
     }
 
@@ -462,7 +480,9 @@ impl BuildReport {
                         .collect()
                 })
             },
-            BuildOutcome::NotSettled { .. } | BuildOutcome::Interrupted => Vec::new(),
+            BuildOutcome::NotSettled { .. }
+            | BuildOutcome::Interrupted
+            | BuildOutcome::Denied { .. } => Vec::new(),
         }
     }
 }
@@ -862,7 +882,11 @@ pub fn build_scoped(
         let number = passes.len().saturating_add(1);
         let (pass, interrupted) = builder.pass(number, &ordered, &mut traces)?;
         let outcome = if interrupted {
-            Some(BuildOutcome::Interrupted)
+            Some(engine.denial().map_or(BuildOutcome::Interrupted, |denial| {
+                BuildOutcome::Denied {
+                    denial: Box::new(denial.clone()),
+                }
+            }))
         } else if !pass.did_work() {
             Some(settled(&pass))
         } else if number >= 3
@@ -884,7 +908,10 @@ pub fn build_scoped(
             break outcome;
         }
     };
-    if outcome != BuildOutcome::Interrupted {
+    if !matches!(
+        outcome,
+        BuildOutcome::Interrupted | BuildOutcome::Denied { .. }
+    ) {
         learn(store, &traces, targets)?;
     }
     Ok(BuildReport {

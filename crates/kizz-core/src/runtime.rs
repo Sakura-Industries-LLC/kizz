@@ -118,6 +118,7 @@ use crate::{
     },
     files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
     mirror::{self, TreeMatch},
+    network::{NetworkPolicy, NetworkRule, RuleError},
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
     tasks::Task,
 };
@@ -141,8 +142,8 @@ pub struct TaskInfo {
     pub line: usize,
     /// The index of the task block in its `kizz.md`, counting from zero.
     pub index: u32,
-    /// The name that the block's `name=` option gives the task, if it has one.
-    pub name: Option<String>,
+    /// The name of the task, as written on its opening fence.
+    pub name: String,
     /// The nearest heading above the block, the task's heading, if there is one.
     pub heading: Option<String>,
     /// The targets on the block, in the order written.
@@ -180,7 +181,7 @@ impl TaskInfo {
             relative_file: task.relative_file.clone(),
             line: task.line,
             index: task.id.index,
-            name: task.options.name.clone(),
+            name: task.name.clone(),
             heading: task.heading.clone(),
             targets: task.targets.clone(),
             selected: selected.to_vec(),
@@ -208,14 +209,10 @@ impl TaskInfo {
         })
     }
 
-    /// The name that prefixes the task's `print` output: its name, else its heading,
-    /// else `path/kizz.md:LINE`.
+    /// The name that prefixes the task's `print` output: the task's name.
     #[must_use]
     pub fn display_name(&self) -> String {
-        self.name
-            .clone()
-            .or_else(|| self.heading.clone())
-            .unwrap_or_else(|| format!("{}:{}", self.relative_file.display(), self.line))
+        self.name.clone()
     }
 }
 
@@ -597,6 +594,42 @@ fn expand_arguments(arguments: &[Value<'_>]) -> Result<Vec<String>, RunError> {
     Ok(argv)
 }
 
+/// The network policy that `run()`'s `network` argument gives: `False` or no
+/// argument denies, `True` allows all, and a list or tuple of strings is a list of
+/// rules, each parsed by [`NetworkRule::parse`]; an empty list is valid.
+///
+/// # Errors
+///
+/// Returns [`RunError::NetworkType`] for a value of another type,
+/// [`RunError::NetworkElement`] for an element that is not a string, and
+/// [`RunError::NetworkRule`] for an invalid rule.
+fn network_policy(value: Option<Value<'_>>) -> Result<NetworkPolicy, RunError> {
+    let Some(value) = value else {
+        return Ok(NetworkPolicy::Deny);
+    };
+    if let Some(allow) = value.unpack_bool() {
+        return Ok(if allow {
+            NetworkPolicy::AllowAll
+        } else {
+            NetworkPolicy::Deny
+        });
+    }
+    let Some((items, _)) = list_or_tuple_items(value) else {
+        return Err(RunError::NetworkType(value.get_type()));
+    };
+    let mut rules = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.unpack_str() else {
+            return Err(RunError::NetworkElement {
+                position: index.saturating_add(1),
+                kind: item.get_type(),
+            });
+        };
+        rules.push(NetworkRule::parse(text)?);
+    }
+    Ok(NetworkPolicy::Rules(rules))
+}
+
 /// Errors that `run()`, the `env` and `fs` functions, and module loading raise
 /// inside Starlark.
 #[derive(Debug, thiserror::Error)]
@@ -647,6 +680,20 @@ enum RunError {
         parts = MachinePart::names_text()
     )]
     MachinePart(String),
+    /// `network` was neither a boolean nor a list or tuple.
+    #[error("run(): network must be True, False, or a list or tuple of rules, not {0}")]
+    NetworkType(&'static str),
+    /// An element of a `network` list or tuple was not a string.
+    #[error("run(): network rule {position} is of type {kind}, not a string")]
+    NetworkElement {
+        /// The element's position, from 1.
+        position: usize,
+        /// The element's type, as Starlark's `type()` names it.
+        kind: &'static str,
+    },
+    /// A `network` rule is invalid.
+    #[error("run(): {0}")]
+    NetworkRule(#[from] RuleError),
     /// `interactive=True` in a task that is not marked `interactive=true`.
     #[error(
         "run(): interactive=True is allowed only in a task marked `interactive=true`, and the \
@@ -1911,7 +1958,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] interactive: bool,
         #[starlark(require = named, default = false)] always: bool,
         #[starlark(require = named, default = false)] untraced: bool,
-        #[starlark(require = named, default = false)] network: bool,
+        #[starlark(require = named)] network: Option<Value<'v>>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         ignore: UnpackListOrTuple<String>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
@@ -1962,6 +2009,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         }
         machine.sort();
         machine.dedup();
+        let network = network_policy(network).map_err(starlark::Error::new_other)?;
         let mut step_env = cells::cloned(&state.env);
         if let NoneOr::Other(entries) = env {
             for (name, value) in entries.entries {
@@ -2688,7 +2736,7 @@ pub const TASK_VALUE: &str = "task";
 /// The members of [`TASK_VALUE`], in the order the value holds them, under which
 /// the runtime sets the values that describe the running task.
 pub const TASK_MEMBERS: [&str; 8] = [
-    "dir", "file", "line", "name", "heading", "targets", "selected", "args",
+    "dir", "file", "line", "name", "heading", "tags", "selected", "args",
 ];
 
 /// The attributes of a `run()` result with `capture = "split"`, in the order the
@@ -2857,7 +2905,7 @@ fn set_task_value(
         heap.alloc(task.dir.to_string()),
         heap.alloc(task.file.to_string()),
         heap.alloc(task.line),
-        optional(task.name.as_deref()),
+        heap.alloc(task.name.as_str()),
         optional(task.heading.as_deref()),
         heap.alloc(task.targets.clone()),
         heap.alloc(task.selected.clone()),
@@ -3901,7 +3949,7 @@ mod tests {
             relative_file: PathBuf::from("kizz.md"),
             line: 1,
             index: 0,
-            name: None,
+            name: "task".to_owned(),
             heading: None,
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],
@@ -4257,7 +4305,7 @@ mod names_tests {
             relative_file: PathBuf::from("kizz.md"),
             line: 1,
             index: 0,
-            name: None,
+            name: "task".to_owned(),
             heading: None,
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],

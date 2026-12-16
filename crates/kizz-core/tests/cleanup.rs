@@ -29,12 +29,12 @@ use std::{
 
 use kizz_core::{WorkerPool, all_mirrors, clean, plan_reset};
 use kizz_store::{
-    AccessBits, BuildId, Capture, ContentHash, ContentHashes, DestinationRecord, EntryCounts,
-    FetchDecision, FetchExplanation, FetchKind, FileContent, FileMeta, LastWriter, LearnedOrder,
-    Observation, Owner, PathKey, PathState, PositionKey, RecordedOutput, RelativePath, RunReason,
-    Sha256Hash, SourceContent, SourceKey, SourceRecord, StepExit, StepKey, StepPosition,
-    StepRecord, StepSpecRecord, Store, TaskId, TaskRecord, TreeEntry, TreeEntryKind, Validator,
-    Verdict, WrittenBy,
+    AccessBits, BuildId, Capture, ContentHash, ContentHashes, DeleteMarker, DeletedKey,
+    DestinationRecord, EntryCounts, FetchDecision, FetchExplanation, FetchKind, FileContent,
+    FileMeta, LastWriter, LearnedOrder, Observation, Owner, PathKey, PathState, PositionKey,
+    RecordedOutput, RelativePath, ResetMarker, RunReason, Sha256Hash, SourceContent, SourceKey,
+    SourceRecord, Stamp, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store,
+    TaskId, TaskRecord, TreeEntry, TreeEntryKind, Validator, Verdict, WrittenBy, database_key,
 };
 
 /// The result of a test.
@@ -103,7 +103,7 @@ fn step(
             stderr: Vec::new(),
         },
         duration_nanos: 1,
-        ran_at_nanos: 1,
+        run_started: 1,
         reason: RunReason::NeverRun,
         recorded_at_nanos: 1,
         failure: None,
@@ -113,6 +113,12 @@ fn step(
         connections: Vec::new(),
         machine: kizz_store::MachineStateRecord::default(),
         rewritten: Vec::new(),
+        outputs: None,
+        run_finished: kizz_store::Stamp::from_millis(1),
+        last_hit: None,
+        total_runs: 1,
+        cumulative_run_time: 1,
+        total_hits: 0,
     }
 }
 
@@ -161,9 +167,10 @@ fn task_record() -> TaskRecord {
     TaskRecord {
         program_hash: [0; 32],
         succeeded: true,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         steps: 1,
         line: 3,
+        name: Some("task".to_owned()),
         heading: None,
         targets: vec!["ci".to_owned()],
         block: ContentHash([0; 32]),
@@ -186,7 +193,7 @@ fn task_record() -> TaskRecord {
 fn position(step: StepKey) -> StepPosition {
     StepPosition {
         step,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         verdict: Verdict::Cached,
         carried: Vec::new(),
     }
@@ -206,7 +213,7 @@ fn writer(
     LastWriter {
         task: task.clone(),
         by,
-        build: BuildId(1),
+        build: BuildId::from_millis(1),
         written_at_nanos: 1,
     }
 }
@@ -1009,6 +1016,181 @@ fn a_mirror_never_deletes_through_a_symbolic_link() -> TestResult {
     let removed = mirror.remove()?;
     assert_eq!(removed.files, 1);
     assert!(outside.join("b.md").is_file());
+    store.close()?;
+    Ok(())
+}
+
+/// The stamp of the delete marker of the full database key `key`, if there is one.
+fn delete_marker(
+    store: &Store,
+    key: &[u8],
+) -> Result<Option<Stamp>, Box<dyn Error>> {
+    Ok(store
+        .read()?
+        .get_stamped::<DeleteMarker>(&DeletedKey(key.to_vec()))?
+        .map(|(stamp, DeleteMarker)| stamp))
+}
+
+/// `clean` leaves a delete marker for every key it removes, with a stamp later than
+/// the removed value's, and none for a key it keeps; writing a removed key again
+/// removes its marker. Its counts are unchanged by the markers.
+#[test]
+fn clean_leaves_a_delete_marker_for_every_key_it_removes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept)?;
+    fs::write(kept.join("kizz.md"), "")?;
+    let gone = dir.path().join("gone");
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let gone_task = task(&gone);
+    let gone_step = StepKey([1; 32]);
+    let mut txn = store.write()?;
+    put_task(&mut txn, &gone_task, gone_step, &[])?;
+    put_task(&mut txn, &task(&kept), gone_step, &[])?;
+    txn.put(&gone_step, &step(&gone, Vec::new()))?;
+    txn.put(&PathKey(gone.join("out")), &writer(&gone_task, BY_STEP))?;
+    txn.commit()?;
+    let written = store
+        .read()?
+        .get_stamped::<TaskRecord>(&gone_task)?
+        .ok_or("no task record")?
+        .0;
+
+    let cleaned = clean(&store, &WorkerPool::new()?)?;
+    assert_eq!(cleaned.removed, EntryCounts {
+        tasks: 1,
+        steps: 1,
+        shared_steps: 0,
+        positions: 1,
+        task_records: 1,
+        orders: 0,
+        writers: 1,
+        sources: 0,
+        destinations: 0,
+    });
+    let removed = [
+        database_key::<TaskRecord>(&gone_task),
+        database_key::<StepPosition>(&PositionKey {
+            task: gone_task.clone(),
+            position: 0,
+        }),
+        database_key::<StepRecord>(&gone_step),
+        database_key::<LastWriter>(&PathKey(gone.join("out"))),
+    ];
+    for key in removed {
+        let marker = delete_marker(&store, &key)?.ok_or("no delete marker")?;
+        assert!(marker > written, "{key:?}");
+        assert_eq!(store.marker_for(&key, None)?, Some(marker));
+    }
+    assert_eq!(
+        delete_marker(&store, &database_key::<TaskRecord>(&task(&kept)))?,
+        None
+    );
+
+    let mut txn = store.write()?;
+    txn.put(&gone_task, &task_record())?;
+    txn.commit()?;
+    let key = database_key::<TaskRecord>(&gone_task);
+    assert_eq!(delete_marker(&store, &key)?, None);
+    assert_eq!(store.marker_for(&key, None)?, None);
+    store.close()?;
+    Ok(())
+}
+
+/// A path reset leaves a delete marker for every key it removes and the reset
+/// marker of its directory, whose stamp `marker_for` gives for the keys under the
+/// directory and not for a sibling whose name only starts with the directory's, or
+/// for the parent. A step record that only loses owners gets no delete marker. The
+/// counts of the plan are unchanged by the markers.
+#[test]
+fn a_path_reset_leaves_delete_markers_and_its_reset_marker() -> TestResult {
+    let root = Path::new("/a");
+    let sub = root.join("b");
+    let sibling = root.join("bc");
+    let cache = tempfile::tempdir()?;
+    let store = Store::open(cache.path())?;
+    let removed_step = StepKey([1; 32]);
+    let shared_step = StepKey([2; 32]);
+    let mut txn = store.write()?;
+    put_task(&mut txn, &task(&sub), removed_step, &[])?;
+    put_task(&mut txn, &task(&sibling), shared_step, &[])?;
+    txn.put(
+        &removed_step,
+        &owned(step(&sub, Vec::new()), &[&task(&sub)]),
+    )?;
+    txn.put(
+        &shared_step,
+        &owned(step(&sub, Vec::new()), &[&task(&sub), &task(&sibling)]),
+    )?;
+    txn.put(&PathKey(sub.join("out")), &writer(&task(&sub), BY_STEP))?;
+    txn.commit()?;
+
+    let plan = plan_reset(&store, &sub)?;
+    assert_eq!(plan.counts(), EntryCounts {
+        tasks: 1,
+        steps: 1,
+        shared_steps: 1,
+        positions: 1,
+        task_records: 1,
+        orders: 0,
+        writers: 1,
+        sources: 0,
+        destinations: 0,
+    });
+    // A step record is covered through the owners of a value, such as a clone's: the
+    // value the reset removed.
+    let step_key = database_key::<StepRecord>(&removed_step);
+    let removed_value = store
+        .read()?
+        .get_raw(&step_key)?
+        .ok_or("no step record")?
+        .record;
+    plan.apply(&store)?;
+    let (reset, ResetMarker) = store
+        .read()?
+        .get_stamped::<ResetMarker>(&PathKey(sub.clone()))?
+        .ok_or("no reset marker")?;
+    for key in [
+        database_key::<TaskRecord>(&task(&sub)),
+        database_key::<StepPosition>(&PositionKey {
+            task: task(&sub),
+            position: 0,
+        }),
+        step_key.clone(),
+        database_key::<LastWriter>(&PathKey(sub.join("out"))),
+    ] {
+        let marker = delete_marker(&store, &key)?.ok_or("no delete marker")?;
+        assert!(marker < reset, "{key:?}");
+        let value = (key == step_key).then_some(removed_value.as_slice());
+        assert_eq!(store.marker_for(&key, value)?, Some(reset), "{key:?}");
+    }
+    // Without a value, only a step record's delete marker applies.
+    assert_eq!(
+        store.marker_for(&step_key, None)?,
+        delete_marker(&store, &step_key)?
+    );
+    assert_eq!(
+        delete_marker(&store, &database_key::<StepRecord>(&shared_step))?,
+        None
+    );
+    for key in [
+        database_key::<TaskRecord>(&task(&sub.join("deep"))),
+        database_key::<LearnedOrder>(&task(&sub)),
+        database_key::<LastWriter>(&PathKey(sub.join("deep/out"))),
+        database_key::<DestinationRecord>(&PathKey(sub.clone())),
+    ] {
+        assert_eq!(store.marker_for(&key, None)?, Some(reset), "{key:?}");
+    }
+    for key in [
+        database_key::<TaskRecord>(&task(&sibling)),
+        database_key::<TaskRecord>(&task(root)),
+        database_key::<LastWriter>(&PathKey(sibling.join("out"))),
+        database_key::<LastWriter>(&PathKey(sub.clone())),
+        database_key::<DestinationRecord>(&PathKey(root.to_path_buf())),
+    ] {
+        assert_eq!(store.marker_for(&key, None)?, None, "{key:?}");
+    }
     store.close()?;
     Ok(())
 }

@@ -39,11 +39,11 @@ use thiserror::Error;
 
 use crate::{
     build::{TaskResult, UncheckedStep, run_task_once},
-    engine::{Engine, StepEvents},
+    engine::{Engine, StepDenial, StepEvents},
     render::Render,
     report::{CommandInput, Report, TaskProgramInput},
     runtime::{PrintSink, TaskInfo},
-    targets::is_valid_target,
+    targets::{is_valid_target, names_equal},
     tasks::{TASK_NAME_RULE, Task},
 };
 
@@ -56,13 +56,25 @@ pub enum NameError {
         /// The name as given.
         name: String,
     },
-    /// No task under the current directory has the name.
-    #[error("no task named `{name}` under `.`; {}", names_clause(.names))]
+    /// No runnable task under the current directory has the name.
+    #[error("no runnable task named `{name}` under `.`; {}", names_clause(.names))]
     Unknown {
         /// The name as given.
         name: String,
-        /// The task names under the current directory, sorted and without repeats.
+        /// The runnable task names under the current directory, sorted and without
+        /// repeats.
         names: Vec<String>,
+    },
+    /// A task with the name exists, but it is not marked `runnable`.
+    #[error(
+        "task `{name}` ({task}) is not marked `runnable`; add `runnable` to its fence to run it \
+         with `kizz run`"
+    )]
+    NotRunnable {
+        /// The name as given.
+        name: String,
+        /// The task's location.
+        task: String,
     },
     /// Several tasks of the name are the fewest directory levels below the current
     /// directory.
@@ -92,12 +104,12 @@ fn levels(level: usize) -> String {
     }
 }
 
-/// The clause of [`NameError::Unknown`] that lists the task names `names`.
+/// The clause of [`NameError::Unknown`] that lists the runnable task names `names`.
 fn names_clause(names: &[String]) -> String {
     if names.is_empty() {
-        "there is no named task under `.`".to_owned()
+        "there is no runnable task under `.`".to_owned()
     } else {
-        format!("the task names under `.` are: {}", names.join(", "))
+        format!("the runnable tasks under `.` are: {}", names.join(", "))
     }
 }
 
@@ -132,15 +144,26 @@ pub fn select_by_name<'t>(
     }
     let matching: Vec<&Task> = tasks
         .iter()
-        .filter(|task| task.options.name.as_deref() == Some(name))
+        .filter(|task| task.options.runnable && names_equal(&task.name, name))
         .collect();
     let Some(level) = matching.iter().map(|task| task_level(task)).min() else {
+        if let Some(non_runnable) = tasks
+            .iter()
+            .filter(|task| names_equal(&task.name, name))
+            .min_by_key(|task| task_level(task))
+        {
+            return Err(NameError::NotRunnable {
+                name: name.to_owned(),
+                task: non_runnable.location(),
+            });
+        }
         let mut names: Vec<String> = tasks
             .iter()
-            .filter_map(|task| task.options.name.clone())
+            .filter(|task| task.options.runnable)
+            .map(|task| task.name.clone())
             .collect();
-        names.sort();
-        names.dedup();
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        names.dedup_by(|a, b| names_equal(a, b));
         return Err(NameError::Unknown {
             name: name.to_owned(),
             names,
@@ -202,26 +225,30 @@ impl RunObservations {
 pub struct RunReport {
     /// The one run of the task.
     pub result: TaskResult,
-    /// Whether cancellation was requested, so the run started nothing new.
+    /// Whether cancellation was requested, so the run started nothing new, and
+    /// no network call was denied, which is a failure instead.
     pub interrupted: bool,
+    /// The network call of a step's command that the tracer denied, which
+    /// cancelled the run and failed it; `None` when the tracer denied none.
+    pub denial: Option<StepDenial>,
     /// What the run observed for its observation report, when the engine writes
     /// one, and otherwise `None`.
     pub observed: Option<RunObservations>,
 }
 
 impl RunReport {
-    /// Whether the run succeeded: it was not interrupted, and the task did not
-    /// fail.
+    /// Whether the run succeeded: it was not interrupted, no network call was
+    /// denied, and the task did not fail.
     #[must_use]
     pub const fn succeeded(&self) -> bool {
-        !self.interrupted && self.result.result.is_ok()
+        !self.interrupted && self.denial.is_none() && self.result.result.is_ok()
     }
 
     /// The steps that the run left unchecked, which warn once the run ends; none
     /// when it was interrupted, as for a build.
     #[must_use]
     pub fn unchecked(&self) -> Vec<UncheckedStep> {
-        if self.interrupted {
+        if self.interrupted || self.denial.is_some() {
             Vec::new()
         } else {
             self.result.unchecked.clone()
@@ -305,9 +332,11 @@ pub fn run(
     events: &dyn StepEvents,
 ) -> Result<RunReport, StoreError> {
     let (result, observed) = run_task_once(engine, task, caller, print, events)?;
+    let denial = engine.denial().cloned();
     Ok(RunReport {
         result,
-        interrupted: engine.is_cancelled(),
+        interrupted: engine.is_cancelled() && denial.is_none(),
+        denial,
         observed,
     })
 }
@@ -341,12 +370,15 @@ mod tests {
             },
             relative_file: PathBuf::from(relative),
             line: 3,
+            name: name.unwrap_or("unnamed").to_owned(),
             heading: Some("Heading".to_owned()),
+            doc: None,
             targets: Vec::new(),
             options: TaskOptions {
-                name: name.map(str::to_owned),
+                runnable: name.is_some(),
                 cache_never: false,
                 interactive: false,
+                doc: None,
             },
             source: String::new(),
         }
@@ -391,17 +423,18 @@ mod tests {
         let unknown = select_by_name(&tasks, "build").unwrap_err();
         assert_eq!(
             unknown.to_string(),
-            "no task named `build` under `.`; the task names under `.` are: deep, lint, other"
+            "no runnable task named `build` under `.`; the runnable tasks under `.` are: deep, \
+             lint, other"
         );
         let none = select_by_name(&[task("kizz.md", 0, None)], "build").unwrap_err();
         assert_eq!(
             none.to_string(),
-            "no task named `build` under `.`; there is no named task under `.`"
+            "no runnable task named `build` under `.`; there is no runnable task under `.`"
         );
         let invalid = select_by_name(&tasks, "a b").unwrap_err();
         assert_eq!(
             invalid.to_string(),
-            "invalid task name `a b`: task names use only letters, digits, `_`, `.` and `-`"
+            "invalid task name `a b`: task names use only letters, digits, `_` and `-`"
         );
     }
 }

@@ -27,7 +27,13 @@
 //! * [`lookup`]: program lookup through the `PATH` of a task environment or of the caller
 //!   of `kizz execute`.
 //! * [`patterns`]: the path patterns of `ignore` and `track`.
+//! * [`network`]: the network policy of a step, `run()`'s `network` argument, with the
+//!   rule type and its parser.
+//! * [`names`]: the shared name cache of one invocation, which looks up the host names of
+//!   the steps' `network` lists once each, through every resolver, with one lookup in
+//!   flight for each name.
 //! * [`observe`](mod@observe): the recorded state of every path a step touched.
+//! * [`outputs`]: capturing and restoring pure step outputs from the output cache.
 //! * [`states`]: the in-memory concurrent cache of file states and hashes of one build,
 //!   so a file is hashed once per build.
 //! * [`check`](mod@check): the cache check, which compares a step's recorded observations
@@ -88,7 +94,10 @@ pub mod files;
 pub mod key;
 pub mod lookup;
 pub mod mirror;
+pub mod names;
+pub mod network;
 pub mod observe;
+pub mod outputs;
 pub mod patterns;
 pub mod pool;
 pub mod preload;
@@ -120,8 +129,8 @@ pub use cleanup::{
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
 pub use dotenv::DotenvError;
 pub use engine::{
-    Engine, NoStepEvents, NoTerminal, StandardInput, StepConnections, StepEvents, TaskSteps,
-    TerminalCheck, UnknownCalls,
+    Engine, NoStepEvents, NoTerminal, StandardInput, StepConnections, StepDenial, StepEvents,
+    TaskSteps, TerminalCheck, UnknownCalls,
 };
 pub use execute::{
     ExecuteRequest, Executed, STATUS_FAILED, STATUS_NOT_EXECUTABLE, STATUS_NOT_FOUND, execute,
@@ -144,6 +153,11 @@ pub use key::{KeyError, Occurrences, STEP_KEY_CONTEXT, step_key};
 pub use lookup::{
     NoPathError, PATH_VARIABLE, ProgramLookup, ProgramSearch, check_path, find_program,
     search_program, search_step_program,
+};
+pub use names::{ClockedLookups, NameCache, NameCacheError, NameLookups, TTL_FLOOR, WARM_TIMEOUT};
+pub use network::{
+    DEFAULT_PORT, DNS_PORT, NetworkPolicy, NetworkRule, RuleError, RuleHost, RuleProblem,
+    RuleProtocol, SystemNameservers,
 };
 pub use observe::{
     HashCounter, Observed, access_bits, changed_after_read, is_kernel_path, kernel_links, observe,
@@ -174,10 +188,15 @@ pub use runtime::{
 };
 pub use states::FileStates;
 pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};
-pub use targets::{Selected, TARGET_NAME_RULE, TargetExpr, TargetExprError, is_valid_target};
+pub use targets::{
+    Selected, TARGET_NAME_RULE, TargetExpr, TargetExprError, canonical_name, is_valid_target,
+    names_equal,
+};
 pub use tasks::{
-    OptionProblem, ParsedFile, TASK_LANGUAGE, TASK_NAME_RULE, TASK_OPTION_KEYS, Task, TaskOptions,
-    parse_tasks,
+    OptionProblem, ParsedFile, TASK_LANGUAGE, TASK_NAME_RULE, TASK_OPTION_KEYS, TagDoc, Task,
+    TaskOptions, doc_summary, parse_tasks,
 };
 pub use warning::Warning;
-pub use why::{WhyReport, WhyStep, WhyTask, task_lines, why, why_at};
+pub use why::{
+    StepMetadata, WhyNameLookup, WhyReport, WhyStep, WhyTask, task_lines, why, why_at, why_by_name,
+};

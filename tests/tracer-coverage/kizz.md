@@ -10,7 +10,7 @@ one of them with `--cache-unknown-syscalls`.
 
 ## Build the program
 
-```starlark coverage-build
+```starlark build tags=[coverage-build]
 env.inherit("PATH")
 run("cc", "-std=gnu11", "-Wall", "-Wextra", "-pthread", "-o", "coverage", "coverage.c", expect=[0])
 ```
@@ -19,9 +19,11 @@ run("cc", "-std=gnu11", "-Wall", "-Wextra", "-pthread", "-o", "coverage", "cover
 
 The program runs with an empty environment, and its name has a `/`, so kizz looks nothing up.
 Its result is cached, and every access it makes is recorded.
+It connects and sends to loopback addresses, which only `network=True` allows,
+so its connections are recorded and warn about nothing.
 
-```starlark coverage-test
-run("./coverage", capture="merged", expect=[0])
+```starlark test tags=[coverage-test]
+run("./coverage", capture="merged", expect=[0], network=True)
 ```
 
 ## Rewrite what the program read
@@ -31,7 +33,7 @@ which reads or runs one committed file under `in/changes` and then rewrites it w
 so its result is cached and lists that file as rewritten by the command, and its next check runs it again.
 The `control` mode writes its file under `out/changes` before it reads it, so its result is cached and lists nothing.
 
-```starlark coverage-changes name=changes
+```starlark changes tags=[coverage-changes] runnable
 modes = ["open", "openat", "openat2", "fopen", "execve", "execveat", "execv", "interpreter", "control"]
 for mode in modes:
     run("./coverage", "change-" + mode, capture="merged", expect=[0])
@@ -46,7 +48,7 @@ or flags that the kernel rejects.
 The second loop makes system calls 400 and 1,000,000, which the tracer does not know,
 so their results are not cached unless `kizz build --cache-unknown-syscalls` is given.
 
-```starlark coverage-incomplete
+```starlark incomplete tags=[coverage-incomplete]
 calls = [
     "open_by_handle_at",
     "chroot",

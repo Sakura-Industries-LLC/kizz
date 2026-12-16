@@ -13,11 +13,18 @@
 mod build;
 mod cache;
 pub mod cli;
+mod complete;
 pub mod environment;
 mod execute;
 mod fetchers;
+mod help;
 mod list;
+mod markdown;
+mod resolvers;
 mod run;
+mod session;
 mod signals;
 mod ui;
 mod why;
+
+pub use resolvers::ResolverSet;

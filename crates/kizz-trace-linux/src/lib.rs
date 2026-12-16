@@ -44,6 +44,25 @@
 //! whatever the outcome of the call, and each Unix socket, by path or abstract name,
 //! unless its path was not found. Other socket families are not recorded.
 //!
+//! The request's [`kizz_trace::NetworkAccess`] governs those IPv4 and IPv6 calls.
+//! With `AllowAll` the tracer only records them, as above. With `Deny`, a
+//! `connect`, `sendto`, `sendmsg` or `sendmmsg` that names an IPv4 or IPv6
+//! destination (for `sendmmsg`, in any one of its messages) does not run: the
+//! tracer skips it at its entry, so it would return `EACCES`, kills the whole tree
+//! at once, and reports the first such call in the result's denial, with the call,
+//! the socket's protocol, the destination and the program; the run's termination
+//! is the kill's. With `Allow`, such a call runs only when its allow-list allows
+//! every destination of it on the socket's protocol, which the tracer learns at
+//! the call's entry by copying the socket with `pidfd_getfd` and reading
+//! `SO_PROTOCOL`; any other is denied the same way, and so is a call whose socket
+//! cannot be inspected. In both modes, a network call through a non-native
+//! interface, `int 0x80` or x32, is denied the same way, with an unknown protocol
+//! and destination. The check fails closed: such a call whose destination cannot
+//! be read in full, and a tracked or non-native call whose registers cannot be
+//! read, are denied too, with the reason that the destination could not be read.
+//! A Unix socket is only recorded, in every mode. The untraced runner checks
+//! nothing.
+//!
 //! At the exit of a successful call that opens a regular file for reading or runs
 //! one, the tracer also notes the file's metadata as its first read, unless the
 //! tree wrote that path earlier or the call created or truncated the file: through
@@ -92,8 +111,10 @@
 //! would without kizz. Nothing is captured or echoed, no thread feeds or reads its
 //! streams, and the result's output is empty, in the shape of the request's capture
 //! mode. In both ways the program starts with an empty signal mask and `SIGPIPE`
-//! at its default action, and inherits every other disposition, so a signal that
-//! the tracer's process ignores stays ignored in it. The untraced runner
+//! at its default action, and inherits every other disposition but one: a
+//! build's program, which cancellation interrupts with `SIGINT`, also starts with
+//! `SIGINT` at its default action. So a signal that the tracer's process ignores
+//! stays ignored in the program, except `SIGINT` in a build. The untraced runner
 //! ([`Tracer::run_untraced`]) keeps the terminal the same way for such a request,
 //! as `kizz run` sends for an interactive command.
 //!
@@ -448,7 +469,13 @@ fn trace(
             move || watch(live, cancel, escalation, &done, patience),
         )
         .map_err(|error| not_started(&error))?;
-        let followed = follow::follow(pid, live, escalation, request.tree.then_some(request));
+        let followed = follow::follow(
+            pid,
+            live,
+            escalation,
+            request.tree.then_some(request),
+            &request.network,
+        );
         drop(done_sender);
         // The watchdog only signals processes and wakes this thread; a live set
         // that it could not lock is the run's error.
@@ -606,6 +633,7 @@ impl Tracer for LinuxTracer {
                     first_reads: FirstReads::new(),
                     unknown_system_calls: BTreeSet::new(),
                     connections: BTreeSet::new(),
+                    denial: None,
                     tree: None,
                 }
             });
@@ -634,9 +662,13 @@ impl Tracer for LinuxTracer {
             unknown_system_calls: outcome.unknown_system_calls,
             connections: outcome.connections,
             tree: outcome.tree,
+            denial: outcome.denial,
         })
     }
 
+    /// Runs the request without a trace. It checks no network call: it ignores
+    /// [`RunRequest::network`], so a command run this way may connect anywhere,
+    /// whatever the request asks.
     fn run_untraced(
         &self,
         request: &RunRequest,

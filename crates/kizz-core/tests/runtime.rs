@@ -27,8 +27,8 @@ use std::{
 };
 
 use kizz_core::{
-    PrintSink, ProgramHash, StepError, StepExecutor, StepOutcome, StepSpec, TaskFailure, TaskInfo,
-    TaskProgram, TaskRun, UncheckedExit, parse_tasks,
+    NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepError, StepExecutor, StepOutcome,
+    StepSpec, TaskFailure, TaskInfo, TaskProgram, TaskRun, UncheckedExit, parse_tasks,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, Termination};
 use tempfile::TempDir;
@@ -196,7 +196,7 @@ impl Fixture {
         source: &str,
     ) -> TestResult<TaskInfo> {
         self.task(&format!(
-            "# Build it\n\n```starlark ci check\n{source}```\n"
+            "# Build it\n\n```starlark build-it tags=[ci,check]\n{source}```\n"
         ))
     }
 }
@@ -251,7 +251,7 @@ fn without_expect_run_always_returns() -> TestResult {
     )?;
     let (result, printed) = run(task, &executor)?;
     result?;
-    assert_eq!(printed, ["Build it: 3 None", "Build it: None 9"]);
+    assert_eq!(printed, ["build-it: 3 None", "build-it: None 9"]);
     Ok(())
 }
 
@@ -278,7 +278,7 @@ fn expect_fails_the_task_only_on_unexpected_exit_codes() -> TestResult {
     let task = fixture.block("r = run(\"tool\", \"one\", expect = [0, 1])\nprint(r.rc)\n")?;
     let (result, printed) = run(task, &executor)?;
     result?;
-    assert_eq!(printed, ["Build it: 1"]);
+    assert_eq!(printed, ["build-it: 1"]);
 
     let task = fixture.block(
         "run(\"tool\", \"one\", expect = [0, 1])\nrun(\"tool\", \"two\", expect = [0, \
@@ -376,7 +376,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
@@ -393,7 +393,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             always: true,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec!["*.log".to_owned(), "tmp/**".to_owned()],
             track: vec!["/proc/cpuinfo".to_owned()],
             timestamps: true,
@@ -410,7 +410,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
@@ -497,6 +497,123 @@ fn an_unknown_machine_part_fails_the_task() -> TestResult {
     Ok(())
 }
 
+/// `network` takes a boolean, or a list or tuple of rules, an empty one included;
+/// no argument is `network=False`.
+#[test]
+fn network_takes_a_boolean_or_a_list_of_rules() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"p\")\nrun(\"p\", network = False)\nrun(\"p\", network = True)\nrun(\"p\", network \
+         = [])\nrun(\"p\", network = [\"1.2.3.4\", \"dogs.com\", \"UDP:1.1.2.3:1234\", \
+         \"TCP:[2001:db8::1]:22\"])\nrun(\"p\", network = (\"udp:8.8.8.8:53\",))\nrun(\"p\", \
+         network = [\"TCP:140.82.112.0/20:22\", \"UDP:[2a0a:a440::/29]:443\", \
+         \"2a0a:a440::/29\"])\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let rule = |text: &str| NetworkRule::parse(text);
+    let steps = executor.steps();
+    // The policy is in no step key: every step has the key of the first.
+    let program = hash(fixture.block("run(\"p\")\n"))?;
+    let first = steps.first().ok_or("no step")?;
+    let key = kizz_core::step_key(program, first, 0)?;
+    for step in &steps {
+        assert_eq!(kizz_core::step_key(program, step, 0)?, key);
+    }
+    let policies: Vec<NetworkPolicy> = steps.into_iter().map(|step| step.network).collect();
+    assert_eq!(policies, [
+        NetworkPolicy::Deny,
+        NetworkPolicy::Deny,
+        NetworkPolicy::AllowAll,
+        NetworkPolicy::Rules(vec![]),
+        NetworkPolicy::Rules(vec![
+            rule("ANY:1.2.3.4:443")?,
+            rule("ANY:dogs.com:443")?,
+            rule("UDP:1.1.2.3:1234")?,
+            rule("TCP:[2001:db8::1]:22")?,
+        ]),
+        NetworkPolicy::Rules(vec![rule("UDP:8.8.8.8:53")?]),
+        NetworkPolicy::Rules(vec![
+            rule("TCP:140.82.112.0/20:22")?,
+            rule("UDP:[2a0a:a440::/29]:443")?,
+            rule("ANY:[2a0a:a440::/29]:443")?,
+        ]),
+    ]);
+    Ok(())
+}
+
+/// A `network` value of another type, an element that is not a string, and an
+/// invalid rule, a wildcard included, fail the task at evaluation with the file,
+/// the line and the rule, before any step runs.
+#[test]
+fn an_invalid_network_value_fails_the_task_with_its_location() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "x = 1\nrun(\"p\", network = \"dogs.com\")\n",
+            "run(): network must be True, False, or a list or tuple of rules, not string",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = None)\n",
+            "run(): network must be True, False, or a list or tuple of rules, not NoneType",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"dogs.com\", 443])\n",
+            "run(): network rule 2 is of type int, not a string",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"*.dogs.com\"])\n",
+            "run(): network rule \"*.dogs.com\": the host \"*.dogs.com\" is a wildcard",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = (\"http:1.2.3.4:5\",))\n",
+            "run(): network rule \"http:1.2.3.4:5\": unknown protocol \"http\"",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"2001:db8:::22\"])\n",
+            "an IPv6 address with a port needs brackets",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"1.2.3.4:0\"])\n",
+            "run(): network rule \"1.2.3.4:0\": the port is 0",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"TCP:140.82.112.1/20:22\"])\n",
+            "run(): network rule \"TCP:140.82.112.1/20:22\": the block \"140.82.112.1/20\" has \
+             host bits set; the block of that prefix is \"140.82.112.0/20\"",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"10.0.0.0/33\"])\n",
+            "run(): network rule \"10.0.0.0/33\": the prefix \"33\" is not a number from 0 to 32",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"[2a0a::/129]:22\"])\n",
+            "the prefix \"129\" is not a number from 0 to 128",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"example.com/24\"])\n",
+            "run(): network rule \"example.com/24\": the host name \"example.com\" takes no prefix",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"::ffff:10.0.0.0/104\"])\n",
+            "write the IPv4 block \"10.0.0.0/8\"",
+        ),
+        (
+            "x = 1\nrun(\"p\", network = [\"*.dogs.com/24\"])\n",
+            "is a wildcard",
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+        // The call is on the second line of the block, line 5 of `kizz.md`.
+        assert!(message.contains("kizz.md:5"), "the location in {message}");
+        assert_eq!(executor.steps(), []);
+    }
+    Ok(())
+}
+
 /// The result has `stdout` and `stderr` only with `split`, `output` only with
 /// `merged`, and `cached`; output is decoded as UTF-8 with invalid bytes replaced.
 #[test]
@@ -523,10 +640,10 @@ fn result_attributes_follow_the_capture_mode() -> TestResult {
     result?;
     let invalid = char::REPLACEMENT_CHARACTER.to_string().repeat(2);
     assert_eq!(printed, [
-        "Build it: True True False True".to_owned(),
-        format!("Build it: ok {invalid}| warn|"),
-        "Build it: False False True False".to_owned(),
-        format!("Build it: ok {invalid}|warn|"),
+        "build-it: True True False True".to_owned(),
+        format!("build-it: ok {invalid}| warn|"),
+        "build-it: False False True False".to_owned(),
+        format!("build-it: ok {invalid}|warn|"),
     ]);
     Ok(())
 }
@@ -546,17 +663,17 @@ fn extended_dialect_json_and_prefixed_print() -> TestResult {
     let (result, printed) = run(task, &executor)?;
     result?;
     assert_eq!(printed, [
-        "Build it: got b",
-        "Build it: {\"k\":[1,true]}",
-        "Build it: 2",
-        "Build it: two",
-        "Build it: lines",
+        "build-it: got b",
+        "build-it: {\"k\":[1,true]}",
+        "build-it: 2",
+        "build-it: two",
+        "build-it: lines",
     ]);
 
-    let task = fixture.task("```starlark ci\nprint(\"no heading\")\n```\n")?;
+    let task = fixture.task("```starlark task-2 tags=[ci]\nprint(\"no heading\")\n```\n")?;
     let (result, printed) = run(task, &executor)?;
     result?;
-    assert_eq!(printed, ["kizz.md:1: no heading"]);
+    assert_eq!(printed, ["task-2: no heading"]);
     Ok(())
 }
 
@@ -603,22 +720,23 @@ fn task_values_match_the_task() -> TestResult {
     fixture.write("lib/info.star", "def heading():\n    return task.heading\n")?;
     let task = fixture.block(
         "load(\"lib/info.star\", \"heading\")\nprint(task.dir)\nprint(task.file)\nprint(task.line, \
-         task.name, task.heading, heading())\nprint(task.targets, task.selected, task.args)\n",
+         task.name, task.heading, heading())\nprint(task.tags, task.selected, task.args)\n",
     )?;
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
     let dir = fixture.path().display().to_string();
     assert_eq!(printed, [
-        format!("Build it: {dir}"),
-        format!("Build it: {dir}/kizz.md"),
-        "Build it: 3 None Build it Build it".to_owned(),
-        "Build it: [\"ci\", \"check\"] [\"ci\"] []".to_owned(),
+        format!("build-it: {dir}"),
+        format!("build-it: {dir}/kizz.md"),
+        "build-it: 3 build-it Build it Build it".to_owned(),
+        "build-it: [\"ci\", \"check\"] [\"ci\"] []".to_owned(),
     ]);
 
-    let task = fixture.task("```starlark ci\nprint(task.name, task.heading)\n```\n")?;
+    let task =
+        fixture.task("```starlark task-3 tags=[ci]\nprint(task.name, task.heading)\n```\n")?;
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
-    assert_eq!(printed, ["kizz.md:1: None None"]);
+    assert_eq!(printed, ["task-3: task-3 None"]);
     Ok(())
 }
 
@@ -630,10 +748,10 @@ fn task_names_come_from_the_name_option() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write("lib/info.star", "def name():\n    return task.name\n")?;
     let task = fixture.task(
-        "# Lint everything\n\n```starlark ci name=lint cache=never\nload(\"lib/info.star\", \
-         \"name\")\nprint(task.name, name(), task.heading)\nprint(task.targets, task.args)\n```\n",
+        "# Lint everything\n\n```starlark lint tags=[ci] runnable cache=never\nload(\"lib/info.star\", \
+         \"name\")\nprint(task.name, name(), task.heading)\nprint(task.tags, task.args)\n```\n",
     )?;
-    assert_eq!(task.name.as_deref(), Some("lint"));
+    assert_eq!(task.name, "lint");
     assert_eq!(task.heading.as_deref(), Some("Lint everything"));
     assert!(task.cache_never);
     assert!(!task.interactive);
@@ -645,13 +763,14 @@ fn task_names_come_from_the_name_option() -> TestResult {
         "lint: [\"ci\"] []",
     ]);
 
-    let task = fixture.task("```starlark name=deploy\nprint(task.name, task.heading)\n```\n")?;
+    let task =
+        fixture.task("```starlark deploy runnable\nprint(task.name, task.heading)\n```\n")?;
     assert!(!task.interactive);
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
     assert_eq!(printed, ["deploy: deploy None"]);
 
-    let task = fixture.task("```starlark name=greet interactive=true\nprint(task.name)\n```\n")?;
+    let task = fixture.task("```starlark greet interactive\nprint(task.name)\n```\n")?;
     assert!(task.interactive);
     Ok(())
 }
@@ -667,7 +786,7 @@ fn task_args_are_an_empty_list_under_a_build() -> TestResult {
     let executor = FakeExecutor::new();
     let (result, printed) = run(task, &executor)?;
     result?;
-    assert_eq!(printed, ["Build it: list 0"]);
+    assert_eq!(printed, ["build-it: list 0"]);
     let argv: Vec<Vec<String>> = executor.steps().into_iter().map(|step| step.argv).collect();
     assert_eq!(argv, [vec!["tool".to_owned()]]);
     Ok(())
@@ -679,17 +798,21 @@ fn task_args_are_an_empty_list_under_a_build() -> TestResult {
 fn task_options_and_arguments_keep_the_program_hash() -> TestResult {
     let fixture = Fixture::new()?;
     let source = "run(\"tool\")\n";
-    let plain = hash(fixture.task(&format!("# T\n\n```starlark ci\n{source}```\n")))?;
+    let plain = hash(fixture.task(&format!(
+        "# T\n\n```starlark task-4 tags=[ci]\n{source}```\n"
+    )))?;
     for info in [
-        "ci name=tool",
-        "ci cache=never",
-        "name=tool cache=never",
-        "cache=never ci name=x",
+        "tool tags=[ci] runnable",
+        "tool tags=[ci] cache=never",
+        "tool runnable cache=never",
+        "x cache=never tags=[ci] runnable",
     ] {
         let options = hash(fixture.task(&format!("# T\n\n```starlark {info}\n{source}```\n")))?;
         assert_eq!(options, plain, "{info}");
     }
-    let mut task = fixture.task(&format!("# T\n\n```starlark ci\n{source}```\n"))?;
+    let mut task = fixture.task(&format!(
+        "# T\n\n```starlark task-5 tags=[ci]\n{source}```\n"
+    ))?;
     task.args = vec!["a".to_owned(), "b".to_owned()];
     assert_eq!(hash(Ok(task))?, plain);
     Ok(())
@@ -718,7 +841,7 @@ fn relative_absolute_and_nested_loads() -> TestResult {
     load.program?
         .run(&BTreeMap::new(), &FakeExecutor::new(), &printed)
         .result?;
-    assert_eq!(printed.lines(), ["Build it: hello 42"]);
+    assert_eq!(printed.lines(), ["build-it: hello 42"]);
     let read: Vec<(PathBuf, String)> = load
         .accesses
         .iter()
@@ -833,7 +956,7 @@ fn run_while_a_module_loads_is_an_error() -> TestResult {
         fixture.block("load(\"lib/build.star\", \"build\")\nprint(build(\"all\").stdout)\n")?;
     let (result, printed) = run(task, &executor)?;
     result?;
-    assert_eq!(printed, ["Build it: make all"]);
+    assert_eq!(printed, ["build-it: make all"]);
     let steps = executor.steps();
     assert_eq!(steps.len(), 1);
     assert_eq!(
@@ -939,12 +1062,12 @@ fn reading_rc_or_signal_checks_and_reading_output_does_not() -> TestResult {
     let (run, printed) = run_whole(task, &exits())?;
     run.result.clone()?;
     assert_eq!(printed, [
-        "Build it: [3, 9, 3, 9]",
-        "Build it: out err False True True [\"cached\", \"rc\", \"signal\", \"stderr\", \
+        "build-it: [3, 9, 3, 9]",
+        "build-it: out err False True True [\"cached\", \"rc\", \"signal\", \"stderr\", \
          \"stdout\"]",
-        "Build it: True",
-        "Build it: out",
-        "Build it: err",
+        "build-it: True",
+        "build-it: out",
+        "build-it: err",
     ]);
     assert_eq!(unchecked(&run), [
         (4, "fails stdout".to_owned(), Termination::Exited(3)),
@@ -1002,7 +1125,7 @@ fn a_result_returned_by_a_module_function_is_checked_where_it_is_read() -> TestR
     )?;
     let (run, printed) = run_whole(task, &exits())?;
     run.result.clone()?;
-    assert_eq!(printed, ["Build it: out"]);
+    assert_eq!(printed, ["build-it: out"]);
     assert_eq!(unchecked(&run), [(
         1,
         "fails ignored".to_owned(),
@@ -1125,10 +1248,10 @@ fn json_encode_gives_the_text_of_the_former_struct() -> TestResult {
     let (run, printed) = run_whole(task, &encoded())?;
     run.result.clone()?;
     assert_eq!(printed, [
-        r#"Build it: {"rc":1,"signal":null,"stdout":"out\n","stderr":"","cached":false}"#,
-        r#"Build it: {"rc":null,"signal":9,"output":"out\nerr\n","cached":false}"#,
-        r#"Build it: {"rc":0,"signal":null,"stdout":"hit\n","stderr":"warn\n","cached":true}"#,
-        r#"Build it: {"rc":null,"signal":9,"stdout":"out\n","stderr":"err\n","cached":false}"#,
+        r#"build-it: {"rc":1,"signal":null,"stdout":"out\n","stderr":"","cached":false}"#,
+        r#"build-it: {"rc":null,"signal":9,"output":"out\nerr\n","cached":false}"#,
+        r#"build-it: {"rc":0,"signal":null,"stdout":"hit\n","stderr":"warn\n","cached":true}"#,
+        r#"build-it: {"rc":null,"signal":9,"stdout":"out\n","stderr":"err\n","cached":false}"#,
     ]);
     let written = |name: &str| -> TestResult<serde_json::Value> {
         Ok(serde_json::from_str(&fs::read_to_string(
@@ -1198,7 +1321,7 @@ fn encoding_a_result_checks_it() -> TestResult {
         ))?;
         let (run, printed) = run_whole(task, &exits())?;
         run.result?;
-        assert_eq!(printed, ["Build it: 1 out"]);
+        assert_eq!(printed, ["build-it: 1 out"]);
         assert_eq!(run.unchecked.len(), 1, "{program}: {:?}", run.unchecked);
     }
     Ok(())
@@ -1435,12 +1558,12 @@ fn print_with_debug_names_where_the_call_is() -> TestResult {
     program
         .run(&BTreeMap::new(), &FakeExecutor::new(), &sink)
         .result?;
-    assert_eq!(sink.lines.borrow().clone(), ["Build it: held"]);
+    assert_eq!(sink.lines.borrow().clone(), ["build-it: held"]);
     let module = fixture.path().join("lib.star");
     assert_eq!(sink.debug.borrow().clone(), [
-        ("Build it".to_owned(), file.clone(), 6, "a".to_owned()),
-        ("Build it".to_owned(), file, 6, "b".to_owned()),
-        ("Build it".to_owned(), module, 2, "from lib".to_owned()),
+        ("build-it".to_owned(), file.clone(), 6, "a".to_owned()),
+        ("build-it".to_owned(), file, 6, "b".to_owned()),
+        ("build-it".to_owned(), module, 2, "from lib".to_owned()),
     ]);
     Ok(())
 }
@@ -1464,7 +1587,7 @@ fn print_debug_is_a_keyword_only_bool() -> TestResult {
     program
         .run(&BTreeMap::new(), &FakeExecutor::new(), &sink)
         .result?;
-    assert_eq!(sink.lines.borrow().clone(), ["Build it: x True"]);
+    assert_eq!(sink.lines.borrow().clone(), ["build-it: x True"]);
     assert!(sink.debug.borrow().is_empty());
     Ok(())
 }

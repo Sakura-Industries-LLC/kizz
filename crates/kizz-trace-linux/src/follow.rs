@@ -22,8 +22,9 @@
 //! When the request is cancelled, the cancellation watchdog interrupts the tree: it
 //! sends `SIGINT` once to every live process. For a grace period the loop then
 //! follows the tree as it does without cancellation: it delivers every signal,
-//! `SIGINT` included, records every access, and follows the processes and threads
-//! the tree creates, for example from a handler. When the grace period ends with
+//! `SIGINT` included, sends it again to a process whose `exec` dropped it (see
+//! "Signals"), records every access, and follows the processes and threads the
+//! tree creates, for example from a handler. When the grace period ends with
 //! some of the tree still running, the watchdog escalates: it sets the
 //! [`Escalation`] flag and sends `SIGKILL` to every live process, and from then on
 //! the loop kills each thread at its next stop and each new thread at once.
@@ -42,6 +43,36 @@
 //! at the exit of a system call hold no signal and are collected before the loop
 //! handles them: Linux refuses every request for a thread that stopped at an
 //! `exec` under an ID it took over until that stop is collected.
+//!
+//! One more race loses a signal that the loop delivers. Under `ptrace`, a signal
+//! that ends a process does not start the process's exit when it is sent, as it
+//! does untraced: a thread takes it and stops for the loop, and only once the
+//! loop resumes it with the signal does the thread start to end its process. When
+//! another thread's `exec` begins in between, after the resumed thread checked for
+//! a pending kill and before it started the exit, Linux ends the thread with the
+//! status 0 and drops the signal, the `exec` succeeds, and the new program never
+//! receives it: the interrupt that cancellation sends would be lost, and the tree
+//! killed at the end of the grace period. So when the loop delivers a signal that
+//! was sent to the whole process with `kill` by another process, as the watchdog's
+//! are, whose default action ends the process, and that the process, as its
+//! `/proc` status read at the stop says, neither catches nor ignores, it notes the
+//! signal for the process and the thread that takes it. Had the signal taken
+//! effect, no `exec` of that process could have succeeded; so at the process's
+//! next `exec` event the loop sends the noted signals to it again, by its process
+//! ID, before it resumes the thread, and the new program receives them before it
+//! runs any instruction. A copy still pending, which a thread killed in its stop
+//! queued again, merges with the one sent then, so the program receives each
+//! signal once. The notes of a process go when it ends, and when the thread that
+//! took a noted signal reaches any later stop, other than an `exec` stop that
+//! another thread's `exec` reports under the taker's ID: the thread survived the
+//! delivery, so the signal did not end the process and was not dropped, and
+//! sending it again would deliver it twice. A signal that a thread was sent alone,
+//! one that the kernel raised, which it sends either to the thread alone or, as
+//! with `SIGPIPE` and `SIGXFSZ`, as if the receiving process had sent it to
+//! itself, a real-time signal, and one that the process catches or ignores are
+//! never noted. Nor is a signal whose dispositions cannot be read: the loop sends
+//! a signal again only when it knows that the signal would have ended the
+//! process, and otherwise risks losing it rather than delivering it twice.
 //!
 //! A stop signal, such as `SIGSTOP`, or `SIGTSTP` from a terminal's Ctrl-Z, that
 //! the loop delivers puts the thread's process into a group stop, which reports
@@ -90,6 +121,9 @@
 //! The loop itself signals a thread by its own ID only when the thread cannot run
 //! `exec`: it is in a `ptrace` stop that the loop has seen and not resumed, or
 //! it was just created and has not run yet.
+//! It sends a signal that an `exec` dropped again to the process ID of the thread
+//! that ran the `exec`, which is in the live set, while that thread is in its
+//! `exec` stop, which it has seen and not resumed.
 //!
 //! # System calls
 //!
@@ -125,6 +159,68 @@
 //!
 //! A socket call that connects or sends to a destination adds, when it returns,
 //! the connections that [`decode::Call::connections`] gives to the outcome.
+//!
+//! # Network checks
+//!
+//! The request's [`NetworkAccess`] says which IPv4 and IPv6 network calls the
+//! tree may make. With [`NetworkAccess::AllowAll`] the loop only records
+//! connections, as above, and makes no extra system call. With
+//! [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`], at the seccomp stop of a
+//! `connect`, `sendto`, `sendmsg` or `sendmmsg` that names at least one IPv4 or
+//! IPv6 destination ([`decode::Call::destinations`]), or whose destination the
+//! loop could not read in full, the loop first inspects the call's socket, its
+//! first argument: it copies the descriptor into its own process with
+//! `pidfd_getfd`, through a process descriptor of the thread's process that it
+//! opens once for each process and closes when the process ends, checks that the
+//! copy is the thread's own descriptor, and reads the socket's protocol with
+//! `SO_PROTOCOL`, so every denial of the call names the protocol when the loop
+//! learned it. Then with [`NetworkAccess::Deny`] it denies the call; with
+//! [`NetworkAccess::Allow`] it denies the call unless the allow-list allows every
+//! destination of it on that protocol ([`kizz_trace::AllowList::allows`]): for
+//! `sendmmsg`, one refused message denies the whole call, and a socket that
+//! cannot be inspected is a denial too, with
+//! [`DenialReason::UninspectableSocket`]. A UDP `connect` that the list allows
+//! only as the probe of glibc's `getaddrinfo` ([`kizz_trace::AllowMatch::Probe`])
+//! must leave a socket that sends nothing, so before the call runs the loop shuts
+//! the socket down for writing through its copy. The shutdown is permanent: the
+//! socket can never send again, even after a later `connect` that a rule allows
+//! exactly. A shutdown that fails denies the call, with
+//! [`DenialReason::UninspectableSocket`]. An allowed call keeps the copy of its
+//! socket until it returns, and closes it then. When an allowed `connect`
+//! returns 0 or `EINPROGRESS`, the loop reads the socket's peer with
+//! `getpeername` on that copy: a peer other than the destination that it allowed,
+//! as when another thread rewrote the address after the check, is denied with
+//! [`DenialReason::PeerMismatch`] and both addresses, and the tree is killed;
+//! `ENOTCONN`, which a TCP connection still in progress answers, and a failed
+//! `connect` prove nothing, so the check at the entry stands. A UDP send is
+//! checked at its entry only. To deny a call, the loop sets the
+//! call number to -1 and the result to `EACCES`, so the kernel skips the call; it
+//! notes the first denial of the run with the call, the protocol, the
+//! destination, the program and the process, and with the process tree
+//! attributes it to the program; then it sets the [`Escalation`] flag and kills
+//! the tree at once, as after a cancellation's grace period, so the run's
+//! termination is what the kill produced. A Unix socket destination is only
+//! recorded and denies nothing, and `bind` names no destination. A non-native
+//! network call, through the 32-bit `int 0x80` interface or x32, whose
+//! destination the loop does not read, is denied the same way in both modes,
+//! with no protocol and no destination: the denial says that they are unknown
+//! and never makes them up.
+//! The check fails closed. A governed call whose destination cannot be read in
+//! full ([`decode::Call::unread_destination`]: an unreadable or short socket
+//! address, message header or `msg_name`, which leaves a message of `sendmmsg`
+//! unchecked) is denied, and so is a tracked or non-native call whose registers
+//! cannot be read, which may be a network call: both with
+//! [`DenialReason::UnreadDestination`] and no destination. A `sendto`,
+//! `sendmsg` or `sendmmsg` to an address of the unspecified family
+//! (`AF_UNSPEC`) long enough for an IP socket
+//! ([`decode::Call::unspecified_family`]), which the kernel sends to as an IPv4
+//! or IPv6 address on some IP sockets, is denied with
+//! [`DenialReason::UnspecifiedFamily`] and no destination, since the loop does
+//! not know the socket's family; `connect` with it disconnects and is allowed.
+//! A null address, and one that the kernel rejects without reading it, name
+//! nothing.
+//! The program of a denial is the one that the process tree attributes the call
+//! to, and without the tree the target of the link `/proc/<pid>/exe`.
 //!
 //! # The process tree
 //!
@@ -165,16 +261,19 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     ffi::OsString,
     io, mem,
+    net::SocketAddr,
+    os::fd::OwnedFd,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use kizz_trace::{
-    AbsolutePath, Accesses, BeforeWrite, Connection, FirstReads, IncompleteReason, ProcessTree,
-    RunRequest, Termination,
+    AbsolutePath, Accesses, AllowMatch, BeforeWrite, CallKind, Connection, DenialReason,
+    FirstReads, IncompleteReason, NetworkAccess, NetworkDenial, ProcessTree, Protocol, RunRequest,
+    Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -187,6 +286,14 @@ use crate::{
 /// The signal of a stop at the exit of a system call, with
 /// `PTRACE_O_TRACESYSGOOD`: `SIGTRAP` with the high bit set.
 const SYSTEM_CALL_STOP: c_int = libc::SIGTRAP | 0x80;
+
+/// The name of the call in a denial when the loop could not read the registers
+/// that would say which call it is.
+const UNKNOWN_CALL: &str = "a system call";
+
+/// The mark of a network call that [`Tree::check_network`] denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Denied;
 
 /// The live processes of a traced tree, by process ID, which the loop shares with
 /// the cancellation watchdog in [`LiveProcesses`]. It never holds the ID of a
@@ -256,7 +363,6 @@ impl Live {
     }
 
     /// Whether the process `pid` is live.
-    #[cfg(test)]
     fn contains(
         &self,
         pid: pid_t,
@@ -475,6 +581,8 @@ pub(crate) struct Outcome {
     pub unknown_system_calls: BTreeSet<u32>,
     /// The connections that the tree made, sorted and without repeats.
     pub connections: BTreeSet<Connection>,
+    /// The first network call of the run that the loop denied, if any.
+    pub denial: Option<NetworkDenial>,
     /// The process tree, when the request asked for it.
     pub tree: Option<ProcessTree>,
 }
@@ -496,6 +604,19 @@ struct Pending {
     /// first read and no state before a write yet; noted when the call did not
     /// fail.
     before_writes: Vec<(AbsolutePath, BeforeWrite)>,
+    /// In [`NetworkAccess::Allow`], the copy of the socket of an allowed network
+    /// call, made at its entry, which lives until the call returns and is closed
+    /// then.
+    socket: Option<OwnedFd>,
+    /// For an allowed `connect` in [`NetworkAccess::Allow`], the destination
+    /// that the loop allowed and the socket's protocol: when the call returns,
+    /// the socket's peer must be that destination (see [`Tree::check_peer`]).
+    approved: Option<(SocketAddr, Protocol)>,
+    /// In [`NetworkAccess::Allow`], the protocol of the socket of an allowed
+    /// network call, which its IPv4 and IPv6 connections carry (see
+    /// [`Tree::finish`]); `None` in the other modes, which do not inspect the
+    /// socket of an allowed call.
+    protocol: Option<Protocol>,
 }
 
 /// What the loop knows about one traced thread.
@@ -553,6 +674,23 @@ struct Tree<'a> {
     /// The bookkeeping of the processes and programs, when the request asked for
     /// the process tree.
     processes: Option<Processes>,
+    /// Which IPv4 and IPv6 network calls the tree may make.
+    network: NetworkAccess,
+    /// The process descriptors of the processes of the tree whose sockets the
+    /// loop inspected, by process ID: each is opened at the first network call
+    /// that the loop checks in its process, and closed when the process ends.
+    handles: BTreeMap<pid_t, OwnedFd>,
+    /// The signals that the loop delivered to a process, by process ID, that the
+    /// process neither catches nor ignores, whose default action ends it, and that
+    /// were sent to the whole process with `kill`, each as a bit set in which
+    /// signal N is the bit N - 1. An `exec` event of the process means that Linux
+    /// dropped them (see the module's "Signals"), so the loop sends them again
+    /// then. A process's entry goes when it ends, when they are sent again, or when
+    /// a thread that took one of them stops again ([`Tree::survived`]).
+    delivered: BTreeMap<pid_t, u64>,
+    /// The process of each thread that took a signal noted in
+    /// [`Tree::delivered`], by thread ID.
+    noters: BTreeMap<pid_t, pid_t>,
 }
 
 /// Whether an error means the thread no longer exists, which happens when it was
@@ -572,6 +710,78 @@ fn unless_vanished(result: io::Result<()>) -> io::Result<()> {
 /// A thread ID from a `ptrace` event message.
 fn message_pid(message: c_ulong) -> io::Result<pid_t> {
     pid_t::try_from(message).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The highest standard signal; the real-time signals come after it.
+const STANDARD_SIGNALS: c_int = 31;
+
+/// The bit of the standard signal `signal` in a set of signals from `/proc`, in
+/// which signal N is the bit N - 1, or `None` for a real-time or invalid signal.
+fn signal_bit(signal: c_int) -> Option<u64> {
+    if !(1..=STANDARD_SIGNALS).contains(&signal) {
+        return None;
+    }
+    let shift = u32::try_from(signal).ok()?.checked_sub(1)?;
+    1_u64.checked_shl(shift)
+}
+
+/// Whether the default action of the standard signal `signal` ends the process;
+/// `SIGKILL`, which never stops a tracee to be delivered, is left out.
+const fn ends_by_default(signal: c_int) -> bool {
+    matches!(
+        signal,
+        libc::SIGHUP
+            | libc::SIGINT
+            | libc::SIGQUIT
+            | libc::SIGILL
+            | libc::SIGTRAP
+            | libc::SIGABRT
+            | libc::SIGBUS
+            | libc::SIGFPE
+            | libc::SIGUSR1
+            | libc::SIGSEGV
+            | libc::SIGUSR2
+            | libc::SIGPIPE
+            | libc::SIGALRM
+            | libc::SIGTERM
+            | libc::SIGSTKFLT
+            | libc::SIGXCPU
+            | libc::SIGXFSZ
+            | libc::SIGVTALRM
+            | libc::SIGPROF
+            | libc::SIGIO
+            | libc::SIGPWR
+            | libc::SIGSYS
+    )
+}
+
+/// The bit of `signal` to note for the process `process` when the loop delivers
+/// it with the signal code `code`, sent by the process `sender`, while the
+/// process has the dispositions `dispositions`, the signals that it catches and
+/// the ones that it ignores ([`sys::signal_dispositions`]), or `None` when the
+/// signal is not noted (see the module's "Signals").
+///
+/// Only a standard signal sent with `kill` (`SI_USER`) by another process, whose
+/// default action ends the process and that the process neither catches nor
+/// ignores, is noted. A signal sent to one thread has another code, and the
+/// kernel sends `SIGPIPE` and `SIGXFSZ` with `SI_USER` and the receiving
+/// process's own ID as the sender, to the thread alone. A second copy of a
+/// real-time signal would not merge with one still pending. Dispositions that
+/// cannot be read note nothing, so a signal that the process may catch or ignore
+/// is never delivered twice.
+fn note_bit(
+    signal: c_int,
+    code: c_int,
+    sender: pid_t,
+    process: pid_t,
+    dispositions: io::Result<(u64, u64)>,
+) -> Option<u64> {
+    let bit = signal_bit(signal)?;
+    if code != libc::SI_USER || sender == process || !ends_by_default(signal) {
+        return None;
+    }
+    let (caught, ignored) = dispositions.ok()?;
+    ((caught | ignored) & bit == 0).then_some(bit)
 }
 
 /// Whether a wait status reports the end of a thread.
@@ -661,9 +871,14 @@ impl<'a> Tree<'a> {
                 first_reads: FirstReads::new(),
                 unknown_system_calls: BTreeSet::new(),
                 connections: BTreeSet::new(),
+                denial: None,
                 tree: None,
             },
             processes: None,
+            network: NetworkAccess::AllowAll,
+            handles: BTreeMap::new(),
+            delivered: BTreeMap::new(),
+            noters: BTreeMap::new(),
         })
     }
 
@@ -760,8 +975,13 @@ impl<'a> Tree<'a> {
             mut call,
             caller,
             before_writes,
+            socket,
+            protocol,
             ..
         } = pending;
+        // The copy of the socket of an allowed network call lives until the
+        // call returns, and is closed now.
+        drop(socket);
         let thread = sys::Thread(pid);
         call.loaded(result, &thread);
         if !decode::Call::failed(result) {
@@ -778,7 +998,18 @@ impl<'a> Tree<'a> {
                 self.outcome.first_reads.note_before_write_at(&path);
             }
         }
-        let connections = call.connections(result);
+        // In `Allow`, the IPv4 and IPv6 connections carry the protocol of the
+        // socket that the loop learned at the entry.
+        let connections: Vec<_> = call
+            .connections(result)
+            .into_iter()
+            .map(|connection| {
+                match connection {
+                    Connection::Ip(address, None) => Connection::Ip(address, protocol),
+                    other => other,
+                }
+            })
+            .collect();
         if let (Some(processes), Some(caller)) = (self.processes.as_mut(), caller) {
             processes.connect(caller, connections.iter().cloned());
         }
@@ -824,6 +1055,9 @@ impl<'a> Tree<'a> {
         // Every thread has been collected; an ID left behind is one whose
         // disappearance the loop could not read, and must never be signaled.
         self.tracees.clear();
+        self.handles.clear();
+        self.delivered.clear();
+        self.noters.clear();
         lock(self.live)?.clear();
         Ok(())
     }
@@ -858,6 +1092,12 @@ impl<'a> Tree<'a> {
         status: c_int,
     ) {
         let tracee = self.tracees.remove(&pid);
+        // The exit of the thread that leads a process, which Linux reports last,
+        // ends the process, and its descriptor and the signals noted for it go
+        // with it.
+        self.handles.remove(&pid);
+        self.forget_notes(pid);
+        self.noters.remove(&pid);
         let announced = tracee.as_ref().is_some_and(|tracee| tracee.announced);
         if !announced {
             self.exited_unannounced.insert(pid);
@@ -920,6 +1160,13 @@ impl<'a> Tree<'a> {
             }
             self.adopt(pid, Tracee::new(true, false), process == Some(pid))?;
         }
+        // The thread survived any signal that the loop delivered to it. An `exec`
+        // stop is reported under the ID of the process's leader, which another
+        // thread's `exec` may have killed, so its handling decides with the ID of
+        // the thread that ran the `exec`.
+        if !(signal == libc::SIGTRAP && event == libc::PTRACE_EVENT_EXEC) {
+            self.survived(pid);
+        }
         if signal == libc::SIGTRAP && event != 0 {
             return self.event_stop(pid, event);
         }
@@ -942,15 +1189,104 @@ impl<'a> Tree<'a> {
         // for its process, and the request fails without losing it. A thread that
         // took over the ID in its `exec` refuses the request too, until the loop
         // collects its `exec` stop.
-        match sys::has_signal_info(pid) {
-            // A signal-delivery stop: deliver the signal.
-            Ok(true) => self.resume(pid, signal),
+        match sys::signal_info(pid) {
+            // A signal-delivery stop: deliver the signal, noting it first when an
+            // `exec` could drop it.
+            Ok(Some(info)) => {
+                self.note_delivery(pid, signal, &info)?;
+                self.resume(pid, signal)
+            },
             // A group stop: let the thread continue, since with `PTRACE_TRACEME`
             // the loop could not learn when `SIGCONT` ends the stop (see the
             // module's "Signals").
-            Ok(false) => self.resume(pid, 0),
+            Ok(None) => self.resume(pid, 0),
             Err(error) => unless_vanished(Err(error)),
         }
+    }
+
+    /// Note `signal`, which the loop is about to deliver to the thread `pid` in a
+    /// signal-delivery stop with the signal information `info`, for its process,
+    /// when the process would end at it and an `exec` by another of its threads
+    /// could drop it ([`note_bit`]).
+    ///
+    /// The thread is in a stop, so its ID still names it; when its process cannot
+    /// be read, the thread is taken to lead its process if its ID is a live process
+    /// ID, and is otherwise gone, and its stop, still in place, queued the signal
+    /// again for its process.
+    fn note_delivery(
+        &mut self,
+        pid: pid_t,
+        signal: c_int,
+        info: &libc::siginfo_t,
+    ) -> io::Result<()> {
+        if info.si_code != libc::SI_USER {
+            return Ok(());
+        }
+        let process = match sys::thread_group(pid) {
+            Ok(process) => process,
+            Err(_) if lock(self.live)?.contains(pid) => pid,
+            Err(_) => return Ok(()),
+        };
+        // SAFETY: a signal with `SI_USER` carries the sender's process ID.
+        let sender = unsafe { info.si_pid() };
+        let Some(bit) = note_bit(
+            signal,
+            info.si_code,
+            sender,
+            process,
+            sys::signal_dispositions(pid),
+        ) else {
+            return Ok(());
+        };
+        *self.delivered.entry(process).or_default() |= bit;
+        self.noters.insert(pid, process);
+        Ok(())
+    }
+
+    /// Forget the notes of the process of the thread `pid`, which reached a stop
+    /// after the loop delivered a noted signal to it: the signal did not end the
+    /// process, so no `exec` dropped it.
+    fn survived(
+        &mut self,
+        pid: pid_t,
+    ) {
+        if let Some(process) = self.noters.remove(&pid) {
+            self.forget_notes(process);
+        }
+    }
+
+    /// Forget the signals noted for the process `process`.
+    fn forget_notes(
+        &mut self,
+        process: pid_t,
+    ) {
+        self.delivered.remove(&process);
+        self.noters.retain(|_, noted| *noted != process);
+    }
+
+    /// Send again to the process `pid`, whose thread that runs under the process ID
+    /// is in its `exec` stop, the signals that the loop delivered to the process
+    /// and that the `exec` dropped ([`Tree::note_delivery`]), before the new
+    /// program runs, and forget them.
+    ///
+    /// The thread is in a stop that the loop has seen and not resumed, so the
+    /// process ID, which is in the live set, still names the process. A signal that
+    /// is still pending, because a thread killed in its stop queued it again,
+    /// merges with the one sent now, so the program receives it once.
+    fn send_again(
+        &mut self,
+        pid: pid_t,
+    ) -> io::Result<()> {
+        let Some(signals) = self.delivered.remove(&pid) else {
+            return Ok(());
+        };
+        self.forget_notes(pid);
+        for signal in 1..=STANDARD_SIGNALS {
+            if signal_bit(signal).is_some_and(|bit| signals & bit != 0) {
+                unless_vanished(sys::kill(pid, signal))?;
+            }
+        }
+        Ok(())
     }
 
     /// Handle the stop at the exit of a tracked system call: read the result,
@@ -971,14 +1307,82 @@ impl<'a> Tree<'a> {
                 .map(|registers| i64::from_ne_bytes(registers.rax.to_ne_bytes()));
             // A descriptor the call returned names the object it actually opened.
             pending.call.opened(result, &sys::Thread(pid));
+            self.check_peer(pid, &pending, result);
             self.finish(pid, pending, result);
         }
+        // A `connect` whose peer was not the allowed destination escalated just
+        // now.
+        if self.escalation.is_escalated() {
+            return self.kill(pid);
+        }
         unless_vanished(sys::resume(pid, 0))
+    }
+
+    /// Check the peer of an allowed `connect` that the thread `pid` made, in
+    /// [`NetworkAccess::Allow`], which returned `result`: when it returned 0 or
+    /// `EINPROGRESS`, `getpeername` on the copy of its socket, made at the
+    /// entry, must give the destination that the loop allowed
+    /// ([`kizz_trace::same_peer`]). A peer that differs is denied as
+    /// [`DenialReason::PeerMismatch`], with both addresses (see
+    /// [`Tree::report`]); a peer that cannot be read, other than with
+    /// `ENOTCONN`, or that is not an IPv4 or IPv6 address, is denied as
+    /// [`DenialReason::UninspectableSocket`], since the socket may have reached
+    /// another destination.
+    ///
+    /// `ENOTCONN`, which a TCP socket whose connection is still in progress
+    /// answers, proves no mismatch, nor does a `connect` that failed otherwise
+    /// or whose result is unknown: the check at the entry stands.
+    fn check_peer(
+        &mut self,
+        pid: pid_t,
+        pending: &Pending,
+        result: Option<i64>,
+    ) {
+        let (Some(socket), Some((approved, protocol))) = (&pending.socket, pending.approved) else {
+            return;
+        };
+        let in_progress = i64::from(libc::EINPROGRESS).wrapping_neg();
+        if result != Some(0) && result != Some(in_progress) {
+            return;
+        }
+        let (peer, reason) = match sys::peer_address(socket) {
+            Ok(Some(peer)) if kizz_trace::same_peer(approved, peer) => return,
+            Ok(Some(peer)) => (Some(peer), DenialReason::PeerMismatch),
+            Ok(None) => {
+                let detail = "the peer of the socket after `connect` is not an IPv4 or IPv6 \
+                              address"
+                    .to_owned();
+                (None, DenialReason::UninspectableSocket { detail })
+            },
+            Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => return,
+            Err(error) => {
+                let detail =
+                    format!("could not read the peer of the socket after `connect`: {error}");
+                (None, DenialReason::UninspectableSocket { detail })
+            },
+        };
+        let name = pending.call.name();
+        self.report(pid, name, Some(protocol), Some(approved), peer, reason);
     }
 
     /// Decode the tracked system call a thread is entering at a seccomp stop, and
     /// keep it until the call returns; with the process tree, also note the program
     /// that the thread's process runs, and the argument vector of an `exec`.
+    ///
+    /// In [`NetworkAccess::Deny`], a call that names an IPv4 or IPv6 destination
+    /// is denied instead (see [`Tree::deny`]): for `sendmmsg`, one such
+    /// destination among its messages denies the whole call. In
+    /// [`NetworkAccess::Allow`], such a call is denied unless the list allows
+    /// every destination of it on the protocol of its socket (see
+    /// [`Tree::check_network`]). A Unix socket denies nothing. The check fails
+    /// closed: a call whose destination could not be read (see
+    /// [`decode::Call::unread_destination`]), and a call whose registers could
+    /// not be read, which may be any tracked call, network calls included, are
+    /// denied too, with [`DenialReason::UnreadDestination`]. So is a send call to
+    /// an address of the unspecified family (see
+    /// [`decode::Call::unspecified_family`]), with
+    /// [`DenialReason::UnspecifiedFamily`]. With [`NetworkAccess::AllowAll`] the
+    /// call is only decoded.
     fn system_call_entry(
         &mut self,
         pid: pid_t,
@@ -989,6 +1393,21 @@ impl<'a> Tree<'a> {
             Err(error) if vanished(&error) => return,
             Err(error) => {
                 self.unreadable_registers(pid, &error);
+                if self.checks() {
+                    self.deny(
+                        pid,
+                        None,
+                        UNKNOWN_CALL,
+                        None,
+                        None,
+                        DenialReason::UnreadDestination {
+                            detail: format!(
+                                "could not read the registers of thread {pid} at a tracked \
+                                     system call: {error}"
+                            ),
+                        },
+                    );
+                }
                 return;
             },
         };
@@ -1000,6 +1419,21 @@ impl<'a> Tree<'a> {
             })
         else {
             return;
+        };
+        let Ok(inspected) = self.check_network(pid, registers, &call) else {
+            return;
+        };
+        // Only a `connect` gives its socket a peer, which must be the one
+        // destination that the loop allowed.
+        let (socket, approved, protocol) = match inspected {
+            Some((socket, protocol)) => {
+                let approved = (call.name() == "connect")
+                    .then(|| call.destinations().next())
+                    .flatten()
+                    .map(|destination| (destination, protocol));
+                (Some(socket), approved, Some(protocol))
+            },
+            None => (None, None, None),
         };
         let (caller, vector) = if self.processes.is_some() {
             (
@@ -1020,6 +1454,9 @@ impl<'a> Tree<'a> {
             caller,
             arguments: vector,
             before_writes,
+            socket,
+            approved,
+            protocol,
         };
         let earlier = self
             .tracees
@@ -1030,6 +1467,186 @@ impl<'a> Tree<'a> {
             // is handled, and is recorded as one whose result is unknown.
             self.finish(pid, earlier, None);
         }
+    }
+
+    /// Whether the loop checks network calls: in [`NetworkAccess::Deny`] and
+    /// [`NetworkAccess::Allow`], not in [`NetworkAccess::AllowAll`].
+    const fn checks(&self) -> bool {
+        !matches!(self.network, NetworkAccess::AllowAll)
+    }
+
+    /// Check the network call `call` that the thread `pid` is entering, with the
+    /// `registers` that the loop read at its seccomp stop, as the request's
+    /// network access says, and deny it (see [`Tree::deny`]) when it is not
+    /// allowed: return `Err` for a denied call, and otherwise, in
+    /// [`NetworkAccess::Allow`], the copy of the call's socket, which lives
+    /// until the call returns, with the socket's protocol.
+    ///
+    /// A call that names no IPv4 or IPv6 destination, and whose destination and
+    /// family are known, is not governed and makes no extra system call; nor
+    /// does any call in [`NetworkAccess::AllowAll`]. A governed call's socket is
+    /// inspected first (see [`Tree::inspect`]), so that every denial of it names
+    /// the socket's protocol when the loop learned it. Then:
+    ///
+    /// * In [`NetworkAccess::Deny`], the first IPv4 or IPv6 destination is denied as
+    ///   [`DenialReason::NotAllowed`]; a destination that could not be read as
+    ///   [`DenialReason::UnreadDestination`]; the unspecified family as
+    ///   [`DenialReason::UnspecifiedFamily`].
+    /// * In [`NetworkAccess::Allow`], a destination that could not be read and the
+    ///   unspecified family are denied first, the same way; then a socket that could not
+    ///   be inspected is denied as [`DenialReason::UninspectableSocket`], with the first
+    ///   destination; then the first destination that [`kizz_trace::AllowList::allows`]
+    ///   refuses on the socket's protocol is denied as [`DenialReason::NotAllowed`]: for
+    ///   `sendmmsg`, one refused message denies the whole call. A UDP `connect` allowed
+    ///   only as glibc's probe ([`kizz_trace::AllowMatch::Probe`]) has its socket shut
+    ///   down for writing, for good, before it runs; a failed shutdown is denied as
+    ///   [`DenialReason::UninspectableSocket`].
+    fn check_network(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+    ) -> Result<Option<(OwnedFd, Protocol)>, Denied> {
+        let first = call.destinations().next();
+        let unread = call.unread_destination();
+        let unspecified = call.unspecified_family();
+        if !self.checks() || (first.is_none() && unread.is_none() && !unspecified) {
+            return Ok(None);
+        }
+        // A governed call is a `connect`, `sendto`, `sendmsg` or `sendmmsg`,
+        // whose first argument is the socket; the kernel reads it as an `int`.
+        let fd = c_int::from_ne_bytes(
+            u32::try_from(registers.rdi & u64::from(u32::MAX))
+                .unwrap_or_default()
+                .to_ne_bytes(),
+        );
+        let inspected = self.inspect(pid, fd);
+        let protocol = inspected.as_ref().ok().map(|(_, protocol)| *protocol);
+        let name = call.name();
+        let allow = match &self.network {
+            NetworkAccess::AllowAll => return Ok(None),
+            NetworkAccess::Deny => None,
+            NetworkAccess::Allow(list) => Some(Arc::clone(list)),
+        };
+        if allow.is_none()
+            && let Some(destination) = first
+        {
+            let reason = DenialReason::NotAllowed;
+            self.deny(
+                pid,
+                Some(registers),
+                name,
+                protocol,
+                Some(destination),
+                reason,
+            );
+            return Err(Denied);
+        }
+        if let Some(problem) = unread {
+            let reason = DenialReason::UnreadDestination {
+                detail: problem.to_owned(),
+            };
+            self.deny(pid, Some(registers), name, protocol, None, reason);
+            return Err(Denied);
+        }
+        if unspecified {
+            let reason = DenialReason::UnspecifiedFamily;
+            self.deny(pid, Some(registers), name, protocol, None, reason);
+            return Err(Denied);
+        }
+        let Some(list) = allow else {
+            return Ok(None);
+        };
+        let (socket, protocol) = match inspected {
+            Ok(inspected) => inspected,
+            Err(detail) => {
+                let reason = DenialReason::UninspectableSocket { detail };
+                self.deny(pid, Some(registers), name, None, first, reason);
+                return Err(Denied);
+            },
+        };
+        let kind = if name == "connect" {
+            CallKind::Connect
+        } else {
+            CallKind::Send
+        };
+        let mut probe = false;
+        for destination in call.destinations() {
+            match list.matches(kind, Some(protocol), destination) {
+                Some(AllowMatch::Exact) => {},
+                Some(AllowMatch::Probe) => probe = true,
+                None => {
+                    let reason = DenialReason::NotAllowed;
+                    self.deny(
+                        pid,
+                        Some(registers),
+                        name,
+                        Some(protocol),
+                        Some(destination),
+                        reason,
+                    );
+                    return Err(Denied);
+                },
+            }
+        }
+        // A UDP `connect` allowed only as glibc's probe must leave a socket that
+        // sends nothing, since later sends on a connected socket are not
+        // stopped. Shutting it down for writing before the call runs leaves no
+        // window for another thread; if that fails, the call is denied.
+        if probe && let Err(error) = sys::stop_sending(&socket) {
+            let detail = format!("could not stop descriptor {fd} from sending: {error}");
+            let reason = DenialReason::UninspectableSocket { detail };
+            self.deny(pid, Some(registers), name, Some(protocol), first, reason);
+            return Err(Denied);
+        }
+        Ok(Some((socket, protocol)))
+    }
+
+    /// Inspect the socket `fd` of the thread `pid`: copy it into this process
+    /// with `pidfd_getfd`, through the process descriptor of the thread's
+    /// process, which the loop opens at the first inspection in that process and
+    /// keeps until the process ends; check that the copy is the thread's own
+    /// descriptor, which it is not when the thread has a descriptor table of its
+    /// own; and read the socket's protocol with `SO_PROTOCOL`. Return the copy
+    /// and the protocol, or what failed, for a denial that fails closed.
+    fn inspect(
+        &mut self,
+        pid: pid_t,
+        fd: c_int,
+    ) -> Result<(OwnedFd, Protocol), String> {
+        let process = sys::thread_group(pid)
+            .map_err(|error| format!("could not read the process of thread {pid}: {error}"))?;
+        let handle = match self.handles.entry(process) {
+            btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            btree_map::Entry::Vacant(entry) => {
+                // The process is a tracee that the loop has not collected, so its
+                // ID still names it.
+                let handle = sys::process_handle(process).map_err(|error| {
+                    format!("could not open a process descriptor of process {process}: {error}")
+                })?;
+                entry.insert(handle)
+            },
+        };
+        let copy = sys::copy_descriptor(handle, fd).map_err(|error| {
+            format!("could not copy descriptor {fd} of process {process}: {error}")
+        })?;
+        match sys::same_object(&copy, pid, fd) {
+            Ok(true) => {},
+            Ok(false) => {
+                return Err(format!(
+                    "descriptor {fd} of process {process} is not that of thread {pid}"
+                ));
+            },
+            Err(error) => {
+                return Err(format!(
+                    "could not compare descriptor {fd} of thread {pid} with its copy: {error}"
+                ));
+            },
+        }
+        let number = sys::socket_protocol(&copy).map_err(|error| {
+            format!("could not read the protocol of descriptor {fd} of process {process}: {error}")
+        })?;
+        Ok((copy, Protocol::from_number(number)))
     }
 
     /// Follow a thread or process that the thread `creator` just created at an
@@ -1147,11 +1764,19 @@ impl<'a> Tree<'a> {
                     }
                 }
                 self.exec_started(pid, former);
+                // The thread that ran the `exec` survived any signal that the loop
+                // delivered to it.
+                self.survived(former);
+                // The process lived on in the new program, so Linux dropped every
+                // signal that the loop delivered to it and that would have ended
+                // it; the new program receives them before it runs.
+                self.send_again(pid)?;
             },
             libc::PTRACE_EVENT_SECCOMP if !escalated => self.seccomp_stop(pid, message),
             _ => {},
         }
-        if escalated {
+        // A call that the loop denied at this stop escalated just now.
+        if escalated || self.escalation.is_escalated() {
             return self.kill(pid);
         }
         self.resume(pid, 0)
@@ -1233,13 +1858,18 @@ impl<'a> Tree<'a> {
     /// decoded, and the thread is resumed to its exit. A call that can make the
     /// trace incomplete is judged, and a native call that the tracer does not know
     /// is noted, at its entry only. A non-native call marks the run as incompletely
-    /// traced.
+    /// traced; in [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`], one that
+    /// is a network call, as [`non_native_network_call`] tells, is also denied,
+    /// with [`DenialReason::NonNativeCall`], no protocol and no destination, since
+    /// the loop does not read its arguments. One whose registers cannot be read
+    /// may be a network call, so in those modes it is denied too, with
+    /// [`DenialReason::UnreadDestination`].
     fn seccomp_stop(
         &mut self,
         pid: pid_t,
         data: c_ulong,
     ) {
-        let interface = match u16::try_from(data) {
+        let (kind, interface) = match u16::try_from(data) {
             Ok(filter::DATA_TRACKED) => {
                 self.system_call_entry(pid);
                 return;
@@ -1252,25 +1882,199 @@ impl<'a> Tree<'a> {
                 self.unknown_entry(pid);
                 return;
             },
-            Ok(filter::DATA_FOREIGN_ARCH) => "the 32-bit `int 0x80` interface",
-            Ok(filter::DATA_X32) => "the x32 interface",
+            Ok(filter::DATA_FOREIGN_ARCH) => {
+                (filter::DATA_FOREIGN_ARCH, "the 32-bit `int 0x80` interface")
+            },
+            Ok(filter::DATA_X32) => (filter::DATA_X32, "the x32 interface"),
             Ok(_) | Err(_) => return,
         };
-        if self.outcome.incomplete.is_some() && self.processes.is_none() {
+        let checks = self.checks();
+        let marks = self.outcome.incomplete.is_none() || self.processes.is_some();
+        if !checks && !marks {
             return;
         }
-        let call = match sys::registers(pid) {
-            Ok(registers) => {
+        let registers = sys::registers(pid);
+        let call = registers.as_ref().map_or_else(
+            |_| "a system call".to_owned(),
+            |registers| {
                 format!(
                     "system call {}",
                     registers.orig_rax & !c_ulong::from(filter::X32_SYSCALL_BIT)
                 )
             },
-            Err(_) => "a system call".to_owned(),
+        );
+        if marks {
+            self.incomplete(self.current(pid), IncompleteReason::NonNativeSystemCall {
+                detail: format!("process {pid} made {call} through {interface}"),
+            });
+        }
+        if !checks {
+            return;
+        }
+        match registers {
+            Ok(registers) => {
+                if let Some(name) = non_native_network_call(kind, registers.orig_rax, registers.rbx)
+                {
+                    self.deny(
+                        pid,
+                        Some(registers),
+                        name,
+                        None,
+                        None,
+                        DenialReason::NonNativeCall {
+                            detail: format!("`{name}` as {call} through {interface}"),
+                        },
+                    );
+                }
+            },
+            // A thread that vanished makes no call.
+            Err(error) if vanished(&error) => {},
+            Err(error) => {
+                self.deny(
+                    pid,
+                    None,
+                    UNKNOWN_CALL,
+                    None,
+                    None,
+                    DenialReason::UnreadDestination {
+                        detail: format!(
+                            "could not read the registers of thread {pid} at a system call through \
+                         {interface}: {error}"
+                        ),
+                    },
+                );
+            },
+        }
+    }
+
+    /// Deny the network call `system_call` on a socket of `protocol`, or of a
+    /// protocol that the loop did not learn when it is `None`, to `destination`,
+    /// or to a destination that the loop does not know when it is `None`, that the
+    /// thread `pid` is entering, with the `registers` that the loop read at the
+    /// call's seccomp stop, or `None` when it could not read them: skip the call,
+    /// so it returns
+    /// `EACCES` without running, note the first denial of the run, and with the
+    /// process tree also attribute it to the program that the thread's process
+    /// runs; then escalate, so the loop kills the thread at once, and every live
+    /// process with it (see [`Tree::kill`]).
+    ///
+    /// The program of the denial is the one that the process tree attributes the
+    /// call to, and otherwise the target of `/proc/<pid>/exe`, or `None` when
+    /// neither is known.
+    fn deny(
+        &mut self,
+        pid: pid_t,
+        registers: Option<libc::user_regs_struct>,
+        system_call: &str,
+        protocol: Option<Protocol>,
+        destination: Option<SocketAddr>,
+        reason: DenialReason,
+    ) {
+        // When the registers cannot be read or written, the call still does not
+        // run: the loop does not resume the thread, and the kernel runs no call
+        // for a thread that the `SIGKILL` of the escalation reaches at this stop.
+        if let Some(mut registers) = registers {
+            // A call number of -1 makes the kernel skip the call, which then
+            // returns the value of `rax`.
+            registers.orig_rax = c_ulong::MAX;
+            registers.rax =
+                u64::from_ne_bytes(i64::from(libc::EACCES).wrapping_neg().to_ne_bytes());
+            drop(sys::set_registers(pid, &registers));
+        }
+        self.report(pid, system_call, protocol, destination, None, reason);
+    }
+
+    /// Note the denial of the network call `system_call` that the thread `pid`
+    /// made, on a socket of `protocol` to `destination`, each `None` when the
+    /// loop does not know it, and that reached `peer` instead, when it did:
+    /// note it as the first denial of the run, and with the process tree also
+    /// attribute it to the program that the thread's process runs; then
+    /// escalate, so the loop kills the thread at once, and every live process
+    /// with it (see [`Tree::kill`]).
+    ///
+    /// The program of the denial is the one that the process tree attributes the
+    /// call to, and otherwise the target of `/proc/<pid>/exe`, or `None` when
+    /// neither is known.
+    fn report(
+        &mut self,
+        pid: pid_t,
+        system_call: &str,
+        protocol: Option<Protocol>,
+        destination: Option<SocketAddr>,
+        peer: Option<SocketAddr>,
+        reason: DenialReason,
+    ) {
+        let caller = self.current(pid);
+        let attributed = match (self.processes.as_ref(), caller) {
+            (Some(processes), Some(caller)) => processes.path(caller).cloned(),
+            _ => None,
         };
-        self.incomplete(self.current(pid), IncompleteReason::NonNativeSystemCall {
-            detail: format!("process {pid} made {call} through {interface}"),
-        });
+        if self.outcome.denial.is_none() || attributed.is_some() {
+            let process = sys::thread_group(pid).unwrap_or(pid);
+            let denial = NetworkDenial {
+                system_call: system_call.to_owned(),
+                protocol,
+                destination,
+                peer,
+                program: attributed.or_else(|| sys::executable(pid)),
+                pid: u32::try_from(process).unwrap_or_default(),
+                reason,
+            };
+            if let (Some(processes), Some(caller)) = (self.processes.as_mut(), caller) {
+                processes.deny(caller, denial.clone());
+            }
+            self.outcome.denial.get_or_insert(denial);
+        }
+        self.escalation.escalate();
+    }
+}
+
+/// The name of the network call that a non-native system call is, through the
+/// interface that the filter's return data `kind` names, with the call `number`
+/// and the first argument `first` as the registers hold them; or `None` for any
+/// other call.
+///
+/// The calls are those that the loop checks natively, `connect`, `sendto`,
+/// `sendmsg` and `sendmmsg`: through `socketcall` or directly on the 32-bit
+/// interface, and by their x32 numbers, the 64-bit ones included. A `sendto`
+/// without an address counts too, since the loop does not read the arguments.
+fn non_native_network_call(
+    kind: u16,
+    number: c_ulong,
+    first: c_ulong,
+) -> Option<&'static str> {
+    /// The 32-bit `socketcall`, whose first argument selects the socket call.
+    const SOCKETCALL: c_ulong = 102;
+    let low = number & c_ulong::from(u32::MAX);
+    match kind {
+        filter::DATA_FOREIGN_ARCH => {
+            match low {
+                SOCKETCALL => {
+                    match first & c_ulong::from(u32::MAX) {
+                        3 => Some("connect"),
+                        11 => Some("sendto"),
+                        16 => Some("sendmsg"),
+                        20 => Some("sendmmsg"),
+                        _ => None,
+                    }
+                },
+                362 => Some("connect"),
+                369 => Some("sendto"),
+                370 => Some("sendmsg"),
+                345 => Some("sendmmsg"),
+                _ => None,
+            }
+        },
+        filter::DATA_X32 => {
+            match low & !c_ulong::from(filter::X32_SYSCALL_BIT) {
+                42 => Some("connect"),
+                44 => Some("sendto"),
+                46 | 518 => Some("sendmsg"),
+                307 | 538 => Some("sendmmsg"),
+                _ => None,
+            }
+        },
+        _ => None,
     }
 }
 
@@ -1288,12 +2092,13 @@ const fn arguments(registers: &libc::user_regs_struct) -> decode::Arguments {
 }
 
 /// Follow the tree whose first process is `root` until all of it has exited, and
-/// with `tree`, the request that the first process runs, keep its process tree.
+/// with `tree`, the request that the first process runs, keep its process tree;
+/// check the tree's IPv4 and IPv6 network calls as `network` says.
 ///
 /// `root` must be a resumed tracee, and the only child, of the calling thread.
 /// Until `escalation` is set, the loop follows the tree in full, also during the
 /// grace period after cancellation; once it is set, every thread the loop sees is
-/// killed.
+/// killed. A network call that the loop denies sets it.
 ///
 /// # Errors
 ///
@@ -1306,8 +2111,10 @@ pub(crate) fn follow(
     live: &LiveProcesses,
     escalation: &Escalation,
     tree: Option<&RunRequest>,
+    network: &NetworkAccess,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
+    followed.network = network.clone();
     if let Some(request) = tree {
         followed.keep_processes(request);
     }
@@ -1373,7 +2180,9 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use kizz_trace::{AbsolutePath, Cancellation, CaptureMode, EchoSink, RunRequest};
+    use kizz_trace::{
+        AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, RunRequest,
+    };
     use libc::c_long;
 
     use super::*;
@@ -1396,6 +2205,9 @@ mod tests {
     /// How long a test waits for a second delivery of a signal that must arrive
     /// once, or for a delivery that must not arrive.
     const SETTLE: Duration = Duration::from_millis(300);
+
+    /// A signal handler that does nothing.
+    extern "C" fn do_nothing(_signal: c_int) {}
 
     /// Suspend the calling thread for good.
     fn pause_forever() -> ! {
@@ -1485,6 +2297,38 @@ mod tests {
                 }
                 pause_forever();
             },
+            Some(mode @ ("dropped-default" | "dropped-caught" | "dropped-ignored")) => {
+                // The process acts on `SIGINT` as the mode says, and a thread that
+                // does not lead it waits to run `exec` until the test releases it.
+                let action = match mode {
+                    "dropped-caught" => {
+                        let handler: extern "C" fn(c_int) = do_nothing;
+                        handler as libc::sighandler_t
+                    },
+                    "dropped-ignored" => libc::SIG_IGN,
+                    _ => libc::SIG_DFL,
+                };
+                // SAFETY: the action is the default or ignore action, or a handler
+                // that does nothing, which is async-signal-safe.
+                let previous = unsafe { libc::signal(libc::SIGINT, action) };
+                assert_ne!(previous, libc::SIG_ERR, "could not set the SIGINT action");
+                drop(thread::spawn(exec_when_released));
+                mark_ready();
+                pause_forever();
+            },
+            Some("broken-pipe") => {
+                // Rust starts every program with `SIGPIPE` ignored; the helper
+                // restores the default action and writes to a pipe whose read end
+                // it closed, so the kernel raises `SIGPIPE`, which ends it.
+                // SAFETY: restoring the default action has no requirements.
+                let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+                assert_ne!(previous, libc::SIG_ERR, "could not set the SIGPIPE action");
+                let (read, write) = sys::pipe().unwrap();
+                drop(read);
+                let mut write = fs::File::from(write);
+                let error = write.write_all(b"x").unwrap_err();
+                panic!("the write to a closed pipe did not end the helper: {error}");
+            },
             Some("escape") => {
                 // The child leaves the session and the process group of the first
                 // process, makes the tracked call that tells the test that it is
@@ -1544,6 +2388,7 @@ mod tests {
             echo: false,
             tree: false,
             terminal: false,
+            network: NetworkAccess::AllowAll,
         }
     }
 
@@ -2198,6 +3043,273 @@ mod tests {
         interrupt_meets_non_leader_exec(Taker::Thread);
     }
 
+    /// How the helper of [`interrupt_dropped_by_exec`] acts on `SIGINT`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Disposition {
+        /// The default action, which ends the process.
+        Default,
+        /// A handler.
+        Caught,
+        /// The ignore action.
+        Ignored,
+    }
+
+    /// Trace a helper that acts on `SIGINT` as `disposition` says and has a thread
+    /// that does not lead its process and waits to run `exec`, interrupt it, sent
+    /// to the whole process or, with `to_thread`, to its leader alone, and follow
+    /// it by hand until a thread stops to receive the interrupt. The loop notes the
+    /// interrupt as it does before it delivers a signal, and then resumes the
+    /// thread without it, as Linux drops it when another thread's `exec` begins
+    /// just after the thread was resumed with it; the waiting thread then runs
+    /// `exec`, which succeeds, and the loop handles its `exec` stop.
+    ///
+    /// Linux cannot be made to drop the signal on purpose: the window lies between
+    /// two kernel steps of the resumed thread, with no stop in between, so the
+    /// test drops it in its place, which the process cannot tell apart.
+    ///
+    /// An interrupt sent to the whole process that it neither catches nor ignores
+    /// must reach the program that the `exec` started, which ends at it. Any other
+    /// is not noted and not sent again: the program receives no `SIGINT`, and
+    /// runs until the test kills it.
+    fn interrupt_dropped_by_exec(
+        disposition: Disposition,
+        to_thread: bool,
+    ) {
+        let mode = match disposition {
+            Disposition::Default => "dropped-default",
+            Disposition::Caught => "dropped-caught",
+            Disposition::Ignored => "dropped-ignored",
+        };
+        let traced = trace_gated_helper(mode);
+        let root = traced.root;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(root, &live, &escalation).unwrap();
+        let (ready, status) =
+            drive_until(&mut tree, &live, "sign that it is ready", |pid, status| {
+                is_event_stop(status, libc::PTRACE_EVENT_SECCOMP)
+                    && sys::registers(pid).is_ok_and(|registers| {
+                        c_long::try_from(registers.orig_rax) == Ok(libc::SYS_chdir)
+                    })
+            });
+        tree.handle(ready, status).unwrap();
+        if to_thread {
+            // SAFETY: `tgkill` has no memory-safety requirements; the leader is a
+            // live thread of the traced helper, which the loop has not collected.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_tgkill,
+                    c_long::from(root),
+                    c_long::from(root),
+                    c_long::from(libc::SIGINT),
+                )
+            };
+            assert_eq!(ret, 0, "could not interrupt the leader");
+        } else {
+            interrupt_all(&live).unwrap();
+        }
+        let (taker, _) = drive_until(&mut tree, &live, "stop for the interrupt", |_, status| {
+            libc::WIFSTOPPED(status)
+                && libc::WSTOPSIG(status) == libc::SIGINT
+                && sys::stop_event(status) == 0
+        });
+        let info = sys::signal_info(taker).unwrap().unwrap();
+        tree.note_delivery(taker, libc::SIGINT, &info).unwrap();
+        let noted = disposition == Disposition::Default && !to_thread;
+        assert_eq!(
+            tree.delivered
+                .get(&root)
+                .is_some_and(|signals| signals & INTERRUPT_BIT != 0),
+            noted,
+            "the interrupt was noted wrongly"
+        );
+        tree.resume(taker, 0).unwrap();
+        traced.gate.as_ref().unwrap().write_all(b"x").unwrap();
+        let (_, exec) = drive_until(&mut tree, &live, "exec", |pid, status| {
+            pid == root
+                && is_event_stop(status, libc::PTRACE_EVENT_EXEC)
+                && sys::event_message(pid)
+                    .and_then(message_pid)
+                    .is_ok_and(|former| former != pid)
+        });
+        tree.handle(root, exec).unwrap();
+        assert!(
+            !tree.delivered.contains_key(&root),
+            "the notes outlived the exec"
+        );
+        if noted {
+            finish_cancelled(tree, &live, &traced, &[], libc::SIGINT);
+            return;
+        }
+        // The program runs on and never stops for a `SIGINT`.
+        let settled = Instant::now().checked_add(SETTLE).unwrap();
+        while Instant::now() < settled {
+            let known: Vec<pid_t> = tree.tracees.keys().copied().collect();
+            for pid in known {
+                if let Some(status) = pending_known(&live, pid) {
+                    assert!(
+                        !(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGINT),
+                        "the interrupt was sent again"
+                    );
+                    tree.handle(pid, status).unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(shared_pending(root) & INTERRUPT_BIT, 0);
+        assert!(!has_exited(root), "the program ended without a signal");
+        escalation.escalate();
+        kill_all(&live).unwrap();
+        finish_cancelled(tree, &live, &traced, &[], libc::SIGKILL);
+    }
+
+    #[test]
+    fn an_interrupt_that_an_exec_drops_reaches_the_new_program() {
+        interrupt_dropped_by_exec(Disposition::Default, false);
+    }
+
+    #[test]
+    fn a_caught_interrupt_is_not_sent_again_after_an_exec() {
+        interrupt_dropped_by_exec(Disposition::Caught, false);
+    }
+
+    #[test]
+    fn an_ignored_interrupt_is_not_sent_again_after_an_exec() {
+        interrupt_dropped_by_exec(Disposition::Ignored, false);
+    }
+
+    #[test]
+    fn an_interrupt_sent_to_one_thread_is_not_sent_again_after_an_exec() {
+        interrupt_dropped_by_exec(Disposition::Default, true);
+    }
+
+    #[test]
+    fn only_standard_signals_that_end_a_process_have_a_bit() {
+        assert_eq!(signal_bit(libc::SIGINT), Some(INTERRUPT_BIT));
+        assert_eq!(signal_bit(STANDARD_SIGNALS), Some(1 << 30));
+        assert_eq!(signal_bit(0), None);
+        assert_eq!(signal_bit(32), None);
+        assert!(ends_by_default(libc::SIGTERM));
+        assert!(!ends_by_default(libc::SIGCHLD));
+        assert!(!ends_by_default(libc::SIGCONT));
+        assert!(!ends_by_default(libc::SIGTSTP));
+    }
+
+    #[test]
+    fn only_a_signal_known_to_end_the_process_from_another_process_is_noted() {
+        let other = 7;
+        let process = 9;
+        let none = || Ok((0, 0));
+        let int = libc::SIGINT;
+        let user = libc::SI_USER;
+        assert_eq!(
+            note_bit(int, user, other, process, none()),
+            Some(INTERRUPT_BIT)
+        );
+        // The kernel raises `SIGPIPE` and `SIGXFSZ` as the process's own `kill`.
+        assert_eq!(note_bit(int, user, process, process, none()), None);
+        assert_eq!(
+            note_bit(libc::SIGPIPE, user, process, process, none()),
+            None
+        );
+        // Sent to one thread alone.
+        assert_eq!(note_bit(int, libc::SI_TKILL, other, process, none()), None);
+        // Caught, ignored, or with dispositions that cannot be read.
+        assert_eq!(
+            note_bit(int, user, other, process, Ok((INTERRUPT_BIT, 0))),
+            None
+        );
+        assert_eq!(
+            note_bit(int, user, other, process, Ok((0, INTERRUPT_BIT))),
+            None
+        );
+        let unreadable = || Err(io::Error::from_raw_os_error(libc::ESRCH));
+        assert_eq!(note_bit(int, user, other, process, unreadable()), None);
+        // A real-time signal, and one whose default action does not end the
+        // process.
+        assert_eq!(
+            note_bit(libc::SIGRTMIN(), user, other, process, none()),
+            None
+        );
+        assert_eq!(note_bit(libc::SIGCHLD, user, other, process, none()), None);
+    }
+
+    #[test]
+    fn a_noted_signal_is_forgotten_when_its_thread_stops_again() {
+        let traced = trace_gated_helper("dropped-default");
+        let root = traced.root;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(root, &live, &escalation).unwrap();
+        let (ready, status) =
+            drive_until(&mut tree, &live, "sign that it is ready", |pid, status| {
+                is_event_stop(status, libc::PTRACE_EVENT_SECCOMP)
+                    && sys::registers(pid).is_ok_and(|registers| {
+                        c_long::try_from(registers.orig_rax) == Ok(libc::SYS_chdir)
+                    })
+            });
+        tree.handle(ready, status).unwrap();
+        interrupt_all(&live).unwrap();
+        let (taker, _) = drive_until(&mut tree, &live, "stop for the interrupt", |_, status| {
+            libc::WIFSTOPPED(status)
+                && libc::WSTOPSIG(status) == libc::SIGINT
+                && sys::stop_event(status) == 0
+        });
+        let info = sys::signal_info(taker).unwrap().unwrap();
+        tree.note_delivery(taker, libc::SIGINT, &info).unwrap();
+        assert_eq!(tree.delivered.get(&root), Some(&INTERRUPT_BIT));
+        // The taker survives the delivery, as when the process changed its action
+        // after the loop read it, and stops again for a signal of its own.
+        tree.resume(taker, 0).unwrap();
+        // SAFETY: `tgkill` has no memory-safety requirements; the taker is a live
+        // thread of the traced helper, which the loop has not collected.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_tgkill,
+                c_long::from(root),
+                c_long::from(taker),
+                c_long::from(libc::SIGWINCH),
+            )
+        };
+        assert_eq!(ret, 0, "could not signal the taker");
+        let (_, again) = drive_until(&mut tree, &live, "stop for SIGWINCH", |pid, status| {
+            pid == taker && libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGWINCH
+        });
+        assert!(
+            tree.delivered.contains_key(&root),
+            "the note went too early"
+        );
+        tree.handle(taker, again).unwrap();
+        assert!(tree.delivered.is_empty(), "the note outlived a later stop");
+        assert!(tree.noters.is_empty(), "the taker stayed noted");
+        escalation.escalate();
+        kill_all(&live).unwrap();
+        finish_cancelled(tree, &live, &traced, &[], libc::SIGKILL);
+    }
+
+    #[test]
+    fn a_broken_pipe_is_not_noted() {
+        let traced = trace_helper("broken-pipe");
+        let root = traced.root;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(root, &live, &escalation).unwrap();
+        let (taker, status) = drive_until(&mut tree, &live, "stop for SIGPIPE", |_, status| {
+            libc::WIFSTOPPED(status)
+                && libc::WSTOPSIG(status) == libc::SIGPIPE
+                && sys::stop_event(status) == 0
+        });
+        let info = sys::signal_info(taker).unwrap().unwrap();
+        // The kernel raises it as if the process had sent it to itself.
+        assert_eq!(info.si_code, libc::SI_USER);
+        // SAFETY: a signal with `SI_USER` carries the sender's process ID.
+        assert_eq!(unsafe { info.si_pid() }, root);
+        tree.note_delivery(taker, libc::SIGPIPE, &info).unwrap();
+        assert!(tree.delivered.is_empty(), "the broken pipe was noted");
+        tree.handle(taker, status).unwrap();
+        finish_cancelled(tree, &live, &traced, &[], libc::SIGPIPE);
+    }
+
     #[test]
     fn a_cloned_thread_never_joins_the_live_set() {
         let traced = trace_helper("clone");
@@ -2792,5 +3904,32 @@ mod tests {
                 ),
             ]);
         }
+    }
+
+    /// The non-native network calls are the four checked calls on the 32-bit
+    /// interface, through `socketcall` or directly, and by their x32 numbers;
+    /// other calls, other `socketcall` operations and other interfaces are not.
+    #[test]
+    fn non_native_network_calls_are_told_by_their_numbers() {
+        use super::non_native_network_call as call;
+        let i386 = filter::DATA_FOREIGN_ARCH;
+        let x32 = filter::DATA_X32;
+        let bit = libc::c_ulong::from(filter::X32_SYSCALL_BIT);
+        assert_eq!(call(i386, 102, 3), Some("connect"));
+        assert_eq!(call(i386, 102, 11), Some("sendto"));
+        assert_eq!(call(i386, 102, 16), Some("sendmsg"));
+        assert_eq!(call(i386, 102, 20), Some("sendmmsg"));
+        assert_eq!(call(i386, 102, 1), None);
+        assert_eq!(call(i386, 362, 0), Some("connect"));
+        assert_eq!(call(i386, 369, 0), Some("sendto"));
+        assert_eq!(call(i386, 370, 0), Some("sendmsg"));
+        assert_eq!(call(i386, 345, 0), Some("sendmmsg"));
+        assert_eq!(call(i386, 4, 0), None);
+        assert_eq!(call(x32, bit + 42, 0), Some("connect"));
+        assert_eq!(call(x32, bit + 44, 0), Some("sendto"));
+        assert_eq!(call(x32, bit + 518, 0), Some("sendmsg"));
+        assert_eq!(call(x32, bit + 538, 0), Some("sendmmsg"));
+        assert_eq!(call(x32, bit + 39, 0), None);
+        assert_eq!(call(filter::DATA_TRACKED, 42, 0), None);
     }
 }

@@ -14,7 +14,7 @@ or under `kizz run --no-cache`.
 And a command whose previous result could not be cached, such as one that a signal killed, runs again.
 An explicit [`untraced = True`](@/reference/starlark.md#untraced) command also runs once per build,
 but its dependencies are not observed and its result is never reused across builds.
-Every command of a task marked [`interactive=true`](@/reference/kizz-md.md#interactive-true) is untraced and never cached:
+Every command of a task marked [`interactive`](@/reference/kizz-md.md#interactive) is untraced and never cached:
 it runs every time `kizz run` reaches it.
 Every time a command runs, kizz says why.
 
@@ -59,18 +59,34 @@ Each step's record is stored under a *step key*, a hash of everything that is kn
 
 A change to any of these makes a new key, which has no record yet, so the step runs.
 `always`, `stream`, `expect` and `network` are not in the key: they change what kizz does with a step, not what the command does.
+So `network` is not a dependency: changing it never runs a cached step again, and a cache hit runs nothing and checks nothing.
 Task options are not in it either.
+Neither are the addresses that the names of a `network` list resolve to,
+nor the DNS servers of [`--dns-server`](@/reference/command-line.md#dns-server) and `KIZZ_DNS_SERVERS`:
+changing them runs nothing again, and a cache hit looks no name up.
+Kizz looks names up only for a step whose cache check missed, just before its command starts,
+into a name cache in memory that the steps of one `kizz build` or `kizz run` share and that is never stored.
+Each address keeps the TTL of its answer, at least 30 seconds;
+a name whose answer is older than half its TTL is looked up again when a step needs it,
+and old addresses stay allowed until their own TTL has passed, so a step's list is the union of the unexpired answers,
+fixed when its command starts.
+[Names in rules](@/reference/starlark.md#names-in-rules) gives the details.
 
 Keys use the absolute directory of each task, not the directory where kizz started.
 So building deep in a tree and then several directories higher reuses the results already built below.
-Moving a project to a new path builds it again.
-Planned: output restoration, which would let a moved project reuse its entries ([planned features](@/guide/planned.md)).
+Moving a project to a new path builds it again; relocatable caches are [planned](@/guide/planned.md).
 
 ## The cache check
 
 For a step with a record, kizz compares every recorded path with the file system, concurrently.
 If everything matches, the step is a cache hit: `run()` returns the recorded exit status and output, and nothing runs.
-If anything differs, the step runs, and its explanation lists every difference.
+If every difference is on a pure output of the step
+(a regular file, directory, or symbolic link that the command wrote without reading, executing, listing,
+or observing extended attributes on it),
+kizz restores the missing or modified outputs from `<cache>/outputs/` instead of re-running the command, and reports `restored (N)`.
+Read-write files (such as source files edited in place by a formatter) are never overwritten from the cache;
+changing one re-runs the command.
+If any input, read-write path, or tracked machine state differs, the step runs, and its explanation lists every difference.
 
 A regular file that was read is compared like this:
 
@@ -205,7 +221,7 @@ ran because:
 ```
 
 A command that changes its own input on every run never settles:
-[the kizz.md page](@/guide/kizz-md.md#the-order-of-execution-and-passes) says how a build stops then.
+[the kizz.md page](@/guide/kizz-md.md#execution-order-passes-and-failure-handling) says how a build stops then.
 
 ## Specifying caching
 
@@ -296,9 +312,17 @@ or anything else that is not a file access.
 It also assumes that a command has no effect outside the files it writes, so a cache hit does not repeat an upload.
 Mark a command that breaks either assumption with `always = True`.
 
-* Kizz detects connections to the network and to Unix sockets, because what comes back is an input it cannot see.
-  It warns loudly about each connection when the command runs, naming the address or socket, and repeats it in the summary.
-  The result is still cached, and `kizz why` lists the step's connections.
+* A traced command's IPv4 and IPv6 network calls are denied by default, because what comes back is an input kizz cannot see.
+  The first one kills the command and stops the build, and the denied run stores nothing, so no result of it is ever cached.
+  A command that needs the network gets an allow-list, [`network = [...]`](@/reference/starlark.md#allow-lists),
+  of the destinations it reaches: kizz then denies anything else, the same way.
+  `network = True` allows any traffic and checks nothing.
+  Either way kizz records each connection, which `kizz why` lists, and caches the result as usual,
+  so mark the command `always = True` too if what comes back changes.
+  An [`untraced`](@/reference/starlark.md#untraced) command is not checked at all.
+* Connections to Unix sockets are not denied: kizz warns about each one, naming the socket,
+  unless the command sets `network = True`; a `network` list does not suppress the warning; the result is still cached,
+  and `kizz why` lists the step's connections.
 * A system call that the tracer does not know may have a meaning it cannot judge.
   Kizz warns about it by number, and the result is not cached unless `--cache-unknown-syscalls` is given.
 * Devices, FIFOs and sockets are compared by type only, never by what they deliver.
@@ -321,7 +345,7 @@ So its appearing, changing or disappearing never makes a task run again.
 The rule is not configurable: no option, no `kizz.md` setting and no [ignore pattern](#ignore) turns it on or off.
 A `.kizz.json` in any other directory, a subdirectory of the directory where kizz runs included, is an ordinary file.
 [The .kizz.json file](@/reference/kizz-json.md) describes the file,
-and [recommended usage](@/guide/recommended-usage.md#commit-kizz-json) how to use it.
+and [recommended usage](@/guide/recommended-usage.md#other-good-habits) how to use it.
 
 ## The cache identity
 
@@ -331,10 +355,37 @@ the machine architecture and the CPU model.
 If any of them differs later, kizz refuses to use the cache, names each value that differs, and exits with status 2.
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
 
+## Builds that share the cache
+
+Several builds and runs can use one cache at the same time, and none waits for another to finish.
+Each holds the cache lock only for moments: at its start, to copy the cache database into a clone of its own, and at its end,
+to merge its clone back.
+While its tasks run, a build reads and writes only its clone of the cache database,
+so a build starts from everything that was merged before it began;
+the fetched content and the stored outputs stay shared at the cache's root.
+When another command holds the lock, kizz says which process it waits for.
+
+The merge follows one rule: for each entry that the build wrote, the newest result wins,
+whether it is the build's own or one that another build merged in the meantime.
+A step record wins or loses whole, and an entry under a path that `kizz cache reset` reset after the build began is dropped.
+A wrong pick costs only a rerun, never a wrong result,
+because a step record is reused only when every input it recorded still matches the disk.
+
+* A build's or a run's results show in `kizz why`, and reach other builds and runs, once it has merged.
+* A build interrupted with Ctrl-C still merges.
+  A build that was killed or crashed leaves its clone, and the next build or run merges it.
+* A merge that fails leaves the build's exit status alone and prints, on standard error,
+  `this run's results were not merged into the cache yet:` and the reason; later builds and runs try again, three times in all,
+  and a clone of a cache that was since wiped with `kizz cache reset --all` is dropped with a notice.
+* `kizz cache clean` and `kizz cache reset` wait until no build or run is live.
+
+The cache does not make two builds in the same worktree safe: their commands still overwrite each other's files.
+[The clone and the merge](@/reference/command-line.md#the-clone-and-the-merge) gives every rule.
+
 ## Fetched content
 
 Remote modules and the files that `fetch()` brings in are kept in the fetch store, a part of the cache,
-under the same lock and the same [cache identity](#the-cache-identity) as every other record:
+with the same [cache identity](#the-cache-identity) as every other record:
 
 * A source record for each canonical URL holds what kizz last fetched from it: its content, its revision,
   what the next check compares, and when it was last checked successfully.
@@ -361,7 +412,8 @@ a fetched file or mirror is used as it is in the project
 (a file with `sha256=` is checked against the hash: a match is used with no warning, a mismatch fails naming both hashes;
 a vendored tree is still checked against its `.kizz.vendor`), and otherwise it is used unverified, with a warning;
 a remote module cannot be loaded.
-`--offline` does not change how commands are cached, and does not stop a command's own network access.
+`--offline` does not change how commands are cached, and neither blocks nor allows a command's own network access,
+which [`network`](@/reference/starlark.md#network) governs.
 [Working offline](@/guide/fetching.md#working-offline) shows the details.
 
 ## Cleaning up the cache
@@ -369,6 +421,8 @@ a remote module cannot be loaded.
 The cache only grows during builds.
 These commands clean it up; they change cache entries only, never project files,
 except for the one case of [mirrors](#cleaning-up-mirrors) below.
+`kizz cache clean` and `kizz cache reset` wait until no build or run is live, delete unread what crashed builds left behind,
+and compact the cache when they are done.
 
 * `kizz cache clean` removes the entries about files and dependencies that existed when kizz recorded them but no longer exist.
   A step record that depends on such a file is removed as a whole.
@@ -381,6 +435,10 @@ except for the one case of [mirrors](#cleaning-up-mirrors) below.
   their recorded fetches included, and the destination records of the mirrors under it.
   It keeps the source records, the fetched content and the git repositories, which builds share by URL.
 * `kizz cache reset --all` wipes the whole cache, the fetch store and the git repositories with their `refs/kizz/` refs included.
+* `kizz cache optimize` merges what crashed builds and runs left behind, then compacts the cache database,
+  which frees the space of deleted entries and makes it faster to read.
+  It runs while builds are live, and prints, for example, `cache optimized: 4 tables → 1, 16.1 MB → 15.8 MB, 0.21s`.
+  Builds compact the cache on their own from time to time, so it is rarely needed.
 
 Both resets show what they will remove and ask for confirmation first.
 `--yes` skips the question, and without a terminal a reset refuses to run unless `--yes` is given.
@@ -432,9 +490,14 @@ Kizz says why it ran each command, so nobody has to guess why something keeps re
   for cached commands too, one path or name to a line.
 * `--verbose` also lists the cached commands, prints the detail of each status under its line, at most 20 entries of a list,
   and shows the values of changed environment variables.
-* `kizz why [path]` prints the reasons that the most recent build stored, for the tasks under the path.
+* `kizz why [path]` prints the reasons that the most recent build stored, for the tasks under the path,
+  once that build has [merged](#builds-that-share-the-cache) its results.
   It also lists each step's untracked `/proc` and `/sys` accesses, its connections, its ignored accesses,
   and the system calls it made that the tracer does not know.
+  Under each step's ending, one line gives the history of the step's record: how often it was restored from the cache and when last,
+  and how often it ran, when last, and how long it took.
+  That line is the record's history, not this build's verdict:
+  a step that ran in this build can still say `cached; 3 hits` from earlier builds, and the line after it says what this build did.
 
 When a step runs again because of a file that it, or another step, writes on every build, the explanation says so.
 A step that runs again in consecutive builds for the same self-inflicted reason gets a loud warning,

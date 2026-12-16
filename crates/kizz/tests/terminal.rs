@@ -107,7 +107,7 @@ fn on_terminal(
     let cache = tempfile::tempdir()?;
     fs::write(
         project.path().join("kizz.md"),
-        "# Sleep\n\n```starlark ci\nenv.inherit(\"PATH\")\nrun(\"sleep\", \"0.3\")\n```\n",
+        "# Sleep\n\n```starlark Sleep tags=[ci]\nenv.inherit(\"PATH\")\nrun(\"sleep\", \"0.3\")\n```\n",
     )?;
     let (mut controller, terminal) = open_pty()?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_kizz"));
@@ -145,25 +145,24 @@ fn on_terminal(
     Ok((status.code(), String::from_utf8_lossy(&output).into_owned()))
 }
 
-/// On a terminal, with `--color auto`, a build prints the banner, a styled `OK`
-/// and the live status line of its command; `--no-banner` leaves the banner out;
-/// `NO_COLOR` turns color off, and the status line, which needs a terminal and
-/// not color, still shows.
+/// On a terminal, with `--color auto`, a build prints styled `OK` and the live
+/// status line without a banner by default; `--banner` shows the banner; `NO_COLOR`
+/// turns color off while keeping the status line.
 #[test]
 fn a_terminal_gets_the_banner_color_and_the_status_line() -> TestResult {
     let (status, output) = on_terminal(&["build", "ci"], &[])?;
     assert_eq!(status, Some(0), "{output}");
-    assert!(output.contains(BANNER_MARKER), "{output}");
+    assert!(!output.contains(BANNER_MARKER), "{output}");
     assert!(output.contains(STYLED_OK), "{output}");
     assert!(output.contains(STATUS), "{output}");
     assert!(output.contains("\r\u{1b}[2K"), "{output}");
 
-    let (status, output) = on_terminal(&["--no-banner", "build", "ci"], &[])?;
+    let (status, output) = on_terminal(&["--banner", "build", "ci"], &[])?;
     assert_eq!(status, Some(0), "{output}");
-    assert!(!output.contains(BANNER_MARKER), "{output}");
+    assert!(output.contains(BANNER_MARKER), "{output}");
     assert!(output.contains(STATUS), "{output}");
 
-    let (status, output) = on_terminal(&["--no-banner", "build", "ci"], &[("NO_COLOR", "1")])?;
+    let (status, output) = on_terminal(&["build", "ci"], &[("NO_COLOR", "1")])?;
     assert_eq!(status, Some(0), "{output}");
     assert!(!output.contains(COLOR), "{output}");
     assert!(!output.contains("\u{1b}[1m"), "{output}");

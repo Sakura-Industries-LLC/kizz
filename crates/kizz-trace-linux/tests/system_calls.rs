@@ -19,9 +19,14 @@
 //! makes each in its own process, which no tracer follows, with arguments that
 //! cannot succeed, and a call that returns `ENOSYS` is unavailable. `ENOSYS` means
 //! that the kernel lacks the call, or that a seccomp filter installed before kizz's
-//! own refuses it. The helper then skips each unavailable call, the test requires
-//! that nothing is recorded at its path, and it writes a notice that names the call
-//! to its standard error. Every other call is required on every kernel.
+//! own refuses it. `file_getattr` and `file_setattr` also need the support of the
+//! file system: where the kernel has `file_getattr`, the test makes a valid
+//! `file_getattr` on the parent of its temporary directory, and `EOPNOTSUPP`,
+//! `ENOTTY` or `ENOSYS` makes both unavailable; `file_setattr` is available only
+//! where `file_getattr` is. The helper then skips each unavailable call, the test
+//! requires that nothing is recorded at its path, and it writes a notice that names
+//! the call and why to its standard error. Every other call is required on every
+//! kernel.
 //!
 //! The calls that mark a run as incompletely traced are made one by one, each by a
 //! helper that makes only that call, in a way that changes nothing if it succeeds.
@@ -78,8 +83,8 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
-    CapturedOutput, FileMetadata, FirstReads, IncompleteReason, RunRequest, RunResult, StdioEcho,
-    Termination, TraceError, Tracer,
+    CapturedOutput, FileMetadata, FirstReads, IncompleteReason, NetworkAccess, RunRequest,
+    RunResult, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::{LinuxTracer, TRACKED_SYSTEM_CALLS, UNTRACEABLE_SYSTEM_CALLS};
 use libc::{c_int, c_long};
@@ -189,6 +194,7 @@ fn request(
         echo: false,
         tree: false,
         terminal: false,
+        network: NetworkAccess::AllowAll,
     })
 }
 
@@ -1903,14 +1909,15 @@ const GATED_PATHS: &[(&str, &[&str])] = &[
     ("removexattrat.f", &["removexattrat"]),
 ];
 
-/// Whether the gated call `name` is available: make it once in this process,
+/// Whether the kernel has the gated call `name`: make it once in this process,
 /// which no tracer follows, on `/`, with arguments that the kernel rejects with
 /// `EINVAL` before it looks the path up, a structure size of 0 for `getxattrat`,
 /// `setxattrat`, `file_getattr` and `file_setattr` and a flag that the call does
 /// not accept for `listxattrat` and `removexattrat`. `ENOSYS` means that the kernel
 /// lacks the call, or that a seccomp filter installed before kizz's own refuses it,
 /// so the call is unavailable; `EINVAL` means that it is available, and any other
-/// result is an error.
+/// result is an error. This shows the kernel's support only; the file attribute
+/// calls also need the file system's, which [`file_system_check`] shows.
 fn kernel_has(name: &str) -> Outcome<bool> {
     let mut s = Strings::default();
     let path = s.text("/")?;
@@ -1933,45 +1940,160 @@ fn kernel_has(name: &str) -> Outcome<bool> {
     }
 }
 
-/// The gated calls that are available, by [`kernel_has`], in order.
-fn available_gated_calls() -> Outcome<Vec<&'static str>> {
-    let mut available = Vec::new();
-    for name in GATED_CALLS {
-        if kernel_has(name)? {
-            available.push(name);
-        }
-    }
-    Ok(available)
+/// Whether the file system of the directory whose parent is `parent` supports
+/// `file_getattr` and `file_setattr`: make a valid `file_getattr`, with a real
+/// structure size and no flags, on `parent` in this process, which no tracer
+/// follows; it reads attributes only, so it creates and changes nothing. The
+/// parent is taken to be on the same file system. See [`file_system_supports`].
+fn file_system_check(parent: &Path) -> Outcome<bool> {
+    let mut s = Strings::default();
+    let path = s.text(parent.to_str().ok_or("the parent's path is not UTF-8")?)?;
+    let attributes = zeroed(&mut s, FILE_ATTR_SIZE);
+    let size = c_long::try_from(FILE_ATTR_SIZE)?;
+    file_system_supports(raw(number("file_getattr")?, &[
+        cwd(),
+        path,
+        attributes,
+        size,
+        0,
+    ]))
 }
 
-/// The notice that names `test` and each gated call that `available` lacks, or
-/// `None` when it lacks none.
+/// What the result of the file system check means: success that the file system
+/// supports the file attribute calls; `EOPNOTSUPP`, `ENOTTY` or `ENOSYS` that it
+/// does not; any other result is an error.
+fn file_system_supports(result: io::Result<c_long>) -> Outcome<bool> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS)
+            ) =>
+        {
+            Ok(false)
+        },
+        Err(error) => {
+            Err(format!("the file system check of file_getattr failed with {error}").into())
+        },
+    }
+}
+
+/// Why a gated call is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unavailable {
+    /// [`kernel_has`] found it missing: the kernel lacks it, or a seccomp filter
+    /// installed before kizz's own refuses it.
+    Kernel,
+    /// [`file_system_check`] found that the file system does not support it.
+    FileSystem,
+    /// `file_setattr`, whose fixture needs `file_getattr`, which is unavailable.
+    NeedsFileGetattr,
+}
+
+/// The gated calls that are available, in order, and the others, each with why it
+/// is not.
+type GatedAvailability = (Vec<&'static str>, Vec<(&'static str, Unavailable)>);
+
+/// The gated calls that are available, in order, and the others, each with why it
+/// is not, given the kernel's answer for each call, `kernel`, and the file system
+/// check's, `file_system`, which is consulted only where the kernel has
+/// `file_getattr`: the file attribute calls need both, and `file_setattr` is
+/// available only where `file_getattr` is.
+fn gated_availability(
+    kernel: impl Fn(&str) -> Outcome<bool>,
+    file_system: impl FnOnce() -> Outcome<bool>,
+) -> Outcome<GatedAvailability> {
+    let mut causes = Vec::new();
+    for name in GATED_CALLS {
+        if !kernel(name)? {
+            causes.push((name, Unavailable::Kernel));
+        }
+    }
+    let lacks = |causes: &[(&str, Unavailable)], name: &str| causes.iter().any(|(n, _)| *n == name);
+    if !lacks(&causes, "file_getattr") && !file_system()? {
+        for name in ["file_getattr", "file_setattr"] {
+            if !lacks(&causes, name) {
+                causes.push((name, Unavailable::FileSystem));
+            }
+        }
+    }
+    if lacks(&causes, "file_getattr") && !lacks(&causes, "file_setattr") {
+        causes.push(("file_setattr", Unavailable::NeedsFileGetattr));
+    }
+    let available = GATED_CALLS
+        .into_iter()
+        .filter(|name| !lacks(&causes, name))
+        .collect();
+    let unavailable = GATED_CALLS
+        .into_iter()
+        .filter_map(|name| causes.iter().find(|(n, _)| *n == name).copied())
+        .collect();
+    Ok((available, unavailable))
+}
+
+/// The gated calls that are available, by [`kernel_has`] and, for the file
+/// attribute calls, [`file_system_check`] on `parent`, the parent of the test's
+/// directory, in order, and the others with why.
+fn available_gated_calls(parent: &Path) -> Outcome<GatedAvailability> {
+    gated_availability(kernel_has, || file_system_check(parent))
+}
+
+/// The notice that names `test` and each gated call of `unavailable`, grouped by
+/// why, or `None` when there is none.
 fn unavailable_notice(
     test: &str,
-    available: &[&str],
+    unavailable: &[(&str, Unavailable)],
 ) -> Option<String> {
-    let missing: Vec<&str> = GATED_CALLS
-        .iter()
-        .copied()
-        .filter(|name| !available.contains(name))
-        .collect();
-    (!missing.is_empty()).then(|| {
+    let named = |cause: Unavailable| -> String {
+        unavailable
+            .iter()
+            .filter(|(_, why)| *why == cause)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut reasons = Vec::new();
+    let kernel = named(Unavailable::Kernel);
+    if !kernel.is_empty() {
+        reasons.push(format!(
+            "{kernel} returned ENOSYS (the kernel lacks the call, or a seccomp filter installed \
+             before kizz's own refuses it)"
+        ));
+    }
+    let file_system = named(Unavailable::FileSystem);
+    if !file_system.is_empty() {
+        reasons.push(format!(
+            "the file system of the test's directory does not support {file_system} (a valid \
+             file_getattr on its parent failed with EOPNOTSUPP, ENOTTY or ENOSYS)"
+        ));
+    }
+    let following = named(Unavailable::NeedsFileGetattr);
+    if !following.is_empty() {
+        reasons.push(format!(
+            "{following} needs file_getattr, which is unavailable"
+        ));
+    }
+    (!reasons.is_empty()).then(|| {
         format!(
-            "NOTICE: {test}: {} returned ENOSYS (the kernel lacks the call, or a seccomp filter \
-             installed before kizz's own refuses it), so the test required that nothing was \
-             recorded at their paths instead of checking their accesses",
-            missing.join(", ")
+            "NOTICE: {test}: {}, so the test required that nothing was recorded at their paths \
+             instead of checking their accesses",
+            reasons.join("; ")
         )
     })
 }
 
-/// The notice names the test and each unavailable gated call, in order, and there
-/// is none when they are all available.
+/// The notice names the test and each unavailable gated call, in order, grouped
+/// by why, and there is none when they are all available.
 #[test]
 fn the_notice_names_the_test_and_each_unavailable_call() {
-    assert_eq!(unavailable_notice("t", &GATED_CALLS), None);
+    assert_eq!(unavailable_notice("t", &[]), None);
     assert_eq!(
-        unavailable_notice("t", &["file_getattr", "listxattrat", "setxattrat"]),
+        unavailable_notice("t", &[
+            ("getxattrat", Unavailable::Kernel),
+            ("removexattrat", Unavailable::Kernel),
+            ("file_setattr", Unavailable::Kernel),
+        ]),
         Some(
             "NOTICE: t: getxattrat, removexattrat, file_setattr returned ENOSYS (the kernel \
              lacks the call, or a seccomp filter installed before kizz's own refuses it), so \
@@ -1980,6 +2102,59 @@ fn the_notice_names_the_test_and_each_unavailable_call() {
                 .to_owned()
         )
     );
+    assert_eq!(
+        unavailable_notice("t", &[
+            ("file_getattr", Unavailable::FileSystem),
+            ("file_setattr", Unavailable::FileSystem),
+        ]),
+        Some(
+            "NOTICE: t: the file system of the test's directory does not support file_getattr, \
+             file_setattr (a valid file_getattr on its parent failed with EOPNOTSUPP, ENOTTY or \
+             ENOSYS), so the test required that nothing was recorded at their paths instead of \
+             checking their accesses"
+                .to_owned()
+        )
+    );
+}
+
+/// The file system check maps success to supported, `EOPNOTSUPP`, `ENOTTY` and
+/// `ENOSYS` to unsupported, and any other error to an error; it decides both file
+/// attribute calls, is not consulted where the kernel lacks `file_getattr`, and
+/// leaves the `xattrat` calls alone.
+#[test]
+fn the_file_system_check_decides_the_file_attribute_calls() {
+    assert!(file_system_supports(Ok(0)).unwrap());
+    for error in [libc::EOPNOTSUPP, libc::ENOTTY, libc::ENOSYS] {
+        assert!(!file_system_supports(Err(io::Error::from_raw_os_error(error))).unwrap());
+    }
+    assert!(file_system_supports(Err(io::Error::from_raw_os_error(libc::EACCES))).is_err());
+
+    let kernel_lacks = |missing: &'static [&'static str]| {
+        move |name: &str| -> Outcome<bool> { Ok(!missing.contains(&name)) }
+    };
+    let (available, unavailable) = gated_availability(kernel_lacks(&[]), || Ok(true)).unwrap();
+    assert_eq!(available, GATED_CALLS);
+    let none: [(&str, Unavailable); 0] = [];
+    assert_eq!(unavailable, none);
+
+    let (available, unavailable) =
+        gated_availability(kernel_lacks(&["getxattrat"]), || Ok(false)).unwrap();
+    assert_eq!(available, ["listxattrat", "setxattrat", "removexattrat"]);
+    assert_eq!(unavailable, [
+        ("file_getattr", Unavailable::FileSystem),
+        ("getxattrat", Unavailable::Kernel),
+        ("file_setattr", Unavailable::FileSystem),
+    ]);
+
+    let (available, unavailable) = gated_availability(kernel_lacks(&["file_getattr"]), || {
+        Err("the file system check must not be made".into())
+    })
+    .unwrap();
+    assert!(!available.contains(&"file_setattr"));
+    assert_eq!(unavailable, [
+        ("file_getattr", Unavailable::Kernel),
+        ("file_setattr", Unavailable::NeedsFileGetattr),
+    ]);
 }
 
 /// Every tracked system call, made by a real process on fixtures that only it
@@ -1989,14 +2164,15 @@ fn the_notice_names_the_test_and_each_unavailable_call() {
 /// through [`io::stderr`], which the test harness does not capture, names it.
 #[test]
 fn every_tracked_system_call_is_decoded_in_a_real_process() {
-    let available = available_gated_calls().unwrap();
+    let workspace = Workspace::new().unwrap();
+    let parent = workspace.root.parent().unwrap();
+    let (available, unavailable) = available_gated_calls(parent).unwrap();
     if let Some(notice) = unavailable_notice(
         "every_tracked_system_call_is_decoded_in_a_real_process",
-        &available,
+        &unavailable,
     ) {
         writeln!(io::stderr(), "{notice}").unwrap();
     }
-    let workspace = Workspace::new().unwrap();
     workspace.create(EVERY_CALL_FIXTURES).unwrap();
     for fixture in ATTRIBUTE_FIXTURES {
         set_attribute(&workspace.path(fixture), ATTRIBUTE, ATTRIBUTE_VALUE).unwrap();
@@ -2954,6 +3130,7 @@ fn finished(
         unknown_system_calls: unknown.iter().copied().collect(),
         connections: std::collections::BTreeSet::new(),
         tree: None,
+        denial: None,
     }
 }
 

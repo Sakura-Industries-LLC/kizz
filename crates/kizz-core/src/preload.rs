@@ -371,13 +371,15 @@ fn order_edges(section: &Map<String, Value>) -> Result<Vec<Edge>, SectionReason>
 }
 
 /// The identity of `task` in the file: the path of its `kizz.md` relative to the
-/// directory discovery started in, `#`, and its name, or without one its heading.
-/// `None` for a task with neither, or whose path is not valid UTF-8.
+/// directory discovery started in, `#`, and its canonical (lowercase) name.
+/// `None` when the path is not valid UTF-8.
 #[must_use]
 pub fn task_identity(task: &Task) -> Option<String> {
     let path = task.relative_file.to_str()?;
-    let label = task.options.name.as_deref().or(task.heading.as_deref())?;
-    Some(format!("{path}#{label}"))
+    Some(format!(
+        "{path}#{}",
+        crate::targets::canonical_name(&task.name)
+    ))
 }
 
 /// The identities of `tasks`, each with the position of the one task it identifies.
@@ -584,12 +586,11 @@ mod tests {
             },
             relative_file: PathBuf::from(file),
             line: 1,
+            name: name.unwrap_or("task").to_owned(),
             heading: heading.map(str::to_owned),
+            doc: None,
             targets: vec!["ci".to_owned()],
-            options: TaskOptions {
-                name: name.map(str::to_owned),
-                ..TaskOptions::default()
-            },
+            options: TaskOptions::default(),
             source: String::new(),
         }
     }
@@ -821,38 +822,38 @@ mod tests {
         ));
     }
 
-    /// A named task is identified by its name, a task with a heading only by its
-    /// heading, and a task with neither has no identity.
+    /// Every task is identified by its file path and canonical (lowercase) name.
     #[test]
     fn task_identities() {
         assert_eq!(
-            task_identity(&task("kizz.md", 0, Some("test"), Some("Testing"))),
+            task_identity(&task("kizz.md", 0, Some("Test"), Some("Testing"))),
             Some("kizz.md#test".to_owned())
         );
         assert_eq!(
-            task_identity(&task("crates/kizz.md", 0, None, Some("Build the library"))),
-            Some("crates/kizz.md#Build the library".to_owned())
+            task_identity(&task(
+                "crates/kizz.md",
+                0,
+                Some("build-lib"),
+                Some("Build the library")
+            )),
+            Some("crates/kizz.md#build-lib".to_owned())
         );
-        assert_eq!(task_identity(&task("kizz.md", 0, None, None)), None);
     }
 
     /// Unknown tasks, a self-edge, a shared identity and a repeated edge are skipped
-    /// silently; a name that equals another task's heading identifies neither.
+    /// silently.
     #[test]
     fn only_usable_edges_resolve() {
         let tasks = [
             task("kizz.md", 0, Some("generate"), None),
             task("kizz.md", 1, Some("test"), None),
-            task("kizz.md", 2, None, Some("Twice")),
-            task("kizz.md", 3, None, Some("Twice")),
-            task("kizz.md", 4, Some("site"), None),
-            task("kizz.md", 5, None, Some("site")),
-            task("docs/kizz.md", 0, None, Some("Docs")),
-            task("kizz.md", 6, None, None),
+            task("kizz.md", 2, Some("dup"), None),
+            task("kizz.md", 3, Some("dup"), None),
+            task("docs/kizz.md", 0, Some("docs"), Some("Docs")),
         ];
         let known = identities(&tasks);
         assert_eq!(known.into_iter().collect::<Vec<_>>(), [
-            ("docs/kizz.md#Docs".to_owned(), 6),
+            ("docs/kizz.md#docs".to_owned(), 4),
             ("kizz.md#generate".to_owned(), 0),
             ("kizz.md#test".to_owned(), 1),
         ]);
@@ -860,17 +861,15 @@ mod tests {
         let edges = [
             edge("kizz.md#test", "kizz.md#generate"),
             edge("kizz.md#test", "kizz.md#generate"),
-            edge("docs/kizz.md#Docs", "kizz.md#generate"),
+            edge("docs/kizz.md#docs", "kizz.md#generate"),
             edge("kizz.md#test", "kizz.md#test"),
             edge("kizz.md#test", "kizz.md#gone"),
-            edge("kizz.md#Twice", "kizz.md#generate"),
-            edge("kizz.md#site", "kizz.md#generate"),
-            edge("kizz.md#generate", "kizz.md#site"),
+            edge("kizz.md#dup", "kizz.md#generate"),
             edge("kizz.md", "kizz.md#generate"),
         ];
         assert_eq!(
             usable_edges(&edges, &known).into_iter().collect::<Vec<_>>(),
-            [(1, 0), (6, 0)]
+            [(1, 0), (4, 0)]
         );
     }
 

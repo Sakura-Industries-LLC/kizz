@@ -79,6 +79,7 @@ impl Tracer for FakeTracer {
             first_reads: FirstReads::new(),
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -286,7 +287,7 @@ impl Harness {
             relative_file: PathBuf::from("kizz.md"),
             line: 3,
             index: 0,
-            name: None,
+            name: "build".to_owned(),
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],

@@ -34,9 +34,9 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NoPathError, PathPatterns, PrintSink, ProgramHash, StepDecision, StepError, StepEvents,
-    StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, WorkerPool, find_program,
-    parse_tasks, step_key,
+    Engine, NetworkPolicy, NoPathError, PathPatterns, PrintSink, ProgramHash, StepDecision,
+    StepError, StepEvents, StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, WorkerPool,
+    find_program, parse_tasks, step_key,
 };
 use kizz_store::{
     AccessBits, Capture, ContentHash, EntryKind, FileMeta, Listing, MAX_LISTED_NAMES, Observation,
@@ -178,6 +178,7 @@ fn finished(
         first_reads,
         unknown_system_calls: BTreeSet::new(),
         connections: BTreeSet::new(),
+        denial: None,
     })
 }
 
@@ -309,7 +310,7 @@ impl Fixture {
             always: false,
             untraced: false,
             interactive: false,
-            network: false,
+            network: NetworkPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -538,7 +539,7 @@ fn task_programs_run_their_steps_through_the_engine() -> TestResult {
     let fixture = Fixture::new()?;
     let markdown = r#"# Build
 
-```starlark ci
+```starlark task-1 tags=[ci]
 env.set("PATH", task.dir + "/bin")
 for _ in range(2):
     run("tool", "x")
@@ -1458,8 +1459,15 @@ fn a_step_record_read_back_holds_every_field() -> TestResult {
     assert_eq!(stored.output, RecordedOutput::Merged {
         output: b"out \xff err\n".to_vec(),
     });
-    let ran_at = u128::from(stored.ran_at_nanos);
-    assert!(before.as_nanos() <= ran_at && ran_at <= after.as_nanos());
+    let finished = u128::from(stored.run_finished.millis());
+    assert!(before.as_millis() <= finished && finished <= after.as_millis());
+    assert_eq!(
+        u128::from(stored.run_started),
+        finished - u128::from(kizz_store::run_millis(stored.duration_nanos))
+    );
+    assert_eq!(stored.total_runs, 1);
+    assert_eq!(stored.total_hits, 0);
+    assert_eq!(stored.last_hit, None);
     assert!(
         u128::from(stored.duration_nanos) <= after.as_nanos().saturating_sub(before.as_nanos())
     );

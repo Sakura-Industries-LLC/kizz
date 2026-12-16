@@ -95,6 +95,7 @@ impl Tracer for FakeTracer {
             first_reads,
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
+            denial: None,
         })
     }
 
@@ -346,7 +347,7 @@ impl Harness {
             relative_file: PathBuf::from("kizz.md"),
             line: 3,
             index: 0,
-            name: None,
+            name: "build".to_owned(),
             heading: Some("Build".to_owned()),
             targets: vec!["ci".to_owned()],
             selected: vec!["ci".to_owned()],
@@ -1180,7 +1181,7 @@ fn a_command_that_reads_the_file_follows_its_content() -> TestResult {
     harness.fake.set_file("https://h/in.txt", "one")?;
     harness.write(
         "kizz.md",
-        "# Use\n\n```starlark ci\nenv.inherit(\"PATH\")\nfetch(\"https://h/in.txt\", \
+        "# Use\n\n```starlark task-1 tags=[ci]\nenv.inherit(\"PATH\")\nfetch(\"https://h/in.txt\", \
          \"in.txt\")\nrun(\"tool\", \"read:in.txt\")\nrun(\"tool\", \"other\")\n```\n",
     )?;
     let file = harness.path("kizz.md");

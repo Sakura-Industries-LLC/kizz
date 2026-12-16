@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, fmt};
 
 use kizz_trace::{AbsolutePath, CaptureMode, CapturedOutput, Termination};
 
+use crate::network::NetworkPolicy;
+
 /// One step, as a `run()` call in a task program specifies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
@@ -43,8 +45,9 @@ pub struct StepSpec {
     /// Whether the command was marked interactive: it gets the terminal, nothing of
     /// its output is captured, and it is never cached.
     pub interactive: bool,
-    /// Whether socket activity is expected and needs no warning.
-    pub network: bool,
+    /// Which network calls the command may make: `network=False` (the default),
+    /// `network=True`, or a list of rules. It is never part of the step key.
+    pub network: NetworkPolicy,
     /// The user exceptions: patterns of paths not recorded as dependencies.
     pub ignore: Vec<String>,
     /// The `/proc` and `/sys` files whose content counts as an input.

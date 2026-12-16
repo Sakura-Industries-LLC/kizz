@@ -14,6 +14,10 @@
 
 use kizz_store::location::{HOME, KIZZ_CACHE_DIR, XDG_CACHE_HOME};
 
+/// The variable of the extra DNS servers of kizz's own name lookups, a comma list
+/// with the syntax of `--dns-server`, whose servers add to the option's.
+pub const DNS_SERVERS: &str = "KIZZ_DNS_SERVERS";
+
 /// The variable that makes thread starts fail on purpose; only debug builds, which
 /// tests use, read it.
 pub const FAIL_THREAD_STARTS: &str = "KIZZ_TEST_FAIL_THREAD_STARTS";
@@ -23,20 +27,38 @@ pub const FAIL_THREAD_STARTS: &str = "KIZZ_TEST_FAIL_THREAD_STARTS";
 /// read it.
 pub const TEST_FAULT: &str = "KIZZ_TEST_FAULT";
 
+/// The variable that makes the merge of a build's or a run's own clone fail on
+/// purpose, as a temporary failure would; only debug builds, which tests use, read
+/// it.
+pub const FAIL_MERGE: &str = "KIZZ_TEST_FAIL_MERGE";
+
+/// The variable that makes `kizz build` and `kizz run` print, on standard error,
+/// one line of timings for their clone of the cache and one for its merge, when
+/// its value is `1`.
+pub const CACHE_TIMINGS: &str = "KIZZ_CACHE_TIMINGS";
+
 /// The variable that lets the tracer's tests skip the checks of system calls that
 /// the tracer never saw; only those tests read it, never the `kizz` command.
 pub const SKIP_BLOCKED_SYSCALLS: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
+
+/// The variable that replaces the system resolver configuration of `kizz build` and
+/// `kizz run`, as `PORT:FILE`: the system resolver asks the nameservers of the
+/// `resolv.conf` file `FILE` at `PORT`, without `/etc/hosts`, and the allow-lists get
+/// the nameservers of `FILE` in place of those of `/etc/resolv.conf`; only debug
+/// builds, which tests use, read it.
+pub const TEST_RESOLV_CONF: &str = "KIZZ_TEST_RESOLV_CONF";
 
 /// Every variable that the `kizz` command reads from its own environment: the three
 /// that locate the cache, `HOME` also for `~` in output and in path patterns; the
 /// `PATH` in which `kizz execute` looks up its program, and in which the git fetcher
 /// finds `git`; `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM`, which `console`
 /// reads to decide whether to style standard output and standard error under
-/// `--color=auto`; and the names that the fetchers of remote modules read in the
-/// caller environment ([`kizz_fetch_net::VARIABLES`]): the proxies, upper- and
-/// lower-case, the trusted certificates, the GitHub token and API, and the S3 keys,
-/// region and endpoints.
-pub const VARIABLES: [&str; 28] = [
+/// `--color=auto`; the switch of the cache timings; the names that the fetchers
+/// of remote modules read in the caller environment ([`kizz_fetch_net::VARIABLES`]):
+/// the proxies, upper- and lower-case, the trusted certificates, the GitHub token
+/// and API, and the S3 keys, region and endpoints; and [`DNS_SERVERS`], the extra
+/// DNS servers of `kizz build` and `kizz run`.
+pub const VARIABLES: [&str; 30] = [
     KIZZ_CACHE_DIR,
     XDG_CACHE_HOME,
     HOME,
@@ -45,6 +67,7 @@ pub const VARIABLES: [&str; 28] = [
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "TERM",
+    CACHE_TIMINGS,
     kizz_fetch_net::HTTPS_PROXY,
     kizz_fetch_net::HTTP_PROXY,
     kizz_fetch_net::ALL_PROXY,
@@ -65,11 +88,18 @@ pub const VARIABLES: [&str; 28] = [
     kizz_fetch_net::AWS_DEFAULT_REGION,
     kizz_fetch_net::AWS_ENDPOINT_URL_S3,
     kizz_fetch_net::AWS_ENDPOINT_URL,
+    DNS_SERVERS,
 ];
 
 /// The variables that only the tests of kizz and its debug builds read, which the
 /// reference documents for developers.
-pub const DEVELOPER_VARIABLES: [&str; 3] = [SKIP_BLOCKED_SYSCALLS, FAIL_THREAD_STARTS, TEST_FAULT];
+pub const DEVELOPER_VARIABLES: [&str; 5] = [
+    SKIP_BLOCKED_SYSCALLS,
+    FAIL_THREAD_STARTS,
+    TEST_FAULT,
+    FAIL_MERGE,
+    TEST_RESOLV_CONF,
+];
 
 /// Unit tests for the lists of variables.
 #[cfg(test)]

@@ -121,6 +121,8 @@ command 1: sh -c 'cat notes.txt | wc -w'
   the programs that are not inherited, the unique paths, the connections, and the paths of each access kind.
 * Each command gives its arguments, its program, its working directory, its outcome, and whether it was traced completely.
   An incomplete trace lists each reason under its `trace:` line.
+  A command whose network call kizz denied, which only `kizz run --output` can report, since `kizz execute` checks no call,
+  gives the call on a `denied` line under its outcome.
 * Each process gives its number, its process ID, the process that created it, and how it ended.
   Processes are numbered from 1 in the order they started, and process 1 is the command.
   Each sits under the process that created it, and the threads of a process are part of it.
@@ -229,6 +231,7 @@ PATH=/usr/bin kizz execute --compact --json --output=report.json -- wc -w notes.
         "code": 0
       },
       "complete": true,
+      "denial": null,
       "incomplete": []
     }
   ],

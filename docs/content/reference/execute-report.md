@@ -82,6 +82,40 @@ A command that came from the cache was not traced, so its completeness is `null`
 The report as a whole is complete when every command that ran was traced completely; cached commands do not count.
 A report never claims a complete trace when the tracer reported otherwise.
 
+## Denials
+
+Under `kizz run`, kizz checks the network calls of each traced command, and a call that the command's step does not allow is denied:
+kizz skips the call, kills the command and stops the run.
+The report still gets written, and the command that made the call holds the denial:
+
+* the system call, such as `connect`;
+* the protocol of the socket, whenever kizz could inspect it; not for a non-native call,
+  when kizz could not read the call's registers, or when it could not inspect the socket;
+* the address and port of the destination, when kizz could read them;
+* the address and port that the socket reached instead, when they differ from the destination;
+* the program that made the call, when kizz could tell, and its process ID;
+* in a hierarchical report, the process, by its number in the report;
+* the reason, with its detail when it has one.
+
+The reason has one of these kinds, which JSON names in the first form and text in the second:
+
+* `not_allowed`, `not allowed`: the destination is not allowed: under `network=False` any destination,
+  and under a list one that no rule allows on the socket's protocol and the destination's port.
+* `non_native_call`, `non-native call`: the call went through a non-native interface, `int 0x80` or x32, which kizz does not check,
+  with the call as its detail.
+* `unread_destination`, `destination not read`: kizz could not read the destination, with what it could not read as its detail.
+* `unspecified_family`, `unspecified address family`: a send named an address of the unspecified family,
+  which kizz cannot tell apart from an IPv4 or an IPv6 address.
+* `uninspectable_socket`, `socket not inspected`: kizz could not inspect the socket of the call to learn its protocol,
+  or could not shut down for writing the socket of a UDP `connect` that a list allows only as glibc's address probe,
+  with what it could not do as its detail.
+* `peer_mismatch`, `peer not the allowed destination`: after an allowed `connect` returned,
+  the socket's peer was not the destination that kizz allowed, as when another thread changed the address after kizz checked it;
+  the denial names both the destination and the peer.
+
+The denial is what the run reported; kizz neither stores it nor reads it back, and a cached command never holds one.
+`kizz execute` checks no network call, so its reports hold no denial.
+
 ## Text
 
 Text is for reading.
@@ -105,6 +139,11 @@ Each command block starts with `command`, the command's number from 1, and its a
 * `directory:` and the working directory;
 * `outcome:` and how it ended: `exited with` and the code, `signaled with` and the signal, or `not found:`, `not executable:`,
   `start failed:` or `failed:` and the error;
+* `denied` and the denied call on one line, when kizz denied a network call of the command,
+  with its process in a hierarchical report,
+  such as `denied, process 2: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed`; the protocol,
+  the address that the socket reached and the program appear only when known,
+  and the detail of the reason follows it in parentheses;
 * `trace:` and `complete`, `incomplete` or `cached, not traced`, with each reason on a line of its own below it: its kind,
   in a hierarchical report its process, and its detail;
 * under `kizz run`, for a command that ran because inputs changed, `1 input changed:` or `N inputs changed:`,
@@ -128,7 +167,12 @@ in the order they started:
   its number and `not started`.
 * Under it, each program: `program`, its path, `inherited` when the process runs it because its creator ran it, and its arguments.
 * Under each program, its paths grouped by access kind: a line with the kind, then each path with its outcomes,
-  and last a `connections:` group with each connection: `ip` and the address, `unix` and the path, or `abstract` and the name.
+  and last a `connections:` group with each connection: `ip`, the protocol when kizz knows it, and the address,
+  such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path; or `abstract` and the name.
+  Kizz knows the protocol of a connection only when it inspected the socket to check the call,
+  so `kizz execute` and a step with `network=True`, whose calls kizz does not check, do not show it.
+  The protocol is live data: the record of a step never keeps it,
+  and two connections that differ only in their protocol are one connection to `kizz why`.
   A group with nothing in it is left out.
 
 The task program of `kizz run` follows the commands: `task program:` and the task, with its paths grouped by access kind.
@@ -328,6 +372,7 @@ every other character below U+0020 as `\u00` and two lowercase hexadecimal digit
 
 `format` is `kizz-execute`, and `version` is 1.
 A new field may appear without a new version, but a field that changes its meaning or disappears raises the version.
+The `denial` of a command and its members, for example, came without a new version, and so did a connection's `protocol`.
 So a program that reads a report should check `format` and `version`, and ignore fields that it does not know.
 
 ### Fields that some objects lack
@@ -336,7 +381,7 @@ Every field below is always present in the mode that holds it, `null` when it ha
 
 * an outcome has `code`, `signal` or `error`, as its `kind` says;
 * a process's `exit` has `code` or `signal`, as its `kind` says;
-* a connection has `address`, `path` or `name`, as its `kind` says.
+* a connection has `address` and `protocol`, `path` or `name`, as its `kind` says.
 
 An observation's `access` object holds only the access kinds that its path had.
 Some fields are in hierarchical reports only, and some in compact reports only, as each entry below says.
@@ -384,6 +429,7 @@ PATH=/usr/bin kizz execute --json --output=report.json -- wc -w notes.txt
         "code": 0
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "processes": [
         {
@@ -509,6 +555,7 @@ PATH=/usr/bin kizz execute --json --output=report.json -- no-such-tool
         "error": "program `no-such-tool` was not found in PATH"
       },
       "complete": true,
+      "denial": null,
       "incomplete": [],
       "processes": [
         {
@@ -585,6 +632,7 @@ lists the command as cached and the file that the task program wrote:
         "code": 0
       },
       "complete": null,
+      "denial": null,
       "incomplete": [],
       "processes": []
     }
@@ -652,6 +700,7 @@ PATH=/usr/bin kizz execute --compact --json --output=report.json -- unshare -m t
         "code": 1
       },
       "complete": false,
+      "denial": null,
       "incomplete": [
         {
           "kind": "untraceable_system_call",
@@ -838,6 +887,61 @@ A string: the error message, only when `kind` is `not_found`, `not_executable`, 
 ### `commands[].complete`
 
 A boolean, `true` when the command was traced completely, or `null` when it came from the cache; both modes.
+
+### `commands[].denial`
+
+An object: the network call of the command that kizz denied, as [Denials](#denials) explains, or `null` when kizz denied none,
+always for a cached command and under `kizz execute`; both modes.
+When it is an object, it holds every member below, each `null` when it has no value.
+
+### `commands[].denial.system_call`
+
+A string: the name of the denied system call, such as `connect` or `sendto`; both modes.
+
+### `commands[].denial.protocol`
+
+A string: `tcp`, `udp`, or `protocol` and the kernel's number of another protocol, such as `protocol 132`,
+or `null` when kizz could not learn the protocol of the socket: a non-native call, registers that kizz could not read,
+or a socket that it could not inspect; both modes.
+
+### `commands[].denial.address`
+
+A string: the IP address of the destination, such as `127.0.0.1` or `::1`, or `null` when kizz could not read it; both modes.
+
+### `commands[].denial.port`
+
+A number: the port of the destination, or `null` when kizz could not read the destination; both modes.
+
+### `commands[].denial.peer_address`
+
+A string: the IP address that the socket reached instead of the destination, or `null` when there is no such peer; both modes.
+
+### `commands[].denial.peer_port`
+
+A number: the port that the socket reached instead of the destination's, or `null` when there is no such peer; both modes.
+
+### `commands[].denial.program`
+
+A string: the absolute path of the program that made the call, or `null` when kizz could not tell; both modes.
+
+### `commands[].denial.pid`
+
+A number: the process ID of the process that made the call; both modes.
+
+### `commands[].denial.process`
+
+A number: the process that made the call, as `commands[].processes[].id` gives it; hierarchical reports only.
+
+### `commands[].denial.reason`
+
+A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family`, `uninspectable_socket` or `peer_mismatch`;
+both modes.
+[Denials](#denials) explains each.
+
+### `commands[].denial.detail`
+
+A string that describes the reason, for `non_native_call`, `unread_destination` and `uninspectable_socket`,
+and `null` for the other reasons; both modes.
 
 ### `commands[].incomplete`
 
@@ -1035,6 +1139,7 @@ An array of outcome strings, when the path's extended attributes were read or li
 ### `commands[].processes[].programs[].connections`
 
 An array of the connections that the program made to the network or to Unix sockets, sorted, each once; hierarchical reports only.
+An IP connection appears once for each protocol that it was made with, and once more when kizz did not learn the protocol.
 Kizz cannot see what came back over a connection.
 
 ### `commands[].processes[].programs[].connections[].kind`
@@ -1045,6 +1150,15 @@ or `abstract` for a Unix socket in the abstract namespace; hierarchical reports 
 ### `commands[].processes[].programs[].connections[].address`
 
 A string, the address and port, such as `127.0.0.1:80` or `[::1]:443`, only when `kind` is `ip`; hierarchical reports only.
+
+### `commands[].processes[].programs[].connections[].protocol`
+
+A string, the protocol of the socket, only when `kind` is `ip`: `tcp`, `udp`,
+or `protocol` and the kernel's number of another protocol, such as `protocol 132`, as for `commands[].denial.protocol`;
+or `null` when kizz did not learn it.
+Kizz learns it only when it inspects the socket to check the call,
+so it is `null` for `kizz execute` and for a step with `network=True`; hierarchical reports only.
+The protocol is live data and is never stored.
 
 ### `commands[].processes[].programs[].connections[].path`
 
@@ -1215,6 +1329,11 @@ A string, `ip`, `unix` or `abstract`, as for a program's connections; compact re
 ### `connections[].address`
 
 A string, the address and port, only when `kind` is `ip`; compact reports only.
+
+### `connections[].protocol`
+
+A string, the protocol of the socket, or `null` when kizz did not learn it, only when `kind` is `ip`,
+as for a program's connections; compact reports only.
 
 ### `connections[].path`
 

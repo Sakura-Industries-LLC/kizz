@@ -165,34 +165,32 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsString,
     fmt,
     io::{self, IsTerminal as _},
     mem,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
 use kizz_fetch::Registry;
+use kizz_resolve::{HostName, NameLookup};
 use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
-    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MachineChange,
-    MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason, Observation, PathKey,
-    PositionKey, ProgramPath, Reason, RecordedOutput, RunReason, StepExit, StepKey, StepPosition,
-    StepRecord, StepSpecRecord, Store, StoreError, TaskId, TaskRecord, Txn, Verdict, WrittenBy,
-    machine_changes,
+    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MAX_COUNTER,
+    MAX_MILLIS, MachineChange, MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason,
+    Observation, PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput,
+    RunReason, Stamp, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store,
+    StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    FirstReads, MachineState, Observations, ProcessTree, RunRequest, RunResult, Termination,
-    TraceError, Tracer,
+    FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree, RunRequest,
+    RunResult, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
@@ -209,7 +207,10 @@ use crate::{
     files::FileChanges,
     key::Occurrences,
     lookup::{NoPathError, ProgramLookup, check_path, search_step_program},
+    names::{NameCache, NameLookups},
+    network::{NetworkPolicy, SystemNameservers},
     observe::{changed_after_read, is_device, is_device_state, observe},
+    outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
     patterns::PathPatterns,
     pool::WorkerPool,
     report::{CommandInput, CommandOutcome, Execution},
@@ -284,22 +285,21 @@ enum ReportKeeping {
     Commands,
 }
 
-/// The identity of the most recent build this process started, so every build
-/// gets a larger one than the last.
-static LAST_BUILD: AtomicU64 = AtomicU64::new(0);
-
-/// A new build identity: now, in nanoseconds since the Unix epoch, or one more
-/// than the last build of this process when that is larger.
+/// A new build identity: the next stamp of the process's generator, so every build
+/// gets a larger one than the last. Should the generator fail (it ran out of
+/// stamps, or another thread kept it locked), the identity is the largest stamp of
+/// the current millisecond instead, so the build still runs.
 fn next_build() -> BuildId {
-    let now = now_nanos();
-    let mut last = LAST_BUILD.load(Ordering::SeqCst);
-    loop {
-        let id = now.max(last.saturating_add(1));
-        match LAST_BUILD.compare_exchange_weak(last, id, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return BuildId(id),
-            Err(current) => last = current,
-        }
-    }
+    Stamp::now().map_or_else(
+        |_| {
+            let millis = now_nanos() / 1_000_000;
+            BuildId(
+                Stamp::from_parts(millis.min(MAX_MILLIS), MAX_COUNTER)
+                    .unwrap_or_else(|| Stamp::from_millis(millis)),
+            )
+        },
+        BuildId,
+    )
 }
 
 /// A result that was not cached, kept in memory for the rest of the build.
@@ -346,6 +346,40 @@ pub struct StepConnections {
     pub cached: bool,
 }
 
+/// A network call of a step's command that the tracer denied, as the engine keeps
+/// it for the build: the build stops after it ("Network policy of commands").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepDenial {
+    /// The step key.
+    pub key: StepKey,
+    /// The task of the step, when the run has one.
+    pub task: Option<TaskLabel>,
+    /// The position of the step in its task's run, counting from zero.
+    pub position: u32,
+    /// The command: the argument vector joined with spaces.
+    pub command: String,
+    /// The step's network rules, as the denial names them, such as
+    /// `network=False`.
+    pub rules: String,
+    /// The denied call, as the tracer reported it.
+    pub denial: NetworkDenial,
+}
+
+impl fmt::Display for StepDenial {
+    /// Two lines: `network call denied: ` and the denied call, then `the step's
+    /// network rules: ` and the rules.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(
+            f,
+            "network call denied: {}\nthe step's network rules: {}",
+            self.denial, self.rules
+        )
+    }
+}
+
 /// What every task of a build shares to run, check, and record its steps.
 pub struct Engine<'a> {
     /// Runs and traces the commands.
@@ -383,6 +417,9 @@ pub struct Engine<'a> {
     unknown_calls: Mutex<Vec<UnknownCalls>>,
     /// The runs of the build that made connections, in the order they ended.
     connections: Mutex<Vec<StepConnections>>,
+    /// The first network call of the build that the tracer denied, which
+    /// cancelled the build.
+    denial: OnceLock<StepDenial>,
     /// Whether a task run that leaves a step unchecked fails when its program
     /// ends, as `kizz build --fail-unchecked` asks.
     fail_unchecked: bool,
@@ -415,7 +452,24 @@ pub struct Engine<'a> {
     /// Answers whether an interactive task can have the terminal: kizz's own
     /// standard input unless [`Engine::with_terminal_check`] sets another.
     terminal: &'a dyn TerminalCheck,
+    /// The resolvers of the invocation, asked for the first time a step with a
+    /// list of rules runs: none unless [`Engine::with_name_lookups`] gives them.
+    name_lookups: &'a dyn NameLookups,
+    /// The shared name cache of the invocation, made on first use.
+    names: OnceLock<NameCache>,
+    /// The nameservers of the system's `resolv.conf`, asked for the first time a
+    /// step with a list of rules runs: none unless
+    /// [`Engine::with_system_nameservers`] gives them.
+    system_nameservers: &'a dyn SystemNameservers,
+    /// The nameservers once asked for.
+    nameservers: OnceLock<Vec<IpAddr>>,
 }
+
+/// The resolvers of an engine that was given none.
+static NO_NAME_LOOKUPS: Vec<Arc<dyn NameLookup>> = Vec::new();
+
+/// The nameservers of an engine that was given none.
+static NO_NAMESERVERS: Vec<IpAddr> = Vec::new();
 
 /// Why an interactive task cannot have the terminal: the precondition that failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -474,6 +528,7 @@ impl fmt::Debug for Engine<'_> {
             )
             .field("unknown_calls", &self.unknown_calls)
             .field("connections", &self.connections)
+            .field("denial", &self.denial)
             .field("fail_unchecked", &self.fail_unchecked)
             .field("command_name", &self.command_name)
             .field("machine_compared", &self.machine_compared)
@@ -562,6 +617,7 @@ impl<'a> Engine<'a> {
             cache_unknown_system_calls: false,
             unknown_calls: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
+            denial: OnceLock::new(),
             fail_unchecked: false,
             command_name: "kizz build",
             machine_compared: Mutex::new(HashSet::new()),
@@ -570,7 +626,78 @@ impl<'a> Engine<'a> {
             live_output: LiveOutput::Nothing,
             report: ReportKeeping::Nothing,
             terminal: &StandardInput,
+            name_lookups: &NO_NAME_LOOKUPS,
+            names: OnceLock::new(),
+            system_nameservers: &NO_NAMESERVERS,
+            nameservers: OnceLock::new(),
         }
+    }
+
+    /// The engine, whose shared name cache asks the resolvers of `lookups` for the
+    /// host names of the steps' network rules. They are asked for only when a
+    /// step with a list of rules is about to run. Without it, no resolver is
+    /// asked and every name of a rule is unresolved.
+    #[must_use]
+    pub fn with_name_lookups(
+        mut self,
+        lookups: &'a dyn NameLookups,
+    ) -> Self {
+        self.name_lookups = lookups;
+        self
+    }
+
+    /// The shared name cache, which the first call makes with the resolvers and
+    /// their clock.
+    fn name_cache(&self) -> &NameCache {
+        self.names
+            .get_or_init(|| NameCache::new(self.name_lookups.lookups(), self.name_lookups.clock()))
+    }
+
+    /// The engine, which allows UDP and TCP port 53 of the nameservers that
+    /// `nameservers` gives to every step with a list of rules. They are asked for
+    /// once, when the first such step is about to run. Without it, no nameserver is
+    /// allowed.
+    #[must_use]
+    pub fn with_system_nameservers(
+        mut self,
+        nameservers: &'a dyn SystemNameservers,
+    ) -> Self {
+        self.system_nameservers = nameservers;
+        self
+    }
+
+    /// The nameservers of the system, which the first call asks for.
+    fn system_nameservers(&self) -> &[IpAddr] {
+        self.nameservers
+            .get_or_init(|| self.system_nameservers.nameservers())
+    }
+
+    /// The network access of the command of `step`, which is about to run traced.
+    /// For a list of rules, the step's names are warmed in the shared cache first,
+    /// and the step fails when one of them is unresolved; the allow-list then holds
+    /// this step's rules alone and port 53 of the system's nameservers. It is read
+    /// once, here, and never changes while the command runs: a name whose addresses
+    /// all expired between the warm and this reading fails the step too.
+    fn network_access(
+        &self,
+        step: &StepSpec,
+    ) -> Result<NetworkAccess, StepError> {
+        let rules = match &step.network {
+            NetworkPolicy::Deny => return Ok(NetworkAccess::Deny),
+            NetworkPolicy::AllowAll => return Ok(NetworkAccess::AllowAll),
+            NetworkPolicy::Rules(rules) => rules,
+        };
+        let cache = self.name_cache();
+        let unresolved = cache
+            .warm(rules.iter().map(|rule| &rule.host))
+            .map_err(StepError::new)?;
+        if !unresolved.is_empty() {
+            return Err(StepError::new(unresolved_message(cache, &unresolved)));
+        }
+        step.network
+            .activate(cache, self.system_nameservers())
+            .map(NetworkAccess::Allow)
+            .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))
     }
 
     /// The engine, which asks `terminal` whether an interactive task can have the
@@ -858,6 +985,26 @@ impl<'a> Engine<'a> {
         self.cancel.is_cancelled()
     }
 
+    /// The first network call of the build that the tracer denied, which
+    /// cancelled the build, or `None` when the tracer denied none.
+    #[must_use]
+    pub fn denial(&self) -> Option<&StepDenial> {
+        self.denial.get()
+    }
+
+    /// Keep `denial`, unless the build already keeps an earlier one, and request
+    /// the cancellation of the build: no further step starts, and running ones
+    /// stop.
+    fn deny(
+        &self,
+        denial: StepDenial,
+    ) {
+        // The first denial wins; a later one in the same build is only its
+        // step's failure.
+        let _first = self.denial.set(denial);
+        self.cancel.cancel();
+    }
+
     /// The store that holds the build's records.
     #[must_use]
     pub(crate) const fn store(&self) -> &'a Store {
@@ -1000,6 +1147,7 @@ impl<'a> Engine<'a> {
             keys: Cell::new(Vec::new()),
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
+            hits: Cell::new(Vec::new()),
             cache_never: false,
             interactive: false,
             commands: Cell::new(Vec::new()),
@@ -1025,6 +1173,7 @@ impl<'a> Engine<'a> {
             keys: Cell::new(Vec::new()),
             decisions: Cell::new(Vec::new()),
             cached_positions: Cell::new(Vec::new()),
+            hits: Cell::new(Vec::new()),
             cache_never: false,
             interactive: false,
             commands: Cell::new(Vec::new()),
@@ -1138,6 +1287,9 @@ pub struct TaskSteps<'a> {
     /// The step positions of the cached steps, stored by [`TaskSteps::finish`],
     /// which also makes the task an owner of the record each of them names.
     cached_positions: Cell<Vec<(PositionKey, StepPosition)>>,
+    /// The keys of the cache hits whose record the hit did not write, one entry per
+    /// hit, which [`TaskSteps::finish`] stamps and counts in its transaction.
+    hits: Cell<Vec<StepKey>>,
     /// Whether the task is marked `cache=never`, so every step runs as if it were
     /// marked `always`.
     cache_never: bool,
@@ -1212,6 +1364,17 @@ enum Decision {
         /// When the check began, in nanoseconds since the Unix epoch.
         checked_at_nanos: u64,
     },
+    /// The record is a cache hit after restoring missing or modified pure outputs.
+    Restore {
+        /// The record.
+        record: Box<StepRecord>,
+        /// Observations refreshed after restoring the changed outputs.
+        observations: Vec<Observation>,
+        /// The outputs restored on disk.
+        restored: Vec<RestorableOutput>,
+        /// When restoration began, in nanoseconds since the Unix epoch.
+        restored_at_nanos: u64,
+    },
     /// A result of this build that was not cached is returned again, because
     /// nothing it touched changed.
     Replay(Result<StepOutcome, StepError>),
@@ -1249,10 +1412,8 @@ struct Finished {
     exit: StepExit,
     /// The raw captured output.
     output: CapturedOutput,
-    /// How long the command ran.
+    /// How long the command ran, measured with the monotonic clock.
     duration: Duration,
-    /// When the command started.
-    ran_at: SystemTime,
     /// The failure message of a missing or non-executable program, or of a command
     /// that could not start.
     failure: Option<String>,
@@ -1314,16 +1475,18 @@ fn machine_record(state: &MachineState) -> MachineStateRecord {
     }
 }
 
-/// The connection `connection` that the tracer reported, as a record keeps it.
+/// The connection `connection` that the tracer reported, as a record keeps it:
+/// an IPv4 or IPv6 connection by its address and port, without the protocol,
+/// which is live data only and is never stored.
 fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
     match connection {
-        kizz_trace::Connection::Ip(SocketAddr::V4(address)) => {
+        kizz_trace::Connection::Ip(SocketAddr::V4(address), _) => {
             Connection::Ipv4 {
                 address: address.ip().octets(),
                 port: address.port(),
             }
         },
-        kizz_trace::Connection::Ip(SocketAddr::V6(address)) => {
+        kizz_trace::Connection::Ip(SocketAddr::V6(address), _) => {
             Connection::Ipv6 {
                 address: address.ip().octets(),
                 port: address.port(),
@@ -1342,7 +1505,8 @@ fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
 }
 
 /// The connections `connections` that the tracer reported, as a record keeps them:
-/// sorted and without repeats.
+/// sorted and without repeats, so that two that differ only in their protocol
+/// are stored as one.
 fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Connection> {
     connections
         .iter()
@@ -1466,12 +1630,17 @@ fn kept_output(
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
 /// which a build never asks for and `kizz run --output` does. An interactive step
-/// keeps the terminal, with no `stdin` and no echo.
+/// keeps the terminal, with no `stdin` and no echo. The request asks for the
+/// network access `network`: [`NetworkAccess::Deny`] for a step without
+/// `network`, [`NetworkAccess::AllowAll`] for one with `network=True`, and the
+/// step's own [`NetworkAccess::Allow`] list for one with rules
+/// ([`Engine::network_access`]); a command run untraced is never checked.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
     live_output: LiveOutput,
     tree: bool,
+    network: NetworkAccess,
 ) -> RunRequest {
     RunRequest {
         program,
@@ -1491,7 +1660,50 @@ fn run_request(
         echo: live_output.echoes() && !step.interactive,
         tree,
         terminal: step.interactive,
+        network,
     }
+}
+
+/// The network rules of `step`, as a denial names them: `network=False` for a
+/// step without `network`, `network=True` for one with it, and the list in full
+/// for one with rules.
+fn network_rules(step: &StepSpec) -> String {
+    step.network.rules_text()
+}
+
+/// The failure of a step whose network rules name the hosts `unresolved`, which
+/// no resolver of `cache` resolved: each name with the reason each resolver gave,
+/// and the resolvers asked.
+fn unresolved_message(
+    cache: &NameCache,
+    unresolved: &[HostName],
+) -> String {
+    let resolvers = cache.resolver_names();
+    let asked = if resolvers.is_empty() {
+        "no resolver".to_owned()
+    } else {
+        resolvers.join(", ")
+    };
+    let names: Vec<String> = unresolved
+        .iter()
+        .map(|name| {
+            let reasons: Vec<String> = cache
+                .failures(name)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            if reasons.is_empty() {
+                format!("`{name}`")
+            } else {
+                format!("`{name}` ({})", reasons.join("; "))
+            }
+        })
+        .collect();
+    format!(
+        "the command did not start: no resolver gave an address for the host name(s) of its \
+         network rules {} (asked: {asked})",
+        names.join(", ")
+    )
 }
 
 /// The arguments of `step`, starting with its program as given.
@@ -1738,17 +1950,19 @@ impl TaskSteps<'_> {
         }
     }
 
-    /// End the run of the task: store the step positions of its cached steps, add
-    /// the task to the owners of the record each of them names, remove the positions
-    /// beyond its last step, and store its task record, all in one transaction, with
-    /// `succeeded` saying whether the run succeeded. Without a task identity this
-    /// stores nothing.
+    /// End the run of the task: count the cache hits whose record the hit did not
+    /// write, each with a new stamp ([`StepRecord::record_hit`]), store the step
+    /// positions of its cached steps, add the task to the owners of the record each
+    /// of them names, remove the positions beyond its last step, and store its task
+    /// record, all in one transaction, with `succeeded` saying whether the run
+    /// succeeded. Without a task identity this stores only the hits.
     ///
     /// Every way a step is noted as cached makes its task an owner here: a hit on a
     /// stored record, and a result reused within the build, an `always` result or a
     /// result that was not cached, whose run stored the record under the key. A
-    /// record that the task already owns is not written again for its owners. A step
-    /// that ran stored its position and became its record's owner when it ran.
+    /// record that the task already owns and that had no hit is not written again.
+    /// A step that ran stored its position and became its record's owner when it
+    /// ran.
     ///
     /// The task record holds no fetch; [`TaskSteps::finish_with_fetches`] stores
     /// the fetches of the run.
@@ -1781,19 +1995,42 @@ impl TaskSteps<'_> {
         succeeded: bool,
         fetches: Vec<FetchExplanation>,
     ) -> Result<(), StoreError> {
-        let Some(identity) = &self.identity else {
+        let mut hits = BTreeMap::<StepKey, u64>::new();
+        for key in self.hits.take() {
+            let count = hits.entry(key).or_default();
+            *count = count.saturating_add(1);
+        }
+        if self.identity.is_none() && hits.is_empty() {
             return Ok(());
-        };
+        }
         let steps = u32::try_from(cells::update(&self.keys, |keys| keys.len())).unwrap_or(u32::MAX);
         let mut txn = self.engine.store.write()?;
-        for (key, position) in self.cached_positions.take() {
-            if let Some(mut record) = txn.get::<StepRecord>(&position.step)?
-                && record.owners.insert(identity.id.clone())
-            {
-                txn.put(&position.step, &record)?;
+        if let Some(identity) = &self.identity {
+            for (key, position) in self.cached_positions.take() {
+                if let Some(mut record) = txn.get::<StepRecord>(&position.step)? {
+                    let owned = record.owners.insert(identity.id.clone());
+                    let count = hits.remove(&position.step).unwrap_or(0);
+                    for _ in 0..count {
+                        record.record_hit(Stamp::now()?);
+                    }
+                    if owned || count > 0 {
+                        txn.put(&position.step, &record)?;
+                    }
+                }
+                txn.put(&key, &position)?;
             }
-            txn.put(&key, &position)?;
         }
+        for (key, count) in hits {
+            if let Some(mut record) = txn.get::<StepRecord>(&key)? {
+                for _ in 0..count {
+                    record.record_hit(Stamp::now()?);
+                }
+                txn.put(&key, &record)?;
+            }
+        }
+        let Some(identity) = &self.identity else {
+            return txn.commit();
+        };
         for (key, _) in txn.scan::<StepPosition>(&identity.id.key_prefix())? {
             if key.task == identity.id && key.position >= steps {
                 txn.delete::<StepPosition>(&key)?;
@@ -1834,8 +2071,9 @@ impl TaskSteps<'_> {
     }
 
     /// Store `record`, the record of a cache hit with refreshed observations, under
-    /// `key`, keeping the owners of the record stored there; and forget any result
-    /// of the build under `key` that was not cached.
+    /// `key`, with a new stamp of the hit ([`StepRecord::record_hit`]), which is
+    /// also its envelope's stamp, keeping the owners of the record stored there; and
+    /// forget any result of the build under `key` that was not cached.
     fn put(
         &self,
         key: &StepKey,
@@ -1846,6 +2084,7 @@ impl TaskSteps<'_> {
             if let Some(stored) = txn.get::<StepRecord>(key)? {
                 record.owners.extend(stored.owners);
             }
+            record.record_hit(Stamp::now()?);
             txn.put(key, record)?;
             txn.commit()
         };
@@ -1868,7 +2107,10 @@ impl TaskSteps<'_> {
     /// The record keeps the owners of the record it replaces under the same key,
     /// whether the run is a run for changed inputs or one whose result is not
     /// cached, and with a task identity it adds the task to them, in the same
-    /// transaction, so the task owns the record that its step position names.
+    /// transaction, so the task owns the record that its step position names. Its
+    /// step metadata counts the run on top of the replaced record's
+    /// ([`StepRecord::record_run`]), with a new stamp of when the run finished,
+    /// which is also its envelope's stamp.
     fn put_run(
         &self,
         pending: &Pending,
@@ -1876,7 +2118,9 @@ impl TaskSteps<'_> {
     ) -> Result<(), StepError> {
         let write = |record: &mut StepRecord| -> Result<(), StoreError> {
             let mut txn = self.engine.store.write()?;
-            if let Some(stored) = txn.get::<StepRecord>(&pending.key)? {
+            let stored = txn.get::<StepRecord>(&pending.key)?;
+            record.record_run(stored.as_ref(), Stamp::now()?);
+            if let Some(stored) = stored {
                 record.owners.extend(stored.owners);
             }
             if let Some(identity) = &self.identity {
@@ -2014,25 +2258,54 @@ impl TaskSteps<'_> {
             ));
         }
         let machine = self.changed_machine(key, &record, marks)?;
-        Ok(if checked.is_hit() && machine.is_empty() {
-            Decision::Hit {
+        if checked.is_hit() && machine.is_empty() {
+            return Ok(Decision::Hit {
                 record: Box::new(record),
                 checked,
                 checked_at_nanos,
-            }
-        } else {
-            Decision::Run(
-                RunReason::InputsChanged {
-                    differences: checked.differences,
-                    machine,
-                },
-                Some(
-                    Baseline::new(&record.observations, record.recorded_at_nanos)
-                        .with_rewritten(rewritten),
-                ),
-                Some(record.duration_nanos),
-            )
-        })
+            });
+        }
+        if machine.is_empty()
+            && let Some((observations, restored, restored_at_nanos)) =
+                self.try_restore(&record, &checked)
+        {
+            return Ok(Decision::Restore {
+                record: Box::new(record),
+                observations,
+                restored,
+                restored_at_nanos,
+            });
+        }
+        Ok(Decision::Run(
+            RunReason::InputsChanged {
+                differences: checked.differences,
+                machine,
+            },
+            Some(
+                Baseline::new(&record.observations, record.recorded_at_nanos)
+                    .with_rewritten(rewritten),
+            ),
+            Some(record.duration_nanos),
+        ))
+    }
+
+    /// Attempt to restore missing or modified pure outputs for `record` when every
+    /// difference in `checked` is covered by `record.outputs`. A blob that is gone
+    /// from `<cache>/outputs/`, which `kizz cache clean` may have removed, makes it
+    /// `None`, so the step is a miss and runs, with no error.
+    fn try_restore(
+        &self,
+        record: &StepRecord,
+        checked: &Checked,
+    ) -> Option<(Vec<Observation>, Vec<RestorableOutput>, u64)> {
+        let outputs = record.outputs.as_deref()?;
+        let store_outputs = self.engine.store.output_files();
+        let to_restore = plan_restore(&checked.differences, outputs, &store_outputs)?;
+        let restored_at_nanos = now_nanos();
+        restore_outputs(&to_restore, &store_outputs, &self.engine.states).ok()?;
+        let mut refreshed = checked.observations.clone();
+        refresh_restored_observations(&mut refreshed, &to_restore, &self.engine.states);
+        Some((refreshed, to_restore, restored_at_nanos))
     }
 
     /// Replay an uncached run from this build if its inputs still match.
@@ -2223,15 +2496,22 @@ impl TaskSteps<'_> {
         step: &StepSpec,
         result: &Result<StepOutcome, StepError>,
         previous: Option<u64>,
+        restored: u64,
     ) -> Result<(), StepError> {
+        let verdict = if restored > 0 {
+            Verdict::Restored { count: restored }
+        } else {
+            Verdict::Cached
+        };
         let decision = StepDecision {
             position,
             command: step.command(),
-            verdict: Verdict::Cached,
+            verdict: verdict.clone(),
             duration_nanos: None,
             previous_duration_nanos: previous,
             rewritten: Vec::new(),
             interactive: step.interactive,
+            denied: false,
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2247,14 +2527,14 @@ impl TaskSteps<'_> {
         if let Some(previous) = &previous
             && previous.build == self.engine.build
             && previous.step == key
-            && matches!(previous.verdict, Verdict::Ran(_))
+            && matches!(previous.verdict, Verdict::Ran(_) | Verdict::Restored { .. })
         {
             return Ok(());
         }
         let stored = StepPosition {
             step: key,
             build: self.engine.build,
-            verdict: Verdict::Cached,
+            verdict,
             carried: carried_from(previous.as_ref(), self.engine.build),
         };
         let cached = (
@@ -2296,6 +2576,7 @@ impl TaskSteps<'_> {
             previous_duration_nanos: pending.previous_duration_nanos,
             rewritten: Vec::new(),
             interactive: step.interactive,
+            denied: false,
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2362,8 +2643,10 @@ impl TaskSteps<'_> {
 
     /// Return the result of the cache hit on `record`, stored under `key`, after
     /// storing the new metadata in `checked` when it has any, with the owners of the
-    /// stored record. The task becomes an owner when [`TaskSteps::finish`] stores
-    /// the step's position, and only if it is not one already.
+    /// stored record and the stamp of the hit. Without new metadata the hit is
+    /// counted when [`TaskSteps::finish`] ends the task's run, in its transaction.
+    /// The task becomes an owner when [`TaskSteps::finish`] stores the step's
+    /// position, and only if it is not one already.
     fn hit(
         &self,
         key: &StepKey,
@@ -2375,7 +2658,54 @@ impl TaskSteps<'_> {
             record.observations = checked.observations;
             record.recorded_at_nanos = checked_at_nanos;
             self.put(key, &mut record)?;
+        } else {
+            cells::update(&self.hits, |hits| hits.push(*key));
         }
+        replay(record)
+    }
+
+    /// Persist refreshed observations, the stamp of the hit and last-writer records
+    /// after restoring pure outputs from cache, then replay the stored step result.
+    fn restore_hit(
+        &self,
+        position: u32,
+        key: &StepKey,
+        mut record: StepRecord,
+        observations: Vec<Observation>,
+        restored: &[RestorableOutput],
+        restored_at_nanos: u64,
+    ) -> Result<StepOutcome, StepError> {
+        record.observations = observations;
+        record.recorded_at_nanos = restored_at_nanos;
+        let write = |record: &mut StepRecord| -> Result<(), StoreError> {
+            let mut txn = self.engine.store.write()?;
+            if let Some(stored) = txn.get::<StepRecord>(key)? {
+                record.owners.extend(stored.owners);
+            }
+            record.record_hit(Stamp::now()?);
+            txn.put(key, record)?;
+            if let Some(identity) = &self.identity {
+                for output in restored {
+                    txn.put(&PathKey(output.path.clone()), &LastWriter {
+                        task: identity.id.clone(),
+                        by: WrittenBy::Step {
+                            step: *key,
+                            position,
+                        },
+                        build: self.engine.build,
+                        written_at_nanos: restored_at_nanos,
+                    })?;
+                }
+            }
+            txn.commit()
+        };
+        write(&mut record).map_err(|error| store_error(&error))?;
+        step_lock(
+            &self.engine.not_cached,
+            NOT_CACHED,
+            self.engine.lock_patience,
+        )?
+        .remove(key);
         replay(record)
     }
 
@@ -2417,10 +2747,17 @@ impl TaskSteps<'_> {
 
     /// Run `step` with the found program `program`; `checked` holds the locations
     /// the lookup checked, `lookup` the same locations with their outcomes when the
-    /// engine writes a report, and `machine` the machine state the command starts
-    /// with. When the engine writes a report, the request asks for the process
-    /// tree, and the step's command is kept with its outcome, tree and lookup. A
-    /// tracer failure is kept for the rest of the build under the step key.
+    /// engine writes a report, `machine` the machine state the command starts
+    /// with, and `network` the network access of its request. When the engine
+    /// writes a report, the request asks for the process tree, and the step's
+    /// command is kept with its outcome, tree and lookup. A tracer failure is kept
+    /// for the rest of the build under the step key.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "one arm for each way a run ends, each short and kept together; the \
+                  arguments are what the lookup and the checks before the run found"
+    )]
     fn run(
         &self,
         step: &StepSpec,
@@ -2429,10 +2766,16 @@ impl TaskSteps<'_> {
         checked: Accesses,
         lookup: Observations,
         machine: MachineStateRecord,
+        network: NetworkAccess,
     ) -> Result<StepOutcome, StepError> {
         let tree = self.engine.reports();
-        let request = run_request(step, program.clone(), self.engine.live_output, tree);
-        let ran_at = SystemTime::now();
+        let request = run_request(
+            step,
+            program.clone(),
+            self.engine.live_output,
+            tree,
+            network,
+        );
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();
@@ -2448,6 +2791,15 @@ impl TaskSteps<'_> {
         );
         let mut accesses = self.recorded_lookup(checked);
         match result {
+            Ok(RunResult {
+                denial: Some(denial),
+                accesses: touched,
+                ..
+            }) => {
+                accesses.merge(touched);
+                self.engine.states.forget_written(&accesses);
+                Err(self.denied(step, pending, denial))
+            },
             Ok(result) => {
                 let why = self.not_cached_reason(&result);
                 accesses.merge(result.accesses);
@@ -2464,7 +2816,6 @@ impl TaskSteps<'_> {
                     exit: step_exit(result.termination),
                     output,
                     duration,
-                    ran_at,
                     failure: None,
                     first_reads: result.first_reads,
                     unknown_system_calls: result.unknown_system_calls.into_iter().collect(),
@@ -2491,7 +2842,6 @@ impl TaskSteps<'_> {
                     exit,
                     output: CapturedOutput::empty(step.capture),
                     duration,
-                    ran_at,
                     failure: Some(message.clone()),
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
@@ -2513,7 +2863,6 @@ impl TaskSteps<'_> {
                     exit: StepExit::NotStarted,
                     output: CapturedOutput::empty(step.capture),
                     duration,
-                    ran_at,
                     failure: Some(message.clone()),
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
@@ -2526,6 +2875,38 @@ impl TaskSteps<'_> {
             },
             Err(error) => self.tracer_failed(pending.key, &error),
         }
+    }
+
+    /// The failure of the step `step` of `pending`, whose command's network call
+    /// `denial` the tracer denied. The run stores no record and leaves an older
+    /// record of its key as it is; the step's decision is marked denied, and the
+    /// engine keeps the denial and cancels the build.
+    fn denied(
+        &self,
+        step: &StepSpec,
+        pending: &Pending,
+        denial: NetworkDenial,
+    ) -> StepError {
+        let kept = StepDenial {
+            key: pending.key,
+            task: self.identity.as_ref().map(TaskIdentity::label),
+            position: pending.position,
+            command: step.command(),
+            rules: network_rules(step),
+            denial,
+        };
+        let failure = StepError::new(&kept);
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == pending.position)
+            {
+                decision.denied = true;
+            }
+        });
+        self.engine.deny(kept);
+        failure
     }
 
     /// The result of the run of the step `key` that the tracer failed with
@@ -2675,7 +3056,20 @@ impl TaskSteps<'_> {
                 cached: why.is_none(),
             });
         }
-        if !step.network && !record.connections.is_empty() {
+        // Only Unix socket connections warn: an IPv4 or IPv6 connection of a step
+        // without `network=True` is denied, so it never reaches a record here.
+        let unix: Vec<Connection> = record
+            .connections
+            .iter()
+            .filter(|connection| {
+                !matches!(
+                    connection,
+                    Connection::Ipv4 { .. } | Connection::Ipv6 { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        if !matches!(step.network, NetworkPolicy::AllowAll) && !unix.is_empty() {
             step_lock(
                 &self.engine.connections,
                 CONNECTIONS,
@@ -2683,11 +3077,15 @@ impl TaskSteps<'_> {
             )?
             .push(StepConnections {
                 key: pending.key,
-                connections: record.connections.clone(),
+                connections: unix,
                 cached: why.is_none(),
             });
         }
         let Some(why) = why else {
+            record.outputs = Some(capture_outputs(
+                &record.observations,
+                &self.engine.store.output_files(),
+            ));
             return self.put_run(pending, &mut record);
         };
         record.not_cached = Some(why.clone());
@@ -2781,7 +3179,7 @@ impl TaskSteps<'_> {
             exit: finished.exit,
             output: recorded_output(finished.output),
             duration_nanos: nanos(finished.duration),
-            ran_at_nanos: epoch_nanos(finished.ran_at),
+            run_started: 0,
             reason: pending.reason.clone(),
             recorded_at_nanos,
             failure: finished.failure,
@@ -2791,6 +3189,12 @@ impl TaskSteps<'_> {
             connections: finished.connections,
             machine: finished.machine,
             rewritten: Vec::new(),
+            outputs: None,
+            run_finished: Stamp::from_millis(0),
+            last_hit: None,
+            total_runs: 0,
+            cumulative_run_time: 0,
+            total_hits: 0,
         }
     }
 
@@ -2822,9 +3226,10 @@ impl TaskSteps<'_> {
     /// keeps whether or not the step names any part of it; the build compares the
     /// state of this step key no more in this build, which `marks` notes. Only then
     /// is the step noted as ran ([`TaskSteps::note_ran`]); a failure before that
-    /// point, of the lookup or of the lock of the compared machine states, is
-    /// [`Attempt::NotStarted`]. The lookup cannot fail for a missing `PATH`, which
-    /// [`TaskSteps::execute`] checked before the cache check.
+    /// point, of the lookup, of the host names of its network rules
+    /// ([`TaskSteps::request_network`]) or of the lock of the compared machine
+    /// states, is [`Attempt::NotStarted`]. The lookup cannot fail for a missing
+    /// `PATH`, which [`TaskSteps::execute`] checked before the cache check.
     ///
     /// When the engine writes a report, each checked location's outcome is named
     /// through the tracer's error-name query, and a step whose program kizz does not
@@ -2859,6 +3264,14 @@ impl TaskSteps<'_> {
             Observations::new()
         };
         let lookup = search.into_lookup();
+        let network = if matches!(lookup, ProgramLookup::Found { .. }) {
+            match self.request_network(step) {
+                Ok(network) => network,
+                Err(error) => return Attempt::NotStarted(error),
+            }
+        } else {
+            NetworkAccess::Deny
+        };
         match step_lock(
             &self.engine.machine_compared,
             MACHINE_COMPARED,
@@ -2877,7 +3290,9 @@ impl TaskSteps<'_> {
         }
         let exit = match lookup {
             ProgramLookup::Found { program, checked } => {
-                return Attempt::Ran(self.run(step, pending, program, checked, observed, machine));
+                return Attempt::Ran(
+                    self.run(step, pending, program, checked, observed, machine, network),
+                );
             },
             ProgramLookup::NotFound { .. } => StepExit::ProgramNotFound,
             ProgramLookup::NotExecutable { .. } => StepExit::ProgramNotExecutable,
@@ -2904,7 +3319,6 @@ impl TaskSteps<'_> {
             exit,
             output: CapturedOutput::empty(step.capture),
             duration: Duration::ZERO,
-            ran_at: SystemTime::now(),
             failure: Some(message.clone()),
             first_reads: FirstReads::new(),
             unknown_system_calls: Vec::new(),
@@ -2912,6 +3326,23 @@ impl TaskSteps<'_> {
             machine,
         });
         Attempt::Ran(stored.and(Err(StepError::new(message))))
+    }
+
+    /// The network access of the request of `step`, whose program was found. A
+    /// command run untraced is never checked, so its names are not looked up. A
+    /// traced one gets [`Engine::network_access`], which fails the step when a name
+    /// of its rules is unresolved, before its command starts.
+    fn request_network(
+        &self,
+        step: &StepSpec,
+    ) -> Result<NetworkAccess, StepError> {
+        if step.untraced || self.interactive {
+            return Ok(match step.network {
+                NetworkPolicy::AllowAll => NetworkAccess::AllowAll,
+                NetworkPolicy::Deny | NetworkPolicy::Rules(_) => NetworkAccess::Deny,
+            });
+        }
+        self.engine.network_access(step)
     }
 }
 
@@ -2957,12 +3388,32 @@ impl StepExecutor for TaskSteps<'_> {
                 self.keep(key, || cached_command(step, &record));
                 let previous = Some(record.duration_nanos);
                 let result = self.hit(&key, *record, checked, checked_at_nanos);
-                self.note_cached(position, key, step, &result, previous)?;
+                self.note_cached(position, key, step, &result, previous, 0)?;
+                return result;
+            },
+            Ok(Decision::Restore {
+                record,
+                observations,
+                restored,
+                restored_at_nanos,
+            }) => {
+                self.keep(key, || cached_command(step, &record));
+                let previous = Some(record.duration_nanos);
+                let count = u64::try_from(restored.len()).unwrap_or(u64::MAX);
+                let result = self.restore_hit(
+                    position,
+                    &key,
+                    *record,
+                    observations,
+                    &restored,
+                    restored_at_nanos,
+                );
+                self.note_cached(position, key, step, &result, previous, count)?;
                 return result;
             },
             Ok(Decision::Replay(result)) => {
                 self.keep(key, || self.replayed_command(key, step, &result));
-                self.note_cached(position, key, step, &result, None)?;
+                self.note_cached(position, key, step, &result, None, 0)?;
                 return result;
             },
             Err(error) => return Err(self.not_started(key, marks, error)),
@@ -3029,7 +3480,7 @@ mod tests {
 
     use kizz_threads::LOCK_PATIENCE;
 
-    use super::{WARNINGS, lock, step_lock};
+    use super::{WARNINGS, lock, step_lock, stored_connections};
 
     /// The short patience of the tests, in place of the engine's default,
     /// [`LOCK_PATIENCE`], so a lock that stays held fails at once.
@@ -3062,5 +3513,22 @@ mod tests {
             "the test waited {:?}",
             started.elapsed()
         );
+    }
+
+    /// The protocol of a live connection is not stored: two connections that
+    /// differ only in their protocol, or in whether it is known, store as one
+    /// record of the address and port.
+    #[test]
+    fn stored_connections_drop_the_protocol() {
+        let address = "127.0.0.1:80".parse().unwrap();
+        let live = std::collections::BTreeSet::from([
+            kizz_trace::Connection::Ip(address, None),
+            kizz_trace::Connection::Ip(address, Some(kizz_trace::Protocol::Tcp)),
+            kizz_trace::Connection::Ip(address, Some(kizz_trace::Protocol::Udp)),
+        ]);
+        assert_eq!(stored_connections(&live), [kizz_store::Connection::Ipv4 {
+            address: [127, 0, 0, 1],
+            port: 80,
+        }]);
     }
 }

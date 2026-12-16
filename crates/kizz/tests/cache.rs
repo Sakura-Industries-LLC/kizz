@@ -50,11 +50,12 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, CacheIdentity, DATABASE_DIR, DestinationRecord, FETCH_DIR, FileContent,
-    IdentityKey, IdentityPart, LOCK_FILE_NAME, LastWriter, LearnedOrder, PathKey, PositionKey,
-    RelativePath, SCHEMA_VERSION, SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord,
-    StepKey, StepPosition, StepRecord, Store, StoreError, StoredContent, TaskId, TaskRecord,
-    Validator, ValidatorKind, identity_differences_text,
+    AccessBits, CLONES_DIR, CacheIdentity, CacheLock, CloneMethod, ClonesLock, DATABASE_DIR,
+    DestinationRecord, FETCH_DIR, FileContent, IdentityKey, IdentityPart, LOCK_FILE_NAME,
+    LastWriter, LearnedOrder, LockDetails, LockOptions, PathKey, PositionKey, RelativePath,
+    SCHEMA_VERSION, SchemaKey, SchemaVersion, SourceContent, SourceKey, SourceRecord, StepKey,
+    StepPosition, StepRecord, Store, StoreError, StoredContent, TaskId, TaskRecord, Validator,
+    ValidatorKind, create_clone_with, identity_differences_text,
 };
 use tempfile::TempDir;
 
@@ -399,10 +400,27 @@ impl Project {
         tasks: &[(&str, &str)],
     ) -> TestResult {
         let mut content = String::new();
-        for (heading, body) in tasks {
+        for (index, (heading, body)) in tasks.iter().enumerate() {
+            let name: String = heading
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let name = if name.is_empty() {
+                format!("task-{index}")
+            } else {
+                name
+            };
             content.push_str("# ");
             content.push_str(heading);
-            content.push_str("\n\n```starlark ci\n");
+            content.push_str("\n\n```starlark ");
+            content.push_str(&name);
+            content.push_str(" tags=[ci]\n");
             content.push_str("env.inherit(\"PATH\")\n");
             content.push_str(body);
             content.push_str("\n```\n\n");
@@ -889,10 +907,11 @@ fn declining_changes_nothing_and_reset_all_empties_the_cache_after_confirmation(
 #[test]
 fn clean_never_asks_and_yes_skips_the_question() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"echo a > a.txt\")")])?;
+    project.write("a/in.txt", "a")?;
+    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"cat in.txt > a.txt\")")])?;
     project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\")")])?;
     project.build("")?;
-    fs::remove_file(project.path("a/a.txt"))?;
+    fs::remove_file(project.path("a/in.txt"))?;
     let before = project.entries()?;
     let files = project.files()?;
 
@@ -990,7 +1009,11 @@ fn reset_all_empties_a_cache_with_another_schema_version() -> TestResult {
         Err(StoreError::SchemaMismatch { found, .. }) if found == other
     ));
 
-    for args in [&["cache", "clean"][..], &["cache", "reset", "--yes"][..]] {
+    for args in [
+        &["cache", "clean"][..],
+        &["cache", "reset", "--yes"][..],
+        &["cache", "optimize"][..],
+    ] {
         let run = project.run("", args)?;
         assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
         assert!(
@@ -1195,9 +1218,10 @@ fn clean_removes_unreferenced_fetched_content_and_records_of_gone_mirrors() -> T
 }
 
 /// A cache stamped with another identity is refused by `kizz build`, `kizz why`,
-/// `kizz cache clean` and `kizz cache reset PATH`, which exit with status 2, print
-/// the error, and change nothing; `kizz cache reset --all` then names what differs
-/// and wipes the cache, and the next build succeeds and stamps the current identity.
+/// `kizz cache clean`, `kizz cache reset PATH` and `kizz cache optimize`, which exit
+/// with status 2, print the error, and change nothing; `kizz cache reset --all` then
+/// names what differs and wipes the cache, and the next build succeeds and stamps the
+/// current identity.
 #[test]
 fn a_cache_of_another_identity_is_refused_until_reset_all() -> TestResult {
     let project = Project::new()?;
@@ -1243,6 +1267,7 @@ fn a_cache_of_another_identity_is_refused_until_reset_all() -> TestResult {
         ("sub", &["why"][..]),
         ("", &["cache", "clean"][..]),
         ("", &["cache", "reset", "sub", "--yes"][..]),
+        ("", &["cache", "optimize"][..]),
     ] {
         let run = project.run(dir, args)?;
         assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
@@ -1293,10 +1318,11 @@ fn a_cache_of_another_identity_is_refused_until_reset_all() -> TestResult {
 }
 
 /// A cache of this schema version whose identity was removed is refused like one of
-/// another identity, not adopted: `kizz build`, `kizz why`, `kizz cache clean` and
-/// `kizz cache reset PATH` exit with status 2, print the missing-identity error, and
-/// change nothing; `kizz cache reset --all` then says that the identity is missing
-/// and wipes the cache, and the next build succeeds and stamps the current identity.
+/// another identity, not adopted: `kizz build`, `kizz why`, `kizz cache clean`,
+/// `kizz cache reset PATH` and `kizz cache optimize` exit with status 2, print the
+/// missing-identity error, and change nothing; `kizz cache reset --all` then says that
+/// the identity is missing and wipes the cache, and the next build succeeds and stamps
+/// the current identity.
 #[test]
 fn a_cache_without_an_identity_is_refused_until_reset_all() -> TestResult {
     let project = Project::new()?;
@@ -1331,6 +1357,7 @@ fn a_cache_without_an_identity_is_refused_until_reset_all() -> TestResult {
         ("sub", &["why"][..]),
         ("", &["cache", "clean"][..]),
         ("", &["cache", "reset", "sub", "--yes"][..]),
+        ("", &["cache", "optimize"][..]),
     ] {
         let run = project.run(dir, args)?;
         assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
@@ -1419,8 +1446,9 @@ fn a_kizz_with_another_umask_is_refused_the_cache() -> TestResult {
     Ok(())
 }
 
-/// A cache command started during a build waits for the cache lock, says at once
-/// what it is waiting for, and runs once the build ends.
+/// A cache command started during a build waits for the build's clone, says at
+/// once what it is waiting for, removes nothing while it waits, and runs once the
+/// build has ended and merged its results.
 #[test]
 fn a_cache_command_started_during_a_build_waits_for_the_lock() -> TestResult {
     for args in [
@@ -1430,6 +1458,13 @@ fn a_cache_command_started_during_a_build_waits_for_the_lock() -> TestResult {
     ] {
         let project = Project::new()?;
         project.kizz_md("", &[("Hold", HOLD)])?;
+        // A first build records the step; without `go` the step runs again.
+        project.write("go", "")?;
+        project.build("")?;
+        fs::remove_file(project.path("go"))?;
+        fs::remove_file(project.path("started"))?;
+        let recorded = project.entries()?;
+        assert!(!recorded.steps.is_empty(), "{args:?}");
         let (build, build_lines) = project.start_build("")?;
 
         let mut waiting = project
@@ -1453,6 +1488,11 @@ fn a_cache_command_started_during_a_build_waits_for_the_lock() -> TestResult {
             first.ends_with(" --color never --no-banner build ci"),
             "{args:?}: {first}"
         );
+        assert!(
+            waiting.try_wait()?.is_none(),
+            "{args:?}: the cache command did not wait"
+        );
+        assert_eq!(project.entries()?, recorded, "{args:?}");
 
         project.write("go", "")?;
         let build_rest: Vec<String> = build_lines.collect::<Result<_, _>>()?;
@@ -1472,6 +1512,14 @@ fn a_cache_command_started_during_a_build_waits_for_the_lock() -> TestResult {
             "{args:?}: {output:?}"
         );
         assert!(!project.cache.path().join(LOCK_FILE_NAME).exists());
+        if args == ["cache", "clean"] {
+            // The clean keeps live records; this alone does not show the order.
+            assert!(!project.entries()?.steps.is_empty(), "{args:?}");
+        } else {
+            // A reset that ran before the build merged would see the merge put the
+            // step record back; no step record shows that it ran after the merge.
+            assert_eq!(project.entries()?.steps, Vec::new(), "{args:?}");
+        }
     }
     Ok(())
 }
@@ -1755,11 +1803,11 @@ fn a_reset_follows_the_owners_of_step_records_not_their_working_directories() ->
     let again = project.entries()?;
     let mine_again = record_of(&again, &owned.elsewhere, FIRST)?;
     assert_eq!(mine_again.0, mine_first.0);
-    assert!(mine_again.1.ran_at_nanos > mine_first.1.ran_at_nanos);
+    assert!(mine_again.1.run_finished > mine_first.1.run_finished);
     assert_eq!(owners(&mine_again), slice::from_ref(&owned.mine));
     let theirs_again = record_of(&again, &owned.work, FIRST)?;
     assert_eq!(theirs_again.0, theirs_first.0);
-    assert_eq!(theirs_again.1.ran_at_nanos, theirs_first.1.ran_at_nanos);
+    assert_eq!(theirs_again.1.run_finished, theirs_first.1.run_finished);
     assert_eq!(owners(&theirs_again), slice::from_ref(&owned.theirs));
     assert_eq!(owners(&record_of(&again, &owned.common, "shared.txt")?), [
         owned.inside_shared.clone(),
@@ -2509,5 +2557,484 @@ fn a_write_to_the_terminal_makes_no_last_writer_and_no_order() -> TestResult {
         .filter_map(|(_, order)| order.targets.as_ref()?.get("ci"))
         .collect();
     assert_eq!(orders, [&BTreeSet::new(), &BTreeSet::new()], "{entries:#?}");
+    Ok(())
+}
+
+/// The names in `<cache>/clones/`; none when it does not exist.
+fn clone_names(cache: &Path) -> TestResult<Vec<String>> {
+    let dir = cache.join(CLONES_DIR);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
+/// Leaves an orphaned clone of the canonical database in `cache`, made as a run
+/// makes it, that alone holds a learned order of `task`.
+fn leave_orphan(
+    cache: &Path,
+    task: &TaskId,
+) -> TestResult {
+    let details = LockDetails::current();
+    let lock = CacheLock::acquire(cache, &details, |_| {})?;
+    let clone = create_clone_with(cache, &details, CloneMethod::Copy)?;
+    lock.release()?;
+    let store = Store::open_clone(cache, &clone.database_dir())?;
+    let mut txn = store.write()?;
+    txn.put(task, &LearnedOrder::default())?;
+    txn.commit()?;
+    store.close()?;
+    // Releasing the clone's lock without merging leaves it an orphan.
+    clone.release();
+    Ok(())
+}
+
+/// Whether the canonical database of `cache` holds a learned order of `task`.
+fn has_order(
+    cache: &Path,
+    task: &TaskId,
+) -> TestResult<bool> {
+    let store = Store::open(cache)?;
+    let found = store.read()?.get::<LearnedOrder>(task)?.is_some();
+    store.close()?;
+    Ok(found)
+}
+
+/// When the canonical database of `cache` was last compacted, read before a
+/// command so that the command's own compaction can be told apart from a build's.
+/// Waits a few milliseconds afterwards so that a later compaction has a later stamp.
+fn compacted_before(cache: &Path) -> TestResult<Option<u64>> {
+    let store = Store::open(cache)?;
+    let last = store.last_compacted()?;
+    store.close()?;
+    thread::sleep(Duration::from_millis(5));
+    Ok(last)
+}
+
+/// Requires that the canonical database of `cache` was compacted after `before`,
+/// with `meta/last-compacted` strictly later than it, and holds no delete or
+/// reset marker.
+fn assert_compacted_without_markers(
+    cache: &Path,
+    before: Option<u64>,
+    context: &str,
+) -> TestResult {
+    let store = Store::open(cache)?;
+    let after = store.last_compacted()?;
+    assert!(
+        after.is_some() && after > before,
+        "{context}: {before:?} then {after:?}"
+    );
+    // Pruning finds nothing to remove when the command left no marker.
+    assert_eq!(store.prune_markers()?, 0, "{context}");
+    store.close()?;
+    Ok(())
+}
+
+/// `kizz cache clean`, a path reset and `kizz cache reset --all` delete an orphaned
+/// clone unread and say so: the learned order that only the clone held is not
+/// merged into the cache. After `clean` and the path reset the database was
+/// compacted and holds no marker; after `reset --all` no `clones/` is left.
+#[test]
+fn cache_commands_delete_an_orphaned_clone_without_merging_it() -> TestResult {
+    for args in [
+        &["cache", "clean"][..],
+        &["cache", "reset", "--yes"][..],
+        &["cache", "reset", "--all", "--yes"][..],
+    ] {
+        let project = Project::new()?;
+        project.kizz_md("main", &[(
+            "Make",
+            "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        )])?;
+        project.kizz_md("other", &[("Other", "run(\"true\")")])?;
+        project.build("main")?;
+        let cache = project.cache.path();
+        let task = TaskId {
+            file: project.path("other/kizz.md"),
+            index: 0,
+        };
+        leave_orphan(cache, &task)?;
+        assert_eq!(clone_names(cache)?.len(), 1, "{args:?}");
+
+        let before = compacted_before(cache)?;
+        let run = project.run("main", args)?;
+        assert_eq!(run.status, Some(0), "{args:?}: {run:?}");
+        assert!(
+            run.stdout
+                .starts_with("deleted 1 orphaned clone of the cache without merging\n"),
+            "{args:?}: {run:?}"
+        );
+        assert_eq!(clone_names(cache)?, Vec::<String>::new(), "{args:?}");
+        assert!(!has_order(cache, &task)?, "{args:?}");
+        if args.contains(&"--all") {
+            assert!(!cache.join(CLONES_DIR).exists(), "{args:?}");
+            assert!(!cache.join("clones.wiped").exists(), "{args:?}");
+        } else {
+            assert_compacted_without_markers(cache, before, &format!("{args:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// After `kizz cache clean`, a path reset that removes entries and a path reset
+/// under a directory without entries, `meta/last-compacted` is set and the store
+/// holds no marker; the empty reset still says that there is nothing to remove.
+#[test]
+fn clean_and_path_resets_compact_and_leave_no_marker() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("main", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.write("empty/note.txt", "nothing\n")?;
+    project.build("main")?;
+    let cache = project.cache.path();
+
+    let before = compacted_before(cache)?;
+    let run = project.run("main", &["cache", "clean"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_compacted_without_markers(cache, before, "clean")?;
+
+    let before = compacted_before(cache)?;
+    let run = project.run("empty", &["cache", "reset", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "the cache has no entries for tasks under `{}`; nothing to remove\n",
+            project.path("empty").display()
+        )
+    );
+    assert_compacted_without_markers(cache, before, "empty reset")?;
+
+    let before = compacted_before(cache)?;
+    let run = project.run("main", &["cache", "reset", "--yes"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(run.stdout.contains("removed "), "{run:?}");
+    assert_eq!(project.entries()?.steps, Vec::new());
+    assert_compacted_without_markers(cache, before, "path reset")?;
+    Ok(())
+}
+
+/// A build started while a cache command holds `clones.lock` exclusively and the
+/// cache lock, as `kizz cache clean` does while it runs, says that it waits, does
+/// not run, and succeeds once the locks are released.
+#[test]
+fn a_build_started_during_a_clean_waits_for_it() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    let cache = project.cache.path();
+    let clones = ClonesLock::exclusive(cache, LockOptions::default(), |_| {})?;
+    let lock = CacheLock::acquire(cache, &LockDetails::current(), |_| {})?;
+
+    let mut build = project
+        .command("", &["build", "ci"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = build.stderr.take().ok_or("no standard error")?;
+    let mut lines = BufReader::new(stderr).lines();
+    let waiting = loop {
+        let line = lines.next().ok_or("the build ended without waiting")??;
+        if line.contains("waiting for the kizz cache") {
+            break line;
+        }
+    };
+    assert!(
+        waiting.contains(&format!("in use by process {} ", std::process::id())),
+        "{waiting}"
+    );
+    assert!(build.try_wait()?.is_none(), "the build did not wait");
+    assert!(!project.path("out.txt").exists());
+
+    lock.release()?;
+    drop(clones);
+    let output = build.wait_with_output()?;
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?} {rest:?}");
+    assert!(project.path("out.txt").exists());
+    Ok(())
+}
+
+/// The table counts before and after of the line of `kizz cache optimize`,
+/// `cache optimized: <n> tables → <m>, <size> → <size>, <time>`; asserts that the
+/// line has that form, with each size a number with one decimal and a decimal
+/// unit, or whole bytes, and the time seconds with two decimals.
+fn optimized_counts(line: &str) -> TestResult<(usize, usize)> {
+    let size = |text: &str| -> bool {
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        match text.split_once(' ') {
+            Some((number, "B")) => digits(number),
+            Some((number, unit)) if ["kB", "MB", "GB", "TB", "PB", "EB"].contains(&unit) => {
+                number.split_once('.').is_some_and(|(whole, tenth)| {
+                    digits(whole) && tenth.len() == 1 && digits(tenth)
+                })
+            },
+            _ => false,
+        }
+    };
+    let rest = line
+        .strip_prefix("cache optimized: ")
+        .ok_or_else(|| format!("not the line of optimize: {line}"))?;
+    let fields: Vec<&str> = rest.split(", ").collect();
+    let [tables, sizes, time] = fields[..] else {
+        return Err(format!("not three fields: {line}").into());
+    };
+    let (before, after) = tables
+        .split_once(" → ")
+        .ok_or_else(|| format!("no table counts: {line}"))?;
+    let (before, noun) = before
+        .split_once(' ')
+        .ok_or_else(|| format!("no tables: {line}"))?;
+    let before: usize = before.parse()?;
+    assert_eq!(noun, if before == 1 { "table" } else { "tables" }, "{line}");
+    let after: usize = after.parse()?;
+    let (from, to) = sizes
+        .split_once(" → ")
+        .ok_or_else(|| format!("no sizes: {line}"))?;
+    assert!(size(from) && size(to), "{line}");
+    let seconds = time
+        .strip_suffix('s')
+        .and_then(|seconds| seconds.split_once('.'))
+        .ok_or_else(|| format!("no time: {line}"))?;
+    assert!(
+        !seconds.0.is_empty()
+            && seconds.0.bytes().all(|b| b.is_ascii_digit())
+            && seconds.1.len() == 2
+            && seconds.1.bytes().all(|b| b.is_ascii_digit()),
+        "{line}"
+    );
+    Ok((before, after))
+}
+
+/// Writes a delete marker of the learned order of a task that does not exist into
+/// the canonical database of `cache`, under the cache lock, as `kizz cache clean`
+/// writes one for each key it removes.
+fn write_marker(cache: &Path) -> TestResult {
+    let lock = CacheLock::acquire(cache, &LockDetails::current(), |_| {})?;
+    let store = Store::open(cache)?;
+    let mut txn = store.write()?;
+    txn.delete_marked::<LearnedOrder>(&TaskId {
+        file: PathBuf::from("/nowhere/kizz.md"),
+        index: 0,
+    })?;
+    txn.commit()?;
+    store.close()?;
+    lock.release()?;
+    Ok(())
+}
+
+/// How many delete and reset markers the canonical database of `cache` holds,
+/// counted by removing them, under the cache lock.
+fn take_markers(cache: &Path) -> TestResult<usize> {
+    let lock = CacheLock::acquire(cache, &LockDetails::current(), |_| {})?;
+    let store = Store::open(cache)?;
+    let markers = store.prune_markers()?;
+    store.close()?;
+    lock.release()?;
+    Ok(markers)
+}
+
+/// After several builds, a `kizz cache clean` and a later build, `kizz cache
+/// optimize` prints one line in the documented form, with no more tables after than
+/// before, sets `meta/last-compacted`, removes a marker since no clone exists, and
+/// exits with status 0; the next build of every project is fully cached.
+#[test]
+fn optimize_compacts_and_the_next_build_is_cached() -> TestResult {
+    let project = Project::new()?;
+    for dir in ["a", "b", "gone", "late"] {
+        project.kizz_md(dir, &[(
+            "Make",
+            "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        )])?;
+    }
+    for dir in ["a", "b", "gone"] {
+        project.build(dir)?;
+    }
+    fs::remove_dir_all(project.path("gone"))?;
+    let run = project.run("a", &["cache", "clean"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    project.build("late")?;
+    let cache = project.cache.path();
+    write_marker(cache)?;
+    let recorded = project.entries()?;
+
+    let before = compacted_before(cache)?;
+    let run = project.run("a", &["cache", "optimize"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    let [line] = lines[..] else {
+        return Err(format!("not one line: {run:?}").into());
+    };
+    let (tables_before, tables_after) = optimized_counts(line)?;
+    assert!(tables_before >= 1, "{line}");
+    assert!(tables_after <= tables_before, "{line}");
+    assert_compacted_without_markers(cache, before, "optimize")?;
+    assert_eq!(project.entries()?, recorded);
+
+    for dir in ["a", "b", "late"] {
+        let run = project.run(dir, &["build", "ci"])?;
+        assert_eq!(run.status, Some(0), "{dir}: {run:?}");
+        assert_eq!(
+            support::final_line(&run.stdout),
+            "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+            "{dir}: {run:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `kizz cache optimize` started while another process holds the cache lock says
+/// that it waits, naming that process, and changes nothing until the lock is
+/// released; it then optimizes, compacts, and exits with status 0.
+#[test]
+fn optimize_waits_for_the_cache_lock() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.build("")?;
+    let cache = project.cache.path();
+    let before = compacted_before(cache)?;
+    let recorded = project.entries()?;
+    let lock = CacheLock::acquire(cache, &LockDetails::current(), |_| {})?;
+
+    let mut optimize = project
+        .command("", &["cache", "optimize"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = optimize.stderr.take().ok_or("no standard error")?;
+    let mut lines = BufReader::new(stderr).lines();
+    let first = lines.next().ok_or("the optimize ended without waiting")??;
+    assert!(
+        first.starts_with(&format!(
+            "waiting for the kizz cache, which is in use by process {} ",
+            std::process::id()
+        )),
+        "{first}"
+    );
+    assert!(optimize.try_wait()?.is_none(), "the optimize did not wait");
+    {
+        let store = Store::open(cache)?;
+        assert_eq!(store.last_compacted()?, before, "the optimize did not wait");
+        store.close()?;
+    }
+    assert_eq!(project.entries()?, recorded);
+
+    lock.release()?;
+    let output = optimize.wait_with_output()?;
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?} {rest:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    let _counts = optimized_counts(stdout.trim_end())?;
+    assert_compacted_without_markers(cache, before, "optimize after the lock")?;
+    assert_eq!(project.entries()?, recorded);
+    Ok(())
+}
+
+/// `kizz cache optimize` merges an orphaned clone, with no notice, and deletes its
+/// directory: the learned order that only the clone held is in the cache afterwards.
+#[test]
+fn optimize_merges_an_orphaned_clone_and_deletes_it() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("main", &[(
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+    )])?;
+    project.kizz_md("other", &[("Other", "run(\"true\")")])?;
+    project.build("main")?;
+    let cache = project.cache.path();
+    let task = TaskId {
+        file: project.path("other/kizz.md"),
+        index: 0,
+    };
+    leave_orphan(cache, &task)?;
+    assert_eq!(clone_names(cache)?.len(), 1);
+    assert!(!has_order(cache, &task)?);
+
+    let run = project.run("main", &["cache", "optimize"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    let _counts = optimized_counts(run.stdout.trim_end())?;
+    assert_eq!(clone_names(cache)?, Vec::<String>::new());
+    assert!(has_order(cache, &task)?);
+    Ok(())
+}
+
+/// While a build is blocked in a command, holding its clone, `kizz cache optimize`
+/// completes without waiting for it and keeps the markers, since a clone exists;
+/// the build then finishes, merges, and exits with status 0, and the next build is
+/// fully cached.
+#[test]
+fn optimize_does_not_wait_for_a_running_build() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Hold", HOLD)])?;
+    // A first build records the step; without `go` the step runs again.
+    project.write("go", "")?;
+    project.build("")?;
+    fs::remove_file(project.path("go"))?;
+    fs::remove_file(project.path("started"))?;
+    let cache = project.cache.path();
+    write_marker(cache)?;
+    let (mut build, build_lines) = project.start_build("")?;
+
+    let run = project.run("", &["cache", "optimize"])?;
+    assert!(
+        build.try_wait()?.is_none(),
+        "the build ended before the optimize: {run:?}"
+    );
+    assert!(!project.path("go").exists());
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(!run.stderr.contains("waiting for"), "{run:?}");
+    let _counts = optimized_counts(run.stdout.trim_end())?;
+    assert_eq!(clone_names(cache)?.len(), 1);
+    assert_eq!(take_markers(cache)?, 1, "the optimize removed the marker");
+
+    project.write("go", "")?;
+    let build_rest: Vec<String> = build_lines.collect::<Result<_, _>>()?;
+    let build = build.wait_with_output()?;
+    assert_eq!(build.status.code(), Some(0), "{build:?} {build_rest:?}");
+    assert_eq!(clone_names(cache)?, Vec::<String>::new());
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        support::final_line(&run.stdout),
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// A cache without a database, and one whose database holds no entry, have
+/// nothing to optimize: `kizz cache optimize` says so and exits with status 0.
+#[test]
+fn optimize_of_an_empty_cache_has_nothing_to_do() -> TestResult {
+    let project = Project::new()?;
+    project.write("note.txt", "nothing\n")?;
+    let cache = project.cache.path();
+    let nothing = format!(
+        "the cache at `{}` is empty; nothing to optimize\n",
+        cache.display()
+    );
+    let run = project.run("", &["cache", "optimize"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stdout, nothing, "{run:?}");
+    assert!(!cache.join(DATABASE_DIR).exists());
+
+    Store::open(cache)?.close()?;
+    let run = project.run("", &["cache", "optimize"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stdout, nothing, "{run:?}");
     Ok(())
 }
