@@ -297,6 +297,23 @@ impl NameCache {
         &self,
         hosts: impl IntoIterator<Item = &'h RuleHost>,
     ) -> Result<Vec<HostName>, NameCacheError> {
+        self.warm_within(hosts, FLIGHT_PATIENCE)
+    }
+
+    /// [`Self::warm`], waiting at most `patience` for a lookup that another caller
+    /// started. A lookup of the caller's own is bounded by [`WARM_TIMEOUT`] as
+    /// always, so the whole call waits for resolvers at most about [`WARM_TIMEOUT`]
+    /// and `patience` together.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::warm`]; [`NameCacheError::FlightTimedOut`] once `patience` has
+    /// passed.
+    pub fn warm_within<'h>(
+        &self,
+        hosts: impl IntoIterator<Item = &'h RuleHost>,
+        patience: Duration,
+    ) -> Result<Vec<HostName>, NameCacheError> {
         let mut names = BTreeSet::new();
         for host in hosts {
             if let RuleHost::Name(text) = host {
@@ -320,7 +337,7 @@ impl NameCache {
             let merged = self.ask(&flight.names);
             flight.finish(merged);
         }
-        self.wait_for(&theirs)?;
+        self.wait_for(&theirs, patience)?;
         let state = self.state()?;
         Ok(names
             .into_iter()
@@ -352,6 +369,29 @@ impl NameCache {
             Entry::InFlight(None) | Entry::Unresolved(_) => return None,
         };
         (!live.is_empty()).then_some(live)
+    }
+
+    /// The addresses of `name` that have not expired at the clock's present time,
+    /// as [`Self::addresses`] gives them, each with the time left until it expires;
+    /// `None` when it has none.
+    #[must_use]
+    pub fn time_left(
+        &self,
+        name: &HostName,
+    ) -> Option<BTreeMap<IpAddr, Duration>> {
+        let now = self.clock.now();
+        let left: BTreeMap<IpAddr, Duration> = match self.state().ok()?.entries.get(name)? {
+            Entry::Resolved(known) | Entry::InFlight(Some(known)) => {
+                known
+                    .addresses
+                    .iter()
+                    .filter(|(_, expiry)| **expiry > now)
+                    .map(|(address, expiry)| (*address, expiry.saturating_sub(now)))
+                    .collect()
+            },
+            Entry::InFlight(None) | Entry::Unresolved(_) => return None,
+        };
+        (!left.is_empty()).then_some(left)
     }
 
     /// The reason that each resolver gave no address for `name`, when it is
@@ -405,15 +445,16 @@ impl NameCache {
         Ok((mine, theirs))
     }
 
-    /// Wait until no name of `names` is in flight any more.
+    /// Wait until no name of `names` is in flight any more, at most `patience`.
     fn wait_for(
         &self,
         names: &[HostName],
+        patience: Duration,
     ) -> Result<(), NameCacheError> {
         if names.is_empty() {
             return Ok(());
         }
-        let deadline = Instant::now().checked_add(FLIGHT_PATIENCE);
+        let deadline = Instant::now().checked_add(patience);
         let mut state = self.state()?;
         state.waiting = state.waiting.saturating_add(1);
         let result = loop {
@@ -423,7 +464,7 @@ impl NameCache {
             let Some(pending) = pending.cloned() else {
                 break Ok(());
             };
-            let left = deadline.map_or(FLIGHT_PATIENCE, |deadline| {
+            let left = deadline.map_or(patience, |deadline| {
                 deadline.saturating_duration_since(Instant::now())
             });
             if left.is_zero() {
@@ -706,6 +747,72 @@ mod tests {
         );
         assert_eq!(asked(&one, "dogs.com"), 1);
         assert_eq!(asked(&two, "dogs.com"), 1);
+        assert_eq!(cache.addresses(&name("dogs.com")), Some([ip(1)].into()));
+    }
+
+    /// Each unexpired address comes with the time left until it expires, which
+    /// shrinks as the clock moves; an expired address and an unknown or
+    /// unresolved name give none.
+    #[test]
+    fn gives_the_time_left_of_each_address() {
+        let clock = Arc::new(FakeClock::new());
+        let one = Arc::new(
+            FakeLookup::new("one")
+                .answer(&name("dogs.com"), [ip(1)], secs(100))
+                .answer(&name("cats.com"), [ip(2)], secs(300)),
+        );
+        let two = Arc::new(FakeLookup::new("two").answer(&name("cats.com"), [ip(3)], secs(40)));
+        let cache = timed(&[&one, &two], &clock);
+        assert!(cache.time_left(&name("dogs.com")).is_none());
+        assert!(
+            cache
+                .warm(&[host("dogs.com"), host("cats.com")])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            cache.time_left(&name("dogs.com")),
+            Some([(ip(1), secs(100))].into())
+        );
+        clock.advance(secs(10));
+        assert_eq!(
+            cache.time_left(&name("cats.com")),
+            Some([(ip(2), secs(290)), (ip(3), secs(30))].into())
+        );
+        clock.advance(secs(30));
+        assert_eq!(
+            cache.time_left(&name("cats.com")),
+            Some([(ip(2), secs(260))].into())
+        );
+        clock.advance(secs(60));
+        assert!(cache.time_left(&name("dogs.com")).is_none());
+        assert!(cache.time_left(&name("birds.com")).is_none());
+    }
+
+    /// A caller waits for another caller's lookup no longer than its patience.
+    #[test]
+    fn waits_for_another_lookup_within_its_patience() {
+        let one = Arc::new(FakeLookup::new("one").answer(&name("dogs.com"), [ip(1)], TTL));
+        let cache = cache(&[&one]);
+        one.hold();
+        std::thread::scope(|scope| {
+            let first = kizz_threads::spawn_scoped(scope, "kizz-test", "the first caller", || {
+                cache.warm(&[host("dogs.com")])
+            })
+            .unwrap();
+            assert!(one.wait_for_waiting(1, secs(30)));
+            let started = Instant::now();
+            let waited = cache.warm_within(&[host("dogs.com")], Duration::from_millis(50));
+            assert!(matches!(
+                waited,
+                Err(super::NameCacheError::FlightTimedOut(timed_out))
+                    if timed_out == name("dogs.com")
+            ));
+            assert!(started.elapsed() < secs(30));
+            one.release();
+            assert!(first.join().unwrap().unwrap().is_empty());
+        });
+        assert_eq!(one.calls(), vec![vec![name("dogs.com")]]);
         assert_eq!(cache.addresses(&name("dogs.com")), Some([ip(1)].into()));
     }
 
