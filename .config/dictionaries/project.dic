@@ -370,6 +370,7 @@ nxdomain
 objectname
 objecttype
 oid
+oneshot
 ONSTACK
 openat
 opendir

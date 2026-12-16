@@ -30,15 +30,18 @@
 //! custom certificates and timeouts; the `kizz` binary does not enable it.
 //!
 //! [`wire`] reads and builds the DNS messages of the interception endpoint,
-//! with `hickory-proto`.
+//! with `hickory-proto`. [`DnsEndpoints`] opens the [`DnsEndpoint`] of each traced
+//! command: its UDP and TCP listeners on loopback, on the endpoints' runtime.
 
 mod config;
+pub mod endpoint;
 mod error;
 pub mod wire;
 mod worker;
 
 use std::{collections::BTreeMap, time::Duration};
 
+pub use endpoint::{DnsEndpoint, DnsEndpoints};
 pub use error::DnsError;
 use kizz_resolve::{Addresses, DnsServer, HostName, LOOKUP_TIMEOUT, LookupError, NameLookup};
 use worker::{Setup, Worker};
