@@ -58,7 +58,8 @@ Proxy settings belong only to network operations.
 For example, `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1` skips checks of system calls blocked by an outer seccomp filter.
 [mise.toml](mise.toml) is the single source of the cargo-deny, cspell, rumdl and Ruff version pins.
 Each managed tool task first checks the executable on its `PATH` against the minimum in that file.
-If the executable is missing or unsuitable, the task runs the pinned executable resolved by `mise which`.
+If the executable is missing or unsuitable, the task runs the pinned executable resolved by `mise which`,
+which runs offline and so needs the pinned tool installed.
 Markdown tasks put the selected Ruff directory first on rumdl's `PATH`.
 
 Install [mise](https://mise.jdx.dev/getting-started.html) before bootstrapping.

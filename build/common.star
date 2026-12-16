@@ -135,7 +135,7 @@ def allow(*rules):
 
 
 def mise_tool(tool):
-    """Use a suitable executable on PATH, or resolve the pinned mise install."""
+    """Use a suitable executable on PATH, or resolve the pinned mise install offline."""
     pin = run("mise", "config", "get", "--file", "mise.toml", "tools." + tool, expect=[0]).stdout.strip()
     minimum = version_parts(pin)
     if minimum == None:
@@ -150,4 +150,4 @@ def mise_tool(tool):
         if version.rc == 0 and installed != None and installed >= minimum:
             return executable
 
-    return run("mise", "which", tool, "--tool=" + tool + "@" + pin, expect=[0]).stdout.strip()
+    return run("mise", "which", tool, "--tool=" + tool + "@" + pin, env={"MISE_OFFLINE": "1"}, expect=[0]).stdout.strip()
