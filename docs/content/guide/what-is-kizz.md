@@ -1,6 +1,9 @@
 +++
 title = "What kizz is"
 weight = 1
+
+[extra]
+demo = true
 +++
 
 Kizz is a Linux build engine that treats build definitions as executable Markdown (`kizz.md`)

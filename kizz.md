@@ -453,12 +453,38 @@ task_env(
 cargo_build("--workspace", "--release", network=allow(CRATES_IO))
 ```
 
+## Record the demo
+
+`kizz run demo` records the terminal demo of the README and the documentation site with [build/demo.sh](build/demo.sh).
+The recording is 100 columns by 28 rows, with simulated typing and idle gaps capped at 0.3 seconds.
+It shows `kizz build ci` with a fresh temporary `KIZZ_CACHE_DIR` and the caller's warm `CARGO_TARGET_DIR` and `CARGO_HOME`,
+so every task runs, and then the same build again, so every task is cached.
+Then it shows `kizz why clippy` and `kizz execute --output=/tmp/kizz-demo/report.txt -- sh -c 'wc -l README.md'`,
+which writes its report into the temporary directory and nothing into the checkout.
+Every command runs with `--no-banner`, using the kizz that runs the task.
+The recording replaces the checkout, the temporary cache and the home directory with fixed, short names.
+It writes `docs/static/demo/kizz-demo.cast` for the documentation site's player and `docs/static/demo/kizz-demo.svg`,
+made from it with `svg-term`, for the README.
+The task also fetches the asciinema web player, pinned by version and SHA-256, into `docs/static/asciinema-player/`.
+The spelling check skips `docs/static/demo/`
+and `docs/static/asciinema-player/` through `ignorePaths` in [cspell.json](cspell.json).
+It needs `asciinema` and `svg-term` on `PATH`, besides the `python3` of the documentation tasks; mise does not manage them,
+and no task installs them.
+It records a whole build of kizz, so it takes as long as one.
+No build tag runs it: run it before `kizz run release`, and commit its output.
+
+```starlark demo runnable cache=never
+load("build/demo.star", "record_demo")
+record_demo()
+```
+
 ## Trigger a release
 
 `kizz run release` reads the `kizz` crate version with `crate_version()` from
 [stdlib/language/rust.star](stdlib/language/rust.star), then uses `github_release()` from
 [stdlib/service/github.star](stdlib/service/github.star) to tag `HEAD` as `v<version>` and push that tag to `origin`.
 Commit all tracked changes first and make sure Git can authenticate to `origin`.
+Run `kizz run demo` first and commit the recording, so the README and the documentation site show the release.
 If the push fails, rerunning from the same commit retries the push cleanly.
 Pushing the tag triggers the [GitHub release workflow](.github/workflows/release.yml).
 The remote `git` push to `origin` (`git@github.com:Sakura-Industries-LLC/kizz.git`) allows only GitHub's SSH names,

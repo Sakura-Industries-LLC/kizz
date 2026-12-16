@@ -3478,7 +3478,8 @@ and this table names each direct dependency that is chosen.
 * Tests never use the real cache: every test that runs the engine sets `KIZZ_CACHE_DIR` to a temporary directory.
   Tests never use the real network either, as [Testing](#testing) says.
 * `Cargo.lock` is committed, unlike in cbork, because kizz is a binary.
-* The documentation site is a Zola site in `docs/`, with its own templates and styles and no theme, framework or script.
+* The documentation site is a Zola site in `docs/`, with its own templates and styles and no theme or framework.
+  Its only script is the asciinema web player of the demo, on one page, with the demo's SVG as its fallback.
   `zola --root docs build` builds it into `docs/public/`, which Git ignores, and fails on a broken internal link.
   Its pages link to each other with Zola's `@/` links, so the build checks every one, and external links are not checked.
   The Markdown and spelling checks cover its pages, front matter included.
@@ -3504,6 +3505,11 @@ A shared task uses `"fix" in task.selected` to decide whether to fix or check.
   Build commands let Cargo refresh `Cargo.lock` as needed.
   The advisory check reports findings without failing the gate, and `deny.toml` ignores no advisory.
   The dependency bans, licenses and source checks must pass.
+
+The runnable task `demo` records the terminal demo of the README and the documentation site, as `kizz.md` documents.
+No build tag runs it, so neither `fix` nor `ci` needs `asciinema` or `svg-term`.
+It is run before `kizz run release`, and the release flow commits its recording and the web player that it fetches;
+the gate never writes them.
 
 ## Implementation plan
 

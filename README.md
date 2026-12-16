@@ -14,6 +14,8 @@ and lets you carve out only what should be ignored.
 Build tasks live as fenced `starlark` blocks inside `kizz.md` Markdown files—so your build definitions
 and your project documentation are the same file.
 
+![A kizz build, the same build cached, kizz why and kizz execute](https://sakura-industries-llc.github.io/kizz/demo/kizz-demo.svg)
+
 ## Quick example
 
 Create a `kizz.md` in your project:
