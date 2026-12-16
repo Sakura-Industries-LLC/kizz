@@ -78,6 +78,7 @@ ECONNREFUSED
 ECONNRESET
 EDEADLK
 EDESTADDRREQ
+edns
 EDOTDOT
 EDQUOT
 EEXIST
@@ -352,6 +353,7 @@ nocapture
 NOCTTY
 nodata
 nodelay
+noerror
 nofile
 NOGLOB
 NONBLOCK
@@ -570,6 +572,8 @@ TSTP
 uapi
 uncacheable
 undercount
+unframe
+unframed
 uninit
 uninspectable
 unistd

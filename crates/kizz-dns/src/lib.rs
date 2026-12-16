@@ -28,9 +28,13 @@
 //! debug builds for test overrides). The `testing` feature additionally exposes
 //! `DnsLookup::system_with` and `DnsLookup::server_with` for unit tests with
 //! custom certificates and timeouts; the `kizz` binary does not enable it.
+//!
+//! [`wire`] reads and builds the DNS messages of the interception endpoint,
+//! with `hickory-proto`.
 
 mod config;
 mod error;
+pub mod wire;
 mod worker;
 
 use std::{collections::BTreeMap, time::Duration};

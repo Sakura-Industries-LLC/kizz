@@ -18,6 +18,8 @@ workspace = true
 testing = []
 
 [dependencies]
+# The wire format of the interception endpoint: messages only, no server.
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 # No default features: the system configuration and tokio, and TLS and HTTPS
 # through rustls with aws-lc-rs only, so neither ring nor webpki-roots is built.
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["https-aws-lc-rs", "system-config", "tls-aws-lc-rs", "tokio"] }
@@ -33,7 +35,6 @@ kizz-dns = { path = ".", features = ["testing"] }
 # TLS and HTTPS ones.
 bytes = "1.12.1"
 h2 = "0.4.21"
-hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 http = "1.5.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
