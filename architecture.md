@@ -1194,7 +1194,7 @@ Tracked system calls, by x86_64 name:
 * changes: `rename`, `renameat`, `renameat2`, `unlink`, `unlinkat`, `rmdir`, `mkdir`, `mkdirat`, `mknod`, `mknodat`, `truncate`,
   `chmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchownat`, `utime`, `utimes`, `utimensat`, `futimesat` and `file_setattr`
 * descriptor-based changes: `ftruncate`, `fchmod`, `fchown` and `fallocate`, resolved to the path behind the descriptor
-* sockets: `bind`, `connect`, `sendto`, `sendmsg` and `sendmmsg`
+* sockets: `bind`, `connect`, `sendto`, `sendmsg`, `sendmmsg`, `recvfrom` with a source address, `recvmsg` and `recvmmsg`
 
 Reading or listing extended attributes records the xattr kind, also when the call fails
 because the attribute does not exist (`ENODATA`), the buffer is too small (`ERANGE`) or the file system has none (`EOPNOTSUPP`):

@@ -1414,6 +1414,9 @@ impl<'a> Tree<'a> {
         let thread = sys::Thread(pid);
         let Some((number, call)) = c_long::try_from(registers.orig_rax)
             .ok()
+            // A receive call stops only for a later rewrite of its source address:
+            // it makes no pending call and asks for no exit stop.
+            .filter(|number| !decode::RECEIVE_CALLS.contains(number))
             .and_then(|number| {
                 decode::enter(number, arguments(&registers), &thread).map(|call| (number, call))
             })
