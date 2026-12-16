@@ -307,6 +307,7 @@ linkat
 listxattr
 listxattrat
 llistxattr
+LOCALDOMAIN
 lockfiles
 lremovexattr
 lsetxattr

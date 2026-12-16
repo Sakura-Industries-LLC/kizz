@@ -323,6 +323,9 @@ fn helper_process() {
         "dns_sendto" => helper_dns_send(SendCall::To).unwrap(),
         "dns_sendmsg" => helper_dns_send(SendCall::Msg).unwrap(),
         "dns_sendmmsg" => helper_dns_send(SendCall::Mmsg).unwrap(),
+        "udp_sendmsg_refused" => helper_udp_send_refused(SendCall::Msg).unwrap(),
+        "udp_sendmmsg_refused" => helper_udp_send_refused(SendCall::Mmsg).unwrap(),
+        "dns_next_server" => helper_dns_next_server().unwrap(),
         "dns_two_servers" => helper_dns_two_servers().unwrap(),
         "dns_shared" => helper_dns_shared().unwrap(),
         "dns_overlap" => helper_dns_overlap().unwrap(),
@@ -3222,6 +3225,82 @@ fn a_connect_to_port_53_without_an_endpoint_is_refused_softly() {
     }
 }
 
+/// D2 for an IPv6 nameserver when `::1` is not available, under
+/// `network=False`, under an empty list and under `network=True`, with a DNS
+/// redirect that gives no IPv6 server an endpoint: a UDP `sendto` to
+/// `[2001:db8::1]:53` fails with `ECONNREFUSED`, so the helper, as a resolver
+/// does, moves to its next server, `192.0.2.1:53`, whose query reaches the
+/// test's endpoint and is answered. The run ends normally, nothing is denied,
+/// its one connection names `192.0.2.1:53`, and its one soft refusal names the
+/// IPv6 server.
+#[test]
+fn an_ipv6_server_without_an_endpoint_moves_the_resolver_to_the_next_server() {
+    let test = "an_ipv6_server_without_an_endpoint_moves_the_resolver_to_the_next_server";
+    if UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).is_err() {
+        write_notice(&format!(
+            "NOTICE: {test}: this process cannot open an IPv6 socket, skipped"
+        ))
+        .unwrap();
+        return;
+    }
+    let workspace = Workspace::new().unwrap();
+    let ipv6_server: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+    let next: SocketAddr = DNS_SERVER.parse().unwrap();
+    for (name, network) in every_mode() {
+        if skips_allow_all(test, name, &network).unwrap() {
+            continue;
+        }
+        let endpoint = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let udp = endpoint.local_addr().unwrap();
+        let server = std::thread::spawn(move || serve_udp(&endpoint));
+        let mut request = helper(
+            "dns_next_server",
+            &workspace.root,
+            &ipv6_server.to_string(),
+            network,
+        )
+        .unwrap();
+        request.env.insert(
+            OsString::from(SECOND_TARGET_VARIABLE),
+            OsString::from(DNS_SERVER),
+        );
+        request.dns = Some(Arc::new(TestRedirect {
+            tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            udp,
+        }));
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{name}: {}\n{result:?}",
+            output_of(&result)
+        );
+        assert_eq!(result.denial, None, "{name}");
+        assert_eq!(
+            result.connections,
+            BTreeSet::from([Connection::Ip(next, Some(Protocol::Udp))]),
+            "{name}"
+        );
+        assert_eq!(
+            result.refusals,
+            BTreeSet::from([SoftRefusal {
+                kind: RefusalKind::NoEndpoint,
+                target: Connection::Ip(ipv6_server, Some(Protocol::Udp)),
+            }]),
+            "{name}"
+        );
+        assert!(
+            output_of(&result).contains("moved to the next server"),
+            "{name}: {result:?}"
+        );
+        let query = server.join().unwrap().unwrap();
+        assert_eq!(query, b"kizz", "{name}");
+    }
+}
+
 /// With a DNS redirect, a TCP `connect` to `192.0.2.1:54`, which is not port
 /// 53, is denied under `network=False` as before, and reaches nothing.
 #[test]
@@ -3274,7 +3353,8 @@ fn every_mode_allowing(destination: SocketAddr) -> [(&'static str, NetworkAccess
     ]
 }
 
-/// With a DNS redirect, a TCP `connect` and a UDP `sendto` to port 853, of a
+/// With a DNS redirect, a TCP `connect` and a UDP `sendto`, `sendmsg` and
+/// `sendmmsg` to port 853, of a
 /// TCP listener and a UDP receiver of the test on 127.0.0.1, or of
 /// `192.0.2.1` when the test cannot bind that port, fail with `ECONNREFUSED`
 /// under `network=False`, under a list that allows that address and port, and
@@ -3306,6 +3386,8 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
         for (mode, protocol) in [
             ("tcp_connect_refused", Protocol::Tcp),
             ("udp_sendto_refused", Protocol::Udp),
+            ("udp_sendmsg_refused", Protocol::Udp),
+            ("udp_sendmmsg_refused", Protocol::Udp),
         ] {
             let case = format!("{mode} under {name}");
             let mut request = helper(
@@ -3525,6 +3607,51 @@ fn helper_dns_send(call: SendCall) -> Outcome<()> {
         return Err("the socket address does not hold its original bytes".into());
     }
     receive_ok(&socket)
+}
+
+/// Send the datagram `kizz` with `call` from an unconnected UDP socket on the
+/// loopback address of the target's family to the target, which must fail with
+/// `ECONNREFUSED`, and go on.
+fn helper_udp_send_refused(call: SendCall) -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    let (name, length) = sockaddr_of(target)?;
+    // SAFETY: `name` holds `length` bytes and lives until the call returns.
+    let sent = unsafe { send_kizz(&socket, call, (&raw const name).cast::<u8>(), length) };
+    match sent {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(libc::ECONNREFUSED) =>
+        {
+            println!("went on after the refusal");
+            Ok(())
+        },
+        Err(error) => Err(error),
+        Ok(()) => Err(format!("the {call:?} to {target} was not refused").into()),
+    }
+}
+
+/// What a resolver does when its first nameserver is an IPv6 server that has no
+/// endpoint: send the datagram `kizz` with `sendto` from an IPv6 UDP socket to
+/// the target, which must fail with `ECONNREFUSED`; then move to the next
+/// server, the address that [`SECOND_TARGET_VARIABLE`] gives, from an IPv4 UDP
+/// socket, and wait for `ok` back.
+fn helper_dns_next_server() -> Outcome<()> {
+    let first = target()?;
+    let second: SocketAddr = std::env::var(SECOND_TARGET_VARIABLE)?.parse()?;
+    let socket = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))?;
+    match socket.send_to(b"kizz", first) {
+        Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {},
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err(format!("the send to {first} was not refused").into()),
+    }
+    let next = UdpSocket::bind(loopback_like(second))?;
+    next.send_to(b"kizz", second)?;
+    receive_ok(&next)?;
+    println!("moved to the next server");
+    Ok(())
 }
 
 /// Send the datagram `kizz` with `sendto` from one unconnected UDP socket to
