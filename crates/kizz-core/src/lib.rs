@@ -131,7 +131,10 @@ pub use cleanup::{
     plan_reset,
 };
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
-pub use dns::{CommandDecider, DECIDE_PATIENCE, DnsServers, LookedUp, LookupOutcome};
+pub use dns::{
+    CommandDecider, CommandRedirect, DECIDE_PATIENCE, DnsServers, LookedUp, LookupOutcome,
+    command_redirect,
+};
 pub use dotenv::DotenvError;
 pub use engine::{
     Engine, NoStepEvents, NoTerminal, StandardInput, StepConnections, StepDenial, StepEvents,

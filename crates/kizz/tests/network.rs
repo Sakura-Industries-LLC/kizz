@@ -9,30 +9,46 @@
 //! nothing is checked or denied. Lists of rules: blocks, an allowed step and a
 //! later denied one in one build, two steps that are each denied the other's
 //! destination, and, through `KIZZ_TEST_RESOLV_CONF`, host names that a DNS
-//! server of the test resolves and the port 53 allowance of its nameservers.
+//! server of the test resolves and the port 53 allowance of its nameservers. DNS
+//! interception: a helper's glibc `getaddrinfo` of a listed name is answered by
+//! the command's endpoint, and a cache hit opens none; under `network=False` the
+//! lookup fails without stopping the build; under `network=True` a query is
+//! forwarded only to the nameserver of `resolv.conf`.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
 //! `kizz` a cache in another, with an environment that holds only
 //! `KIZZ_CACHE_DIR`, `PATH` and `KIZZ_TEST_RESOLV_CONF`. That variable names the
 //! project's `resolv.conf`, which by default names only the loopback nameserver
 //! `127.0.0.1` at a port where nothing listens ([`UNUSED_PORT`]), and which a test
-//! of names or of the port 53 allowance rewrites. Every address is on the loopback
-//! interface, and no test reads the machine's resolver configuration.
+//! of names or of the port 53 allowance rewrites. Every address that a packet
+//! reaches is on the loopback interface: a query to another server goes to the
+//! command's endpoint on loopback instead. No test reads the machine's resolver
+//! configuration: the `getaddrinfo` helper binds the project's `resolv.conf` and
+//! `nsswitch.conf` over those of `/etc` in a mount namespace of its own.
 
 #![allow(
     clippy::disallowed_macros,
     clippy::disallowed_methods,
+    clippy::print_stderr,
     reason = "test code: the tests assert"
 )]
 
 use std::{
     error::Error,
+    ffi::CString,
     fmt::Write as _,
     fs,
     io::{self, Write as _},
-    net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket},
+    mem,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     process::{Command, Stdio},
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -558,11 +574,11 @@ fn names_resolve_through_the_test_resolver_configuration() -> TestResult {
     Ok(())
 }
 
-/// Q5 and D6 through the binary: with `KIZZ_TEST_RESOLV_CONF` naming the
-/// nameserver 127.0.0.3, an empty list lets a step send a UDP datagram to
-/// 127.0.0.3:53, which needs no listener, and denies one to 127.0.0.4:53, which
-/// the file does not name; the allowance comes from the file of the variable, not
-/// from `/etc/resolv.conf`.
+/// Q5 and D6 through the binary, as DNS interception changed them: with
+/// `KIZZ_TEST_RESOLV_CONF` naming the nameserver 127.0.0.3, an empty list lets a
+/// step send a UDP datagram to 127.0.0.3:53, which needs no listener; a datagram
+/// to 127.0.0.4:53, which the file does not name, is no longer denied either,
+/// since every datagram to port 53 now goes to the command's own DNS endpoint.
 #[test]
 fn the_port_53_allowance_follows_the_test_resolver_configuration() -> TestResult {
     let send = |address: &str| -> TestResult<Run> {
@@ -578,20 +594,441 @@ fn the_port_53_allowance_follows_the_test_resolver_configuration() -> TestResult
         project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])
     };
 
-    let allowed = send("127.0.0.3")?;
-    if skipped_uninspectable(&allowed)? {
+    for address in ["127.0.0.3", "127.0.0.4"] {
+        let run = send(address)?;
+        if skipped_uninspectable(&run)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert!(!run.stdout.contains("denied"), "{run:?}");
+    }
+    Ok(())
+}
+
+/// The variable that makes [`helper_process`] act as a helper program, with the
+/// mode that it names.
+const HELPER_VARIABLE: &str = "KIZZ_NETWORK_TEST_HELPER";
+
+/// The variable that gives a helper the name it looks up.
+const NAME_VARIABLE: &str = "KIZZ_NETWORK_TEST_NAME";
+
+/// The variable that gives a helper the port it connects to, or the DNS server,
+/// `ADDRESS:PORT`, that it asks.
+const TARGET_VARIABLE: &str = "KIZZ_NETWORK_TEST_TARGET";
+
+/// The variable that names the file in which a helper writes what it found.
+const OUTPUT_VARIABLE: &str = "KIZZ_NETWORK_TEST_OUTPUT";
+
+/// The exit status of the `getaddrinfo` helper when the lookup fails.
+const LOOKUP_FAILED: i32 = 3;
+
+/// What the `getaddrinfo` helper writes, and then stops, when it may not make a
+/// mount namespace in which to give itself the test's resolver configuration.
+const NO_NAMESPACE: &str = "no mount namespace";
+
+/// The name that the DNS server of the test resolves.
+const SERVED_NAME: &str = "svc.kizz.test";
+
+/// Act as a helper program when [`HELPER_VARIABLE`] says so, and do nothing
+/// otherwise. In mode `getaddrinfo`, look the name of [`NAME_VARIABLE`] up with
+/// the C library's `getaddrinfo`, through the resolver configuration of the
+/// working directory, and connect over TCP to `127.0.0.1` at the port of
+/// [`TARGET_VARIABLE`]; exit with [`LOOKUP_FAILED`] when the lookup fails. In
+/// mode `ask`, send one A query for [`SERVED_NAME`] to the DNS server of
+/// [`TARGET_VARIABLE`] and write the reply's response code, its number of
+/// answers and its source to the file of [`OUTPUT_VARIABLE`].
+#[test]
+fn helper_process() {
+    let Some(mode) = std::env::var_os(HELPER_VARIABLE) else {
+        return;
+    };
+    let status = match mode.to_str() {
+        Some("getaddrinfo") => helper_getaddrinfo(),
+        Some("ask") => {
+            match helper_ask() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("ask helper: {error}");
+                    1
+                },
+            }
+        },
+        _ => 1,
+    };
+    drop(io::stderr().flush());
+    // SAFETY: `_exit` ends the helper at once with its status, without running
+    // the test harness's handlers, which the helper does not need.
+    unsafe { libc::_exit(status) };
+}
+
+/// The `getaddrinfo` helper: the work runs in a child process, which has a
+/// single thread, as `unshare` needs, and whose status this returns. The child
+/// binds the files `resolv.conf` and `nsswitch.conf` of its working directory
+/// over those of `/etc`, in a mount namespace of its own, so that glibc asks the
+/// test's nameserver by DNS alone.
+fn helper_getaddrinfo() -> i32 {
+    drop(io::stdout().flush());
+    // SAFETY: the child only makes system calls and calls the C library before
+    // it ends with `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return 1;
+    }
+    if pid == 0 {
+        let status = match resolve_in_own_namespace() {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("getaddrinfo helper: {error}");
+                1
+            },
+        };
+        // SAFETY: `_exit` ends the child at once, without running the parent's
+        // exit handlers.
+        unsafe { libc::_exit(status) };
+    }
+    let mut status = 0;
+    // SAFETY: `status` is writable.
+    if unsafe { libc::waitpid(pid, &raw mut status, 0) } != pid || !libc::WIFEXITED(status) {
+        return 1;
+    }
+    libc::WEXITSTATUS(status)
+}
+
+/// Bind the file `source` over `target` with `mount`.
+fn bind_over(
+    source: &std::path::Path,
+    target: &str,
+) -> TestResult {
+    let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+    let target = CString::new(target)?;
+    // SAFETY: both paths are valid strings; the other arguments may be null.
+    let ret = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            libc::MS_BIND,
+            ptr::null(),
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Give this process a mount namespace of its own, in a new user namespace when
+/// it may not make one otherwise, in which nothing propagates to the parent's;
+/// return whether it could.
+fn own_mount_namespace() -> bool {
+    // SAFETY: `unshare` takes plain flags and touches no memory.
+    let unshared = unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0
+        // SAFETY: as above.
+        || unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } == 0;
+    // SAFETY: the paths are valid strings; the other arguments may be null.
+    unshared
+        && unsafe {
+            libc::mount(
+                c"none".as_ptr(),
+                c"/".as_ptr(),
+                ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                ptr::null(),
+            )
+        } == 0
+}
+
+/// The work of [`helper_getaddrinfo`] in its child process, and its status.
+fn resolve_in_own_namespace() -> TestResult<i32> {
+    let port: u16 = std::env::var(TARGET_VARIABLE)?.parse()?;
+    let name = CString::new(std::env::var(NAME_VARIABLE)?)?;
+    let cwd = std::env::current_dir()?;
+    if !own_mount_namespace() {
+        fs::write(cwd.join(NO_NAMESPACE), "")?;
+        return Ok(0);
+    }
+    bind_over(&cwd.join("resolv.conf"), "/etc/resolv.conf")?;
+    bind_over(&cwd.join("nsswitch.conf"), "/etc/nsswitch.conf")?;
+    // SAFETY: `addrinfo` is plain data, for which all zeros is a valid value.
+    let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
+    hints.ai_family = libc::AF_INET;
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut results: *mut libc::addrinfo = ptr::null_mut();
+    // SAFETY: `name` is a valid string, the service may be null, `hints` is a
+    // valid `addrinfo`, and `results` is writable.
+    let ret = unsafe {
+        libc::getaddrinfo(
+            name.as_ptr(),
+            ptr::null(),
+            &raw const hints,
+            &raw mut results,
+        )
+    };
+    if ret != 0 {
+        return Ok(LOOKUP_FAILED);
+    }
+    // SAFETY: `results` is the list that `getaddrinfo` returned, with at least
+    // one entry, whose address is a `sockaddr_in` for `AF_INET`.
+    let address = unsafe {
+        let first = &*results;
+        let inet = &*first.ai_addr.cast::<libc::sockaddr_in>();
+        let address = Ipv4Addr::from(u32::from_be(inet.sin_addr.s_addr));
+        libc::freeaddrinfo(results);
+        address
+    };
+    TcpStream::connect((address, port))?;
+    Ok(0)
+}
+
+/// An A query for [`SERVED_NAME`] with the ID `0x4b5a` and recursion desired.
+fn served_name_query() -> Vec<u8> {
+    let mut query = vec![0x4B, 0x5A, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in SERVED_NAME.split('.') {
+        query.push(u8::try_from(label.len()).unwrap_or(0));
+        query.extend(label.as_bytes());
+    }
+    query.extend([0, 0, 1, 0, 1]);
+    query
+}
+
+/// The `ask` helper: send the query of [`served_name_query`] to the server of
+/// [`TARGET_VARIABLE`] over UDP and write `code=R answers=N from=SOURCE` of the
+/// reply, or `no reply`, to the file of [`OUTPUT_VARIABLE`].
+fn helper_ask() -> TestResult {
+    let server: SocketAddr = std::env::var(TARGET_VARIABLE)?.parse()?;
+    let output = std::env::var(OUTPUT_VARIABLE)?;
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    socket.send_to(&served_name_query(), server)?;
+    let mut buffer = [0_u8; 1500];
+    let text = match socket.recv_from(&mut buffer) {
+        Ok((length, source)) => {
+            let reply = buffer.get(..length).unwrap_or_default();
+            let code = reply.get(3).map_or(0, |flags| flags & 0x0F);
+            let answers = reply
+                .get(6..8)
+                .and_then(|count| <[u8; 2]>::try_from(count).ok())
+                .map_or(0, u16::from_be_bytes);
+            format!("code={code} answers={answers} from={source}")
+        },
+        Err(error) => format!("no reply: {error}"),
+    };
+    fs::write(output, text)?;
+    Ok(())
+}
+
+/// The step that runs the test executable as the helper of `mode`, with the
+/// variables `variables` besides the mode, under the `network` argument
+/// `network` and the exit statuses `expect`.
+fn helper_step(
+    mode: &str,
+    variables: &[(&str, &str)],
+    network: &str,
+    expect: &str,
+) -> TestResult<String> {
+    let helper = std::env::current_exe()?;
+    let helper = helper
+        .to_str()
+        .ok_or("the test executable's path is not UTF-8")?;
+    let mut env = format!("\"{HELPER_VARIABLE}\": \"{mode}\"");
+    for (name, value) in variables {
+        write!(env, ", \"{name}\": \"{value}\"")?;
+    }
+    Ok(format!(
+        "run(\"{helper}\", \"helper_process\", \"--exact\", \"--test-threads=1\", env = \
+         {{{env}}}, network = {network}, expect = {expect})"
+    ))
+}
+
+/// Start a DNS server of [`dns_answer`] on a loopback UDP port, which it gives,
+/// with the count of the queries that it got, on a thread that answers until the
+/// test process ends.
+fn counting_dns_server() -> TestResult<(u16, Arc<AtomicUsize>)> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = socket.local_addr()?.port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&count);
+    std::thread::Builder::new()
+        .name("counting dns server".to_owned())
+        .spawn(move || {
+            let mut buffer = [0_u8; 1500];
+            while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if let Some(reply) = buffer.get(..length).and_then(dns_answer) {
+                    drop(socket.send_to(&reply, peer));
+                }
+            }
+        })?;
+    Ok((port, count))
+}
+
+/// Write the `nsswitch.conf` of the project, which looks host names up by DNS
+/// alone, for the `getaddrinfo` helper.
+fn dns_only_nsswitch(project: &Project) -> TestResult {
+    fs::write(project.root.join("nsswitch.conf"), "hosts: dns\n")?;
+    Ok(())
+}
+
+/// Whether the `getaddrinfo` helper of `project` could not make its mount
+/// namespace, which skips the test with a notice.
+fn skipped_no_namespace(project: &Project) -> TestResult<bool> {
+    if project.root.join(NO_NAMESPACE).exists() {
+        writeln!(
+            io::stderr(),
+            "NOTICE: the getaddrinfo helper may not make a mount namespace, so the test was \
+             skipped"
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// D1 to D3 end to end: a step whose rule names `svc.kizz.test` runs a helper
+/// whose glibc `getaddrinfo` asks the nameserver of `resolv.conf`, where nothing
+/// listens, by DNS; the query goes to the command's own endpoint, which answers it
+/// from kizz's name cache, and the helper connects to the address.
+#[test]
+fn a_listed_name_is_answered_through_the_endpoint() -> TestResult {
+    let (dns_port, queries) = counting_dns_server()?;
+    let (listener, port) = tcp_listener()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    dns_only_nsswitch(&project)?;
+    let port_text = port.to_string();
+    project.kizz_md(&[(
+        "Named",
+        &helper_step(
+            "getaddrinfo",
+            &[(NAME_VARIABLE, SERVED_NAME), (TARGET_VARIABLE, &port_text)],
+            &format!("[\"TCP:{SERVED_NAME}:{port}\"]"),
+            "[0]",
+        )?,
+    )])?;
+    let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    if skipped_uninspectable(&run)? || skipped_no_namespace(&project)? {
         return Ok(());
     }
-    assert_eq!(allowed.status, Some(0), "{allowed:?}");
-    assert!(!allowed.stdout.contains("denied"), "{allowed:?}");
-
-    let denied = send("127.0.0.4")?;
-    assert_eq!(denied.status, Some(1), "{denied:?}");
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(accepted(&listener)?, "no connection: {run:?}");
     assert!(
-        denied
-            .stdout
-            .contains("network call denied: connect to UDP 127.0.0.4:53"),
-        "{denied:?}"
+        queries.load(Ordering::SeqCst) > 0,
+        "kizz looked the listed name up: {run:?}"
     );
+    Ok(())
+}
+
+/// A cache hit opens no endpoint and looks nothing up: the second build of a
+/// step whose rule names `svc.kizz.test` runs nothing, connects nowhere, and
+/// the DNS server of the test gets no further query.
+#[test]
+fn a_cache_hit_looks_nothing_up() -> TestResult {
+    let (dns_port, queries) = counting_dns_server()?;
+    let (listener, port) = tcp_listener()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    project.kizz_md(&[(
+        "Named",
+        &connect_step(port, &format!("[\"TCP:{SERVED_NAME}:{port}\"]")),
+    )])?;
+    let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    if skipped_uninspectable(&run)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(accepted(&listener)?, "no connection: {run:?}");
+    let asked = queries.load(Ordering::SeqCst);
+    assert!(asked > 0, "kizz looked the listed name up: {run:?}");
+
+    let again = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    assert_eq!(again.status, Some(0), "{again:?}");
+    assert!(
+        support::final_line(&again.stdout).contains("0 ran, 1 cached"),
+        "{again:?}"
+    );
+    assert_eq!(queries.load(Ordering::SeqCst), asked, "{again:?}");
+    assert!(!accepted(&listener)?, "the cache hit connected: {again:?}");
+    Ok(())
+}
+
+/// D3 under `network=False`: the helper's lookup is refused, not denied, so the
+/// command is not stopped and exits with its own status, which its step
+/// expects; the build goes on to the next task, and nothing is forwarded.
+#[test]
+fn a_lookup_under_network_false_fails_without_stopping_the_build() -> TestResult {
+    let (dns_port, queries) = counting_dns_server()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    dns_only_nsswitch(&project)?;
+    project.kizz_md(&[
+        (
+            "Lookup",
+            &helper_step(
+                "getaddrinfo",
+                &[(NAME_VARIABLE, SERVED_NAME), (TARGET_VARIABLE, "9")],
+                "False",
+                &format!("[{LOOKUP_FAILED}]"),
+            )?,
+        ),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+    ])?;
+    let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    if skipped_uninspectable(&run)? || skipped_no_namespace(&project)? {
+        return Ok(());
+    }
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(!run.stdout.contains("denied"), "{run:?}");
+    assert!(project.root.join("marker.txt").exists(), "{run:?}");
+    assert_eq!(queries.load(Ordering::SeqCst), 0, "{run:?}");
+    Ok(())
+}
+
+/// D3 under `network=True`: a query to the nameserver of `resolv.conf` is
+/// forwarded to it, at the port of `KIZZ_TEST_RESOLV_CONF`, and its answer comes
+/// back from the address that the helper asked; a query to `192.0.2.1:53`, which
+/// is no allowed DNS server, is answered REFUSED, from that address too.
+#[test]
+fn under_network_true_only_an_allowed_server_is_forwarded() -> TestResult {
+    let (dns_port, queries) = counting_dns_server()?;
+    let project = Project::new()?;
+    let resolv_conf = project.resolv_conf(&["127.0.0.1"], dns_port)?;
+    project.kizz_md(&[
+        (
+            "Allowed",
+            &helper_step(
+                "ask",
+                &[
+                    (TARGET_VARIABLE, "127.0.0.1:53"),
+                    (OUTPUT_VARIABLE, "allowed.txt"),
+                ],
+                "True",
+                "[0]",
+            )?,
+        ),
+        (
+            "Other",
+            &helper_step(
+                "ask",
+                &[
+                    (TARGET_VARIABLE, "192.0.2.1:53"),
+                    (OUTPUT_VARIABLE, "other.txt"),
+                ],
+                "True",
+                "[0]",
+            )?,
+        ),
+    ])?;
+    let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        fs::read_to_string(project.root.join("allowed.txt"))?,
+        "code=0 answers=1 from=127.0.0.1:53",
+        "{run:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.root.join("other.txt"))?,
+        "code=5 answers=0 from=192.0.2.1:53",
+        "{run:?}"
+    );
+    assert_eq!(queries.load(Ordering::SeqCst), 1, "{run:?}");
     Ok(())
 }

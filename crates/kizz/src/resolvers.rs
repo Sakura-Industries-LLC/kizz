@@ -15,8 +15,10 @@
 //! are never automatically added to command allow-lists.
 //!
 //! The set also supplies `/etc/resolv.conf` nameserver addresses (read once on
-//! demand) so command allow-lists automatically permit DNS traffic on UDP and
-//! TCP port 53 to the system nameservers.
+//! demand), which a traced command may ask through kizz's DNS interception, and
+//! the factory of the DNS endpoints of the commands ([`DnsEndpoints`]), made on
+//! first use, which starts nothing until the first endpoint opens. The addresses
+//! of the extra servers are DNS servers that a command may ask too.
 //!
 //! `kizz build` and `kizz run` construct the set once after CLI parsing and
 //! pass it via [`crate::build::EngineOptions`].
@@ -28,18 +30,47 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use kizz_core::{NameLookups, SystemNameservers};
-use kizz_dns::{DnsError, DnsLookup, SYSTEM_RESOLVER};
-use kizz_resolve::{Addresses, DnsServer, HostName, LookupError, NameLookup, nameservers};
+use kizz_core::{Engine, NameLookups, SystemNameservers};
+use kizz_dns::{DnsEndpoints, DnsError, DnsLookup, SYSTEM_RESOLVER};
+use kizz_resolve::{
+    Addresses, DnsServer, EndpointFactory, HostName, LookupError, NameLookup, nameservers,
+};
 
 /// The resolver configuration of the system, whose nameservers the allow-lists get.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// What the engine of `kizz build` and `kizz run` gets from the binary: the
-/// resolvers of kizz's own lookups and the nameservers that the allow-lists get.
-pub trait ResolverSet: NameLookups + SystemNameservers + Send {}
+/// resolvers of kizz's own lookups, the nameservers of the system, and what
+/// intercepts the DNS of traced commands.
+pub trait ResolverSet: NameLookups + SystemNameservers + Send {
+    /// The factory of the DNS endpoints of traced commands, or `None` when no
+    /// DNS is intercepted.
+    fn endpoints(&self) -> Option<&dyn EndpointFactory> {
+        None
+    }
 
-impl<T: NameLookups + SystemNameservers + Send> ResolverSet for T {}
+    /// The addresses of the extra DNS servers, of `--dns-server` and
+    /// `KIZZ_DNS_SERVERS`, which a traced command may ask.
+    fn extra_server_addresses(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+}
+
+impl ResolverSet for NoResolvers {}
+
+/// `engine`, which takes the resolvers and nameservers of `set`, and intercepts
+/// the DNS of its traced commands with the endpoints of `set`, when it has them,
+/// allowing its extra servers as DNS servers.
+pub(crate) fn with_resolver_set<'a>(
+    engine: Engine<'a>,
+    set: &'a dyn ResolverSet,
+) -> Engine<'a> {
+    let engine = engine.with_name_lookups(set).with_system_nameservers(set);
+    match set.endpoints() {
+        Some(endpoints) => engine.with_dns_endpoints(endpoints, set.extra_server_addresses()),
+        None => engine,
+    }
+}
 
 /// Empty resolver set used by commands that never resolve hostnames.
 #[derive(Debug, Clone, Copy, Default)]
@@ -126,6 +157,8 @@ pub(crate) struct Resolvers {
     /// without `/etc/hosts`, when the developer variable replaces the system
     /// configuration; `None` for the real system resolver.
     test_port: Option<u16>,
+    /// The factory of the DNS endpoints of traced commands, once made.
+    endpoints: OnceLock<DnsEndpoints>,
 }
 
 impl Resolvers {
@@ -142,6 +175,7 @@ impl Resolvers {
             nameservers: OnceLock::new(),
             resolv_conf: PathBuf::from(RESOLV_CONF),
             test_port: None,
+            endpoints: OnceLock::new(),
         }
     }
 
@@ -257,6 +291,27 @@ impl SystemNameservers for Resolvers {
                 std::fs::read_to_string(&self.resolv_conf).map_or_default(|text| nameservers(&text))
             })
             .clone()
+    }
+}
+
+impl ResolverSet for Resolvers {
+    /// The factory of the DNS endpoints, made on first use. When the developer
+    /// variable replaces the system configuration, every forward goes to its port
+    /// instead of port 53, so that tests forward to a fake upstream on loopback.
+    fn endpoints(&self) -> Option<&dyn EndpointFactory> {
+        Some(self.endpoints.get_or_init(|| {
+            match self.test_port {
+                None => DnsEndpoints::new(),
+                Some(port) => DnsEndpoints::new().with_upstream_port(port),
+            }
+        }))
+    }
+
+    fn extra_server_addresses(&self) -> Vec<IpAddr> {
+        self.servers
+            .iter()
+            .map(|server| server.address().ip())
+            .collect()
     }
 }
 

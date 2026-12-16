@@ -177,7 +177,7 @@ use std::{
 };
 
 use kizz_fetch::Registry;
-use kizz_resolve::{HostName, NameLookup};
+use kizz_resolve::{EndpointFactory, HostName, NameLookup};
 use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MAX_COUNTER,
@@ -188,15 +188,16 @@ use kizz_store::{
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree, RunRequest,
-    RunResult, Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
+    EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
+    RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
 use crate::{
     cells,
     check::{Checked, check_with_ignores},
+    dns::{DnsServers, command_redirect},
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
@@ -464,6 +465,10 @@ pub struct Engine<'a> {
     system_nameservers: &'a dyn SystemNameservers,
     /// The nameservers once asked for.
     nameservers: OnceLock<Vec<IpAddr>>,
+    /// The factory of the DNS endpoint of each traced command and the addresses
+    /// of the extra DNS servers, which every command may ask: none unless
+    /// [`Engine::with_dns_endpoints`] gives them, so that no DNS is intercepted.
+    dns: Option<(&'a dyn EndpointFactory, Vec<IpAddr>)>,
 }
 
 /// The resolvers of an engine that was given none.
@@ -631,6 +636,7 @@ impl<'a> Engine<'a> {
             names: OnceLock::new(),
             system_nameservers: &NO_NAMESERVERS,
             nameservers: OnceLock::new(),
+            dns: None,
         }
     }
 
@@ -675,6 +681,45 @@ impl<'a> Engine<'a> {
     fn system_nameservers(&self) -> &[IpAddr] {
         self.nameservers
             .get_or_init(|| self.system_nameservers.nameservers())
+    }
+
+    /// The engine, which opens a DNS endpoint with `endpoints` for each traced
+    /// command that is about to run, and redirects the command's DNS to it
+    /// ("DNS interception" in `architecture.md`). The command's decider allows,
+    /// besides the system's nameservers, the servers at `extra_servers`: the
+    /// addresses of `--dns-server` and `KIZZ_DNS_SERVERS`. Without it, no DNS is
+    /// intercepted. A cache hit and an untraced command open no endpoint.
+    #[must_use]
+    pub fn with_dns_endpoints(
+        mut self,
+        endpoints: &'a dyn EndpointFactory,
+        extra_servers: Vec<IpAddr>,
+    ) -> Self {
+        self.dns = Some((endpoints, extra_servers));
+        self
+    }
+
+    /// The DNS redirect of the traced command of `step`, whose request asks for
+    /// `network`: its endpoint, opened now for its own decider, or `None` when
+    /// the engine intercepts no DNS. The request holds it, so the endpoint lives
+    /// until the command's result is read.
+    fn command_dns(
+        &self,
+        step: &StepSpec,
+        network: &NetworkAccess,
+    ) -> Option<Arc<dyn DnsRedirect>> {
+        let (endpoints, extra) = self.dns.as_ref()?;
+        let servers = DnsServers {
+            system: self.system_nameservers().to_vec(),
+            extra: extra.clone(),
+        };
+        Some(command_redirect(
+            *endpoints,
+            &step.network,
+            network,
+            || Arc::clone(self.name_cache()),
+            servers,
+        ))
     }
 
     /// The network access of the command of `step`, which is about to run traced.
@@ -2762,8 +2807,10 @@ impl TaskSteps<'_> {
     /// engine writes a report, `machine` the machine state the command starts
     /// with, and `network` the network access of its request. When the engine
     /// writes a report, the request asks for the process tree, and the step's
-    /// command is kept with its outcome, tree and lookup. A tracer failure is kept
-    /// for the rest of the build under the step key.
+    /// command is kept with its outcome, tree and lookup. A traced command's
+    /// request gets its DNS endpoint ([`Engine::with_dns_endpoints`]), which the
+    /// request keeps until this returns, after the result is read. A tracer
+    /// failure is kept for the rest of the build under the step key.
     #[allow(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -2781,13 +2828,16 @@ impl TaskSteps<'_> {
         network: NetworkAccess,
     ) -> Result<StepOutcome, StepError> {
         let tree = self.engine.reports();
-        let request = run_request(
+        let mut request = run_request(
             step,
             program.clone(),
             self.engine.live_output,
             tree,
             network,
         );
+        if !(step.untraced || self.interactive) {
+            request.dns = self.engine.command_dns(step, &request.network);
+        }
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();

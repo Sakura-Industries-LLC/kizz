@@ -13,7 +13,9 @@
 //! the real cache either. The tests cover the standard streams, the exit statuses,
 //! the environment, the working directory and the lookup, the signals and job
 //! control, the cache, the banner, the command-line errors, the report's file, a
-//! nested `kizz execute`, the four renderings, and a file name with a newline.
+//! nested `kizz execute`, the four renderings, a file name with a newline, and the
+//! interception of the program's DNS, which asks only a DNS server of the test on
+//! loopback.
 //!
 //! Every wait is bounded: a run that does not end in time is killed, and the test
 //! fails.
@@ -21,6 +23,7 @@
 #![allow(
     clippy::disallowed_macros,
     clippy::disallowed_methods,
+    clippy::print_stderr,
     reason = "test code: the tests assert and start plain std threads"
 )]
 
@@ -30,6 +33,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write as _},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -1093,5 +1097,145 @@ fn a_file_name_with_a_newline_stays_on_one_line() -> TestResult {
             .any(|observation| observation["path"] == exact),
         "{report}"
     );
+    Ok(())
+}
+
+/// The variable that makes [`helper_process`] ask a DNS server: the server,
+/// `ADDRESS:PORT`.
+const ASK_VARIABLE: &str = "KIZZ_EXECUTE_TEST_ASK";
+
+/// The variable that names the file in which the helper writes what it got.
+const ANSWER_VARIABLE: &str = "KIZZ_EXECUTE_TEST_ANSWER";
+
+/// Act as a helper program when [`ASK_VARIABLE`] is set, and do nothing
+/// otherwise: send one A query for `svc.kizz.test` over UDP to the server that
+/// it names, and write `code=R answers=N from=SOURCE` of the reply, or
+/// `no reply`, to the file of [`ANSWER_VARIABLE`].
+#[test]
+fn helper_process() {
+    let Ok(server) = std::env::var(ASK_VARIABLE) else {
+        return;
+    };
+    let status = match ask(&server) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("ask helper: {error}");
+            1
+        },
+    };
+    drop(io::stderr().flush());
+    // SAFETY: `_exit` ends the helper at once with its status, without running
+    // the test harness's handlers, which the helper does not need.
+    unsafe { libc::_exit(status) };
+}
+
+/// The work of [`helper_process`].
+fn ask(server: &str) -> TestResult {
+    let server: SocketAddr = server.parse()?;
+    let output = std::env::var(ANSWER_VARIABLE)?;
+    let mut query = vec![0x4B, 0x5A, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in ["svc", "kizz", "test"] {
+        query.push(u8::try_from(label.len())?);
+        query.extend(label.as_bytes());
+    }
+    query.extend([0, 0, 1, 0, 1]);
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+    socket.send_to(&query, server)?;
+    let mut buffer = [0_u8; 1500];
+    let text = match socket.recv_from(&mut buffer) {
+        Ok((length, source)) => {
+            let reply = buffer.get(..length).unwrap_or_default();
+            let code = reply.get(3).map_or(0, |flags| flags & 0x0F);
+            let answers = reply
+                .get(6..8)
+                .and_then(|count| <[u8; 2]>::try_from(count).ok())
+                .map_or(0, u16::from_be_bytes);
+            format!("code={code} answers={answers} from={source}")
+        },
+        Err(error) => format!("no reply: {error}"),
+    };
+    fs::write(output, text)?;
+    Ok(())
+}
+
+/// Start a DNS server on a loopback UDP port, which it gives, that answers every
+/// query with its own question, one A record of 127.0.0.1 and no error, on a
+/// thread that answers until the test process ends.
+fn dns_server() -> TestResult<u16> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = socket.local_addr()?.port();
+    thread::Builder::new()
+        .name("dns server".to_owned())
+        .spawn(move || {
+            let mut buffer = [0_u8; 1500];
+            while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
+                let Some(query) = buffer.get(..length) else {
+                    continue;
+                };
+                let (Some(id), Some(question)) = (query.get(..2), query.get(12..)) else {
+                    continue;
+                };
+                let mut reply = Vec::from(id);
+                reply.extend([0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+                reply.extend(question);
+                reply.extend([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                drop(socket.send_to(&reply, peer));
+            }
+        })?;
+    Ok(port)
+}
+
+/// `kizz execute` intercepts the program's DNS as under `network=True`: a query
+/// to the nameserver of `resolv.conf`, here that of `KIZZ_TEST_RESOLV_CONF`, is
+/// forwarded to it at the variable's port and answered from the address that the
+/// program asked; a query to `192.0.2.1:53`, which is no allowed DNS server, is
+/// answered REFUSED from that address, and never leaves the machine.
+#[test]
+fn the_program_s_dns_is_intercepted_as_under_network_true() -> TestResult {
+    let fixture = Fixture::new()?;
+    let port = dns_server()?;
+    let resolv_conf = fixture.path("resolv.conf");
+    fs::write(&resolv_conf, "nameserver 127.0.0.1\n")?;
+    let helper = std::env::current_exe()?;
+    for (server, answer, expected) in [
+        (
+            "127.0.0.1:53",
+            "allowed.txt",
+            "code=0 answers=1 from=127.0.0.1:53",
+        ),
+        (
+            "192.0.2.1:53",
+            "other.txt",
+            "code=5 answers=0 from=192.0.2.1:53",
+        ),
+    ] {
+        let mut env = fixture.env();
+        env.extend([
+            (
+                OsString::from("KIZZ_TEST_RESOLV_CONF"),
+                OsString::from(format!("{port}:{}", resolv_conf.display())),
+            ),
+            (OsString::from(ASK_VARIABLE), OsString::from(server)),
+            (OsString::from(ANSWER_VARIABLE), OsString::from(answer)),
+        ]);
+        let args: Vec<&OsStr> = [
+            OsStr::new("execute"),
+            OsStr::new("--output=report.txt"),
+            OsStr::new("--"),
+            helper.as_os_str(),
+            OsStr::new("helper_process"),
+            OsStr::new("--exact"),
+            OsStr::new("--test-threads=1"),
+        ]
+        .into();
+        let run = run_kizz(&mut fixture.command_with(&env, &args), None)?;
+        assert_eq!(run.status, Some(0), "{run:?}");
+        assert_eq!(
+            fs::read_to_string(fixture.path(answer))?,
+            expected,
+            "{run:?}"
+        );
+    }
     Ok(())
 }

@@ -187,7 +187,7 @@ use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
     fetchers,
-    resolvers::ResolverSet,
+    resolvers::{ResolverSet, with_resolver_set},
     session,
     signals::InteractiveSignals,
     ui,
@@ -531,9 +531,8 @@ fn build_selected(
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
-    .with_name_lookups(&*resolvers)
-    .with_system_nameservers(&*resolvers);
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    let engine = with_resolver_set(engine, &*resolvers);
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),

@@ -127,12 +127,15 @@ impl Cli {
                 json,
                 program,
             } => {
-                crate::execute::run(crate::execute::Options {
-                    output,
-                    compact,
-                    json,
-                    program,
-                })
+                crate::execute::run(
+                    crate::execute::Options {
+                        output,
+                        compact,
+                        json,
+                        program,
+                    },
+                    &*resolvers,
+                )
             },
             Command::Run {
                 no_cache,
@@ -182,13 +185,15 @@ impl Cli {
 const DNS_SERVER_OPTION: &str = "--dns-server";
 
 /// The set of resolvers of `command` when it is `kizz build` or `kizz run`, from its
-/// `--dns-server` values and kizz's `KIZZ_DNS_SERVERS`, or else none.
+/// `--dns-server` values and kizz's `KIZZ_DNS_SERVERS`, or, for `kizz execute`, the
+/// set of the system alone, whose nameservers and DNS endpoints intercept the
+/// command's DNS; else none.
 ///
 /// # Errors
 ///
 /// The usage error of an invalid spec in either source.
 fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
-    match command {
+    let resolvers = match command {
         Command::Build { dns_server, .. } | Command::Run { dns_server, .. } => {
             let variable = std::env::var_os(DNS_SERVERS);
             let servers = dns_servers(dns_server, variable.as_deref())?;
@@ -201,22 +206,23 @@ fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
             if let Ok(dir) = std::env::var(kizz_fetch_net::SSL_CERT_DIR) {
                 environment.insert(kizz_fetch_net::SSL_CERT_DIR.to_owned(), dir);
             }
-            let resolvers = Resolvers::new(servers, environment);
-            #[cfg(debug_assertions)]
-            let resolvers = match test_resolv_conf() {
-                Some((port, file)) => resolvers.with_test_system(file, port),
-                None => resolvers,
-            };
-            Ok(Some(resolvers))
+            Resolvers::new(servers, environment)
         },
+        // `kizz execute` takes no extra server.
+        Command::Execute { .. } => Resolvers::new(Vec::new(), BTreeMap::new()),
         Command::Why { .. }
         | Command::List { .. }
         | Command::Cache(_)
-        | Command::Execute { .. }
         | Command::Completions { .. }
         | Command::Graph
-        | Command::Image => Ok(None),
-    }
+        | Command::Image => return Ok(None),
+    };
+    #[cfg(debug_assertions)]
+    let resolvers = match test_resolv_conf() {
+        Some((port, file)) => resolvers.with_test_system(file, port),
+        None => resolvers,
+    };
+    Ok(Some(resolvers))
 }
 
 /// The port and the file of [`TEST_RESOLV_CONF`], `PORT:FILE`, when it is set and

@@ -38,6 +38,13 @@
 //! ([`CommandDecider::lookups`]). Nothing here is hashed into a step key or read by
 //! the cache check.
 //!
+//! The engine and `kizz execute` open one endpoint for each traced command that
+//! is about to run, through an [`EndpointFactory`], for that command's
+//! decider ([`command_redirect`]), and hand it to the tracer as the command's
+//! [`DnsRedirect`] ([`CommandRedirect`]). The request holds it, so the endpoint
+//! lives until the command's result is read. A cache hit and an untraced command
+//! open none.
+//!
 //! A decision never waits long: a lookup of the decider's own is bounded by
 //! [`WARM_TIMEOUT`], and a lookup that another step started
 //! is waited for at most [`DECIDE_PATIENCE`]; past that the question is answered
@@ -55,11 +62,13 @@ use std::{
 };
 
 use kizz_resolve::{
-    AnsweredAddress, Decider, Forwarded, HostName, QueryTransport, Question, RecordType,
-    RefusalReason, Verdict,
+    AnsweredAddress, Decider, Endpoint, EndpointFactory, Forwarded, HostName, MonotonicClock,
+    QueryTransport, Question, RecordType, RefusalReason, Verdict,
 };
 use kizz_threads::LockError;
-use kizz_trace::{AllowMatch, CallKind, LiveAllowList, Protocol};
+use kizz_trace::{
+    AllowList, AllowMatch, CallKind, DnsRedirect, LiveAllowList, NetworkAccess, Protocol,
+};
 
 use crate::{
     names::{NameCache, WARM_TIMEOUT},
@@ -428,4 +437,87 @@ fn names_rule(
     };
     let strip = |text: &str| text.strip_suffix('.').unwrap_or(text).to_owned();
     strip(host).eq_ignore_ascii_case(&strip(name))
+}
+
+/// The tracer's redirect of one traced command ([`DnsRedirect`]): the endpoint
+/// that a factory opened for the command's [`CommandDecider`], which the engine
+/// puts in the command's request. It keeps the endpoint, and so its sockets, for
+/// as long as the request holds it, which is until the command's result is read;
+/// dropping it closes them. It keeps the decider too, so that its record of the
+/// names looked up stays readable while the redirect lives.
+#[derive(Debug)]
+pub struct CommandRedirect {
+    /// The endpoint of the command.
+    endpoint: Arc<dyn Endpoint>,
+    /// The decider that answers for the endpoint.
+    decider: Arc<CommandDecider>,
+}
+
+impl CommandRedirect {
+    /// The redirect of a command whose questions `decider` answers, through an
+    /// endpoint that `endpoints` opens for it.
+    #[must_use]
+    pub fn open(
+        endpoints: &dyn EndpointFactory,
+        decider: CommandDecider,
+    ) -> Self {
+        let decider = Arc::new(decider);
+        let shared: Arc<dyn Decider> = Arc::<CommandDecider>::clone(&decider);
+        Self {
+            endpoint: endpoints.open(shared),
+            decider,
+        }
+    }
+
+    /// The decider of the command.
+    #[must_use]
+    pub fn decider(&self) -> &CommandDecider {
+        &self.decider
+    }
+}
+
+impl DnsRedirect for CommandRedirect {
+    /// The endpoint's address for a UDP or TCP call to `server`; none for a call
+    /// of another protocol, which is not redirected.
+    fn endpoint(
+        &self,
+        protocol: Protocol,
+        server: SocketAddr,
+    ) -> Option<SocketAddr> {
+        let transport = match protocol {
+            Protocol::Udp => QueryTransport::Udp,
+            Protocol::Tcp => QueryTransport::Tcp,
+            Protocol::Other(_) => return None,
+        };
+        self.endpoint.endpoint(transport, server)
+    }
+}
+
+/// The redirect of a traced command that runs under `policy` with the network
+/// access `network`, through an endpoint that `endpoints` opens for its
+/// [`CommandDecider`], which allows the DNS servers `servers`. A list's decider
+/// answers from the shared name cache that `cache` gives and grants to the
+/// command's own live list, the one of `network`. A command under
+/// `network=False` or `network=True` has no live list to grant to and asks no
+/// resolver, so `cache` is not called and its decider gets an empty list and an
+/// empty cache, which start nothing.
+#[must_use]
+pub fn command_redirect(
+    endpoints: &dyn EndpointFactory,
+    policy: &NetworkPolicy,
+    network: &NetworkAccess,
+    cache: impl FnOnce() -> Arc<NameCache>,
+    servers: DnsServers,
+) -> Arc<dyn DnsRedirect> {
+    let (live, cache) = match network {
+        NetworkAccess::Allow(live) => (Arc::clone(live), cache()),
+        NetworkAccess::Deny | NetworkAccess::AllowAll => {
+            (
+                Arc::new(LiveAllowList::new(AllowList::new(Vec::new()))),
+                Arc::new(NameCache::new(Vec::new(), Arc::new(MonotonicClock::new()))),
+            )
+        },
+    };
+    let decider = CommandDecider::new(policy.clone(), cache, live, servers);
+    Arc::new(CommandRedirect::open(endpoints, decider))
 }

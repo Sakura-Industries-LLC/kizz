@@ -225,12 +225,12 @@ fn request(
     }
 }
 
-/// Run `request` through `tracer` with a new handle.
+/// Run `request` through `tracer` with a new handle, intercepting no DNS.
 fn run(
     tracer: &Fake,
     request: ExecuteRequest,
 ) -> Executed {
-    execute(tracer, request, &Cancellation::new())
+    execute(tracer, request, &Cancellation::new(), None)
 }
 
 /// The first process of the report's one command.

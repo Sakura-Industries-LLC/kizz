@@ -526,6 +526,7 @@ sjbox
 sockaddr
 socketcall
 socklen
+socktype
 sstables
 Starlark
 startswith

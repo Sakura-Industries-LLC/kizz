@@ -406,10 +406,12 @@ Only builds with debug assertions read it, as the test builds of kizz have, and 
 
 ## `KIZZ_TEST_RESOLV_CONF`
 
-For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build` and `kizz run`,
-so that end-to-end tests can use host names in `network` rules without the machine's resolver or port 53.
+For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build`, `kizz run` and `kizz execute`,
+so that end-to-end tests can use host names in `network` rules and intercepted DNS without the machine's resolver or port 53.
 The system resolver then asks the nameservers of the `resolv.conf` file `FILE` at the port `PORT`, without `/etc/hosts`,
 and every list of rules allows UDP and TCP port 53 to the nameservers of `FILE` instead of those of `/etc/resolv.conf`.
+The intercepted DNS of traced commands takes the nameservers of `FILE` as the system's,
+and every query that kizz forwards goes to the port `PORT` of its server instead of port 53.
 A missing, unreadable, or empty `resolv.conf` leaves a system resolver that fails all lookups.
 Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
 A value that is not a whole number from 0 to 65535, a colon and a file is ignored, and so is the variable when it is unset,

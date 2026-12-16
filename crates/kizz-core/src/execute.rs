@@ -17,6 +17,10 @@
 //! command, in which the lookup's probes are observations of the command's first
 //! program. It never opens the store.
 //!
+//! When the caller gives a factory of DNS endpoints, the command's DNS is
+//! intercepted as under `network=True`: forwarded to a nameserver of the system's
+//! `resolv.conf` that it asks, and refused for any other server.
+//!
 //! The outcomes and their statuses:
 //!
 //! * the program exited with a code: `exited`, with that code;
@@ -48,15 +52,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    net::IpAddr,
+    sync::Arc,
 };
 
+use kizz_resolve::{EndpointFactory, MonotonicClock};
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, Connection, NetworkAccess, Observations, Process,
     ProcessTree, Program, RunRequest, RunResult, StdioEcho, Termination, Tracer,
 };
 
 use crate::{
+    dns::{DnsServers, command_redirect},
     lookup::{PATH_VARIABLE, ProgramSearch, search_program},
+    names::NameCache,
+    network::NetworkPolicy,
     report::{CommandInput, CommandOutcome, Execution, Report},
 };
 
@@ -123,10 +133,17 @@ pub fn exit_status(outcome: &CommandOutcome) -> u8 {
 /// the process tree, while `cancel` carries the signals that the caller forwards;
 /// return its outcome, the exit status and the report, as the module's
 /// documentation says.
+///
+/// With `dns`, a factory of DNS endpoints and the system's nameservers, the
+/// command's DNS is intercepted as a step's under `network=True`: an endpoint is
+/// opened for it just before it starts, with a decider of `network=True` that
+/// allows those nameservers and no extra server, and lives until its result is
+/// read. Without it, no DNS is intercepted.
 pub fn execute(
     tracer: &dyn Tracer,
     request: ExecuteRequest,
     cancel: &Cancellation,
+    dns: Option<(&dyn EndpointFactory, Vec<IpAddr>)>,
 ) -> Executed {
     let ExecuteRequest { args, env, cwd } = request;
     let Some(name) = args.first().cloned() else {
@@ -179,6 +196,20 @@ pub fn execute(
             )
         },
         ProgramSearch::Found { program, checked } => {
+            let network = NetworkAccess::AllowAll;
+            let dns = dns.map(|(endpoints, system)| {
+                command_redirect(
+                    endpoints,
+                    &NetworkPolicy::AllowAll,
+                    &network,
+                    // A command under `network=True` asks no resolver of kizz.
+                    || Arc::new(NameCache::new(Vec::new(), Arc::new(MonotonicClock::new()))),
+                    DnsServers {
+                        system,
+                        extra: Vec::new(),
+                    },
+                )
+            });
             let run = RunRequest {
                 program: program.clone(),
                 args: args.clone(),
@@ -189,8 +220,8 @@ pub fn execute(
                 echo: false,
                 tree: true,
                 terminal: true,
-                network: NetworkAccess::AllowAll,
-                dns: None,
+                network,
+                dns,
                 refused_sockets: BTreeSet::new(),
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {

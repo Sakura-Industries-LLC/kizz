@@ -18,6 +18,11 @@
 //! standard error only its own fatal errors: a program that could not start, a
 //! tracer that failed, or a report that could not be written.
 //!
+//! The program's DNS is intercepted as a step's under `network=True`: each query
+//! to port 53 goes to a loopback endpoint of kizz for this command, which forwards
+//! it to a nameserver of the system's `resolv.conf` that it asked and refuses it
+//! for any other server.
+//!
 //! Signals: when the command starts, kizz reads whether `SIGINT`, `SIGQUIT`,
 //! `SIGTERM` and `SIGHUP` are ignored. A signal that is ignored stays so, for kizz
 //! and for the program, and kizz never forwards it, as a shell keeps a signal that
@@ -72,6 +77,7 @@ use signal_hook::{
 use crate::{
     build::{CloseOnDrop, SIGNAL_POLL},
     cli::USAGE_ERROR,
+    resolvers::ResolverSet,
     signals::{check_signal, not_ignored},
     ui,
 };
@@ -94,8 +100,12 @@ pub(crate) struct Options {
 }
 
 /// Run `kizz execute` with `options` and return its exit status, as the module's
-/// documentation says.
-pub(crate) fn run(options: Options) -> ExitCode {
+/// documentation says; the command's DNS is intercepted with the endpoints and
+/// the nameservers of `resolvers`.
+pub(crate) fn run(
+    options: Options,
+    resolvers: &dyn ResolverSet,
+) -> ExitCode {
     let Options {
         output,
         compact,
@@ -121,7 +131,7 @@ pub(crate) fn run(options: Options) -> ExitCode {
         env: std::env::vars_os().collect(),
         cwd,
     };
-    let executed = traced(request);
+    let executed = traced(request, resolvers);
     if let Some(message) = failure(&executed.outcome) {
         ui::print_error(&message);
     }
@@ -211,8 +221,12 @@ fn delivery(signals: &[c_int]) -> Result<Signals, String> {
 /// Run the command of `request` with the Linux tracer while a thread forwards the
 /// signals that kizz handles, as the module's documentation says, and return what
 /// it gave; when the signals cannot be handled, the command never runs and is
-/// `failed`.
-fn traced(request: ExecuteRequest) -> Executed {
+/// `failed`. Its DNS is intercepted as under `network=True`, with the endpoints
+/// of `resolvers` and the nameservers of the system's `resolv.conf`.
+fn traced(
+    request: ExecuteRequest,
+    resolvers: &dyn ResolverSet,
+) -> Executed {
     let handled = not_ignored();
     let signals = match delivery(&handled) {
         Ok(signals) => signals,
@@ -221,7 +235,10 @@ fn traced(request: ExecuteRequest) -> Executed {
     let cancel = Cancellation::new();
     let tracer = LinuxTracer::new();
     let work = request.clone();
-    match with_forwarding(signals, &cancel, || execute(&tracer, work, &cancel)) {
+    let dns = resolvers
+        .endpoints()
+        .map(|endpoints| (endpoints, resolvers.nameservers()));
+    match with_forwarding(signals, &cancel, || execute(&tracer, work, &cancel, dns)) {
         Ok(executed) => executed,
         Err(error) => not_executed(request, error.to_string()),
     }
