@@ -4,7 +4,8 @@
 
 """Build the workspace Rust API reference and make it available to Zola."""
 
-load("common.star", "CRATES_IO", "allow", "cargo_ignores", "task_env")
+load("common.star", "allow", "task_env")
+load("../stdlib/language/rust.star", "CRATES_IO", "cargo_rustdoc")
 
 
 def build_rustdoc():
@@ -26,21 +27,11 @@ def build_rustdoc():
         "AR",
         "PKG_CONFIG_PATH",
     )
-    metadata = run("cargo", "metadata", "--no-deps", "--format-version", "1", ignore=cargo_ignores(), expect=[0])
-    doc_dir = json.decode(metadata.stdout)["target_directory"] + "/doc"
-    run(
-        "cargo",
-        "doc",
+    cargo_rustdoc(
         "--workspace",
         "--no-deps",
         "--all-features",
-        env={"RUSTDOCFLAGS": "-D warnings"},
-        ignore=cargo_ignores(),
+        static_dir="docs/static/rustdoc",
+        index_crate="kizz_core",
         network=allow(CRATES_IO),
-        always=not fs.exists(doc_dir + "/kizz_core/index.html"),
-        stream=True,
-        expect=[0],
     )
-    static_dir = "docs/static/rustdoc"
-    if run("readlink", "--", static_dir, expect=[0, 1]).stdout.strip() != doc_dir:
-        run("ln", "-sfnT", "--", doc_dir, static_dir, expect=[0])

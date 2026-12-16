@@ -4,7 +4,7 @@
 
 """Explicit task environment overrides and tool version checks for kizz's build."""
 
-load("../stdlib/service/github.star", "github_meta", "github_rules")
+load("../stdlib/service/github.star", "github_meta", "github_network")
 
 # Where `github()` keeps GitHub's Meta API answer; `/target` is ignored by Git. Relative to the task directory.
 GITHUB_META = "target/stdlib/github-meta.json"
@@ -45,40 +45,27 @@ def version_parts(version):
     return [int(part) for part in parts]
 
 
-def cargo_ignores():
-    """Ignore Cargo's mutable bookkeeping and compiler intermediates.
+def release_env():
+    """Inherit what `git` needs to read the crate version and reach `origin` for the release tasks."""
+    task_env(
+        "PATH",
+        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "XDG_CONFIG_HOME",
+        "SSH_AUTH_SOCK",
+        "SSH_ASKPASS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GPG_TTY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    )
 
-    Final binaries in a profile directory, such as `target/release/kizz`, match no pattern and stay tracked.
-    """
-    target_dir = env.get("CARGO_TARGET_DIR", "target")
-    patterns = [
-        target_dir + suffix
-        for suffix in [
-            "/.rustc_info.json",
-            "/.rustdoc_fingerprint.json",
-            "/**/{.cargo-lock,.cargo-artifact-lock,.cargo-build-lock}",
-            "/**/{.fingerprint,incremental,deps}",
-            "/**/{.fingerprint,incremental,deps}/**",
-            "/**/build/*/*/{fingerprint,run}",
-            "/**/build/*/*/{fingerprint,run}/**",
-            "/**/build/*/out",
-            "/**/build/*/out/**",
-            "/**/build/*/*/out",
-            "/**/build/*/*/out/**",
-            "/**/{debug,release}/*.d",
-            "/**/*.{rlib,rmeta,d}",
-        ]
-    ]
-    cargo_home = env.get("CARGO_HOME")
-    if not cargo_home and env.get("HOME"):
-        cargo_home = env.get("HOME") + "/.cargo"
-    if cargo_home:
-        patterns.extend([cargo_home + "/.global-cache" + suffix for suffix in ["", "-journal", "-shm", "-wal"]])
-    return patterns
-
-
-# Cargo's sparse index and crate downloads; no `.cargo/config` replaces the crates.io source.
-CRATES_IO = ["index.crates.io", "static.crates.io"]
 
 # What `mise install` reaches for the tools of mise.toml, besides GitHub (`github(https=True)`): mise's version
 # index, the download host of GitHub releases, the Sigstore trust root for release attestations, and, for cspell's
@@ -94,19 +81,11 @@ MISE_INSTALL = [
 
 
 def github(ssh=False, https=False):
-    """Return rules for GitHub's published address blocks, read once from its Meta API.
+    """Return the stdlib's `github_network` rules, with GitHub's Meta API answer kept in `GITHUB_META`.
 
-    `github.com` rotates its addresses, so no rule names it: `ssh` allows the `git` blocks on TCP port 22 and
-    `https` the `web` blocks on TCP port 443. The Meta API answer is refreshed at most once a day; an offline
-    build uses the stored copy.
+    The answer is refreshed at most once a day; an offline build uses the stored copy.
     """
-    meta = github_meta(GITHUB_META)
-    rules = []
-    if ssh:
-        rules.extend(github_rules(meta, ["git"], port=22))
-    if https:
-        rules.extend(github_rules(meta, ["web"], port=443))
-    return rules
+    return github_network(github_meta(GITHUB_META), ssh=ssh, https=https)
 
 
 def proxy_rules():

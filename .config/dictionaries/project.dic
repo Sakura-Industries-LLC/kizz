@@ -140,6 +140,7 @@ ENOTSOCK
 ENOTTY
 ENOTUNIQ
 envp
+envs
 ENXIO
 EOPNOTSUPP
 EOVERFLOW
@@ -271,6 +272,7 @@ iovec
 iovlen
 IPPROTO
 isdigit
+isinstance
 isnt
 journaled
 journaling
@@ -348,6 +350,7 @@ NSYNC
 nxdomain
 objectname
 objecttype
+oid
 ONSTACK
 openat
 opendir
@@ -380,6 +383,7 @@ pthread
 ptrace
 ptsname
 pycache
+pyproject
 QCMD
 quic
 quot
@@ -522,6 +526,7 @@ TIOCSWINSZ
 TKILL
 tmpfs
 tmpline
+tomllib
 totalram
 TRACECLONE
 tracee

@@ -264,7 +264,7 @@ impl Project {
             writeln!(
                 content,
                 "# {heading}\n\n```starlark {heading} tags=[ci]\nload(\"{module}\", \
-                 \"github_meta\", \"github_rules\")\n\nenv.inherit(\"PATH\")\n{body}\n```\n"
+                 \"github_meta\", \"github_network\", \"github_rules\")\n\nenv.inherit(\"PATH\")\n{body}\n```\n"
             )?;
         }
         fs::write(self.root.join("kizz.md"), content)?;
@@ -393,6 +393,54 @@ fn the_rules_of_the_fixture_are_exact_and_parse() -> TestResult {
     assert_eq!(run.rules()?, EXPECTED, "{run:?}");
     for rule in EXPECTED {
         NetworkRule::parse(rule)?;
+    }
+    Ok(())
+}
+
+/// `github_network` gives the fixture's `git` blocks on ports 22 and 443 for SSH,
+/// its `web` blocks on port 443 for HTTPS, both for both, and nothing for neither;
+/// each rule parses as a `network` rule.
+#[test]
+fn github_network_gives_ssh_on_22_and_443_and_https_on_443() -> TestResult {
+    let server = Server::start(META, "\"v1\"")?;
+    let url = server.url();
+    let ssh = [
+        "TCP:192.30.252.0/22:22",
+        "TCP:140.82.112.0/20:22",
+        "TCP:[2a0a:a440::/29]:22",
+        "TCP:20.201.28.151/32:22",
+        "TCP:192.30.252.0/22:443",
+        "TCP:140.82.112.0/20:443",
+        "TCP:[2a0a:a440::/29]:443",
+        "TCP:20.201.28.151/32:443",
+    ];
+    let https = [
+        "TCP:192.30.252.0/22:443",
+        "TCP:20.201.28.151/32:443",
+        "TCP:[2a0a:a440::/29]:443",
+    ];
+    let both: Vec<&str> = ssh.iter().chain(https.iter()).copied().collect();
+    for (arguments, expected) in [
+        ("ssh = True", ssh.to_vec()),
+        ("https = True", https.to_vec()),
+        ("ssh = True, https = True", both),
+        ("", Vec::new()),
+    ] {
+        let project = Project::new()?;
+        project.kizz_md(&[(
+            "Network",
+            &format!(
+                "meta = github_meta(\"build/meta.json\", url = \"{url}\")\nprint(\"{MARK}\" + \
+                 json.encode(github_network(meta{}{arguments})))",
+                if arguments.is_empty() { "" } else { ", " }
+            ),
+        )])?;
+        let run = project.build(&["--verbose"])?;
+        assert_eq!(run.status, Some(0), "{arguments}: {run:?}");
+        assert_eq!(run.rules()?, expected, "{arguments}: {run:?}");
+        for rule in &expected {
+            NetworkRule::parse(rule)?;
+        }
     }
     Ok(())
 }

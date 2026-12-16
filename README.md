@@ -177,4 +177,5 @@ See [KIZZ-PATCHES.md](vendor/surrealkv/KIZZ-PATCHES.md).
 
 ## License
 
-AGPL-3.0-only; see [LICENSE](LICENSE).
+kizz is licensed under AGPL-3.0-only; see [LICENSE](LICENSE).
+The Starlark standard library in [stdlib/](stdlib/) is licensed under Apache-2.0; see [stdlib/LICENSE](stdlib/LICENSE).

@@ -1,6 +1,6 @@
 # Kizz architecture and version 1 plan
 
-License: AGPL-3.0-only.
+License: AGPL-3.0-only, except the Starlark standard library under `stdlib/`, which is Apache-2.0.
 Status: working plan for the first version, revised on 2026-10-23 from the original outline,
 amended on 2026-11-25 with [network assets](#network-assets),
 on 2026-12-13 with the [network policy of commands](#network-policy-of-commands),
@@ -214,6 +214,7 @@ as the row "Service knowledge" says.
 | Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. |
 | No database change | The policy is never in the step key, never stored, and in neither the step specification record nor the step record. It adds no change to the schema, connection records stay address and port, and changing a step's list or the DNS servers never invalidates a cached step. |
 | Service knowledge | Decided on 2026-12-15. Kizz is not service aware: it has no builtin that knows GitHub or any other service. Knowledge of services, such as the address blocks of GitHub's Meta API, lives in Starlark scripts under the repository's `stdlib/`, built only on kizz's generic primitives (`fetch()`, `fs.read_json()`, `json`), which a project loads as a local or remote module; they are not embedded in the binary. A service whose ranges are static just lists them. See [The standard library](#the-standard-library). |
+| Standard library license | Decided on 2026-12-16. Every file under `stdlib/` is licensed under Apache-2.0, with `stdlib/LICENSE` holding its text, so that projects can load or copy the scripts without AGPL obligations; the rest of kizz stays AGPL-3.0-only. |
 
 Cache clones were decided on 2026-12-14, in the agreed design "Kizz: per-run cache clones with merge-back",
 and [Cache clones](#cache-clones) describes them.
@@ -1020,6 +1021,9 @@ The repository's `stdlib/` directory holds reusable Starlark scripts, so that ki
   such as `load("../stdlib/service/github.star", ...)` from a file under `build/`, or as a remote module URL.
   Kizz does not embed it in the binary.
 * `stdlib/README.md` describes each script and its functions.
+* Every file under `stdlib/` is licensed under Apache-2.0
+  (decision record, "Standard library license"),
+  see `stdlib/LICENSE`, so a project can load or copy the scripts without AGPL obligations.
 
 ### Task information
 
@@ -3335,7 +3339,8 @@ and this table names each direct dependency that is chosen.
     * `deny.toml`, with `AGPL-3.0-only` as the first-party license
 * `clippy.toml` also bans the library calls that panic when the system refuses them, such as `std::thread::spawn`.
   Kizz's crates use fallible forms instead, and in them only the helper of `kizz-threads` calls `std::thread::Builder`.
-* Source files carry the same copyright and SPDX header as cbork, with `AGPL-3.0-only`.
+* Source files carry the same copyright and SPDX header as cbork, with `AGPL-3.0-only`;
+  files under `stdlib/` carry `Apache-2.0` instead.
 * Anyone adding spelling words, parallel subagents included, only appends lines to `.config/dictionaries/project.dic`.
   The `fix` target sorts the file case-insensitively and removes duplicates.
   The `ci` target checks ordering and uniqueness.

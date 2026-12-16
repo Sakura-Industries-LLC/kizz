@@ -172,10 +172,10 @@ run("sort", "--ignore-case", "--unique", mode, dictionary, expect=[0])
 Nightly rustfmt is needed for the repository's formatting options.
 
 ```starlark rustfmt tags=[fix,ci] runnable
-load("build/common.star", "cargo_ignores", "task_env")
+load("build/common.star", "task_env")
+load("stdlib/language/rust.star", "cargo_fmt")
 task_env("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME")
-mode = [] if "fix" in task.selected else ["--", "--check"]
-run("cargo", "+nightly", "fmt", "--all", mode, ignore=cargo_ignores(), stream=True, expect=[0])
+cargo_fmt(check="fix" not in task.selected, toolchain="nightly")
 ```
 
 ## Starlark formatting
@@ -221,7 +221,9 @@ run(
 
 ## Lint Rust
 
-Every task that runs Cargo or rustc passes `ignore=cargo_ignores()`.
+Every task that runs Cargo or rustc passes `ignore=cargo_ignores()`,
+through the Cargo helpers of [stdlib/language/rust.star](stdlib/language/rust.star), which run Cargo with these patterns,
+`expect=[0]` and `stream=True` unless the task says otherwise.
 The patterns cover what Cargo writes and reads again within one command,
 for every profile and target triple under `CARGO_TARGET_DIR`: compiler probe caches, lock markers, `deps/`, `.fingerprint/`,
 `incremental/`, build-script bookkeeping and `out/` directories, and every `*.rlib`, `*.rmeta` and `*.d` file.
@@ -232,22 +234,25 @@ so a task that uses a built binary still depends on the task that builds it.
 Kizz denies network access to every traced command unless its `run` allows it.
 Each command of this file that needs the network gets an allow-list of exactly the destinations it reaches, not `network=True`:
 this file is the example of the principle that a command gets only the network access it needs.
-The lists are in [build/common.star](build/common.star), and `allow(...)` adds the proxy of the task's `HTTPS_PROXY`,
+The project's lists are in [build/common.star](build/common.star), and `allow(...)` adds the proxy of the task's `HTTPS_PROXY`,
 `HTTP_PROXY` or `ALL_PROXY`, since a command behind a proxy connects to the proxy instead.
-The Cargo tasks that resolve dependencies allow `CRATES_IO`, the crates.io sparse index and download hosts,
-since Cargo downloads any crate that `Cargo.lock` names and `CARGO_HOME` lacks; with a filled `CARGO_HOME` they make no connection.
+The Cargo tasks that resolve dependencies allow `CRATES_IO` of [stdlib/language/rust.star](stdlib/language/rust.star),
+the crates.io sparse index and download hosts, since Cargo downloads any crate that `Cargo.lock` names and `CARGO_HOME` lacks;
+with a filled `CARGO_HOME` they make no connection.
 `cargo fmt` and `cargo metadata --no-deps` resolve no dependencies and need no network.
 
 No rule names `github.com`, whose DNS answer rotates among many addresses,
 so the command could resolve another address than kizz did.
-`github()` in `build/common.star` instead allows GitHub's published address blocks,
-the `git` blocks on port 22 for SSH and the `web` blocks on port 443 for HTTPS,
+`github()` in `build/common.star` instead allows GitHub's published address blocks, the `git` blocks on ports 22 and 443 for SSH
+(port 443 is GitHub's SSH over the HTTPS port, `ssh.github.com`)
+and the `web` blocks on port 443 for HTTPS,
 from the GitHub Meta API through [stdlib/service/github.star](stdlib/service/github.star).
 It keeps the answer in `target/stdlib/github-meta.json` and asks GitHub again at most once a day; when GitHub gives no answer,
 and in an offline build, it uses the stored copy.
 
 ```starlark clippy tags=[ci] runnable
-load("build/common.star", "CRATES_IO", "allow", "cargo_ignores", "task_env")
+load("build/common.star", "allow", "task_env")
+load("stdlib/language/rust.star", "CRATES_IO", "cargo_clippy")
 task_env(
     "PATH",
     "HOME",
@@ -266,19 +271,12 @@ task_env(
     "AR",
     "PKG_CONFIG_PATH",
 )
-run(
-    "cargo",
-    "clippy",
+cargo_clippy(
     "--workspace",
     "--all-targets",
     "--all-features",
-    "--",
-    "-D",
-    "warnings",
-    ignore=cargo_ignores(),
+    lints=["-D", "warnings"],
     network=allow(CRATES_IO),
-    stream=True,
-    expect=[0],
 )
 ```
 
@@ -292,7 +290,8 @@ Kizz still captures output, checks the exit status, and cancels the command's pr
 The report explicitly records that dependency tracing was disabled.
 
 ```starlark test tags=[test,ci] runnable
-load("build/common.star", "cargo_ignores", "task_env")
+load("build/common.star", "task_env")
+load("stdlib/language/rust.star", "cargo_test")
 task_env(
     "PATH",
     "HOME",
@@ -309,7 +308,7 @@ task_env(
     "TMPDIR",
     "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS",
 )
-run("cargo", "test", "--workspace", "--all-features", ignore=cargo_ignores(), untraced=True, stream=True, expect=[0])
+cargo_test("--workspace", "--all-features", untraced=True)
 ```
 
 ## Build Rust documentation
@@ -372,7 +371,8 @@ because a setting such as `url."git@github.com:".insteadOf` would turn the HTTPS
 which needs an SSH agent that the task's environment does not have.
 
 ```starlark advisories tags=[ci] runnable
-load("build/common.star", "CRATES_IO", "allow", "github", "cargo_ignores", "mise_task_env", "mise_tool")
+load("build/common.star", "allow", "github", "mise_task_env", "mise_tool")
+load("stdlib/language/rust.star", "CRATES_IO", "cargo_deny")
 mise_task_env(
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
@@ -385,14 +385,12 @@ mise_task_env(
 )
 env.set("GIT_CONFIG_GLOBAL", "/dev/null")
 env.set("GIT_CONFIG_NOSYSTEM", "1")
-result = run(
+result = cargo_deny(
     mise_tool("cargo-deny"),
-    "check",
     "advisories",
-    ignore=cargo_ignores(),
     always=True,
     network=allow(github(https=True), CRATES_IO),
-    stream=True,
+    expect=None,
 )
 if result.rc != 0:
     print("Advisory check did not succeed. Continuing with the required checks.")
@@ -404,7 +402,8 @@ License, source and dependency bans are required checks.
 The check allows `CRATES_IO` because cargo-deny has Cargo download the crates that `CARGO_HOME` lacks.
 
 ```starlark licenses tags=[ci] runnable
-load("build/common.star", "CRATES_IO", "allow", "cargo_ignores", "mise_task_env", "mise_tool")
+load("build/common.star", "allow", "mise_task_env", "mise_tool")
+load("stdlib/language/rust.star", "CRATES_IO", "cargo_deny")
 mise_task_env(
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
@@ -415,17 +414,7 @@ mise_task_env(
     "ALL_PROXY",
     "NO_PROXY",
 )
-run(
-    mise_tool("cargo-deny"),
-    "check",
-    "bans",
-    "licenses",
-    "sources",
-    ignore=cargo_ignores(),
-    network=allow(CRATES_IO),
-    stream=True,
-    expect=[0],
-)
+cargo_deny(mise_tool("cargo-deny"), "bans", "licenses", "sources", network=allow(CRATES_IO))
 ```
 
 ## Build release binaries
@@ -436,7 +425,8 @@ Because `cargo install` is not locked, bootstrap may resolve newer dependencies 
 The build allows `CRATES_IO` because Cargo downloads the crates that `CARGO_HOME` lacks.
 
 ```starlark build-release tags=[build,ci] runnable
-load("build/common.star", "CRATES_IO", "allow", "cargo_ignores", "task_env")
+load("build/common.star", "allow", "task_env")
+load("stdlib/language/rust.star", "CRATES_IO", "cargo_build")
 task_env(
     "PATH",
     "HOME",
@@ -455,31 +445,42 @@ task_env(
     "AR",
     "PKG_CONFIG_PATH",
 )
-run("cargo", "build", "--workspace", "--release", ignore=cargo_ignores(), network=allow(CRATES_IO), stream=True, expect=[0])
+cargo_build("--workspace", "--release", network=allow(CRATES_IO))
 ```
 
 ## Trigger a release
 
-`kizz run release` reads the `kizz` crate version, tags the committed checkout as `v<version>` and pushes that tag to `origin`.
+`kizz run release` reads the `kizz` crate version with `crate_version` of [stdlib/language/rust.star](stdlib/language/rust.star),
+then `github_release` of [stdlib/service/github.star](stdlib/service/github.star) tags the committed checkout as `v<version>`
+and pushes that tag to `origin`.
 Commit tracked changes before running it and make sure Git can authenticate to `origin`.
 If the push fails, rerun the task from the same commit to retry the push.
 The tag triggers the [GitHub release workflow](.github/workflows/release.yml).
-The `git` commands that reach `origin`, `git@github.com:Sakura-Industries-LLC/kizz.git`, allow only GitHub's SSH blocks on port 22,
-`github(ssh=True)`, in [build/release.star](build/release.star); the other `git` commands are local.
+The `git` commands that reach `origin`, `git@github.com:Sakura-Industries-LLC/kizz.git`, allow only GitHub's SSH blocks,
+on port 22 and on port 443 for an SSH configuration that uses `ssh.github.com`, `github(ssh=True)`;
+the other `git` commands are local.
+`release_env()` of [build/common.star](build/common.star) lists the variables that Cargo and `git` use.
 
 ```starlark release runnable cache=never
-load("build/release.star", "publish_tag")
-publish_tag()
+load("build/common.star", "allow", "github", "release_env")
+load("stdlib/language/rust.star", "crate_version")
+load("stdlib/service/github.star", "github_release")
+release_env()
+github_release(crate_version("kizz"), network=allow(github(ssh=True)))
 ```
 
 ## Remove a failed release tag
 
-After a failed workflow, `kizz run unrelease` reads the same crate version and removes its tag from `origin` and the local checkout.
+After a failed workflow, `kizz run unrelease` reads the same crate version and removes its tag from `origin` and the local checkout,
+with `github_unrelease` and the same network rules.
 Run it before changing the crate version.
 If the local and remote tags differ, the task stops so you can check which tag to keep.
 Once GitHub has published a release, its release entry and assets are managed separately from the tag.
 
 ```starlark unrelease runnable cache=never
-load("build/release.star", "remove_tag")
-remove_tag()
+load("build/common.star", "allow", "github", "release_env")
+load("stdlib/language/rust.star", "crate_version")
+load("stdlib/service/github.star", "github_unrelease")
+release_env()
+github_unrelease(crate_version("kizz"), network=allow(github(ssh=True)))
 ```

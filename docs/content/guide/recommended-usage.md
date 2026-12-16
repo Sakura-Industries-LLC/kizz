@@ -61,34 +61,28 @@ Kizz denies every traced command IPv4 and IPv6 network access by default, and a 
 Give `network` only to the commands that need the network,
 and prefer an [allow-list](@/reference/starlark.md#allow-lists) of exactly the destinations they reach to `network=True`,
 which allows any traffic.
-Keep the lists in a shared module, as kizz's own build does in `build/common.star`:
+Keep the lists in shared modules, as kizz's own build does: `stdlib/language/rust.star` defines `CRATES_IO`,
+and `build/common.star` wraps the standard library's `github_network`:
 
 ```starlark
 # build/common.star
-load("../stdlib/service/github.star", "github_meta", "github_rules")
-
-# Cargo's sparse index and crate downloads.
-CRATES_IO = ["index.crates.io", "static.crates.io"]
+load("../stdlib/service/github.star", "github_meta", "github_network")
 
 
 def github(ssh=False, https=False):
-    """Rules for GitHub's published address blocks: `git` on port 22, `web` on port 443."""
-    meta = github_meta("target/stdlib/github-meta.json")
-    rules = []
-    if ssh:
-        rules.extend(github_rules(meta, ["git"], port=22))
-    if https:
-        rules.extend(github_rules(meta, ["web"], port=443))
-    return rules
+    """GitHub's published blocks: `git` on ports 22 and 443 for SSH, `web` on port 443 for HTTPS."""
+    return github_network(github_meta("target/stdlib/github-meta.json"), ssh=ssh, https=https)
 ```
 
 ```starlark
 # a task of kizz.md
-load("build/common.star", "CRATES_IO", "github")
+load("build/common.star", "github")
+load("stdlib/language/rust.star", "CRATES_IO", "crate_version")
+load("stdlib/service/github.star", "github_release")
 
 env.inherit("PATH", "HOME")
 run("cargo", "fetch", "--locked", network=CRATES_IO, expect=[0])
-run("git", "push", "origin", "main", network=github(ssh=True), expect=[0])
+github_release(crate_version("kizz"), network=github(ssh=True))
 ```
 
 * Name hosts whose addresses are stable, such as `index.crates.io`; kizz looks them up itself before the command starts.
