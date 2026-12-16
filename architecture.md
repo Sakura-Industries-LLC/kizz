@@ -277,6 +277,9 @@ These build on the core and come after it:
 * Parallel execution of independent tasks behind `kizz build --parallel`, scheduled from the learned dependency graph.
 * Relocatable caches, so a project that moved to another path can reuse its cache entries
   (in-place output restoration is already implemented).
+  A smaller step toward this, deferred until a user has a concrete need for it: `kizz cache copy <src> <dst>`,
+  which copies the records under one path to another, such as a new Git worktree,
+  rewriting the path prefix in each record and its step key; `kizz cache reset <dst>` already removes them again.
 * An aarch64 tracer.
 * A working `kizz graph`, which is a stub in version 1.
 * A loud helper warning for `kizz.md` files that git might ignore.

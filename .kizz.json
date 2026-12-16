@@ -36,7 +36,7 @@
         "kizz.md#check-ruff",
         "kizz.md#sort-dictionary",
         "kizz.md#rustfmt",
-        "kizz.md#advisories",
+        "kizz.md#build-release",
         "kizz.md#rustdoc",
         "kizz.md#site",
         "kizz.md#format-markdown",
@@ -44,7 +44,7 @@
         "kizz.md#clippy",
         "kizz.md#test",
         "kizz.md#spelling",
-        "kizz.md#build-release",
+        "kizz.md#advisories",
         "kizz.md#licenses"
       ],
       "fix+ci": [
