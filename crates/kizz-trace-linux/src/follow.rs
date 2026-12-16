@@ -176,7 +176,7 @@
 //! `SO_PROTOCOL`, so every denial of the call names the protocol when the loop
 //! learned it. Then with [`NetworkAccess::Deny`] it denies the call; with
 //! [`NetworkAccess::Allow`] it denies the call unless the allow-list allows every
-//! destination of it on that protocol ([`kizz_trace::AllowList::allows`]): for
+//! destination of it on that protocol ([`kizz_trace::LiveAllowList::allows`]): for
 //! `sendmmsg`, one refused message denies the whole call, and a socket that
 //! cannot be inspected is a denial too, with
 //! [`DenialReason::UninspectableSocket`]. A UDP `connect` that the list allows
@@ -1498,11 +1498,12 @@ impl<'a> Tree<'a> {
     /// * In [`NetworkAccess::Allow`], a destination that could not be read and the
     ///   unspecified family are denied first, the same way; then a socket that could not
     ///   be inspected is denied as [`DenialReason::UninspectableSocket`], with the first
-    ///   destination; then the first destination that [`kizz_trace::AllowList::allows`]
-    ///   refuses on the socket's protocol is denied as [`DenialReason::NotAllowed`]: for
-    ///   `sendmmsg`, one refused message denies the whole call. A UDP `connect` allowed
-    ///   only as glibc's probe ([`kizz_trace::AllowMatch::Probe`]) has its socket shut
-    ///   down for writing, for good, before it runs; a failed shutdown is denied as
+    ///   destination; then the first destination that
+    ///   [`kizz_trace::LiveAllowList::allows`] refuses on the socket's protocol is denied
+    ///   as [`DenialReason::NotAllowed`]: for `sendmmsg`, one refused message denies the
+    ///   whole call. A UDP `connect` allowed only as glibc's probe
+    ///   ([`kizz_trace::AllowMatch::Probe`]) has its socket shut down for writing, for
+    ///   good, before it runs; a failed shutdown is denied as
     ///   [`DenialReason::UninspectableSocket`].
     fn check_network(
         &mut self,

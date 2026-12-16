@@ -50,8 +50,8 @@ use kizz_store::{
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, Cancellation,
     CaptureMode, CapturedOutput, Connection, EchoSink, ExtendedAttributes, FirstReads,
-    IncompleteReason, NetworkAccess, OutputStream, ProcessTree, RunRequest, RunResult, Termination,
-    TraceError, Tracer,
+    IncompleteReason, LiveAllowList, NetworkAccess, OutputStream, ProcessTree, RunRequest,
+    RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -2574,11 +2574,9 @@ fn a_changed_list_of_rules_leaves_the_step_cached() -> TestResult {
     let request = requests.first().ok_or("no request")?;
     assert_eq!(
         request.network,
-        NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry::host(
-            "10.0.0.1".parse()?,
-            22,
-            AllowedProtocol::Tcp,
-        )])))
+        NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new([
+            AllowEntry::host("10.0.0.1".parse()?, 22, AllowedProtocol::Tcp,)
+        ]))))
     );
     let hit = fixture.build(&tracer, &[&changed])?;
     assert!(hit.cached(0)?);

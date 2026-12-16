@@ -1233,10 +1233,14 @@ impl fmt::Display for Protocol {
 /// address, to an IPv4 or IPv6 destination; Unix sockets are only recorded, in
 /// every mode. The engine asks for [`NetworkAccess::Deny`] for a step without
 /// `network`, for [`NetworkAccess::AllowAll`] for a step with `network=True`, and
-/// for [`NetworkAccess::Allow`] with the step's own [`AllowList`] for a step with
-/// a list of rules. A command run without a trace, an `untraced` one, is never
-/// checked.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// for [`NetworkAccess::Allow`] with the step's own [`LiveAllowList`] for a step
+/// with a list of rules. A command run without a trace, an `untraced` one, is
+/// never checked.
+///
+/// Two accesses are equal when their modes are, and, for
+/// [`NetworkAccess::Allow`], when their lists have the same contents now
+/// ([`LiveAllowList::entries`]). It has no hash, since a live list changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkAccess {
     /// Every governed call is denied: the tracer skips it, kills the command's
     /// process tree, and reports the [`NetworkDenial`] in
@@ -1245,9 +1249,11 @@ pub enum NetworkAccess {
     /// Every call is allowed and only recorded in [`RunResult::connections`], with
     /// no check: the tracer's behavior without a network policy.
     AllowAll,
-    /// Only the calls that the allow-list allows ([`AllowList::allows`]); any
-    /// other governed call is denied as with [`NetworkAccess::Deny`].
-    Allow(Arc<AllowList>),
+    /// Only the calls that the live allow-list allows at the time of each call
+    /// ([`LiveAllowList::allows`]); any other governed call is denied as with
+    /// [`NetworkAccess::Deny`]. The list belongs to one command: grants added to
+    /// it while the command runs are honored by its next call.
+    Allow(Arc<LiveAllowList>),
 }
 
 /// The protocols that an [`AllowEntry`] allows.
@@ -1542,6 +1548,209 @@ impl fmt::Display for AllowList {
             write!(f, "{entry}")?;
         }
         Ok(())
+    }
+}
+
+/// One grant of a [`LiveAllowList`] for an address: a protocol and a port, and the
+/// name whose lookup gave the address. Grants sort by protocol, then port, then
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllowGrant {
+    /// The protocols allowed.
+    pub protocol: AllowedProtocol,
+    /// The port.
+    pub port: u16,
+    /// The name whose lookup gave the address, such as `github.com`.
+    pub name: Arc<str>,
+}
+
+/// The live allow-list of one command: the fixed entries of its IP and block
+/// rules, as an [`AllowList`], and the grants of single addresses that the names
+/// of its rules gave, which can be added while the command runs
+/// ([`Self::allow`]) and are read by the tracer at each check. Nothing is ever
+/// removed. Each command has its own list, so a grant to one is not visible to
+/// another.
+///
+/// Two lists are equal when their contents are now the same
+/// ([`Self::entries`]), whatever part holds an entry and whatever names the
+/// grants have.
+#[derive(Default)]
+pub struct LiveAllowList {
+    /// The entries of the IP and block rules, and any other fixed entry.
+    fixed: AllowList,
+    /// The grants of each canonical address ([`IpAddr::to_canonical`]).
+    grants: dashmap::DashMap<IpAddr, BTreeSet<AllowGrant>>,
+}
+
+impl LiveAllowList {
+    /// The list of the fixed entries `fixed`, with no grant yet.
+    #[must_use]
+    pub fn new(fixed: AllowList) -> Self {
+        Self {
+            fixed,
+            grants: dashmap::DashMap::new(),
+        }
+    }
+
+    /// The fixed entries.
+    #[must_use]
+    pub const fn fixed(&self) -> &AllowList {
+        &self.fixed
+    }
+
+    /// Grants `address`, on `port` for `protocol`, as an answer for `name`. An
+    /// IPv4-mapped IPv6 address is granted as its IPv4 address, and the scope of
+    /// an IPv6 address is not kept. It takes a shared reference, so the DNS
+    /// endpoint of a command can add grants while the tracer reads the list.
+    pub fn allow(
+        &self,
+        address: IpAddr,
+        protocol: AllowedProtocol,
+        port: u16,
+        name: &str,
+    ) {
+        self.grants
+            .entry(address.to_canonical())
+            .or_default()
+            .insert(AllowGrant {
+                protocol,
+                port,
+                name: Arc::from(name),
+            });
+    }
+
+    /// The names whose lookups gave `address`, sorted and without repeats; none
+    /// when only a fixed entry, or nothing, allows it. An IPv4-mapped IPv6
+    /// address is looked up as its IPv4 address.
+    #[must_use]
+    pub fn names(
+        &self,
+        address: IpAddr,
+    ) -> Vec<Arc<str>> {
+        let names: BTreeSet<Arc<str>> = self
+            .grants
+            .get(&address.to_canonical())
+            .map_or_default(|grants| grants.iter().map(|grant| Arc::clone(&grant.name)).collect());
+        names.into_iter().collect()
+    }
+
+    /// The contents of the list now: its fixed entries, and one host entry
+    /// ([`AllowEntry::host`]) for each grant, without its name, sorted and
+    /// without repeats.
+    #[must_use]
+    pub fn entries(&self) -> BTreeSet<AllowEntry> {
+        let mut entries: BTreeSet<AllowEntry> = self.fixed.entries().copied().collect();
+        for grants in &self.grants {
+            let address = *grants.key();
+            entries.extend(
+                grants
+                    .value()
+                    .iter()
+                    .map(|grant| AllowEntry::host(address, grant.port, grant.protocol)),
+            );
+        }
+        entries
+    }
+
+    /// Whether the list allows nothing now.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fixed.is_empty() && self.grants.is_empty()
+    }
+
+    /// Whether a call of kind `call` on a socket of `protocol` (`None` when the
+    /// tracer did not learn it) may reach `destination` now; see
+    /// [`Self::matches`].
+    #[must_use]
+    pub fn allows(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> bool {
+        self.matches(call, protocol, destination).is_some()
+    }
+
+    /// How a call of kind `call` on a socket of `protocol` to `destination`
+    /// matches the list now, or `None` when it may not reach it, with the
+    /// semantics of [`AllowList::matches`] over the fixed entries and the grants
+    /// together: a grant counts as the host entry of its address, port and
+    /// protocol, for the exact match and for the probe rule alike.
+    #[must_use]
+    pub fn matches(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> Option<AllowMatch> {
+        let fixed = self.fixed.matches(call, protocol, destination);
+        if fixed == Some(AllowMatch::Exact) {
+            return fixed;
+        }
+        let port = destination.port();
+        let (exact, probe) =
+            self.grants
+                .get(&destination.ip().to_canonical())
+                .map_or((false, false), |grants| {
+                    let same_port = || grants.iter().filter(|grant| grant.port == port);
+                    (
+                        same_port().any(|grant| grant.protocol.allows(protocol)),
+                        same_port().next().is_some(),
+                    )
+                });
+        if exact {
+            return Some(AllowMatch::Exact);
+        }
+        if fixed.is_some() {
+            return fixed;
+        }
+        (call == CallKind::Connect && protocol == Some(Protocol::Udp) && probe)
+            .then_some(AllowMatch::Probe)
+    }
+}
+
+impl From<AllowList> for LiveAllowList {
+    fn from(fixed: AllowList) -> Self {
+        Self::new(fixed)
+    }
+}
+
+impl PartialEq for LiveAllowList {
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        self.entries() == other.entries()
+    }
+}
+
+impl Eq for LiveAllowList {}
+
+impl fmt::Debug for LiveAllowList {
+    /// The fixed entries and the grants of each address, sorted.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        let grants: BTreeMap<IpAddr, BTreeSet<AllowGrant>> = self
+            .grants
+            .iter()
+            .map(|grants| (*grants.key(), grants.value().clone()))
+            .collect();
+        f.debug_struct("LiveAllowList")
+            .field("fixed", &self.fixed)
+            .field("grants", &grants)
+            .finish()
+    }
+}
+
+impl fmt::Display for LiveAllowList {
+    /// The entries now ([`Self::entries`]), as [`AllowList`] shows them.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        AllowList::new(self.entries()).fmt(f)
     }
 }
 
@@ -2378,15 +2587,16 @@ mod tests {
         ffi::OsString,
         fs, io,
         path::Path,
+        sync::Arc,
     };
 
     use super::{
         AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowMatch,
         AllowedProtocol, BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput,
         Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
-        IncompleteReason, MachineState, NetworkAccess, NetworkDenial, NotAbsoluteError,
-        Observations, Outcome, Process, ProcessTree, Program, Protocol, RunRequest, RunResult,
-        Signal, Termination, TraceError, Tracer, same_peer, unnamed_error,
+        IncompleteReason, LiveAllowList, MachineState, NetworkAccess, NetworkDenial,
+        NotAbsoluteError, Observations, Outcome, Process, ProcessTree, Program, Protocol,
+        RunRequest, RunResult, Signal, Termination, TraceError, Tracer, same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -3183,6 +3393,160 @@ mod tests {
         list.allows(CallKind::Send, protocol, destination.parse().unwrap())
     }
 
+    /// The live list of `fixed`, with each of `grants` added: an address, a
+    /// protocol, a port and a name.
+    fn live(
+        fixed: impl IntoIterator<Item = AllowEntry>,
+        grants: &[(&str, AllowedProtocol, u16, &str)],
+    ) -> LiveAllowList {
+        let list = LiveAllowList::new(AllowList::new(fixed));
+        for &(address, protocol, port, name) in grants {
+            list.allow(address.parse().unwrap(), protocol, port, name);
+        }
+        list
+    }
+
+    /// A grant allows its own protocol and port only, like an entry; an
+    /// IPv4-mapped destination, or a mapped grant, matches as IPv4.
+    #[test]
+    fn a_grant_matches_its_protocol_and_port() {
+        let list = live([], &[
+            ("10.0.0.1", AllowedProtocol::Tcp, 443, "a.example"),
+            ("::ffff:10.0.0.2", AllowedProtocol::Udp, 53, "b.example"),
+            ("2001:db8::1", AllowedProtocol::Any, 22, "c.example"),
+        ]);
+        let at = |text: &str| text.parse().unwrap();
+        assert!(list.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:443")));
+        assert!(list.allows(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("[::ffff:10.0.0.1]:443")
+        ));
+        assert!(!list.allows(CallKind::Send, Some(Protocol::Udp), at("10.0.0.1:443")));
+        assert!(!list.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:80")));
+        assert!(!list.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.3:443")));
+        assert!(list.allows(CallKind::Send, Some(Protocol::Udp), at("10.0.0.2:53")));
+        assert!(!list.allows(CallKind::Send, None, at("10.0.0.2:53")));
+        assert!(list.allows(CallKind::Send, None, at("[2001:db8::1]:22")));
+        assert_eq!(
+            list.entries(),
+            BTreeSet::from([
+                entry(AllowedProtocol::Tcp, "10.0.0.1", 443),
+                entry(AllowedProtocol::Udp, "10.0.0.2", 53),
+                entry(AllowedProtocol::Any, "2001:db8::1", 22),
+            ])
+        );
+    }
+
+    /// The probe rule sees grants as it sees entries: a UDP `connect` reaches a
+    /// granted address on the grant's port whatever its protocol, and port 0
+    /// anywhere; a send never matches loosely.
+    #[test]
+    fn the_probe_rule_sees_grants() {
+        let list = live([], &[("10.0.0.1", AllowedProtocol::Tcp, 443, "a.example")]);
+        let at = |text: &str| text.parse().unwrap();
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.1:443")),
+            Some(AllowMatch::Probe)
+        );
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.9:0")),
+            Some(AllowMatch::Probe)
+        );
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.1:80")),
+            None
+        );
+        assert_eq!(
+            list.matches(CallKind::Send, Some(Protocol::Udp), at("10.0.0.1:443")),
+            None
+        );
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:443")),
+            Some(AllowMatch::Exact)
+        );
+        let both = live([block(AllowedProtocol::Tcp, "10.0.0.0", 24, 443)], &[(
+            "10.0.0.1",
+            AllowedProtocol::Udp,
+            443,
+            "a.example",
+        )]);
+        assert_eq!(
+            both.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.1:443")),
+            Some(AllowMatch::Exact)
+        );
+    }
+
+    /// The names of an address are those of its grants, sorted and once each; a
+    /// fixed entry has none.
+    #[test]
+    fn the_names_of_an_address_come_from_its_grants() {
+        let list = live([entry(AllowedProtocol::Any, "10.0.0.9", 443)], &[
+            ("10.0.0.1", AllowedProtocol::Tcp, 443, "b.example"),
+            ("10.0.0.1", AllowedProtocol::Tcp, 22, "a.example"),
+            ("::ffff:10.0.0.1", AllowedProtocol::Udp, 443, "b.example"),
+        ]);
+        let names = |text: &str| -> Vec<String> {
+            list.names(text.parse().unwrap())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(names("10.0.0.1"), ["a.example", "b.example"]);
+        assert_eq!(names("::ffff:10.0.0.1"), ["a.example", "b.example"]);
+        assert_eq!(names("10.0.0.9"), Vec::<String>::new());
+        assert_eq!(names("10.0.0.2"), Vec::<String>::new());
+    }
+
+    /// Two lists are equal when their contents are, whichever part holds an
+    /// entry; two lists share no grant; and an access compares its list's
+    /// contents now.
+    #[test]
+    fn live_lists_compare_their_contents_and_share_nothing() {
+        let fixed = live([entry(AllowedProtocol::Tcp, "10.0.0.1", 443)], &[]);
+        let granted = live([], &[("10.0.0.1", AllowedProtocol::Tcp, 443, "a.example")]);
+        assert_eq!(fixed, granted);
+        let one = Arc::new(LiveAllowList::default());
+        let other = Arc::new(LiveAllowList::default());
+        let access = NetworkAccess::Allow(Arc::clone(&one));
+        assert_eq!(access, NetworkAccess::Allow(Arc::clone(&other)));
+        one.allow(
+            "10.0.0.1".parse().unwrap(),
+            AllowedProtocol::Any,
+            443,
+            "a.example",
+        );
+        assert!(other.is_empty());
+        assert!(!one.is_empty());
+        assert_ne!(access, NetworkAccess::Allow(other));
+        assert_eq!(one.to_string(), "ANY:10.0.0.1:443");
+    }
+
+    /// Grants added from many threads while others read are all kept, and a
+    /// reader sees each grant once it was added.
+    #[test]
+    fn grants_are_added_and_read_concurrently() {
+        let list = LiveAllowList::default();
+        std::thread::scope(|scope| {
+            for thread in 0..4_u8 {
+                let list = &list;
+                scope.spawn(move || {
+                    for port in 1..=50_u16 {
+                        let address = std::net::IpAddr::from([10, 0, 0, thread]);
+                        list.allow(address, AllowedProtocol::Tcp, port, "a.example");
+                        assert!(list.allows(
+                            CallKind::Connect,
+                            Some(Protocol::Tcp),
+                            std::net::SocketAddr::new(address, port)
+                        ));
+                        assert!(list.entries().len() >= usize::from(port));
+                    }
+                });
+            }
+        });
+        assert_eq!(list.entries().len(), 200);
+    }
+
     /// A `Tcp` entry allows TCP (MPTCP included) and no other protocol, a `Udp`
     /// entry UDP only, and an `Any` entry every protocol, also one the tracer did not
     /// learn; another protocol or an unknown one matches `Any` only.
@@ -3484,7 +3848,7 @@ mod tests {
         assert!(!connects(&list, None, "[::1]:443"));
         assert_eq!(list.to_string(), "nothing");
         assert_ne!(
-            NetworkAccess::Allow(std::sync::Arc::new(list)),
+            NetworkAccess::Allow(Arc::new(LiveAllowList::new(list))),
             NetworkAccess::Deny
         );
     }

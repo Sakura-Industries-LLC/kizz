@@ -47,8 +47,8 @@ use kizz_resolve::{
 use kizz_store::Store;
 use kizz_trace::{
     AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, CallKind, Cancellation,
-    CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, MachineState, NetworkAccess,
-    Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
+    CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, LiveAllowList, MachineState,
+    NetworkAccess, Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -290,7 +290,7 @@ fn block(
 
 /// The network access of an allow-list of `entries`.
 fn allow(entries: Vec<AllowEntry>) -> NetworkAccess {
-    NetworkAccess::Allow(Arc::new(AllowList::new(entries)))
+    NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new(entries))))
 }
 
 /// A resolver that knows `a.example` and `b.example`, each with an IPv4 and an

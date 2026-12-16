@@ -675,9 +675,10 @@ impl<'a> Engine<'a> {
     /// The network access of the command of `step`, which is about to run traced.
     /// For a list of rules, the step's names are warmed in the shared cache first,
     /// and the step fails when one of them is unresolved; the allow-list then holds
-    /// this step's rules alone and port 53 of the system's nameservers. It is read
-    /// once, here, and never changes while the command runs: a name whose addresses
-    /// all expired between the warm and this reading fails the step too.
+    /// this step's rules alone and port 53 of the system's nameservers. The cache
+    /// is read once, here, into the command's own live list, which grants may only
+    /// extend while the command runs: a name whose addresses all expired between
+    /// the warm and this reading fails the step too.
     fn network_access(
         &self,
         step: &StepSpec,

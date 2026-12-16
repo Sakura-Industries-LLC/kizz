@@ -66,8 +66,8 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AllowEntry, AllowList, AllowedProtocol, Cancellation, CaptureMode,
-    CapturedOutput, Connection, DenialReason, NetworkAccess, NetworkDenial, Protocol, RunRequest,
-    RunResult, StdioEcho, Termination, TraceError, Tracer,
+    CapturedOutput, Connection, DenialReason, LiveAllowList, NetworkAccess, NetworkDenial,
+    Protocol, RunRequest, RunResult, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -308,6 +308,7 @@ fn helper_process() {
         "udp_probe" => helper_udp_probe().unwrap(),
         "udp_probe_send" => helper_udp_probe_send().unwrap(),
         "getaddrinfo" => helper_getaddrinfo().unwrap(),
+        "gated_connect" => helper_gated_connect().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -330,6 +331,17 @@ fn write_pid() -> Outcome<()> {
 fn helper_tcp_connect() -> Outcome<()> {
     write_pid()?;
     TcpStream::connect(target()?)?;
+    Ok(())
+}
+
+/// Connect over TCP to the target, the gate, and wait for one byte from it; then
+/// connect over TCP to the second target, which must succeed.
+fn helper_gated_connect() -> Outcome<()> {
+    let mut gate = TcpStream::connect(target()?)?;
+    let mut byte = [0_u8; 1];
+    gate.read_exact(&mut byte)?;
+    let second: SocketAddr = std::env::var(SECOND_TARGET_VARIABLE)?.parse()?;
+    TcpStream::connect(second)?;
     Ok(())
 }
 
@@ -1058,11 +1070,9 @@ fn allow(
     protocol: AllowedProtocol,
     address: SocketAddr,
 ) -> NetworkAccess {
-    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry::host(
-        address.ip(),
-        address.port(),
-        protocol,
-    )])))
+    NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new([
+        AllowEntry::host(address.ip(), address.port(), protocol),
+    ]))))
 }
 
 /// A TCP listener and a UDP receiver on the same port of `ip`, or `None` when
@@ -1211,6 +1221,113 @@ fn a_tcp_rule_allows_tcp_to_its_port_only_over_ipv6() {
     .unwrap();
 }
 
+/// Run the `gated_connect` helper under `list`, which allows `gate`: once the
+/// helper has connected to `gate`, and before it connects to `destination`,
+/// grant `destination` to `list` over TCP when `grant` is set, then let the
+/// helper go on.
+fn run_gated(
+    workspace: &Workspace,
+    gate: &TcpListener,
+    destination: SocketAddr,
+    list: &Arc<LiveAllowList>,
+    grant: bool,
+) -> Outcome<RunResult> {
+    let mut request = helper(
+        "gated_connect",
+        &workspace.root,
+        &gate.local_addr()?.to_string(),
+        NetworkAccess::Allow(Arc::clone(list)),
+    )?;
+    request.env.insert(
+        OsString::from(SECOND_TARGET_VARIABLE),
+        OsString::from(destination.to_string()),
+    );
+    gate.set_nonblocking(true)?;
+    std::thread::scope(|scope| -> Outcome<RunResult> {
+        let tracer = scope.spawn(|| run(&request));
+        loop {
+            match gate.accept() {
+                Ok((mut stream, _)) => {
+                    if grant {
+                        list.allow(
+                            destination.ip(),
+                            AllowedProtocol::Tcp,
+                            destination.port(),
+                            "granted.example",
+                        );
+                    }
+                    stream.set_nonblocking(false)?;
+                    stream.write_all(b"g")?;
+                    break;
+                },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // The helper never connects when the tracer could not inspect
+                    // its socket; its run then ends without the gate.
+                    if tracer.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                },
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let result = tracer
+            .join()
+            .map_err(|_| "the thread of the tracer panicked")??;
+        Ok(result)
+    })
+}
+
+/// A grant added to a command's live list while the command runs is honored by
+/// its next call: a helper that is denied a destination in one run reaches it in
+/// another run, where the test grants it between the helper's two `connect`
+/// calls. Each run has its own list, and a grant to one is not in the other.
+#[test]
+fn a_grant_added_during_a_run_is_honored_by_the_next_call() {
+    let test = "a_grant_added_during_a_run_is_honored_by_the_next_call";
+    let workspace = Workspace::new().unwrap();
+    let gate = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let destination_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let destination = destination_listener.local_addr().unwrap();
+    let gate_entry = |address: SocketAddr| {
+        Arc::new(LiveAllowList::new(AllowList::new([AllowEntry::host(
+            address.ip(),
+            address.port(),
+            AllowedProtocol::Tcp,
+        )])))
+    };
+    let gate_address = gate.local_addr().unwrap();
+
+    let denied_list = gate_entry(gate_address);
+    let result = run_gated(&workspace, &gate, destination, &denied_list, false).unwrap();
+    if skipped_uninspectable(test, &result).unwrap() {
+        return;
+    }
+    assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
+    assert!(accepted_nothing(&destination_listener).unwrap());
+
+    let granted_list = gate_entry(gate_address);
+    let result = run_gated(&workspace, &gate, destination, &granted_list, true).unwrap();
+    if !assert_allowed(test, &result, destination).unwrap() {
+        return;
+    }
+    assert!(!accepted_nothing(&destination_listener).unwrap());
+    assert_eq!(
+        granted_list
+            .names(destination.ip())
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["granted.example"]
+    );
+    assert_eq!(denied_list.names(destination.ip()), Vec::<Arc<str>>::new());
+    assert!(!denied_list.allows(
+        kizz_trace::CallKind::Connect,
+        Some(Protocol::Tcp),
+        destination
+    ));
+}
+
 /// The network access of an allow-list of one block: `protocol` to
 /// `address/prefix` on `port`.
 fn allow_block(
@@ -1219,12 +1336,12 @@ fn allow_block(
     prefix: u8,
     port: u16,
 ) -> NetworkAccess {
-    NetworkAccess::Allow(Arc::new(AllowList::new([AllowEntry {
+    NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new([AllowEntry {
         address,
         prefix,
         port,
         protocol,
-    }])))
+    }]))))
 }
 
 /// With `TCP:127.0.0.0/8:<port>`, a TCP `connect` to 127.0.0.1 on the port
@@ -2341,10 +2458,10 @@ fn the_probe_may_use_the_port_of_any_rule_for_the_address() {
     let udp = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
     let tcp_address = tcp.local_addr().unwrap();
     let udp_address = udp.local_addr().unwrap();
-    let network = NetworkAccess::Allow(Arc::new(AllowList::new([
+    let network = NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new([
         AllowEntry::host(tcp_address.ip(), tcp_address.port(), AllowedProtocol::Tcp),
         AllowEntry::host(udp_address.ip(), udp_address.port(), AllowedProtocol::Udp),
-    ])));
+    ]))));
     for destination in [tcp_address, udp_address] {
         let request = probe(&workspace.root, destination, network.clone()).unwrap();
         let result = run(&request).unwrap();
@@ -2429,8 +2546,10 @@ fn getaddrinfo_runs_under_tcp_rules() {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
     let address = listener.local_addr().unwrap();
     let second = SocketAddr::from(([127, 0, 0, 2], address.port()));
-    let network = NetworkAccess::Allow(Arc::new(AllowList::new([address, second].map(
-        |destination| AllowEntry::host(destination.ip(), destination.port(), AllowedProtocol::Tcp),
+    let network = NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new(
+        [address, second].map(|destination| {
+            AllowEntry::host(destination.ip(), destination.port(), AllowedProtocol::Tcp)
+        }),
     ))));
     let port = address.port().to_string();
     for service in [Some(port.as_str()), None] {
