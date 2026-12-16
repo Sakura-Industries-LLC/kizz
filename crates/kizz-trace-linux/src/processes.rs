@@ -40,7 +40,7 @@ use std::{collections::BTreeMap, ffi::OsString};
 
 use kizz_trace::{
     AbsolutePath, Connection, IncompleteReason, NetworkDenial, Observations, Process, ProcessTree,
-    Program, RunRequest, Termination,
+    Program, RunRequest, SoftRefusal, Termination,
 };
 use libc::pid_t;
 
@@ -326,6 +326,18 @@ impl Processes {
     ) {
         if let Some(program) = self.program(id) {
             program.connections.extend(connections);
+        }
+    }
+
+    /// Attribute the call that the tracer refused softly, `refusal`, to the
+    /// program `id`.
+    pub(crate) fn refuse(
+        &mut self,
+        id: ProgramId,
+        refusal: SoftRefusal,
+    ) {
+        if let Some(program) = self.program(id) {
+            program.refusals.insert(refusal);
         }
     }
 

@@ -140,13 +140,6 @@ impl Thread {
 /// move.
 const WORD_BYTES: usize = mem::size_of::<c_long>();
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the DNS redirect of a later step is the first caller"
-    )
-)]
 impl Thread {
     /// Write `bytes` to the memory of the thread, which is in a `ptrace` stop, at
     /// `address`, and change nothing else.

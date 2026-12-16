@@ -52,7 +52,7 @@ use std::{
     mem,
     net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::{
-        fd::AsRawFd as _,
+        fd::{AsRawFd as _, OwnedFd},
         unix::net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -66,8 +66,9 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AllowEntry, AllowList, AllowedProtocol, Cancellation, CaptureMode,
-    CapturedOutput, Connection, DenialReason, LiveAllowList, NetworkAccess, NetworkDenial,
-    Protocol, RunRequest, RunResult, StdioEcho, Termination, TraceError, Tracer,
+    CapturedOutput, Connection, DenialReason, DnsRedirect, LiveAllowList, NetworkAccess,
+    NetworkDenial, Protocol, RefusalKind, RunRequest, RunResult, SoftRefusal, StdioEcho,
+    Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -311,6 +312,12 @@ fn helper_process() {
         "udp_probe_send" => helper_udp_probe_send().unwrap(),
         "getaddrinfo" => helper_getaddrinfo().unwrap(),
         "gated_connect" => helper_gated_connect().unwrap(),
+        "dns_tcp" => helper_dns_connect(libc::SOCK_STREAM, Memory::Stack, false).unwrap(),
+        "dns_udp" => helper_dns_connect(libc::SOCK_DGRAM, Memory::ReadOnly, false).unwrap(),
+        "dns_tcp_nonblocking" => {
+            helper_dns_connect(libc::SOCK_STREAM, Memory::ReadOnly, true).unwrap();
+        },
+        "dns_refused" => helper_dns_refused().unwrap(),
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -2611,4 +2618,514 @@ fn getaddrinfo_runs_under_tcp_rules() {
         assert!(!accepted_nothing(&listener).unwrap());
         listener.set_nonblocking(false).unwrap();
     }
+}
+
+/// Where a DNS helper keeps the socket address that it connects to.
+#[derive(Debug, Clone, Copy)]
+enum Memory {
+    /// On its stack.
+    Stack,
+    /// In a private page that it maps read-only.
+    ReadOnly,
+}
+
+/// How long a DNS helper and the test's endpoint wait for each other.
+const EXCHANGE: Duration = Duration::from_secs(20);
+
+/// A private page that holds a copy of some bytes and that the process maps
+/// read-only, unmapped when dropped.
+struct ReadOnlyPage {
+    /// The first byte of the page.
+    pointer: *mut libc::c_void,
+}
+
+/// The size of a [`ReadOnlyPage`], which holds every socket address.
+const PAGE: usize = 4096;
+
+impl ReadOnlyPage {
+    /// A page that holds `bytes` from its start, at most [`PAGE`] of them.
+    fn holding(bytes: &[u8]) -> Outcome<Self> {
+        if bytes.len() > PAGE {
+            return Err("too many bytes for one page".into());
+        }
+        // SAFETY: an anonymous private mapping touches no existing memory.
+        let pointer = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if pointer == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().into());
+        }
+        let page = Self { pointer };
+        // SAFETY: the page is writable and holds `PAGE` bytes, at least
+        // `bytes.len()`.
+        unsafe { ptr::copy(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len()) };
+        // SAFETY: the page is a mapping of this process of `PAGE` bytes.
+        if unsafe { libc::mprotect(pointer, PAGE, libc::PROT_READ) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(page)
+    }
+}
+
+impl Drop for ReadOnlyPage {
+    fn drop(&mut self) {
+        // SAFETY: the page is a mapping of this process of `PAGE` bytes, which
+        // nothing uses any more.
+        unsafe { libc::munmap(self.pointer, PAGE) };
+    }
+}
+
+/// The `length` bytes at `address`, each read anew from memory, so that a
+/// change that the tracer made shows.
+///
+/// # Safety
+///
+/// `address` must point to `length` readable bytes.
+unsafe fn bytes_at(
+    address: *const u8,
+    length: usize,
+) -> Vec<u8> {
+    (0..length)
+        // SAFETY: the caller promises `length` readable bytes at `address`.
+        .map(|index| unsafe { ptr::read_volatile(address.add(index)) })
+        .collect()
+}
+
+/// Connect a socket of `kind`, `SOCK_STREAM` or `SOCK_DGRAM`, to the target,
+/// with its socket address kept in `memory`, from a non-blocking socket when
+/// `nonblocking` is set, whose `connect` may return `EINPROGRESS`, and wait for
+/// the connection then. After the call the socket address must hold its
+/// original bytes. Then send `kizz` on the socket and wait for `ok` back.
+fn helper_dns_connect(
+    kind: libc::c_int,
+    memory: Memory,
+    nonblocking: bool,
+) -> Outcome<()> {
+    let (mut name, length) = sockaddr_of(target()?)?;
+    let size = usize::try_from(length)?;
+    let on_stack = (&raw mut name).cast::<u8>().cast_const();
+    // SAFETY: `name` holds `size` bytes, at most the size of a
+    // `sockaddr_storage`.
+    let original = unsafe { bytes_at(on_stack, size) };
+    let page = match memory {
+        Memory::Stack => None,
+        Memory::ReadOnly => Some(ReadOnlyPage::holding(&original)?),
+    };
+    let address = page
+        .as_ref()
+        .map_or(on_stack, |page| page.pointer.cast::<u8>().cast_const());
+    let flags = if nonblocking { libc::SOCK_NONBLOCK } else { 0 };
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(libc::c_int::from(name.ss_family), kind | flags, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let socket = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    // SAFETY: `address` points to a valid socket address of `length` bytes.
+    let returned = unsafe { libc::connect(socket.as_raw_fd(), address.cast(), length) };
+    if returned != 0 {
+        let error = io::Error::last_os_error();
+        if !(nonblocking && error.raw_os_error() == Some(libc::EINPROGRESS)) {
+            return Err(error.into());
+        }
+    }
+    // SAFETY: `address` still points to `size` readable bytes.
+    if unsafe { bytes_at(address, size) } != original {
+        return Err("the socket address does not hold its original bytes".into());
+    }
+    if nonblocking {
+        await_connection(&socket)?;
+    }
+    if kind == libc::SOCK_STREAM {
+        let mut stream = TcpStream::from(socket);
+        stream.set_read_timeout(Some(EXCHANGE))?;
+        stream.write_all(b"kizz")?;
+        let mut answer = [0_u8; 2];
+        stream.read_exact(&mut answer)?;
+        if &answer != b"ok" {
+            return Err("the endpoint did not answer `ok`".into());
+        }
+    } else {
+        let datagrams = UdpSocket::from(socket);
+        datagrams.set_read_timeout(Some(EXCHANGE))?;
+        datagrams.send(b"kizz")?;
+        let mut answer = [0_u8; 8];
+        let received = datagrams.recv(&mut answer)?;
+        if answer.get(..received) != Some(&b"ok"[..]) {
+            return Err("the endpoint did not answer `ok`".into());
+        }
+    }
+    Ok(())
+}
+
+/// Wait until the non-blocking `socket` is connected, with no pending error,
+/// and make it blocking.
+fn await_connection(socket: &OwnedFd) -> Outcome<()> {
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid `pollfd`.
+    if unsafe { libc::poll(&raw mut poll, 1, 10_000) } != 1 {
+        return Err("the socket did not become writable".into());
+    }
+    let mut error: libc::c_int = 0;
+    let mut size = libc::socklen_t::try_from(mem::size_of::<libc::c_int>())?;
+    // SAFETY: `error` is writable memory of `size` bytes, and `size` is
+    // writable too.
+    let returned = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut error).cast(),
+            &raw mut size,
+        )
+    };
+    if returned != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if error != 0 {
+        return Err(format!("the connection ended with error {error}").into());
+    }
+    // SAFETY: `fcntl` with `F_SETFL` takes plain integers.
+    if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFL, 0) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Connect a TCP socket of the target's family to the target, which must be
+/// refused with `ECONNREFUSED`; the helper then goes on and ends normally.
+fn helper_dns_refused() -> Outcome<()> {
+    let target = target()?;
+    let (name, length) = sockaddr_of(target)?;
+    // SAFETY: `socket` takes plain integers and touches no memory.
+    let fd = unsafe { libc::socket(libc::c_int::from(name.ss_family), libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let socket = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    // SAFETY: `name` is a valid socket address of `length` bytes.
+    let returned = unsafe { libc::connect(socket.as_raw_fd(), (&raw const name).cast(), length) };
+    let error = io::Error::last_os_error();
+    if returned == 0 || error.raw_os_error() != Some(libc::ECONNREFUSED) {
+        return Err(format!("the connect to {target} was not refused: {error}").into());
+    }
+    println!("went on after the refusal");
+    Ok(())
+}
+
+/// The DNS redirect of the tests: a call of TCP or UDP to port 53 of any IPv4
+/// server goes to the test's own TCP listener or UDP socket on 127.0.0.1, and
+/// an IPv6 server has no endpoint, as when `::1` is not available.
+#[derive(Debug)]
+struct TestRedirect {
+    /// The endpoint of TCP.
+    tcp: SocketAddr,
+    /// The endpoint of UDP.
+    udp: SocketAddr,
+}
+
+impl DnsRedirect for TestRedirect {
+    fn endpoint(
+        &self,
+        protocol: Protocol,
+        server: SocketAddr,
+    ) -> Option<SocketAddr> {
+        if !server.is_ipv4() {
+            return None;
+        }
+        match protocol {
+            Protocol::Tcp => Some(self.tcp),
+            Protocol::Udp => Some(self.udp),
+            Protocol::Other(_) => None,
+        }
+    }
+}
+
+/// The server of a documentation address, which no test may reach, on port 53.
+const DNS_SERVER: &str = "192.0.2.1:53";
+
+/// The network accesses under which a DNS call is redirected, each with its
+/// name: `network=False`, an empty list, and `network=True`.
+fn every_mode() -> [(&'static str, NetworkAccess); 3] {
+    [
+        ("False", NetworkAccess::Deny),
+        (
+            "an empty list",
+            NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new(Vec::new())))),
+        ),
+        ("True", NetworkAccess::AllowAll),
+    ]
+}
+
+/// Whether this process can copy a descriptor of its own with `pidfd_getfd`,
+/// as the tracer copies a socket to learn its protocol; a seccomp filter
+/// installed before kizz's own may refuse it.
+fn descriptors_copyable() -> bool {
+    // SAFETY: `pidfd_open` takes plain integers and touches no memory.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    let Ok(pidfd) = libc::c_int::try_from(pidfd) else {
+        return false;
+    };
+    if pidfd < 0 {
+        return false;
+    }
+    // SAFETY: `pidfd` is a new descriptor that nothing else owns.
+    let pidfd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(pidfd) };
+    // SAFETY: `pidfd_getfd` takes plain integers and touches no memory.
+    let copy = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_getfd,
+            pidfd.as_raw_fd(),
+            pidfd.as_raw_fd(),
+            0,
+        )
+    };
+    let Ok(copy) = libc::c_int::try_from(copy) else {
+        return false;
+    };
+    if copy < 0 {
+        return false;
+    }
+    // SAFETY: `copy` is a new descriptor that nothing else owns.
+    drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(copy) });
+    true
+}
+
+/// Serve one exchange on the TCP endpoint `listener`: accept one connection
+/// within [`EXCHANGE`], read four bytes from it, answer `ok`, and return them.
+fn serve_tcp(listener: &TcpListener) -> Result<Vec<u8>, String> {
+    let started = std::time::Instant::now();
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if started.elapsed() > EXCHANGE {
+                    return Err("no connection reached the TCP endpoint".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            },
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_read_timeout(Some(EXCHANGE))
+        .map_err(|error| error.to_string())?;
+    let mut query = [0_u8; 4];
+    stream
+        .read_exact(&mut query)
+        .map_err(|error| error.to_string())?;
+    stream.write_all(b"ok").map_err(|error| error.to_string())?;
+    Ok(query.to_vec())
+}
+
+/// Serve one exchange on the UDP endpoint `socket`: receive one datagram within
+/// [`EXCHANGE`], answer `ok` to its sender, and return it.
+fn serve_udp(socket: &UdpSocket) -> Result<Vec<u8>, String> {
+    socket
+        .set_read_timeout(Some(EXCHANGE))
+        .map_err(|error| error.to_string())?;
+    let mut query = [0_u8; 16];
+    let (received, sender) = socket
+        .recv_from(&mut query)
+        .map_err(|error| error.to_string())?;
+    socket
+        .send_to(b"ok", sender)
+        .map_err(|error| error.to_string())?;
+    Ok(query.get(..received).unwrap_or_default().to_vec())
+}
+
+/// Run the DNS helper `mode`, which connects a socket of `protocol` to
+/// [`DNS_SERVER`], under `network`, whose name is `name`, with the
+/// [`TestRedirect`] of a TCP listener and a UDP socket of this test on
+/// 127.0.0.1: the call reaches the endpoint of its protocol, which exchanges
+/// data with the helper, the helper finds its socket address unchanged, the run
+/// ends normally with no denial and no refusal, and its connection names
+/// [`DNS_SERVER`] with the protocol. Return `false` when the test is skipped
+/// for a socket that the tracer cannot inspect.
+fn check_a_redirected_connect(
+    test: &str,
+    (mode, protocol): (&str, Protocol),
+    (name, network): (&str, NetworkAccess),
+) -> Outcome<bool> {
+    let case = format!("{mode} under {name}");
+    let workspace = Workspace::new()?;
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let datagrams = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let redirect = TestRedirect {
+        tcp: listener.local_addr()?,
+        udp: datagrams.local_addr()?,
+    };
+    let server = std::thread::spawn(move || {
+        match protocol {
+            Protocol::Tcp => serve_tcp(&listener),
+            Protocol::Udp | Protocol::Other(_) => serve_udp(&datagrams),
+        }
+    });
+    let mut request = helper(mode, &workspace.root, DNS_SERVER, network)?;
+    request.dns = Some(Arc::new(redirect));
+    let result = run(&request)?;
+    if skipped_uninspectable(test, &result)? {
+        return Ok(false);
+    }
+    let errors = match &result.output {
+        CapturedOutput::Split { stderr, .. } => String::from_utf8_lossy(stderr).into_owned(),
+        CapturedOutput::Merged { output } => String::from_utf8_lossy(output).into_owned(),
+    };
+    assert_eq!(
+        result.termination,
+        Termination::Exited(0),
+        "{case}: {errors}\n{result:?}"
+    );
+    assert_eq!(result.denial, None, "{case}");
+    assert!(result.refusals.is_empty(), "{case}: {result:?}");
+    let server_address: SocketAddr = DNS_SERVER.parse()?;
+    assert_eq!(
+        result.connections,
+        BTreeSet::from([Connection::Ip(server_address, Some(protocol))]),
+        "{case}"
+    );
+    let query = server
+        .join()
+        .map_err(|_| "the endpoint thread panicked")??;
+    assert_eq!(query, b"kizz", "{case}");
+    Ok(true)
+}
+
+/// Under `network=False`, under an empty list and under `network=True`, with a
+/// DNS redirect whose endpoints are a TCP listener and a UDP socket of the
+/// test: a TCP `connect` from a socket address on the stack, a UDP `connect`
+/// from one in a read-only page, and a non-blocking TCP `connect`, which may
+/// return `EINPROGRESS`, from one in a read-only page, each to `192.0.2.1:53`,
+/// reach the test's endpoint and exchange data over it, pass the check of the
+/// peer, and find their socket address restored after the call. Each run ends
+/// normally, its connection names `192.0.2.1:53`, and nothing is denied or
+/// refused; nothing leaves the machine.
+#[test]
+fn a_connect_to_port_53_is_redirected_in_every_mode() {
+    let test = "a_connect_to_port_53_is_redirected_in_every_mode";
+    for (name, network) in every_mode() {
+        if matches!(network, NetworkAccess::AllowAll) && !descriptors_copyable() && skip_mode() {
+            // Without the inspection, the call would run without its redirect.
+            write_notice(&format!(
+                "NOTICE: {test}: this process cannot copy a descriptor with `pidfd_getfd`, as \
+                 when a seccomp filter installed before kizz's own refuses it, so \
+                 {SKIP_VARIABLE}=1 skipped the case of {name}"
+            ))
+            .unwrap();
+            continue;
+        }
+        for (mode, protocol) in [
+            ("dns_tcp", Protocol::Tcp),
+            ("dns_udp", Protocol::Udp),
+            ("dns_tcp_nonblocking", Protocol::Tcp),
+        ] {
+            let checked =
+                check_a_redirected_connect(test, (mode, protocol), (name, network.clone()));
+            if !checked.unwrap() {
+                return;
+            }
+        }
+    }
+}
+
+/// With a DNS redirect that gives no endpoint for an IPv6 server, a TCP
+/// `connect` to `[2001:db8::1]:53` fails with `ECONNREFUSED`, under
+/// `network=False` and under an empty list: the helper goes on and ends
+/// normally, nothing is denied, no connection is recorded, and the result
+/// holds the soft refusal.
+#[test]
+fn a_connect_to_port_53_without_an_endpoint_is_refused_softly() {
+    let test = "a_connect_to_port_53_without_an_endpoint_is_refused_softly";
+    if UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).is_err() {
+        write_notice(&format!(
+            "NOTICE: {test}: this process cannot open an IPv6 socket, skipped"
+        ))
+        .unwrap();
+        return;
+    }
+    let workspace = Workspace::new().unwrap();
+    let server: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+    for (name, network) in every_mode() {
+        if matches!(network, NetworkAccess::AllowAll) {
+            // A socket that the tracer could not inspect would run without a
+            // redirect, and its call could leave the machine.
+            continue;
+        }
+        let mut request =
+            helper("dns_refused", &workspace.root, &server.to_string(), network).unwrap();
+        request.dns = Some(Arc::new(TestRedirect {
+            tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            udp: SocketAddr::from(([127, 0, 0, 1], 9)),
+        }));
+        let result = run(&request).unwrap();
+        if skipped_uninspectable(test, &result).unwrap() {
+            return;
+        }
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{name}: {result:?}"
+        );
+        assert_eq!(result.denial, None, "{name}");
+        assert!(result.connections.is_empty(), "{name}: {result:?}");
+        assert_eq!(
+            result.refusals,
+            BTreeSet::from([SoftRefusal {
+                kind: RefusalKind::NoEndpoint,
+                target: Connection::Ip(server, Some(Protocol::Tcp)),
+            }]),
+            "{name}"
+        );
+        let CapturedOutput::Split { stdout, .. } = &result.output else {
+            panic!("{name}: the output is not split");
+        };
+        assert!(
+            String::from_utf8_lossy(stdout).contains("went on after the refusal"),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+/// With a DNS redirect, a TCP `connect` to `192.0.2.1:54`, which is not port
+/// 53, is denied under `network=False` as before, and reaches nothing.
+#[test]
+fn a_connect_to_another_port_is_denied_as_before() {
+    let workspace = Workspace::new().unwrap();
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let destination: SocketAddr = "192.0.2.1:54".parse().unwrap();
+    let mut request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &destination.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    request.dns = Some(Arc::new(TestRedirect {
+        tcp: endpoint,
+        udp: endpoint,
+    }));
+    let result = run(&request).unwrap();
+    assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
+    assert!(result.refusals.is_empty());
+    assert!(accepted_nothing(&listener).unwrap());
 }

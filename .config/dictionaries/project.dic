@@ -42,6 +42,7 @@ debugserver
 dedented
 dedup
 Deque
+DGRAM
 dirfd
 dlsym
 dntls

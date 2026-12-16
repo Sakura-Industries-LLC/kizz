@@ -203,6 +203,7 @@ impl Patches {
     }
 
     /// Whether no patch is in flight.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.patches.is_empty()
     }

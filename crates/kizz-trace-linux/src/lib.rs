@@ -162,13 +162,6 @@ mod decode;
 mod errors;
 mod filter;
 mod follow;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the DNS redirect of a later step is the first caller"
-    )
-)]
 mod patch;
 mod processes;
 mod spawn;
@@ -483,6 +476,7 @@ fn trace(
             escalation,
             request.tree.then_some(request),
             &request.network,
+            request.dns.clone(),
         );
         drop(done_sender);
         // The watchdog only signals processes and wakes this thread; a live set
@@ -643,6 +637,7 @@ impl Tracer for LinuxTracer {
                     connections: BTreeSet::new(),
                     denial: None,
                     tree: None,
+                    refusals: BTreeSet::new(),
                 }
             });
         let streams = supervised.streams?;
@@ -671,7 +666,7 @@ impl Tracer for LinuxTracer {
             connections: outcome.connections,
             tree: outcome.tree,
             denial: outcome.denial,
-            refusals: BTreeSet::new(),
+            refusals: outcome.refusals,
         })
     }
 

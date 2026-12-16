@@ -852,6 +852,71 @@ pub(crate) struct Call {
     /// unspecified family (`AF_UNSPEC`) at least as long as a `struct
     /// sockaddr_in`: see [`Call::unspecified_family`].
     unspecified_family: bool,
+    /// Where each IPv4 or IPv6 destination of [`Call::destinations`] sits in the
+    /// thread's memory, with its bytes as the call gave them, in the same order:
+    /// see [`Call::destination_bytes`].
+    destination_bytes: Vec<DestinationBytes>,
+}
+
+/// A socket address that a call names as an IPv4 or IPv6 destination: where it
+/// sits in the memory of the calling thread, and its bytes as the call gave them,
+/// read at the call's entry, so that the tracer can rewrite it in place and
+/// restore it at the call's exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DestinationBytes {
+    /// The destination that the bytes name.
+    pub destination: SocketAddr,
+    /// The address of the first byte in the thread's memory.
+    pub address: u64,
+    /// The bytes of the socket address, as long as the call gave it, or cut as
+    /// the kernel cuts the name of a message.
+    pub bytes: Vec<u8>,
+}
+
+/// The bytes of the socket address `original`, an IPv4 or IPv6 address as the
+/// kernel reads it, with its address and port replaced by those of `endpoint`,
+/// which must be of the same family: the family and the length stay, and so do
+/// the flow information of an IPv6 address and every byte after the address;
+/// the scope of an IPv6 address, when the bytes hold one, becomes 0. `None` when
+/// `original` is neither, or the families differ.
+pub(crate) fn redirected_bytes(
+    original: &[u8],
+    endpoint: SocketAddr,
+) -> Option<Vec<u8>> {
+    let mut bytes = original.to_vec();
+    let family = c_int::from(u16_at(original, 0)?);
+    let port = endpoint.port().to_be_bytes();
+    match endpoint {
+        SocketAddr::V4(endpoint) if family == libc::AF_INET && bytes.len() >= SOCKADDR_IN_SIZE => {
+            put(&mut bytes, 2, &port)?;
+            put(&mut bytes, 4, &endpoint.ip().octets())?;
+        },
+        SocketAddr::V6(endpoint)
+            if family == libc::AF_INET6 && bytes.len() >= SOCKADDR_IN6_MINIMUM =>
+        {
+            put(&mut bytes, 2, &port)?;
+            put(&mut bytes, 8, &endpoint.ip().octets())?;
+            if let Some(scope) = bytes.get_mut(SOCKADDR_IN6_MINIMUM..SOCKADDR_IN6_SIZE) {
+                scope.fill(0);
+            }
+        },
+        SocketAddr::V4(_) | SocketAddr::V6(_) => return None,
+    }
+    Some(bytes)
+}
+
+/// Write `source` over `bytes` from the index `at`, or return `None`, changing
+/// nothing, when `bytes` is too short.
+fn put(
+    bytes: &mut [u8],
+    at: usize,
+    source: &[u8],
+) -> Option<()> {
+    let slot = bytes.get_mut(at..at.checked_add(source.len())?)?;
+    for (to, from) in slot.iter_mut().zip(source) {
+        *to = *from;
+    }
+    Some(())
 }
 
 /// The files whose metadata a call gives when it succeeds, as reads or runs that
@@ -1122,6 +1187,32 @@ impl Call {
     /// no address.
     pub(crate) const fn unspecified_family(&self) -> bool {
         self.unspecified_family
+    }
+
+    /// Where each IPv4 or IPv6 destination of the call sits in the thread's
+    /// memory, with its bytes as read at the entry, in the order of
+    /// [`Call::destinations`]: the socket address of `connect` and `sendto`, and
+    /// the `msg_name` of `sendmsg` and of each message of `sendmmsg`.
+    pub(crate) fn destination_bytes(&self) -> &[DestinationBytes] {
+        &self.destination_bytes
+    }
+
+    /// Record that the destination `endpoint`, an address of a DNS endpoint that
+    /// the tracer gave for the original `server`, is that server: the call's
+    /// connections then name the server, as for a call whose destination the
+    /// tracer redirected itself.
+    pub(crate) fn name_server(
+        &mut self,
+        endpoint: SocketAddr,
+        server: SocketAddr,
+    ) {
+        for connection in &mut self.connections {
+            if let Connection::Ip(destination, _) = connection
+                && *destination == endpoint
+            {
+                *destination = server;
+            }
+        }
     }
 
     /// Record the paths of the call, now that it returned `result`, or `None` when
@@ -2222,7 +2313,16 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         }
         let connection = match socket_name(bytes) {
             None => return,
-            Some(SocketName::Ip(destination)) => Connection::Ip(destination, None),
+            Some(SocketName::Ip(destination)) => {
+                if connects {
+                    self.call.destination_bytes.push(DestinationBytes {
+                        destination,
+                        address,
+                        bytes: bytes.to_vec(),
+                    });
+                }
+                Connection::Ip(destination, None)
+            },
             Some(SocketName::Abstract(name)) => Connection::UnixAbstract(name),
             Some(SocketName::Path(path)) => {
                 let Some(resolved) = self.socket_path(&path, kinds) else {
@@ -2623,6 +2723,7 @@ pub(crate) fn enter(
             race_abandons: false,
             unread_destination: None,
             unspecified_family: false,
+            destination_bytes: Vec::new(),
         },
         open_flags: None,
     };
@@ -5960,6 +6061,46 @@ mod tests {
         assert_eq!(socket_name(&family(libc::AF_INET6)), None);
         assert_eq!(socket_name(&[]), None);
         assert_eq!(socket_name(&[1]), None);
+    }
+
+    /// A redirected socket address keeps its family, its length, the flow
+    /// information of IPv6 and the bytes after the address, takes the
+    /// endpoint's address and port, and gets a zero scope; another family, a
+    /// short address and an endpoint of the other family give nothing.
+    #[test]
+    fn redirected_bytes_keep_family_length_and_flow_information() {
+        use std::net::Ipv6Addr;
+
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 4053));
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 6053));
+        assert_eq!(
+            redirected_bytes(&sockaddr_in([192, 0, 2, 1], 53, 128), v4),
+            Some(sockaddr_in([127, 0, 0, 1], 4053, 128))
+        );
+        let mut server = [0_u8; 16];
+        server[0] = 0x20;
+        server[1] = 0x01;
+        server[15] = 1;
+        assert_eq!(
+            redirected_bytes(&sockaddr_in6(server, 53, 3), v6),
+            Some(sockaddr_in6(Ipv6Addr::LOCALHOST.octets(), 6053, 0))
+        );
+        let mut short = sockaddr_in6(server, 53, 3);
+        short.truncate(SOCKADDR_IN6_MINIMUM);
+        let mut expected = sockaddr_in6(Ipv6Addr::LOCALHOST.octets(), 6053, 0);
+        expected.truncate(SOCKADDR_IN6_MINIMUM);
+        assert_eq!(redirected_bytes(&short, v6), Some(expected));
+        assert_eq!(
+            redirected_bytes(&sockaddr_in([192, 0, 2, 1], 53, 16), v6),
+            None
+        );
+        assert_eq!(redirected_bytes(&sockaddr_in6(server, 53, 0), v4), None);
+        assert_eq!(
+            redirected_bytes(&sockaddr_in([192, 0, 2, 1], 53, 8), v4),
+            None
+        );
+        assert_eq!(redirected_bytes(&sockaddr_un(b"/x", 0), v4), None);
+        assert_eq!(redirected_bytes(&[], v4), None);
     }
 
     /// The observations of the call `name` with `arguments` in `fake` when it
