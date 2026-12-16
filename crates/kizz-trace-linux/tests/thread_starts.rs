@@ -23,7 +23,13 @@
 )]
 
 use std::{
-    collections::BTreeMap, error::Error, ffi::OsString, fs, io, path::Path, sync::mpsc, thread,
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    ffi::OsString,
+    fs, io,
+    path::Path,
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 
@@ -87,6 +93,8 @@ fn request(capture: CaptureMode) -> Outcome<RunRequest> {
         tree: false,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 

@@ -631,7 +631,10 @@ pub(crate) fn start(
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use std::{collections::BTreeMap, ffi::OsString};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        ffi::OsString,
+    };
 
     use kizz_trace::{AbsolutePath, AccessKind, CaptureMode, NetworkAccess};
 
@@ -650,6 +653,8 @@ mod tests {
             tree: false,
             terminal: false,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
         }
     }
 

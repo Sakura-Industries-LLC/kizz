@@ -21,7 +21,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::{CString, OsString},
     fmt::Write as _,
@@ -126,6 +126,8 @@ fn request(
         tree: false,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 

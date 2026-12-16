@@ -167,6 +167,7 @@ fn finished(
         connections: reported.connections,
         tree: None,
         denial: None,
+        refusals: BTreeSet::new(),
     };
     if request.tree {
         result.tree = Some(ProcessTree::of_run(request, &result));

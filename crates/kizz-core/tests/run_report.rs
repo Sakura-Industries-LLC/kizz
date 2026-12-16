@@ -173,6 +173,7 @@ impl Tracer for ReportTracer {
             unknown_system_calls: unknown,
             connections: BTreeSet::new(),
             denial,
+            refusals: BTreeSet::new(),
         };
         if request.tree && !no_tree {
             result.tree = Some(ProcessTree::of_run(request, &result));

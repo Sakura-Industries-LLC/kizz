@@ -464,7 +464,7 @@ pub(crate) fn failed_start(
     reason = "test code: the tests assert and lock"
 )]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use kizz_trace::{AccessKind, AccessKinds, CaptureMode, NetworkAccess, Outcome};
 
@@ -830,6 +830,8 @@ mod tests {
             tree: true,
             terminal: false,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
         };
         let mut processes = Processes::new(100, request.program.clone(), request.args.clone());
         let attempt = processes.current(100).unwrap();

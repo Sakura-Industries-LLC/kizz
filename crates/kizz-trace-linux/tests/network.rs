@@ -44,7 +44,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::{OsStr, OsString},
     fs,
@@ -150,6 +150,8 @@ fn request(
         tree: false,
         terminal: false,
         network,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 

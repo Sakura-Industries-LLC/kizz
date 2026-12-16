@@ -1662,6 +1662,8 @@ fn run_request(
         tree,
         terminal: step.interactive,
         network,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     }
 }
 

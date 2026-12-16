@@ -184,6 +184,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
         unknown_system_calls: unknown,
         connections,
         denial: None,
+        refusals: BTreeSet::new(),
     })
 }
 

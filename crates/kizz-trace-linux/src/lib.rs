@@ -671,6 +671,7 @@ impl Tracer for LinuxTracer {
             connections: outcome.connections,
             tree: outcome.tree,
             denial: outcome.denial,
+            refusals: BTreeSet::new(),
         })
     }
 

@@ -2393,6 +2393,8 @@ mod tests {
             tree: false,
             terminal: false,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
         }
     }
 

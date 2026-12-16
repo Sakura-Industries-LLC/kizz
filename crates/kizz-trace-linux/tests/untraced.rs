@@ -13,7 +13,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::{CStr, OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -100,6 +100,8 @@ fn request(
         tree: true,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 

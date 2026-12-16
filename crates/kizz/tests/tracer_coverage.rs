@@ -3071,6 +3071,8 @@ fn coverage_request(
         tree: true,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 

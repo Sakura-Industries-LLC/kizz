@@ -59,7 +59,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::{CString, OsStr, OsString},
     fmt, fs,
@@ -196,6 +196,8 @@ fn request(
         tree: false,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 
@@ -3133,6 +3135,7 @@ fn finished(
         connections: std::collections::BTreeSet::new(),
         tree: None,
         denial: None,
+        refusals: BTreeSet::new(),
     }
 }
 

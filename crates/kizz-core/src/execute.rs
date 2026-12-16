@@ -190,6 +190,8 @@ pub fn execute(
                 tree: true,
                 terminal: true,
                 network: NetworkAccess::AllowAll,
+                dns: None,
+                refused_sockets: BTreeSet::new(),
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {
                 Ok(result) => {

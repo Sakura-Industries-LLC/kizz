@@ -598,6 +598,7 @@ fn denial_reason(reason: &DenialReason) -> (&'static str, Option<&str>) {
             ("uninspectable_socket", Some(detail.as_str()))
         },
         DenialReason::PeerMismatch => ("peer_mismatch", None),
+        DenialReason::RedirectChanged => ("redirect_changed", None),
     }
 }
 
@@ -777,6 +778,7 @@ fn report_program(
         inherited,
         observations,
         connections,
+        refusals: _,
         unknown_system_calls,
         incomplete,
         denial: denied,

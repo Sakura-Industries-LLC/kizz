@@ -843,6 +843,18 @@ pub struct RunRequest {
     /// Which IPv4 and IPv6 network calls the command may make, as
     /// [`NetworkAccess`] describes.
     pub network: NetworkAccess,
+    /// Where the tracer redirects the command's DNS calls to port 53, as
+    /// [`DnsRedirect`] describes, or `None` for no redirect, so that such a call
+    /// is checked like any other. It serves the interception of the command's
+    /// DNS queries; it is never stored or hashed into a step key or the cache
+    /// check, and two requests compare it by identity.
+    pub dns: Option<Arc<dyn DnsRedirect>>,
+    /// The absolute paths of the Unix sockets to which the tracer refuses a
+    /// `connect` softly ([`RefusalKind::ResolverSocket`]), such as the sockets of
+    /// `systemd-resolved` and `nscd`, so that name lookups fall back to the DNS
+    /// calls that the tracer redirects. Empty for none. It is never stored or
+    /// hashed into a step key or the cache check.
+    pub refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// The stream a chunk of live output came from.
@@ -1767,6 +1779,108 @@ pub fn same_peer(
     approved.ip().to_canonical() == peer.ip().to_canonical() && approved.port() == peer.port()
 }
 
+/// Where the tracer redirects the DNS calls of a command: a call to port 53 of
+/// an original server goes to a loopback endpoint of kizz instead, which answers
+/// for that server, so that every query of the command is seen and attributed to
+/// it.
+///
+/// The engine gives one to a request in [`RunRequest::dns`]; the tracer asks it,
+/// for each call to port 53, which address to write in place of the server's.
+/// It serves the redirect of DNS calls and the rewrite of the reply's source
+/// address back to the original server. Nothing of it is stored, and nothing of
+/// it is hashed into a step key or the cache check.
+///
+/// Two redirects are equal only when they are the same object.
+pub trait DnsRedirect: Send + Sync + fmt::Debug {
+    /// The loopback address, of `server`'s family, to which a call of
+    /// `protocol` to the original `server` is redirected, or `None` when there
+    /// is none: as for an IPv6 server when `::1` is not available, or when the
+    /// command already has the most endpoints it may have. The tracer refuses a
+    /// call without an endpoint softly ([`RefusalKind::NoEndpoint`]).
+    fn endpoint(
+        &self,
+        protocol: Protocol,
+        server: SocketAddr,
+    ) -> Option<SocketAddr>;
+}
+
+impl PartialEq for dyn DnsRedirect {
+    /// Whether both are the same object.
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        std::ptr::addr_eq(self, other)
+    }
+}
+
+impl Eq for dyn DnsRedirect {}
+
+/// Why the tracer refused a call softly: it skipped the call with
+/// `ECONNREFUSED`, so that the command moves on, as a resolver moves to its next
+/// server or to plain DNS, and neither denied the call nor stopped the command.
+///
+/// A kind is live data, for the report: never stored, and never hashed into a
+/// step key or the cache check.
+///
+/// Kinds sort in the order below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefusalKind {
+    /// A `connect` to a Unix socket of a resolver service, such as
+    /// `systemd-resolved` or `nscd`, which would look names up outside the
+    /// redirect of DNS calls ([`RunRequest::refused_sockets`]).
+    ResolverSocket,
+    /// A call to port 853, of encrypted DNS (DNS over TLS or QUIC), so that the
+    /// command falls back to plain DNS, which the tracer redirects.
+    EncryptedDns,
+    /// A call to port 53 for which the [`DnsRedirect`] gave no endpoint.
+    NoEndpoint,
+    /// A call to port 53 whose destination the tracer could not rewrite in the
+    /// command's memory, so that it never runs without its redirect.
+    MemoryNotWritten,
+}
+
+impl fmt::Display for RefusalKind {
+    /// `resolver socket`, `encrypted DNS`, `no DNS endpoint` or `memory not
+    /// written`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::ResolverSocket => write!(f, "resolver socket"),
+            Self::EncryptedDns => write!(f, "encrypted DNS"),
+            Self::NoEndpoint => write!(f, "no DNS endpoint"),
+            Self::MemoryNotWritten => write!(f, "memory not written"),
+        }
+    }
+}
+
+/// A call that the tracer refused softly, by its kind and its target: the
+/// address or Unix socket that the call named.
+///
+/// Refusals sort by kind, then by target, so a set of them is sorted and
+/// without repeats. They are live data, for the report and the verbose output:
+/// never stored, and never hashed into a step key or the cache check.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SoftRefusal {
+    /// Why the call was refused.
+    pub kind: RefusalKind,
+    /// What the call named, as [`Connection`] describes it.
+    pub target: Connection,
+}
+
+impl fmt::Display for SoftRefusal {
+    /// The target, then the kind, such as `Unix socket /run/nscd/socket refused
+    /// softly: resolver socket` or `192.0.2.1:853 refused softly: encrypted DNS`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(f, "{} refused softly: {}", self.target, self.kind)
+    }
+}
+
 /// Why the tracer denied a network call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DenialReason {
@@ -1805,12 +1919,21 @@ pub enum DenialReason {
     /// address between the tracer's check and the kernel's read of it. The
     /// denial names both: the destination, and the peer that the socket reached.
     PeerMismatch,
+    /// At the exit of a call whose destination the tracer redirected to a DNS
+    /// endpoint ([`RunRequest::dns`]), the destination in the command's memory
+    /// was no longer the endpoint address that the tracer wrote, as when another
+    /// thread rewrote it during the call. Under a list of rules or without
+    /// network access the call is denied; with every call allowed the address is
+    /// only left as the command wrote it. The denial is live data, like every
+    /// denial: never stored or hashed.
+    RedirectChanged,
 }
 
 impl fmt::Display for DenialReason {
     /// `not allowed`, `non-native call` and its detail, `destination not read`
     /// and its detail, `unspecified address family`, `socket not inspected` and
-    /// its detail, or `peer not the allowed destination`.
+    /// its detail, `peer not the allowed destination`, or `redirected destination
+    /// changed during the call`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -1822,6 +1945,7 @@ impl fmt::Display for DenialReason {
             Self::UnspecifiedFamily => write!(f, "unspecified address family"),
             Self::UninspectableSocket { detail } => write!(f, "socket not inspected ({detail})"),
             Self::PeerMismatch => write!(f, "peer not the allowed destination"),
+            Self::RedirectChanged => write!(f, "redirected destination changed during the call"),
         }
     }
 }
@@ -2080,6 +2204,10 @@ pub struct Program {
     pub observations: Observations,
     /// The connections that the program made.
     pub connections: BTreeSet<Connection>,
+    /// The calls of the program that the tracer refused softly, as
+    /// [`RunResult::refusals`] describes them: live data, never stored or
+    /// hashed.
+    pub refusals: BTreeSet<SoftRefusal>,
     /// The native numbers of the system calls that the program made and that the
     /// tracer does not know.
     pub unknown_system_calls: BTreeSet<u32>,
@@ -2107,6 +2235,7 @@ impl Program {
                 paths: BTreeMap::new(),
             },
             connections: BTreeSet::new(),
+            refusals: BTreeSet::new(),
             unknown_system_calls: BTreeSet::new(),
             incomplete: Vec::new(),
             denial: None,
@@ -2114,11 +2243,12 @@ impl Program {
     }
 
     /// Whether nothing is attributed to the program: no observation, connection,
-    /// unknown system call, incomplete reason or denial.
+    /// soft refusal, unknown system call, incomplete reason or denial.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.observations.is_empty()
             && self.connections.is_empty()
+            && self.refusals.is_empty()
             && self.unknown_system_calls.is_empty()
             && self.incomplete.is_empty()
             && self.denial.is_none()
@@ -2184,8 +2314,9 @@ impl ProcessTree {
     /// The tree of one process, the command of `request`, built from the run's
     /// whole `result`, as [`ProcessTree::of_request`] builds it from the result's
     /// accesses and termination, with the result's reason that the trace is
-    /// incomplete, when it has one, its unknown system calls, its connections and
-    /// its network denial on the one program, where the Linux tracer puts them: on
+    /// incomplete, when it has one, its unknown system calls, its connections, its
+    /// soft refusals and its network denial on the one program, where the Linux
+    /// tracer puts them: on
     /// the program that made them. So the tree carries everything that the run
     /// reports, and a report
     /// built from it says what the run says. Fake tracers whose runs a test builds a
@@ -2206,6 +2337,7 @@ impl ProcessTree {
                 program
                     .connections
                     .extend(result.connections.iter().cloned());
+                program.refusals.extend(result.refusals.iter().cloned());
                 program.denial.clone_from(&result.denial);
             }
         }
@@ -2297,6 +2429,12 @@ pub struct RunResult {
     /// The first network call that the tracer denied in the run, or `None` when it
     /// denied none.
     pub denial: Option<NetworkDenial>,
+    /// The calls that a process of the tree made and that the tracer refused
+    /// softly, sorted and without repeats, as [`SoftRefusal`] describes them.
+    /// They do not make the trace incomplete and do not stop the command. They
+    /// are live data, for the report: never stored, and never hashed into a step
+    /// key or the cache check.
+    pub refusals: BTreeSet<SoftRefusal>,
 }
 
 impl RunResult {
@@ -2593,10 +2731,11 @@ mod tests {
     use super::{
         AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowMatch,
         AllowedProtocol, BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput,
-        Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
-        IncompleteReason, LiveAllowList, MachineState, NetworkAccess, NetworkDenial,
+        Connection, DenialReason, DnsRedirect, EchoSink, ExtendedAttributes, FileMetadata,
+        FirstReads, IncompleteReason, LiveAllowList, MachineState, NetworkAccess, NetworkDenial,
         NotAbsoluteError, Observations, Outcome, Process, ProcessTree, Program, Protocol,
-        RunRequest, RunResult, Signal, Termination, TraceError, Tracer, same_peer, unnamed_error,
+        RefusalKind, RunRequest, RunResult, Signal, SoftRefusal, Termination, TraceError, Tracer,
+        same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -2934,6 +3073,7 @@ mod tests {
             connections: BTreeSet::new(),
             tree: None,
             denial: None,
+            refusals: BTreeSet::new(),
         };
         assert!(result.is_complete());
         result.incomplete = Some(IncompleteReason::NonNativeSystemCall {
@@ -3074,6 +3214,8 @@ mod tests {
             tree: true,
             terminal: false,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
         }
     }
 
@@ -3303,6 +3445,7 @@ mod tests {
             connections: connections.clone(),
             tree: None,
             denial: Some(denial.clone()),
+            refusals: BTreeSet::new(),
         };
         let tree = ProcessTree::of_run(&request, &result);
         assert_eq!(tree.accesses(), accesses);
@@ -3836,6 +3979,100 @@ mod tests {
             denial.to_string(),
             "connect to TCP 127.0.0.1:443 (reached 127.0.0.1:444) (process 42): peer not the \
              allowed destination"
+        );
+    }
+
+    /// A changed redirect shows the destination and its reason.
+    #[test]
+    fn a_changed_redirect_shows_its_reason() {
+        let denial = NetworkDenial {
+            system_call: "sendto".to_owned(),
+            protocol: Some(Protocol::Udp),
+            destination: Some("192.0.2.53:53".parse().unwrap()),
+            peer: None,
+            program: None,
+            pid: 42,
+            reason: DenialReason::RedirectChanged,
+        };
+        assert_eq!(
+            denial.to_string(),
+            "sendto to UDP 192.0.2.53:53 (process 42): redirected destination changed during the \
+             call"
+        );
+    }
+
+    /// A soft refusal shows its target, then its kind, for each kind, and
+    /// refusals sort by kind, then by target.
+    #[test]
+    fn a_soft_refusal_displays_its_target_and_kind() {
+        let socket = SoftRefusal {
+            kind: RefusalKind::ResolverSocket,
+            target: Connection::UnixPath(path("/run/nscd/socket")),
+        };
+        assert_eq!(
+            socket.to_string(),
+            "Unix socket /run/nscd/socket refused softly: resolver socket"
+        );
+        let at = |kind, address: &str| {
+            SoftRefusal {
+                kind,
+                target: Connection::Ip(address.parse().unwrap(), Some(Protocol::Tcp)),
+            }
+        };
+        let encrypted = at(RefusalKind::EncryptedDns, "192.0.2.1:853");
+        assert_eq!(
+            encrypted.to_string(),
+            "192.0.2.1:853 refused softly: encrypted DNS"
+        );
+        let no_endpoint = at(RefusalKind::NoEndpoint, "[2001:db8::1]:53");
+        assert_eq!(
+            no_endpoint.to_string(),
+            "[2001:db8::1]:53 refused softly: no DNS endpoint"
+        );
+        let unwritten = at(RefusalKind::MemoryNotWritten, "192.0.2.1:53");
+        assert_eq!(
+            unwritten.to_string(),
+            "192.0.2.1:53 refused softly: memory not written"
+        );
+        let sorted: Vec<_> = BTreeSet::from([
+            unwritten.clone(),
+            no_endpoint.clone(),
+            encrypted.clone(),
+            socket.clone(),
+        ])
+        .into_iter()
+        .collect();
+        assert_eq!(sorted, [socket, encrypted, no_endpoint, unwritten]);
+    }
+
+    /// A redirect that always gives the IPv4 loopback endpoint.
+    #[derive(Debug)]
+    struct LoopbackRedirect;
+
+    impl DnsRedirect for LoopbackRedirect {
+        fn endpoint(
+            &self,
+            _protocol: Protocol,
+            server: std::net::SocketAddr,
+        ) -> Option<std::net::SocketAddr> {
+            server.is_ipv4().then(|| "127.0.0.1:5353".parse().unwrap())
+        }
+    }
+
+    /// Two redirects are equal only when they are the same object.
+    #[test]
+    fn redirects_compare_by_identity() {
+        let one: Arc<dyn DnsRedirect> = Arc::new(LoopbackRedirect);
+        let other: Arc<dyn DnsRedirect> = Arc::new(LoopbackRedirect);
+        assert_eq!(Some(Arc::clone(&one)), Some(Arc::clone(&one)));
+        assert_ne!(Some(Arc::clone(&one)), Some(other));
+        assert_eq!(
+            one.endpoint(Protocol::Udp, "192.0.2.1:53".parse().unwrap()),
+            Some("127.0.0.1:5353".parse().unwrap())
+        );
+        assert_eq!(
+            one.endpoint(Protocol::Udp, "[2001:db8::1]:53".parse().unwrap()),
+            None
         );
     }
 
