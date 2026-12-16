@@ -324,7 +324,8 @@ fn run_named(
     .with_echo_every_step(!options.quiet)
     .with_command_name("kizz run")
     .with_report(destination.is_some())
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
+    .with_refused_sockets(crate::environment::refused_sockets_from_environment());
     let engine = with_resolver_set(engine, &*options.build.engine.resolvers);
     let render = Render {
         base: cwd.to_path_buf(),

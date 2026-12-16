@@ -639,6 +639,7 @@ fn execute_intercepts_as_network_true() -> TestResult {
         args: vec![OsString::from("tool"), OsString::from("executed")],
         env: [(OsString::from("PATH"), fixture.path("bin").into_os_string())].into(),
         cwd: AbsolutePath::new(fixture.project.path())?,
+        refused_sockets: BTreeSet::new(),
     };
     let executed = execute(
         &tracer,

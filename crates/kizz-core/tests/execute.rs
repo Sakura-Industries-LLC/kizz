@@ -222,6 +222,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env,
         cwd: root.clone(),
+        refused_sockets: BTreeSet::new(),
     }
 }
 

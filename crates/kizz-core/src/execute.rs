@@ -94,6 +94,9 @@ pub struct ExecuteRequest {
     pub env: BTreeMap<OsString, OsString>,
     /// The caller's working directory, which is the program's.
     pub cwd: AbsolutePath,
+    /// The Unix sockets of resolver services to which the tracer refuses the
+    /// command's `connect` softly ([`crate::resolver_sockets`]); never stored.
+    pub refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// What a run of `kizz execute` gave.
@@ -145,7 +148,12 @@ pub fn execute(
     cancel: &Cancellation,
     dns: Option<(&dyn EndpointFactory, Vec<IpAddr>)>,
 ) -> Executed {
-    let ExecuteRequest { args, env, cwd } = request;
+    let ExecuteRequest {
+        args,
+        env,
+        cwd,
+        refused_sockets,
+    } = request;
     let Some(name) = args.first().cloned() else {
         return finish(
             args,
@@ -222,7 +230,7 @@ pub fn execute(
                 terminal: true,
                 network,
                 dns,
-                refused_sockets: BTreeSet::new(),
+                refused_sockets,
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {
                 Ok(result) => {

@@ -2680,6 +2680,42 @@ fn a_command_that_connects_to_a_unix_socket_warns_and_is_still_cached() -> TestR
     Ok(())
 }
 
+/// `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` are in no step key: a
+/// build with both set after a build without them is a cache hit, and so is a
+/// build without them after one with them.
+#[test]
+fn the_resolver_socket_variables_keep_the_step_key() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[("Fine", "run(\"true\")")])?;
+    let build = |allowed: bool| -> TestResult<Run> {
+        let mut command = project.command("", &["build", "ci"]);
+        if allowed {
+            command
+                .env("KIZZ_ALLOW_NSS_RESOLVE", "1")
+                .env("KIZZ_ALLOW_NSCD_SOCKETS", "1");
+        }
+        let output = command.output()?;
+        Ok(Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    };
+    let cached = text(&[
+        "ok: 1 task unchanged",
+        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+    ]);
+    let first = build(false)?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    let with = build(true)?;
+    assert_eq!(with.status, Some(0), "{with:?}");
+    assert_eq!(untimed(&with), cached, "{with:?}");
+    let without = build(false)?;
+    assert_eq!(without.status, Some(0), "{without:?}");
+    assert_eq!(untimed(&without), cached, "{without:?}");
+    Ok(())
+}
+
 /// A task whose command connects to a loopback listener with `network` unset
 /// stops the build: the listener accepts nothing, the next task's command never
 /// starts, the failure block names the task, its line, the command, the program,

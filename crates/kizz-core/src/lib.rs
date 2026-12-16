@@ -133,7 +133,7 @@ pub use cleanup::{
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
 pub use dns::{
     CommandDecider, CommandRedirect, DECIDE_PATIENCE, DnsServers, LookedUp, LookupOutcome,
-    command_redirect,
+    NSCD_SOCKETS, NSS_RESOLVE_SOCKETS, command_redirect, resolver_sockets,
 };
 pub use dotenv::DotenvError;
 pub use engine::{

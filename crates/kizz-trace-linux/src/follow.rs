@@ -203,7 +203,9 @@
 //! attributes it to the program; then it sets the [`Escalation`] flag and kills
 //! the tree at once, as after a cancellation's grace period, so the run's
 //! termination is what the kill produced. A Unix socket destination is only
-//! recorded and denies nothing, and `bind` names no destination. A non-native
+//! recorded and denies nothing, except that a `connect` to one of the request's
+//! refused sockets ([`RunRequest::refused_sockets`]) is refused softly, in every
+//! mode, and recorded as no connection; `bind` names no destination. A non-native
 //! network call, through the 32-bit `int 0x80` interface or x32, whose
 //! destination the loop does not read, is denied the same way in both modes,
 //! with no protocol and no destination: the denial says that they are unknown
@@ -839,6 +841,9 @@ struct Tree<'a> {
     /// Where the tree's `connect` and send calls to port 53 go instead of their
     /// original server, or `None` when the request redirects nothing.
     dns: Option<Arc<dyn DnsRedirect>>,
+    /// The absolute paths of the Unix sockets to which the loop refuses a
+    /// `connect` softly, in every mode ([`RefusalKind::ResolverSocket`]).
+    refused_sockets: BTreeSet<AbsolutePath>,
     /// The original server of each DNS endpoint that [`Tree::dns`] gave, by the
     /// protocol and the endpoint's address: a call to that address counts as
     /// redirected, and its connection names the server.
@@ -1049,6 +1054,7 @@ impl<'a> Tree<'a> {
             processes: None,
             network: NetworkAccess::AllowAll,
             dns: None,
+            refused_sockets: BTreeSet::new(),
             endpoints: BTreeMap::new(),
             patches: Patches::default(),
             handles: BTreeMap::new(),
@@ -1750,6 +1756,7 @@ impl<'a> Tree<'a> {
         call: &mut decode::Call,
     ) -> Result<Checked, Denied> {
         self.check_overlap(pid, registers, call)?;
+        self.check_resolver_socket(pid, registers, call)?;
         let first = call.destinations().next();
         let unread = call.unread_destination().is_some();
         let unspecified = call.unspecified_family();
@@ -1893,6 +1900,33 @@ impl<'a> Tree<'a> {
         let name = call.name();
         let target = Connection::Ip(named, None);
         self.refuse(pid, registers, name, RefusalKind::MemoryNotWritten, target);
+        Err(Denied)
+    }
+
+    /// Refuse softly the `connect` `call` that the thread `pid` is entering,
+    /// with the `registers` that the loop read at its seccomp stop, when it
+    /// names a Unix socket whose recorded absolute path is one of the request's
+    /// refused sockets, in every mode, with [`RefusalKind::ResolverSocket`]
+    /// (see [`Tree::refuse`]): the call is skipped with `ECONNREFUSED`, nothing
+    /// is killed, and no connection is recorded. Return `Err` for a refused
+    /// call. A request with no refused socket makes this check nothing.
+    fn check_resolver_socket(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+    ) -> Result<(), Denied> {
+        if self.refused_sockets.is_empty() || call.name() != "connect" {
+            return Ok(());
+        }
+        let refused = call.connections(None).into_iter().find(|connection| {
+            matches!(connection, Connection::UnixPath(path) if self.refused_sockets.contains(path))
+        });
+        let Some(target) = refused else {
+            return Ok(());
+        };
+        let name = call.name();
+        self.refuse(pid, registers, name, RefusalKind::ResolverSocket, target);
         Err(Denied)
     }
 
@@ -2948,10 +2982,12 @@ pub(crate) fn follow(
     tree: Option<&RunRequest>,
     network: &NetworkAccess,
     dns: Option<Arc<dyn DnsRedirect>>,
+    refused_sockets: BTreeSet<AbsolutePath>,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
     followed.network = network.clone();
     followed.dns = dns;
+    followed.refused_sockets = refused_sockets;
     if let Some(request) = tree {
         followed.keep_processes(request);
     }

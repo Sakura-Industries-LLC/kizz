@@ -477,6 +477,7 @@ fn trace(
             request.tree.then_some(request),
             &request.network,
             request.dns.clone(),
+            request.refused_sockets.clone(),
         );
         drop(done_sender);
         // The watchdog only signals processes and wakes this thread; a live set

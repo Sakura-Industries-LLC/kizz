@@ -130,6 +130,7 @@ pub(crate) fn run(
         args: program,
         env: std::env::vars_os().collect(),
         cwd,
+        refused_sockets: crate::environment::refused_sockets_from_environment(),
     };
     let executed = traced(request, resolvers);
     if let Some(message) = failure(&executed.outcome) {

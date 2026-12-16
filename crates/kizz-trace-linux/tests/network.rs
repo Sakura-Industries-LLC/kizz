@@ -293,6 +293,7 @@ fn helper_process() {
         "udp_sendmsg" => helper_udp_sendmsg().unwrap(),
         "udp_sendmmsg" => helper_udp_sendmmsg().unwrap(),
         "unix_stream" => helper_unix_stream().unwrap(),
+        "unix_refused" => helper_unix_refused().unwrap(),
         "bind_listen" => helper_bind_listen().unwrap(),
         "x32_connect" => helper_x32_connect().unwrap(),
         "unread_connect" => helper_unread_connect().unwrap(),
@@ -943,6 +944,17 @@ fn helper_udp_sendmmsg() -> Outcome<()> {
 /// file.
 fn helper_unix_stream() -> Outcome<()> {
     UnixStream::connect("server.sock")?;
+    fs::read("data.txt")?;
+    Ok(())
+}
+
+/// Connect to the Unix socket `server.sock` that the test listens on, which
+/// must be refused with `ECONNREFUSED`, then go on and read a file.
+fn helper_unix_refused() -> Outcome<()> {
+    match UnixStream::connect("server.sock") {
+        Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {},
+        other => return Err(format!("the connect was not refused: {other:?}").into()),
+    }
     fs::read("data.txt")?;
     Ok(())
 }
@@ -1869,6 +1881,79 @@ fn a_unix_socket_connect_is_recorded_and_not_denied() {
     let mut nothing = Vec::new();
     let (mut accepted, _) = listener.accept().unwrap();
     accepted.read_to_end(&mut nothing).unwrap();
+}
+
+/// A `connect` to a Unix socket whose path is in the request's refused sockets
+/// gets `ECONNREFUSED` under `False`, a list and `True`, and the command goes
+/// on and exits normally: the listener accepts nothing, and the result has the
+/// soft refusal, no connection and no denial.
+#[test]
+fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        fs::write(workspace.path("data.txt"), b"data").unwrap();
+        let socket = workspace.path("server.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut request = helper("unix_refused", &workspace.root, "", network).unwrap();
+        let path = AbsolutePath::new(&socket).unwrap();
+        request.refused_sockets = BTreeSet::from([path.clone()]);
+        let result = run(&request).unwrap();
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(result.denial, None, "{mode}");
+        assert_eq!(connections(&result), Vec::<String>::new(), "{mode}");
+        assert_eq!(
+            result.refusals,
+            BTreeSet::from([SoftRefusal {
+                kind: RefusalKind::ResolverSocket,
+                target: Connection::UnixPath(path),
+            }]),
+            "{mode}"
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+            ),
+            "{mode}"
+        );
+    }
+}
+
+/// The same `connect` to a Unix socket whose path is not in the request's
+/// refused sockets reaches the listener and is recorded, in every mode, with
+/// no soft refusal and no denial.
+#[test]
+fn a_connect_to_another_socket_is_not_refused_in_any_mode() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        fs::write(workspace.path("data.txt"), b"data").unwrap();
+        let socket = workspace.path("server.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut request = helper("unix_stream", &workspace.root, "", network).unwrap();
+        request.refused_sockets =
+            BTreeSet::from([AbsolutePath::new(workspace.path("other.sock")).unwrap()]);
+        let result = run(&request).unwrap();
+        assert_eq!(
+            result.termination,
+            Termination::Exited(0),
+            "{mode}: {result:?}"
+        );
+        assert_eq!(result.denial, None, "{mode}");
+        assert!(result.refusals.is_empty(), "{mode}: {result:?}");
+        assert_eq!(
+            connections(&result),
+            [format!("Unix socket {}", socket.display())],
+            "{mode}"
+        );
+        let mut nothing = Vec::new();
+        let (mut accepted, _) = listener.accept().unwrap();
+        accepted.read_to_end(&mut nothing).unwrap();
+    }
 }
 
 /// `bind` and `listen` on 127.0.0.1 under `Deny` are not denied.

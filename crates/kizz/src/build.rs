@@ -532,7 +532,8 @@ fn build_selected(
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
+    .with_refused_sockets(crate::environment::refused_sockets_from_environment());
     let engine = with_resolver_set(engine, &*resolvers);
     let output = Output::new(
         Render {

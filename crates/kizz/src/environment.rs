@@ -12,11 +12,24 @@
 //! every variable of both lists, and its coverage test checks that the code reads
 //! no variable that the lists lack.
 
+use std::{collections::BTreeSet, ffi::OsStr};
+
 use kizz_store::location::{HOME, KIZZ_CACHE_DIR, XDG_CACHE_HOME};
+use kizz_trace::AbsolutePath;
 
 /// The variable of the extra DNS servers of kizz's own name lookups, a comma list
 /// with the syntax of `--dns-server`, whose servers add to the option's.
 pub const DNS_SERVERS: &str = "KIZZ_DNS_SERVERS";
+
+/// The variable that, set to any non-empty value, lets the traced commands of
+/// `kizz build`, `kizz run` and `kizz execute` connect to the socket of
+/// `systemd-resolved`, which glibc's `nss-resolve` uses; it is refused by default.
+pub const ALLOW_NSS_RESOLVE: &str = "KIZZ_ALLOW_NSS_RESOLVE";
+
+/// The variable that, set to any non-empty value, lets the traced commands of
+/// `kizz build`, `kizz run` and `kizz execute` connect to the sockets of `nscd`;
+/// they are refused by default.
+pub const ALLOW_NSCD_SOCKETS: &str = "KIZZ_ALLOW_NSCD_SOCKETS";
 
 /// The variable that makes thread starts fail on purpose; only debug builds, which
 /// tests use, read it.
@@ -57,9 +70,10 @@ pub const TEST_RESOLV_CONF: &str = "KIZZ_TEST_RESOLV_CONF";
 /// `--color=auto`; the switch of the cache timings; the names that the fetchers
 /// of remote modules read in the caller environment ([`kizz_fetch_net::VARIABLES`]):
 /// the proxies, upper- and lower-case, the trusted certificates, the GitHub token
-/// and API, and the S3 keys, region and endpoints; and [`DNS_SERVERS`], the extra
-/// DNS servers of `kizz build` and `kizz run`.
-pub const VARIABLES: [&str; 30] = [
+/// and API, and the S3 keys, region and endpoints; [`DNS_SERVERS`], the extra
+/// DNS servers of `kizz build` and `kizz run`; and [`ALLOW_NSS_RESOLVE`] and
+/// [`ALLOW_NSCD_SOCKETS`], which leave the sockets of resolver services alone.
+pub const VARIABLES: [&str; 32] = [
     KIZZ_CACHE_DIR,
     XDG_CACHE_HOME,
     HOME,
@@ -90,6 +104,8 @@ pub const VARIABLES: [&str; 30] = [
     kizz_fetch_net::AWS_ENDPOINT_URL_S3,
     kizz_fetch_net::AWS_ENDPOINT_URL,
     DNS_SERVERS,
+    ALLOW_NSS_RESOLVE,
+    ALLOW_NSCD_SOCKETS,
 ];
 
 /// The variables that only the tests of kizz and its debug builds read, which the
@@ -102,11 +118,35 @@ pub const DEVELOPER_VARIABLES: [&str; 5] = [
     TEST_RESOLV_CONF,
 ];
 
+/// The Unix sockets to which the tracer refuses the `connect` of each traced
+/// command, as the values `nss_resolve` of [`ALLOW_NSS_RESOLVE`] and `nscd` of
+/// [`ALLOW_NSCD_SOCKETS`] say: those of `systemd-resolved` and of `nscd`
+/// ([`kizz_core::resolver_sockets`]), less those whose variable has a non-empty
+/// value. Neither variable is in any step key.
+#[must_use]
+pub fn refused_sockets(
+    nss_resolve: Option<&OsStr>,
+    nscd: Option<&OsStr>,
+) -> BTreeSet<AbsolutePath> {
+    let set = |value: Option<&OsStr>| value.is_some_and(|value| !value.is_empty());
+    kizz_core::resolver_sockets(set(nss_resolve), set(nscd))
+}
+
+/// [`refused_sockets`] from kizz's own environment.
+#[must_use]
+pub fn refused_sockets_from_environment() -> BTreeSet<AbsolutePath> {
+    let nss_resolve = std::env::var_os(ALLOW_NSS_RESOLVE);
+    let nscd = std::env::var_os(ALLOW_NSCD_SOCKETS);
+    refused_sockets(nss_resolve.as_deref(), nscd.as_deref())
+}
+
 /// Unit tests for the lists of variables.
 #[cfg(test)]
 #[allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 mod tests {
-    use super::VARIABLES;
+    use std::ffi::OsStr;
+
+    use super::{VARIABLES, refused_sockets};
 
     /// Every name that the fetchers read in the caller environment is listed, the
     /// four lower-case proxy names included, and no name is listed twice.
@@ -122,5 +162,34 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), VARIABLES.len());
+    }
+
+    /// The refused sockets hold those of `systemd-resolved` and `nscd` by
+    /// default, and each variable with a non-empty value removes its own; an
+    /// empty value counts as unset.
+    #[test]
+    fn each_variable_removes_its_own_sockets() {
+        let sockets = |nss_resolve: Option<&str>, nscd: Option<&str>| {
+            refused_sockets(nss_resolve.map(OsStr::new), nscd.map(OsStr::new))
+                .iter()
+                .map(|path| path.as_path().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        let owned = |paths: &[&str]| {
+            let mut paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+            paths.sort_unstable();
+            paths
+        };
+        let resolve = [
+            "/run/systemd/resolve/io.systemd.Resolve",
+            "/var/run/systemd/resolve/io.systemd.Resolve",
+        ];
+        let nscd = ["/run/nscd/socket", "/var/run/nscd/socket"];
+        let all = owned(&[resolve[0], resolve[1], nscd[0], nscd[1]]);
+        assert_eq!(sockets(None, None), all);
+        assert_eq!(sockets(Some(""), Some("")), all);
+        assert_eq!(sockets(Some("1"), None), owned(&nscd));
+        assert_eq!(sockets(None, Some("yes")), owned(&resolve));
+        assert_eq!(sockets(Some("1"), Some("0")), Vec::<String>::new());
     }
 }

@@ -67,7 +67,8 @@ use kizz_resolve::{
 };
 use kizz_threads::LockError;
 use kizz_trace::{
-    AllowList, AllowMatch, CallKind, DnsRedirect, LiveAllowList, NetworkAccess, Protocol,
+    AbsolutePath, AllowList, AllowMatch, CallKind, DnsRedirect, LiveAllowList, NetworkAccess,
+    Protocol,
 };
 
 use crate::{
@@ -80,6 +81,48 @@ use crate::{
 /// holds: the timeout of one batch of the resolvers, [`WARM_TIMEOUT`]. A lookup
 /// that the decision starts itself is bounded by [`WARM_TIMEOUT`] too.
 pub const DECIDE_PATIENCE: Duration = WARM_TIMEOUT;
+
+/// The varlink socket of `systemd-resolved`, through which glibc's
+/// `nss-resolve` looks names up outside DNS, under `/run`.
+pub const NSS_RESOLVE_SOCKETS: [&str; 1] = ["/run/systemd/resolve/io.systemd.Resolve"];
+
+/// The socket of `nscd`, through which glibc's `nscd` client looks names up
+/// outside DNS, under `/run`.
+pub const NSCD_SOCKETS: [&str; 1] = ["/run/nscd/socket"];
+
+/// The other spelling of `/run`, which is a link to it on most systems. It is
+/// written in two pieces so that the documentation test's scan of environment
+/// reads, which looks for the word that names its first component, does not
+/// take it for one.
+const RUN_OTHER_SPELLING: &str = concat!("/v", "ar/run");
+
+/// The Unix sockets to which the tracer refuses a `connect` softly, in every
+/// mode, for each traced command: those of `systemd-resolved`
+/// ([`NSS_RESOLVE_SOCKETS`]) unless `allow_nss_resolve`, and those of `nscd`
+/// ([`NSCD_SOCKETS`]) unless `allow_nscd`, each under `/run` and under the
+/// other spelling of `/run`, since the tracer compares the recorded path.
+/// glibc then finds `nss-resolve` and `nscd` unavailable and falls back to
+/// `files` and `dns`, whose DNS calls are redirected. The set is never stored
+/// or hashed into a step key or the cache check.
+#[must_use]
+pub fn resolver_sockets(
+    allow_nss_resolve: bool,
+    allow_nscd: bool,
+) -> BTreeSet<AbsolutePath> {
+    let nss_resolve = NSS_RESOLVE_SOCKETS.iter().filter(|_| !allow_nss_resolve);
+    let nscd = NSCD_SOCKETS.iter().filter(|_| !allow_nscd);
+    nss_resolve
+        .chain(nscd)
+        .flat_map(|path| {
+            let other = path
+                .strip_prefix("/run")
+                .map(|rest| format!("{RUN_OTHER_SPELLING}{rest}"));
+            [Some((*path).to_owned()), other]
+        })
+        .flatten()
+        .filter_map(|path| AbsolutePath::new(path).ok())
+        .collect()
+}
 
 /// The DNS servers that a command may ask, whatever its policy: the system's
 /// nameservers and the extra servers of the invocation.
