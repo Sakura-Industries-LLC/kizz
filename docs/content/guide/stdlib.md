@@ -61,9 +61,10 @@ and `kizz.md` loads `stdlib/language/rust.star` for Cargo tasks and `stdlib/serv
 
 ### GitHub network allow-lists and releases
 
-Because `github.com` rotates across many IP addresses,
-a hostname rule like `"github.com"` can fail when a command resolves a different address than kizz did.
-[`stdlib/service/github.star`](@/stdlib/service-github.md) fetches GitHub's published CIDR blocks from the Meta API
+Kizz answers a traced command's DNS lookups itself, so a hostname rule like `"github.com"` works for tools that use plain DNS,
+although `github.com` rotates across many IP addresses.
+A tool that uses DNS over HTTPS only can still resolve a different address than kizz did.
+For such tools, [`stdlib/service/github.star`](@/stdlib/service-github.md) fetches GitHub's published CIDR blocks from the Meta API
 (cached locally with a 24-hour TTL) and converts them into `network` rules:
 
 ```starlark

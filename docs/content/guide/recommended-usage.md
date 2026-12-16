@@ -88,9 +88,10 @@ run("cargo", "fetch", "--locked", network=CRATES_IO, expect=[0])
 github_release(crate_version("kizz"), network=github(ssh=True))
 ```
 
-* Use hostnames when their IP addresses are stable (such as `index.crates.io`); kizz resolves them before starting the command.
-* For services with rotating IPs (such as `github.com`),
-  allow their published CIDR blocks instead—the [standard library](@/guide/stdlib.md) fetches GitHub's automatically,
+* Use hostnames (such as `index.crates.io` or `github.com`); kizz resolves them before starting the command,
+  and answers the command's own DNS lookups of them, so rotating IP addresses do not cause denials.
+* For tools that use DNS over HTTPS only, and so bypass kizz's answers,
+  allow the service's published CIDR blocks instead—the [standard library](@/guide/stdlib.md) fetches GitHub's automatically,
   and services with fixed ranges can be listed directly.
 * Commands behind an HTTP or SOCKS proxy connect to the proxy itself, so include a rule for it (such as `TCP:proxy.example:3128`).
 * Rules are enforced by IP address, protocol, and port,

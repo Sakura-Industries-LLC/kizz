@@ -65,6 +65,10 @@ Because `network` is not in the key, changing allow-lists, resolved DNS addresse
 never invalidates a cached step, and cache hits perform no DNS lookups.
 Kizz resolves hostnames only on a cache miss, right before starting the command, using an in-memory per-invocation name cache
 (see [Names in rules](@/reference/starlark.md#names-in-rules)).
+The names that a command looks up through kizz's [DNS interception](@/reference/starlark.md#dns-lookups) are recorded with the step,
+at most 1024 distinct names for one command with a count of the lookups past them,
+so that [`kizz why`](@/reference/command-line.md#kizz-why) shows them, but they are not dependencies: no name,
+answer or DNS server is part of the step key or of the cache check.
 Task options are not part of the step key either.
 
 Keys use the absolute directory of each task, not the directory where kizz started.

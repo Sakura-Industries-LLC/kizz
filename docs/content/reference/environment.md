@@ -360,9 +360,9 @@ Unset by default; an empty value adds no servers.
 Neither replaces the other.
 An invalid spec (such as `9.9.9.9.9`) or non-UTF-8 value exits with status 2 before anything runs,
 even when `--dns-server` is valid.
-These servers are used only by kizz's own lookups
-and are never automatically added to a command's `network` allow-list—if a command queries one directly, allow it explicitly
-(such as `UDP:8.8.8.8:53`).
+These servers are used only by kizz's own lookups and are never automatically added to a command's `network` allow-list.
+They are allowed DNS servers, though: a command's DNS query to one of them, at port 53, may be forwarded to it,
+as [DNS lookups](@/reference/starlark.md#dns-lookups) describes, with no rule.
 DNS server settings are not part of step keys, so changing them does not invalidate cached steps.
 
 ```sh

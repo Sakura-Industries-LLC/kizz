@@ -37,12 +37,16 @@
 //! trace complete: the tracer reports its number in the result's unknown system
 //! calls. Either call then runs unchanged.
 //!
-//! The socket calls of [`TRACKED_SYSTEM_CALLS`] name socket addresses: a Unix socket
-//! path is recorded like any path, a write for `bind` and a probe for the others,
-//! and `connect`, and `sendto`, `sendmsg` and `sendmmsg` with a destination, also
-//! report it in the result's connections: each IPv4 or IPv6 address and port
-//! whatever the outcome of the call, and each Unix socket, by path or abstract name,
-//! unless its path was not found. Other socket families are not recorded.
+//! The socket calls of [`TRACKED_SYSTEM_CALLS`] other than the receive calls name
+//! socket addresses: a Unix socket path is recorded like any path, a write for
+//! `bind` and a probe for the others, and `connect`, and
+//! `sendto`, `sendmsg` and `sendmmsg` with a destination, also report it in the
+//! result's connections: each IPv4 or IPv6 address and port whatever the outcome
+//! of the call, and each Unix socket, by path or abstract name, unless its path
+//! was not found. Other socket families are not recorded. The receive calls,
+//! `recvfrom` with a source address, `recvmsg` and `recvmmsg`, record nothing:
+//! the tracer stops at them only to rewrite the source of a reply from a DNS
+//! endpoint back to its original server, as the module `follow` describes.
 //!
 //! The request's [`kizz_trace::NetworkAccess`] governs those IPv4 and IPv6 calls.
 //! With `AllowAll` the tracer only records them, as above. With `Deny`, a
@@ -60,7 +64,11 @@
 //! and destination. The check fails closed: such a call whose destination cannot
 //! be read in full, and a tracked or non-native call whose registers cannot be
 //! read, are denied too, with the reason that the destination could not be read.
-//! A Unix socket is only recorded, in every mode. The untraced runner checks
+//! A Unix socket is otherwise only recorded, in every mode. With a DNS redirect
+//! ([`kizz_trace::RunRequest::dns`]), in every mode, a call to port 53 is
+//! redirected to the command's DNS endpoint instead of being checked, and a call
+//! to port 853 and a `connect` to a refused Unix socket are refused softly with
+//! `ECONNREFUSED`, as the module `follow` describes. The untraced runner checks
 //! nothing.
 //!
 //! At the exit of a successful call that opens a regular file for reading or runs

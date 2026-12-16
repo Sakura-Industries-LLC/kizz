@@ -2509,7 +2509,7 @@ Phase 29 builds it.
   with the time left until the address expires, at least 1 second,
   and its addresses join the live list with the rule's protocol and port before the reply is sent.
   A question of another type is relayed raw from the asked server when it is an allowed DNS server,
-  and otherwise from the system nameservers in order, SERVFAIL when none answers within 5 seconds.
+  and otherwise from the first system nameserver only, with no failover, SERVFAIL when it does not answer within 5 seconds.
   Under `network = True` and in `kizz execute`, every question is forwarded to the asked server when it is allowed,
   and answered REFUSED as not an allowed DNS server otherwise.
   An unlisted name is REFUSED and recorded, like probing a missing file, and never stops the build;

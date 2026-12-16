@@ -288,8 +288,9 @@ the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
 Neither the option nor the variable replaces anything.
 An invalid spec in either source, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names its source,
 `--dns-server` or `KIZZ_DNS_SERVERS`, before anything runs, also when the other source is valid.
-The servers serve kizz's own lookups only, never a command's: they are never added to the network access of any `run()`,
-so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
+The servers serve kizz's own lookups, never a command's: they are never added to the network access of any `run()`.
+They are allowed DNS servers, though: a DNS query that a command asks one of them, at port 53, may be forwarded to it,
+as [DNS lookups](@/reference/starlark.md#dns-lookups) describes, and needs no rule.
 A name that no resolver, the system resolver included, gives an address for fails the step that names it,
 as [failures](#failures) describes.
 Starting a resolver waits until kizz first looks a name up, so a build that looks up no name starts none.
@@ -614,6 +615,9 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
+A DNS lookup is not denied for being a lookup: kizz answers it, `REFUSED` under `network = False`,
+as [DNS lookups](@/reference/starlark.md#dns-lookups) describes;
+only the fail-closed checks and the limits of the checks can deny a call to port 53.
 A command whose network call kizz denied,
 under [`network = False`](@/reference/starlark.md#network) or outside the rules of its `network` list,
 has the status `denied` on its step and task lines, and its block ends with the denial, the step's network rules,
@@ -632,9 +636,13 @@ build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
 
 * The denial names the call, `connect` or a send, the socket's protocol, `TCP` or `UDP`, when kizz learned it, the address and port,
   and the program with its process ID.
+  When names that the command looked up answered the address, they follow it in parentheses,
+  such as `connect to TCP 140.82.112.3:22 (github.com)`.
   A denial where kizz failed closed reads `an unknown destination` and may name no program; it gives its reason,
   `non-native call (…)`, `destination not read (…)`, `unspecified address family` or `socket not inspected (…)`,
   where an ordinary denial gives `not allowed`, as [the reasons](@/reference/execute-report.md#denials) describe.
+  A call to port 53 whose redirected destination another thread changed during the call gives
+  `redirected destination changed during the call`.
   A `connect` whose socket reached another peer than the allowed destination names both,
   as `connect to TCP 192.0.2.1:443 (reached 192.0.2.9:443)`, with the reason `peer not the allowed destination`.
   Kizz killed the command's process tree, so the block has no `exit:` and no output.
@@ -1561,7 +1569,8 @@ repeatable, each value a comma list, with the same spec syntax.
 The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers),
 and the system resolver is always used besides; neither the option nor the variable replaces anything.
 An invalid spec in either source is a usage error with status 2 that quotes the spec and names its source, before anything runs.
-The servers are never added to the network access of the task's commands.
+The servers are never added to the network access of the task's commands, but they are allowed DNS servers,
+as for [`kizz build`](@/reference/command-line.md#dns-server).
 
 ### `--output`
 
