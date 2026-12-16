@@ -18,12 +18,17 @@
 //!   (`[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`), via [`DnsServer::parse`] and
 //!   [`DnsServer::parse_list`].
 //! * [`nameservers`] — extracts `nameserver` addresses from `resolv.conf` text.
-//! * [`fake`] — scripted fake resolver and clock for unit and integration tests.
+//! * [`Question`], [`Verdict`], [`Decider`], [`Endpoint`] and [`EndpointFactory`] — the
+//!   interface of DNS interception: the question of an intercepted query, what the
+//!   command's answering policy decides for it, and the DNS endpoint of one command.
+//! * [`fake`] — scripted fake resolver and clock for unit and integration tests, and a
+//!   scripted decider and fake endpoints for interception.
 
 mod clock;
 mod error;
 pub mod fake;
 mod host;
+mod intercept;
 mod lookup;
 mod resolv_conf;
 mod server;
@@ -31,6 +36,10 @@ mod server;
 pub use clock::{Clock, MonotonicClock};
 pub use error::LookupError;
 pub use host::{HostName, HostNameError};
+pub use intercept::{
+    AddressRecord, AnsweredAddress, Decider, Endpoint, EndpointFactory, Forwarded, QueryTransport,
+    Question, RecordType, RefusalReason, Verdict,
+};
 pub use lookup::{Addresses, LOOKUP_TIMEOUT, NameLookup};
 pub use resolv_conf::nameservers;
 pub use server::{DnsServer, DnsServerError, DnsServerProblem, Transport};
