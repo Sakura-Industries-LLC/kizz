@@ -290,6 +290,7 @@ fn helper_process() {
     match mode.to_str().unwrap() {
         "tcp_connect" => helper_tcp_connect().unwrap(),
         "udp_sendto" => helper_udp_sendto().unwrap(),
+        "udp_sendto_refused" => helper_udp_sendto_refused().unwrap(),
         "udp_sendmsg" => helper_udp_sendmsg().unwrap(),
         "udp_sendmmsg" => helper_udp_sendmmsg().unwrap(),
         "unix_stream" => helper_unix_stream().unwrap(),
@@ -718,6 +719,22 @@ fn helper_udp_sendto() -> Outcome<()> {
     let socket = UdpSocket::bind(local)?;
     socket.send_to(b"kizz", target)?;
     Ok(())
+}
+
+/// Send the datagram `kizz` with `sendto` from a UDP socket on the loopback
+/// address of the target's family to the target, which must fail with
+/// `ECONNREFUSED`, and go on.
+fn helper_udp_sendto_refused() -> Outcome<()> {
+    let target = target()?;
+    let socket = UdpSocket::bind(loopback_like(target))?;
+    match socket.send_to(b"kizz", target) {
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            println!("went on after the refusal");
+            Ok(())
+        },
+        Err(error) => Err(error.into()),
+        Ok(_) => Err("the datagram was not refused".into()),
+    }
 }
 
 /// Send the datagram `kizz` with `sendto` from an IPv6 UDP socket bound to `::`,
@@ -3228,6 +3245,186 @@ fn a_connect_to_another_port_is_denied_as_before() {
     assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
     assert!(result.refusals.is_empty());
     assert!(accepted_nothing(&listener).unwrap());
+}
+
+/// The port of encrypted DNS, over TLS or QUIC.
+const ENCRYPTED_DNS_PORT: u16 = 853;
+
+/// A TCP listener and a UDP receiver of this test on `port` of 127.0.0.1, or
+/// `None` when the test cannot bind that port.
+fn loopback_on(port: u16) -> Option<(TcpListener, UdpSocket)> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = TcpListener::bind(address).ok()?;
+    let receiver = UdpSocket::bind(address).ok()?;
+    receiver.set_read_timeout(Some(QUIET)).ok()?;
+    Some((listener, receiver))
+}
+
+/// The network accesses of port 853 to `destination`, each with its name:
+/// `network=False`, a list that allows `destination` over TCP and UDP, and
+/// `network=True`.
+fn every_mode_allowing(destination: SocketAddr) -> [(&'static str, NetworkAccess); 3] {
+    [
+        ("False", NetworkAccess::Deny),
+        (
+            "a list that allows it",
+            allow(AllowedProtocol::Any, destination),
+        ),
+        ("True", NetworkAccess::AllowAll),
+    ]
+}
+
+/// With a DNS redirect, a TCP `connect` and a UDP `sendto` to port 853, of a
+/// TCP listener and a UDP receiver of the test on 127.0.0.1, or of
+/// `192.0.2.1` when the test cannot bind that port, fail with `ECONNREFUSED`
+/// under `network=False`, under a list that allows that address and port, and
+/// under `network=True`: the helper goes on and ends normally, the listener and
+/// the receiver get nothing, nothing is denied, no connection is recorded, and
+/// the result holds the soft refusal of encrypted DNS.
+#[test]
+fn a_call_to_port_853_is_refused_softly_in_every_mode() {
+    let test = "a_call_to_port_853_is_refused_softly_in_every_mode";
+    if !descriptors_copyable() && skip_mode() {
+        // Without the inspection, the call is checked as any other, and under
+        // `network=True` it would run.
+        write_notice(&format!(
+            "NOTICE: {test}: this process cannot copy a descriptor with `pidfd_getfd`, as when \
+             a seccomp filter installed before kizz's own refuses it, so {SKIP_VARIABLE}=1 \
+             skipped the test"
+        ))
+        .unwrap();
+        return;
+    }
+    let local = loopback_on(ENCRYPTED_DNS_PORT);
+    let destination = if local.is_some() {
+        SocketAddr::from(([127, 0, 0, 1], ENCRYPTED_DNS_PORT))
+    } else {
+        SocketAddr::from(([192, 0, 2, 1], ENCRYPTED_DNS_PORT))
+    };
+    let workspace = Workspace::new().unwrap();
+    for (name, network) in every_mode_allowing(destination) {
+        for (mode, protocol) in [
+            ("tcp_connect_refused", Protocol::Tcp),
+            ("udp_sendto_refused", Protocol::Udp),
+        ] {
+            let case = format!("{mode} under {name}");
+            let mut request = helper(
+                mode,
+                &workspace.root,
+                &destination.to_string(),
+                network.clone(),
+            )
+            .unwrap();
+            request.dns = Some(Arc::new(TestRedirect {
+                tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+                udp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            }));
+            let result = run(&request).unwrap();
+            assert_eq!(
+                result.termination,
+                Termination::Exited(0),
+                "{case}: {result:?}"
+            );
+            assert_eq!(result.denial, None, "{case}");
+            assert!(result.connections.is_empty(), "{case}: {result:?}");
+            assert_eq!(
+                result.refusals,
+                BTreeSet::from([SoftRefusal {
+                    kind: RefusalKind::EncryptedDns,
+                    target: Connection::Ip(destination, Some(protocol)),
+                }]),
+                "{case}"
+            );
+            if let Some((listener, receiver)) = &local {
+                assert!(accepted_nothing(listener).unwrap(), "{case}");
+                assert!(received_nothing(receiver), "{case}");
+            }
+        }
+    }
+}
+
+/// With a DNS redirect, a TCP `connect` to port 854 is treated as before: denied
+/// under `network=False`; and, on a listener of the test on 127.0.0.1 when it
+/// can bind that port, allowed and recorded under a list that allows it and
+/// under `network=True`, with no soft refusal. When it cannot, the `connect` to
+/// `192.0.2.1:854` is denied under an empty list too.
+#[test]
+fn a_connect_to_port_854_is_treated_as_before() {
+    let test = "a_connect_to_port_854_is_treated_as_before";
+    let local = loopback_on(ENCRYPTED_DNS_PORT + 1);
+    let workspace = Workspace::new().unwrap();
+    let redirect = || -> Arc<dyn DnsRedirect> {
+        Arc::new(TestRedirect {
+            tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
+            udp: SocketAddr::from(([127, 0, 0, 1], 9)),
+        })
+    };
+    let Some((listener, _receiver)) = local else {
+        let destination = SocketAddr::from(([192, 0, 2, 1], ENCRYPTED_DNS_PORT + 1));
+        for network in [
+            NetworkAccess::Deny,
+            NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new(Vec::new())))),
+        ] {
+            let mut request = helper(
+                "tcp_connect",
+                &workspace.root,
+                &destination.to_string(),
+                network,
+            )
+            .unwrap();
+            request.dns = Some(redirect());
+            let result = run(&request).unwrap();
+            if skipped_uninspectable(test, &result).unwrap() {
+                return;
+            }
+            assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
+            assert!(result.refusals.is_empty(), "{result:?}");
+        }
+        return;
+    };
+    let destination = listener.local_addr().unwrap();
+    let mut request = helper(
+        "tcp_connect",
+        &workspace.root,
+        &destination.to_string(),
+        NetworkAccess::Deny,
+    )
+    .unwrap();
+    request.dns = Some(redirect());
+    let result = run(&request).unwrap();
+    assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
+    assert!(result.refusals.is_empty(), "{result:?}");
+    assert!(accepted_nothing(&listener).unwrap());
+    listener.set_nonblocking(false).unwrap();
+    for network in [
+        allow(AllowedProtocol::Tcp, destination),
+        NetworkAccess::AllowAll,
+    ] {
+        let all = matches!(network, NetworkAccess::AllowAll);
+        let mut request = helper(
+            "tcp_connect",
+            &workspace.root,
+            &destination.to_string(),
+            network,
+        )
+        .unwrap();
+        request.dns = Some(redirect());
+        let result = run(&request).unwrap();
+        if all {
+            assert_eq!(result.termination, Termination::Exited(0), "{result:?}");
+            assert_eq!(result.denial, None);
+            assert!(
+                result.connections.iter().any(|connection| {
+                    matches!(connection, Connection::Ip(address, _) if *address == destination)
+                }),
+                "{result:?}"
+            );
+        } else if !assert_allowed(test, &result, destination).unwrap() {
+            return;
+        }
+        assert!(result.refusals.is_empty(), "{result:?}");
+        listener.accept().unwrap();
+    }
 }
 
 /// The call with which a DNS helper sends a datagram.

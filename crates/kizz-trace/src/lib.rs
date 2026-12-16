@@ -845,9 +845,12 @@ pub struct RunRequest {
     pub network: NetworkAccess,
     /// Where the tracer redirects the command's DNS calls to port 53, as
     /// [`DnsRedirect`] describes, or `None` for no redirect, so that such a call
-    /// is checked like any other. It serves the interception of the command's
-    /// DNS queries; it is never stored or hashed into a step key or the cache
-    /// check, and two requests compare it by identity.
+    /// is checked like any other. With a redirect, the tracer also refuses
+    /// softly, in every mode, a UDP or TCP call to port 853, of encrypted DNS
+    /// ([`RefusalKind::EncryptedDns`]), before any allow-list check, so that the
+    /// command falls back to plain DNS. It serves the interception of the
+    /// command's DNS queries; it is never stored or hashed into a step key or
+    /// the cache check, and two requests compare it by identity.
     pub dns: Option<Arc<dyn DnsRedirect>>,
     /// The absolute paths of the Unix sockets to which the tracer refuses a
     /// `connect` softly ([`RefusalKind::ResolverSocket`]), such as the sockets of

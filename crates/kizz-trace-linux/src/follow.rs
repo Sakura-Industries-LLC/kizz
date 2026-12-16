@@ -260,8 +260,18 @@
 //! any other call; with [`NetworkAccess::AllowAll`] such a call runs without a
 //! redirect. The patches of a process go, unwritten, when it ends or runs
 //! `exec`. Without a redirect, nothing of this happens, and with
-//! [`NetworkAccess::AllowAll`] a call to any other port makes no extra system
-//! call.
+//! [`NetworkAccess::AllowAll`] a call to any other port than 53 and 853 makes
+//! no extra system call.
+//!
+//! With a redirect, in every mode, a `connect`, `sendto`, `sendmsg` or
+//! `sendmmsg` on a UDP or TCP socket with a destination at port 853, of
+//! encrypted DNS over TLS or QUIC, is refused softly, as encrypted DNS
+//! ([`RefusalKind::EncryptedDns`]): skipped with `ECONNREFUSED`, without a
+//! kill, and noted in the outcome's refusals, so that the command falls back to
+//! plain DNS, which the loop redirects. The refusal comes before the
+//! allow-list, so no rule opens the port, and one such message of `sendmmsg`
+//! refuses the whole call. A socket of another protocol, and one that cannot be
+//! inspected, are checked as any other call.
 //!
 //! A call that names a socket address overlapping a patch in flight of its
 //! process without being that patch, the same address and length, is refused
@@ -346,6 +356,11 @@ use crate::{
 /// The port of plain DNS, whose `connect` and send calls the loop redirects to
 /// the request's DNS endpoints.
 const DNS_PORT: u16 = 53;
+
+/// The port of encrypted DNS, over TLS or QUIC, whose `connect` and send calls
+/// the loop refuses softly when the request has a DNS redirect, so that the
+/// command falls back to plain DNS.
+const ENCRYPTED_DNS_PORT: u16 = 853;
 
 /// The signal of a stop at the exit of a system call, with
 /// `PTRACE_O_TRACESYSGOOD`: `SIGTRAP` with the high bit set.
@@ -1713,12 +1728,14 @@ impl<'a> Tree<'a> {
     /// A call that names no IPv4 or IPv6 destination, and whose destination and
     /// family are known, is not governed and makes no extra system call; nor
     /// does any call in [`NetworkAccess::AllowAll`], except one with a
-    /// destination at port 53, or whose destination bytes are a patch in flight
-    /// that it shares, when the request has a [`DnsRedirect`]. A
+    /// destination at port 53 or 853, or whose destination bytes are a patch
+    /// in flight that it shares, when the request has a [`DnsRedirect`]. A
     /// governed call's socket is inspected first (see [`Tree::inspect`]), so
     /// that every denial of it names the socket's protocol when the loop learned
     /// it. Then, when the request has a [`DnsRedirect`], in every mode, on a UDP
-    /// or TCP socket, each destination of a `connect`, `sendto`, `sendmsg` or
+    /// or TCP socket, a call with a destination at port 853 is refused softly
+    /// before any check (see [`Tree::check_encrypted_dns`]); otherwise each
+    /// destination of a `connect`, `sendto`, `sendmsg` or
     /// `sendmmsg` at port 53 is redirected, and each one at a DNS endpoint that
     /// the redirect gave counts as redirected already: these run, the call's
     /// connections name the original servers, and the peer of a `connect` must
@@ -1762,15 +1779,15 @@ impl<'a> Tree<'a> {
         let unspecified = call.unspecified_family();
         let connect = call.name() == "connect";
         let checks = self.checks();
-        // A call with a destination at port 53, at a DNS endpoint under the
-        // checks, or whose bytes are a patch in flight, which the loop redirects
-        // or counts as redirected. Only a destination at port 53 makes a system
-        // call more in [`NetworkAccess::AllowAll`], unless the call shares a
-        // patch.
+        // A call with a destination at port 53 or 853, at a DNS endpoint under
+        // the checks, or whose bytes are a patch in flight, which the loop
+        // redirects, refuses, or counts as redirected. Only a destination at
+        // port 53 or 853 makes a system call more in
+        // [`NetworkAccess::AllowAll`], unless the call shares a patch.
         let dns = self.dns.is_some()
             && call.destination_bytes().iter().any(|original| {
                 let destination = original.destination;
-                destination.port() == DNS_PORT
+                matches!(destination.port(), DNS_PORT | ENCRYPTED_DNS_PORT)
                     || (checks
                         && self
                             .endpoints
@@ -1798,6 +1815,9 @@ impl<'a> Tree<'a> {
             },
             Ok(_) | Err(_) => None,
         };
+        if let Some(protocol) = redirecting {
+            self.check_encrypted_dns(pid, registers, call, protocol)?;
+        }
         let sorted = self.sort_destinations(pid, call, redirecting);
         if checks {
             self.check_others(pid, registers, call, &sorted.others, (fd, &inspected))?;
@@ -1834,6 +1854,34 @@ impl<'a> Tree<'a> {
             approved,
             redirects,
         })
+    }
+
+    /// Refuse softly the network call `call` that the thread `pid` is entering,
+    /// with the `registers` that the loop read at its seccomp stop, on a socket
+    /// of `protocol`, UDP or TCP, whose DNS destinations the loop redirects,
+    /// when one of its IPv4 or IPv6 destinations is at port 853, of encrypted
+    /// DNS, in every mode, with [`RefusalKind::EncryptedDns`] (see
+    /// [`Tree::refuse`]): the call is skipped with `ECONNREFUSED`, nothing is
+    /// killed, and the command falls back to plain DNS. This comes before the
+    /// allow-list, so no rule opens the port; for `sendmmsg`, one such message
+    /// refuses the whole call. Return `Err` for a refused call.
+    fn check_encrypted_dns(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+        protocol: Protocol,
+    ) -> Result<(), Denied> {
+        let Some(destination) = call
+            .destinations()
+            .find(|destination| destination.port() == ENCRYPTED_DNS_PORT)
+        else {
+            return Ok(());
+        };
+        let name = call.name();
+        let target = Connection::Ip(destination, Some(protocol));
+        self.refuse(pid, registers, name, RefusalKind::EncryptedDns, target);
+        Err(Denied)
     }
 
     /// Refuse softly the network call `call` that the thread `pid` is entering,
