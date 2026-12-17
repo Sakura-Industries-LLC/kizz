@@ -456,8 +456,14 @@ fn helper_udp_connect() -> Outcome<()> {
 fn helper_udp_probe() -> Outcome<()> {
     let target = target()?;
     let socket = UdpSocket::bind(loopback_like(target))?;
-    socket.connect(target)?;
-    Ok(())
+    match socket.connect(target) {
+        Ok(()) => Ok(()),
+        // On hosts without a non-loopback IPv6 route (such as CI runners),
+        // probing an unreachable IPv6 address like `[::2]:0` returns ENETUNREACH
+        // after the tracer has already allowed the call.
+        Err(error) if error.raw_os_error() == Some(libc::ENETUNREACH) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Connect a UDP socket on the loopback address of the target's family to the
