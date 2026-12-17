@@ -17,6 +17,10 @@
 //! command, in which the lookup's probes are observations of the command's first
 //! program. It never opens the store.
 //!
+//! When the caller gives a factory of DNS endpoints, the command's DNS is
+//! intercepted as under `network=True`: forwarded to a nameserver of the system's
+//! `resolv.conf` that it asks, and refused for any other server.
+//!
 //! The outcomes and their statuses:
 //!
 //! * the program exited with a code: `exited`, with that code;
@@ -48,15 +52,24 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    net::IpAddr,
+    sync::Arc,
 };
 
+use kizz_resolve::{EndpointFactory, MonotonicClock};
+use kizz_store::LookupsRecord;
 use kizz_trace::{
-    AbsolutePath, Cancellation, CaptureMode, Connection, NetworkAccess, Observations, Process,
-    ProcessTree, Program, RunRequest, RunResult, StdioEcho, Termination, Tracer,
+    AbsolutePath, Cancellation, CaptureMode, Connection, DnsRedirect, NetworkAccess, Observations,
+    Process, ProcessTree, Program, RunRequest, RunResult, SoftRefusal, StdioEcho, Termination,
+    Tracer,
 };
 
 use crate::{
+    dns::{CommandRedirect, DnsServers, command_decider_redirect},
+    engine::stored_lookups,
     lookup::{PATH_VARIABLE, ProgramSearch, search_program},
+    names::NameCache,
+    network::NetworkPolicy,
     report::{CommandInput, CommandOutcome, Execution, Report},
 };
 
@@ -84,6 +97,9 @@ pub struct ExecuteRequest {
     pub env: BTreeMap<OsString, OsString>,
     /// The caller's working directory, which is the program's.
     pub cwd: AbsolutePath,
+    /// The Unix sockets of resolver services to which the tracer refuses the
+    /// command's `connect` softly ([`crate::resolver_sockets`]); never stored.
+    pub refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// What a run of `kizz execute` gave.
@@ -123,12 +139,24 @@ pub fn exit_status(outcome: &CommandOutcome) -> u8 {
 /// the process tree, while `cancel` carries the signals that the caller forwards;
 /// return its outcome, the exit status and the report, as the module's
 /// documentation says.
+///
+/// With `dns`, a factory of DNS endpoints and the system's nameservers, the
+/// command's DNS is intercepted as a step's under `network=True`: an endpoint is
+/// opened for it just before it starts, with a decider of `network=True` that
+/// allows those nameservers and no extra server, and lives until its result is
+/// read. Without it, no DNS is intercepted.
 pub fn execute(
     tracer: &dyn Tracer,
     request: ExecuteRequest,
     cancel: &Cancellation,
+    dns: Option<(&dyn EndpointFactory, Vec<IpAddr>)>,
 ) -> Executed {
-    let ExecuteRequest { args, env, cwd } = request;
+    let ExecuteRequest {
+        args,
+        env,
+        cwd,
+        refused_sockets,
+    } = request;
     let Some(name) = args.first().cloned() else {
         return finish(
             args,
@@ -137,6 +165,7 @@ pub fn execute(
             CommandOutcome::NotFound("no program was given".to_owned()),
             None,
             Observations::new(),
+            None,
         );
     };
     let shown = name.to_string_lossy().into_owned();
@@ -153,6 +182,7 @@ pub fn execute(
             CommandOutcome::NotFound(message),
             None,
             Observations::new(),
+            None,
         );
     };
     match found {
@@ -165,6 +195,7 @@ pub fn execute(
                 CommandOutcome::NotFound(message),
                 None,
                 checked,
+                None,
             )
         },
         ProgramSearch::NotExecutable { candidate, checked } => {
@@ -176,9 +207,12 @@ pub fn execute(
                 CommandOutcome::NotExecutable(message),
                 None,
                 checked,
+                None,
             )
         },
         ProgramSearch::Found { program, checked } => {
+            let network = NetworkAccess::AllowAll;
+            let redirect = dns.map(|(endpoints, system)| allow_all_redirect(endpoints, system));
             let run = RunRequest {
                 program: program.clone(),
                 args: args.clone(),
@@ -189,7 +223,11 @@ pub fn execute(
                 echo: false,
                 tree: true,
                 terminal: true,
-                network: NetworkAccess::AllowAll,
+                network,
+                dns: redirect
+                    .clone()
+                    .map(|redirect| -> Arc<dyn DnsRedirect> { redirect }),
+                refused_sockets,
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {
                 Ok(result) => {
@@ -200,9 +238,32 @@ pub fn execute(
                 },
                 Err(error) => (CommandOutcome::from_error(&error), error.tree().cloned()),
             };
-            finish(args, Some(program), cwd, outcome, tree, checked)
+            let lookups = redirect
+                .as_deref()
+                .and_then(|redirect| stored_lookups(redirect.decider()));
+            finish(args, Some(program), cwd, outcome, tree, checked, lookups)
         },
     }
+}
+
+/// The redirect of a command under `network=True`, through an endpoint that
+/// `endpoints` opens for a decider that allows the system's nameservers
+/// `system` and no extra server.
+fn allow_all_redirect(
+    endpoints: &dyn EndpointFactory,
+    system: Vec<IpAddr>,
+) -> Arc<CommandRedirect> {
+    command_decider_redirect(
+        endpoints,
+        &NetworkPolicy::AllowAll,
+        &NetworkAccess::AllowAll,
+        // A command under `network=True` asks no resolver of kizz.
+        || Arc::new(NameCache::new(Vec::new(), Arc::new(MonotonicClock::new()))),
+        DnsServers {
+            system,
+            extra: Vec::new(),
+        },
+    )
 }
 
 /// The outcome, status and report of the command of `request`, which kizz did not
@@ -221,12 +282,14 @@ pub fn not_executed(
         CommandOutcome::Failed(message),
         None,
         Observations::new(),
+        None,
     )
 }
 
 /// The outcome, status and report of the command `argv`, whose program is
 /// `program`, run in `cwd`, which ended as `outcome` says, with the tracer's
-/// `tree` and the lookup's observations `lookup`.
+/// `tree`, the lookup's observations `lookup`, and the names that it looked up
+/// through its intercepted DNS, `lookups`.
 fn finish(
     argv: Vec<OsString>,
     program: Option<AbsolutePath>,
@@ -234,6 +297,7 @@ fn finish(
     outcome: CommandOutcome,
     tree: Option<ProcessTree>,
     lookup: Observations,
+    lookups: Option<LookupsRecord>,
 ) -> Executed {
     let status = exit_status(&outcome);
     let report = Report::new(
@@ -245,6 +309,7 @@ fn finish(
                 outcome: outcome.clone(),
                 tree,
                 lookup,
+                lookups,
             },
         }],
         None,
@@ -259,9 +324,10 @@ fn finish(
 /// The process tree of `result`, the run of `request`, with everything that the run
 /// reports: the tracer's tree, or the tree of one process when the tracer gave none,
 /// and on the first program of its first process the run's reason that the trace is
-/// incomplete, its unknown system calls, its connections that no program of the
-/// tree lists, and its network denial when no program of the tree holds one. The
-/// engine builds the trees of the report of `kizz run --output` with it too.
+/// incomplete, its unknown system calls, its connections and soft refusals that no
+/// program of the tree lists, and its network denial when no program of the tree
+/// holds one. The engine builds the trees of the report of `kizz run --output` with
+/// it too.
 pub(crate) fn run_tree(
     request: &RunRequest,
     result: &RunResult,
@@ -279,6 +345,16 @@ pub(crate) fn run_tree(
         .difference(&tree.connections())
         .cloned()
         .collect();
+    let refusals: BTreeSet<SoftRefusal> = result
+        .refusals
+        .iter()
+        .filter(|refusal| {
+            !tree
+                .programs()
+                .any(|(_, program)| program.refusals.contains(*refusal))
+        })
+        .cloned()
+        .collect();
     let reason = result
         .incomplete
         .as_ref()
@@ -293,12 +369,18 @@ pub(crate) fn run_tree(
         .as_ref()
         .filter(|_| !tree.programs().any(|(_, program)| program.denial.is_some()))
         .cloned();
-    if unknown.is_empty() && connections.is_empty() && reason.is_none() && denial.is_none() {
+    if unknown.is_empty()
+        && connections.is_empty()
+        && refusals.is_empty()
+        && reason.is_none()
+        && denial.is_none()
+    {
         return tree;
     }
     if let Some(first) = first_program(&mut tree, request, result.termination) {
         first.unknown_system_calls.extend(unknown);
         first.connections.extend(connections);
+        first.refusals.extend(refusals);
         first.incomplete.extend(reason);
         if denial.is_some() {
             first.denial = denial;

@@ -14,6 +14,8 @@ and lets you carve out only what should be ignored.
 Build tasks live as fenced `starlark` blocks inside `kizz.md` Markdown files—so your build definitions
 and your project documentation are the same file.
 
+![A kizz build, the same build cached, kizz why and kizz execute](https://sakura-industries-llc.github.io/kizz/demo/kizz-demo.svg)
+
 ## Quick example
 
 Create a `kizz.md` in your project:
@@ -177,4 +179,5 @@ See [KIZZ-PATCHES.md](vendor/surrealkv/KIZZ-PATCHES.md).
 
 ## License
 
-AGPL-3.0-only; see [LICENSE](LICENSE).
+kizz is licensed under AGPL-3.0-only; see [LICENSE](LICENSE).
+The Starlark standard library in [stdlib/](stdlib/) is licensed under Apache-2.0; see [stdlib/LICENSE](stdlib/LICENSE).

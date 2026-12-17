@@ -179,6 +179,7 @@ impl Tracer for FakeTracer {
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
             denial: None,
+            refusals: BTreeSet::new(),
         })
     }
 
@@ -680,6 +681,7 @@ kizz.md:3 (Build) [ci]
         available memory from 4000 bytes to 3500 bytes
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
 ";
     assert_eq!(
         fixture.why(false)?,

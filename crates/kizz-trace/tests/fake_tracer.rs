@@ -132,6 +132,7 @@ impl Tracer for FakeTracer {
                 unknown_system_calls: BTreeSet::new(),
                 connections: BTreeSet::new(),
                 denial: None,
+                refusals: BTreeSet::new(),
             });
         }
 
@@ -180,6 +181,7 @@ impl Tracer for FakeTracer {
             unknown_system_calls: script.unknown_system_calls.clone(),
             connections: script.connections.clone(),
             denial: None,
+            refusals: BTreeSet::new(),
         })
     }
 
@@ -281,6 +283,8 @@ fn request(
         tree: false,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 

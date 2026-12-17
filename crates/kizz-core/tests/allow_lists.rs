@@ -5,7 +5,9 @@
 //! Tests of the allow-lists of steps with a list of network rules: the engine
 //! looks the names of a step's rules up in the shared name cache only when the
 //! step's cache check missed, fails a step whose name no resolver resolved before
-//! its command starts, and gives each command only its own rules' addresses.
+//! its command starts, and gives each command only its own rules' addresses; a
+//! check of a command's list that misses re-reads the cache for the step's names,
+//! with no lookup.
 //!
 //! Each test writes a `kizz.md` into a temporary project directory, opens the store
 //! in a temporary cache directory, and builds the tasks of target `ci` with one
@@ -46,9 +48,9 @@ use kizz_resolve::{
 };
 use kizz_store::Store;
 use kizz_trace::{
-    AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, CallKind, Cancellation,
-    CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, MachineState, NetworkAccess,
-    Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
+    AccessKind, Accesses, AllowEntry, AllowList, AllowMatch, AllowedProtocol, CallKind,
+    Cancellation, CapturedOutput, EchoSink, ExtendedAttributes, FirstReads, LiveAllowList,
+    MachineState, NetworkAccess, Protocol, RunRequest, RunResult, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -120,6 +122,7 @@ impl Tracer for FakeTracer {
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
             denial: None,
+            refusals: BTreeSet::new(),
         })
     }
 
@@ -290,7 +293,7 @@ fn block(
 
 /// The network access of an allow-list of `entries`.
 fn allow(entries: Vec<AllowEntry>) -> NetworkAccess {
-    NetworkAccess::Allow(Arc::new(AllowList::new(entries)))
+    NetworkAccess::Allow(Arc::new(LiveAllowList::new(AllowList::new(entries))))
 }
 
 /// A resolver that knows `a.example` and `b.example`, each with an IPv4 and an
@@ -381,11 +384,12 @@ impl SystemNameservers for CountedNameservers {
     }
 }
 
-/// Every list of rules, the empty one too, gets UDP and TCP port 53 of each system
-/// nameserver, IPv4 and IPv6, after its own rules and nothing else; `network=False`
-/// and `network=True` get no allowance; the nameservers are asked for once.
+/// Every list of rules, the empty one too, holds its own rules and nothing else:
+/// no system nameserver gets port 53 unless a rule gives it, and a rule for port 53
+/// keeps its entry; `network=False` and `network=True` are unchanged. Without DNS
+/// endpoints the nameservers are never asked for, since only an endpoint uses them.
 #[test]
-fn every_list_gets_port_53_of_the_system_nameservers() -> TestResult {
+fn no_list_gets_port_53_of_the_system_nameservers() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz(&[
         ("Empty", "run(\"tool\", \"empty\", network = [])"),
@@ -404,31 +408,35 @@ fn every_list_gets_port_53_of_the_system_nameservers() -> TestResult {
     let tracer = FakeTracer::default();
     let report = fixture.build_with_nameservers(&tracer, &lookups, &nameservers)?;
     assert_eq!(report.outcome, BuildOutcome::Succeeded);
-    let dns = |extra: Vec<AllowEntry>| -> TestResult<NetworkAccess> {
-        let mut entries = extra;
-        entries.extend([
-            entry(AllowedProtocol::Udp, "127.0.0.1", 53)?,
-            entry(AllowedProtocol::Tcp, "127.0.0.1", 53)?,
-            entry(AllowedProtocol::Udp, "::1", 53)?,
-            entry(AllowedProtocol::Tcp, "::1", 53)?,
-        ]);
-        Ok(allow(entries))
-    };
-    assert_eq!(tracer.access("tool empty")?, dns(Vec::new())?);
+    assert_eq!(tracer.access("tool empty")?, allow(Vec::new()));
     assert_eq!(
         tracer.access("tool other")?,
-        dns(vec![entry(AllowedProtocol::Udp, "10.0.0.9", 53)?])?
+        allow(vec![entry(AllowedProtocol::Udp, "10.0.0.9", 53)?])
     );
     assert_eq!(tracer.access("tool denied")?, NetworkAccess::Deny);
     assert_eq!(tracer.access("tool open")?, NetworkAccess::AllowAll);
-    assert_eq!(nameservers.asked.load(Ordering::SeqCst), 1);
+    let NetworkAccess::Allow(list) = tracer.access("tool empty")? else {
+        return Err("no allow-list".into());
+    };
+    for server in ["127.0.0.1:53", "[::1]:53"] {
+        let at: std::net::SocketAddr = server.parse()?;
+        assert!(
+            !list.allows(CallKind::Send, Some(Protocol::Udp), at),
+            "{server}"
+        );
+        assert!(
+            !list.allows(CallKind::Connect, Some(Protocol::Tcp), at),
+            "{server}"
+        );
+    }
+    assert_eq!(nameservers.asked.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
-/// Without system nameservers, a list of rules gets only its own rules: no other
+/// Without system nameservers, a list of rules gets only its own rules too: no
 /// DNS server is allowed unless a rule names it.
 #[test]
-fn no_nameserver_gives_no_allowance() -> TestResult {
+fn without_nameservers_a_list_holds_only_its_rules() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.kizz(&[("Empty", "run(\"tool\", \"empty\", network = [])")])?;
     let lookups: Vec<Arc<dyn NameLookup>> = Vec::new();
@@ -440,8 +448,8 @@ fn no_nameserver_gives_no_allowance() -> TestResult {
 }
 
 /// A step whose rules are only blocks and IP literals gets one entry for each
-/// block, with its rule's protocol and port, beside the port 53 allowance of the
-/// system nameservers, and asks no resolver: a block is never looked up.
+/// block, with its rule's protocol and port, and nothing for the system
+/// nameservers, and asks no resolver: a block is never looked up.
 #[test]
 fn blocks_are_entries_and_are_never_looked_up() -> TestResult {
     let fixture = Fixture::new()?;
@@ -463,18 +471,15 @@ fn blocks_are_entries_and_are_never_looked_up() -> TestResult {
             block(AllowedProtocol::Udp, "2a0a:a440::", 29, 443)?,
             block(AllowedProtocol::Any, "192.30.252.0", 22, 443)?,
             entry(AllowedProtocol::Any, "10.0.0.1", 443)?,
-            entry(AllowedProtocol::Udp, "127.0.0.53", 53)?,
-            entry(AllowedProtocol::Tcp, "127.0.0.53", 53)?,
         ])
     );
     assert_eq!(fake.calls(), Vec::<Vec<HostName>>::new());
     let NetworkAccess::Allow(list) = tracer.access("tool blocks")? else {
         return Err("no allow-list".into());
     };
-    // The nameserver keeps port 53 beside the blocks, and a block allows only its
-    // own port.
+    // The nameserver gets no port 53, and a block allows only its own port.
     let at = |text: &str| -> TestResult<std::net::SocketAddr> { Ok(text.parse()?) };
-    assert!(list.allows(CallKind::Send, Some(Protocol::Udp), at("127.0.0.53:53")?));
+    assert!(!list.allows(CallKind::Send, Some(Protocol::Udp), at("127.0.0.53:53")?));
     assert!(list.allows(
         CallKind::Connect,
         Some(Protocol::Tcp),
@@ -676,5 +681,134 @@ fn a_refetch_between_steps_gives_the_union_and_leaves_earlier_lists() -> TestRes
         allow(vec![entry(AllowedProtocol::Any, "192.0.2.2", 443)?])
     );
     assert_eq!(fake.calls().len(), 3);
+    Ok(())
+}
+
+/// The live list of the run whose arguments are `command`.
+fn live_list(
+    tracer: &FakeTracer,
+    command: &str,
+) -> TestResult<Arc<LiveAllowList>> {
+    match tracer.access(command)? {
+        NetworkAccess::Allow(list) => Ok(list),
+        other => Err(format!("`{command}` ran with {other:?}").into()),
+    }
+}
+
+/// The socket address `text`.
+fn at(text: &str) -> TestResult<std::net::SocketAddr> {
+    Ok(text.parse()?)
+}
+
+/// A name that never goes through DNS: the list of a step whose rule names it
+/// holds the loopback address that the resolver gave when the engine warmed it,
+/// so the command connects to it without any lookup of its own.
+#[test]
+fn a_warmed_name_allows_its_address_without_a_query() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[(
+        "Local",
+        "run(\"tool\", \"local\", network = [\"TCP:name.test:8080\"])",
+    )])?;
+    let fake =
+        Arc::new(FakeLookup::new("fake").answer(&name("name.test")?, [ip("127.0.0.1")?], TTL));
+    let lookups: Vec<Arc<dyn NameLookup>> = vec![fake.clone()];
+    let tracer = FakeTracer::default();
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    let asked = fake.calls().len();
+    assert_eq!(asked, 1);
+    let list = live_list(&tracer, "tool local")?;
+    assert_eq!(
+        list.matches(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("127.0.0.1:8080")?
+        ),
+        Some(AllowMatch::Exact)
+    );
+    assert_eq!(list.names(ip("127.0.0.1")?), [Arc::from("name.test")]);
+    assert_eq!(fake.calls().len(), asked);
+    Ok(())
+}
+
+/// The fallback through the warm cache: an address that a later step's lookup of
+/// a name that this step lists put into the cache after this step's command
+/// started is allowed at the command's next call, with this step's protocol and
+/// port and the name; an address of a name that this step does not list is not;
+/// and a miss asks no resolver.
+#[test]
+fn a_miss_re_reads_the_cache_for_the_listed_names_only() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz(&[
+        (
+            "First",
+            "run(\"tool\", \"one\", network = [\"TCP:a.example:8443\"])",
+        ),
+        (
+            "Second",
+            "run(\"tool\", \"two\", network = [\"a.example\", \"b.example\"])",
+        ),
+    ])?;
+    let ttl = Duration::from_secs(100);
+    let fake = Arc::new(
+        FakeLookup::new("fake")
+            .then_answer(&name("a.example")?, [ip("192.0.2.1")?], ttl)
+            .then_answer(&name("a.example")?, [ip("192.0.2.2")?], ttl)
+            .answer(&name("b.example")?, [ip("198.51.100.1")?], ttl),
+    );
+    let clock = Arc::new(FakeClock::new());
+    let lookups = ClockedLookups {
+        lookups: vec![fake.clone()],
+        clock: clock.clone(),
+    };
+    let tracer = FakeTracer {
+        clock: Some((clock.clone(), Duration::from_secs(60))),
+        ..FakeTracer::default()
+    };
+    let report = fixture.build(&tracer, &lookups)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    // The first list was made at 0 s with the first address; the second step
+    // fetched `a.example` again at 60 s and looked `b.example` up. The clock is now
+    // at 120 s: the first address has expired and the second has not.
+    let first = live_list(&tracer, "tool one")?;
+    assert_eq!(
+        first.entries(),
+        BTreeSet::from([entry(AllowedProtocol::Tcp, "192.0.2.1", 8443)?])
+    );
+    let asked = fake.calls();
+    assert_eq!(
+        first.matches(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("192.0.2.2:8443")?
+        ),
+        Some(AllowMatch::Exact)
+    );
+    assert_eq!(first.names(ip("192.0.2.2")?), [Arc::from("a.example")]);
+    assert_eq!(
+        first.matches(CallKind::Send, Some(Protocol::Udp), at("192.0.2.2:8443")?),
+        None
+    );
+    assert_eq!(
+        first.matches(CallKind::Connect, Some(Protocol::Tcp), at("192.0.2.2:443")?),
+        None
+    );
+    assert_eq!(
+        first.matches(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("198.51.100.1:8443")?
+        ),
+        None
+    );
+    assert_eq!(
+        first.entries(),
+        BTreeSet::from([
+            entry(AllowedProtocol::Tcp, "192.0.2.1", 8443)?,
+            entry(AllowedProtocol::Tcp, "192.0.2.2", 8443)?,
+        ])
+    );
+    assert_eq!(fake.calls(), asked);
     Ok(())
 }

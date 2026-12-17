@@ -8,42 +8,42 @@ This page lists every command of `kizz` and every option, with what each does, i
 ## Overview
 
 ```text
-kizz [--color=<auto|always|never>] [--quiet] [--no-banner] [-v] <command> ...
+kizz [--color=<auto|always|never>] [--banner] [-v] <command> ...
 ```
 
 These are the commands:
 
-* [`kizz build`](#kizz-build) runs the tasks of one or more targets.
-* [`kizz why`](#kizz-why) prints why each command of the most recent build ran or was cached.
-* [`kizz list`](#kizz-list) lists the tasks that kizz discovers.
+* [`kizz build`](#kizz-build) runs tasks matching one or more build tags.
+* [`kizz why`](#kizz-why) explains why each command in the most recent build ran or was cached.
+* [`kizz list`](#kizz-list) lists runnable tasks and build tags discovered under the current directory.
 * [`kizz cache clean`](#kizz-cache-clean) and [`kizz cache reset`](#kizz-cache-reset) clean up the cache,
   and [`kizz cache optimize`](#kizz-cache-optimize) compacts it.
 * [`kizz execute`](#kizz-execute) runs any program under the tracer and writes a report of what it touched.
-* [`kizz run`](#kizz-run) runs one task by its name.
+* [`kizz run`](#kizz-run) runs one runnable task by name.
+* [`kizz completions`](#kizz-completions) prints shell tab-completion scripts for bash, zsh, and fish.
 * [`kizz graph`](#kizz-graph) and [`kizz image`](#kizz-image) are planned: they are parsed, but not implemented yet.
 
-Each section below gives a command's synopsis, each option and positional argument with its default, the command's output,
-its exit statuses and examples.
-The examples use the `kizz.md` below, in the directory `/tmp/ref/demo`, beside a file `notes.txt` that holds `one two three`.
-They pass `--no-banner`, so they show only what the command itself prints, and process IDs are those of one machine.
+Each section below gives a command's synopsis, options, positional arguments, output, exit statuses, and examples.
+The examples use the `kizz.md` below in `/tmp/ref/demo`, alongside a `notes.txt` file containing `one two three`.
+Process IDs shown are illustrative.
 
 ````markdown
 # Hello
 
 ## Count the words
 
-```starlark ci name=count
+```starlark count tags=[ci] runnable
 env.inherit("PATH")
-count = run("wc", "-w", "notes.txt", expect = [0])
+count = run("wc", "-w", "notes.txt", expect=[0])
 fs.write("out/count.txt", count.stdout)
 ```
 
 ## Greet
 
-```starlark name=greet
+```starlark greet runnable
 env.inherit("PATH")
 who = task.args[0] if task.args else "world"
-run("echo", "hello,", who, expect = [0])
+run("echo", "hello,", who, expect=[0])
 ```
 ````
 
@@ -69,7 +69,7 @@ The global options work with every command.
 They may come before the command or among the command's own options and arguments, but not after `--`.
 
 ```text
-kizz [--color=<auto|always|never>] [--quiet] [--no-banner] [-v] <command> ...
+kizz [--color=<auto|always|never>] [--banner] [-v] <command> ...
 kizz --help
 kizz --version
 ```
@@ -110,7 +110,14 @@ Prints more detail; it is off by default.
 * `kizz build` also prints the line of each fully cached task, with status `unchanged`, in place of counting them,
   and the line of each cached step of a task that ran, with status `cached`.
   For each step that runs, it prints `task  step N  command  started` when the step starts; when the step ends, its step line,
-  the detail of its status, then its captured output in one piece, each line prefixed with `task: `.
+  the detail of its status, the names its command looked up and the calls that kizz refused softly,
+  then its captured output in one piece, each line prefixed with `task: `.
+  Each name looked up has one line, `looked up <name>: <addresses>`, `no address`, or `refused, <reason>`,
+  followed by `(N lookups)` when it was looked up more than once, as [`kizz why`](#kizz-why) shows it.
+  A command that looked up more than 1024 distinct names has 1024 such lines and one more,
+  `+N more lookups of names past the first 1024`, which counts each lookup of a name that the record does not keep.
+  Each call refused softly, such as a `connect` to port 853, has one line, `refused softly: <target>: <kind>`.
+  A step from the cache has none of these lines.
   When the run of a task ends, the lines its program printed with `print()`, with the same prefix, then the task line.
   Without `--verbose`, a build shows no command output and no `print()` line, except in the block of a failing task.
 * `kizz build` prints the detail of each status, its reason and its list, once, under the line that carries the status,
@@ -275,18 +282,15 @@ A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`:
 * TLS verifies the server's certificate against its IP address, unless `#tls-name` names the host to verify instead,
   such as `dot:9.9.9.9#dns.quad9.net`; a `#name` needs `dot:` or `doh:`.
 
-The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers):
-kizz uses the union of both sources, each server once, and always the system resolver besides,
-the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
-Neither the option nor the variable replaces anything.
-An invalid spec in either source, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names its source,
-`--dns-server` or `KIZZ_DNS_SERVERS`, before anything runs, also when the other source is valid.
-The servers serve kizz's own lookups only, never a command's: they are never added to the network access of any `run()`,
-so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
-A name that no resolver, the system resolver included, gives an address for fails the step that names it,
-as [failures](#failures) describes.
-Starting a resolver waits until kizz first looks a name up, so a build that looks up no name starts none.
-The option is not part of a step's key, so changing the servers never runs a cached step again.
+Repeated `--dns-server` options and [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers) combine into a deduplicated
+union alongside the system resolver (`/etc/resolv.conf` and `/etc/hosts`); neither replaces the other.
+An invalid spec in either source (such as `9.9.9.9.9`) exits with status 2 before anything runs, even if the other source is valid.
+These servers are used for kizz's own lookups and are never added to a command's allow-list,
+though commands under `network = True` or `kizz execute` may forward port-53 queries to them without a separate rule
+(see [DNS lookups](@/reference/starlark.md#dns-lookups)).
+If no resolver can resolve a hostname in a rule, that step fails (see [failures](#failures)).
+Resolvers start lazily on the first hostname lookup, so builds with no lookups spawn no resolver threads.
+Not part of step keys, so changing DNS servers never invalidates cached steps.
 
 ### `--json`
 
@@ -300,9 +304,9 @@ Unlike `kizz run --json`, it needs no `--output`.
 
 ### `--output`
 
-`--output=<file>` writes the same records as `--json` to `<file>`, in an existing directory,
-to a new hidden file in that directory renamed over `<file>` when the build ends, whether it succeeded, failed,
-did not settle or was interrupted.
+`--output=<file>` writes the same records as `--json` to `<file>`, in an existing directory, when the build ends,
+whether it succeeded, failed, did not settle or was interrupted: into `<file>` in place when it exists,
+or through a new hidden file renamed to `<file>` when it does not, as `--output` of [`kizz execute`](#kizz-execute) says.
 Standard output keeps the text; with `--json` too, both hold the records.
 An `--output` that names a directory, or a file in a directory that does not exist, is a usage error with status 2,
 checked before the cache lock is taken, so nothing waits and nothing runs.
@@ -607,6 +611,9 @@ error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accep
 * With `--fail-unchecked`, the block lists each unchecked command with its `command:`, `cwd:`,
   its exit marked `(unchecked)` and its own output, then the `error:` that names the option.
 
+A DNS lookup is not denied for being a lookup: kizz answers it, `REFUSED` under `network = False`,
+as [DNS lookups](@/reference/starlark.md#dns-lookups) describes;
+only the fail-closed checks and the limits of the checks can deny a call to port 53.
 A command whose network call kizz denied,
 under [`network = False`](@/reference/starlark.md#network) or outside the rules of its `network` list,
 has the status `denied` on its step and task lines, and its block ends with the denial, the step's network rules,
@@ -625,9 +632,13 @@ build failed: 2 tasks, 1 failed, 1 ran, 1 cached  0.0s
 
 * The denial names the call, `connect` or a send, the socket's protocol, `TCP` or `UDP`, when kizz learned it, the address and port,
   and the program with its process ID.
+  When names that the command looked up answered the address, they follow it in parentheses,
+  such as `connect to TCP 140.82.112.3:22 (github.com)`.
   A denial where kizz failed closed reads `an unknown destination` and may name no program; it gives its reason,
   `non-native call (…)`, `destination not read (…)`, `unspecified address family` or `socket not inspected (…)`,
   where an ordinary denial gives `not allowed`, as [the reasons](@/reference/execute-report.md#denials) describe.
+  A call to port 53 whose redirected destination another thread changed during the call gives
+  `redirected destination changed during the call`.
   A `connect` whose socket reached another peer than the allowed destination names both,
   as `connect to TCP 192.0.2.1:443 (reached 192.0.2.9:443)`, with the reason `peer not the allowed destination`.
   Kizz killed the command's process tree, so the block has no `exit:` and no output.
@@ -673,6 +684,7 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
 | `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, a list allows the calls its rules match and denies the others, and `network = True` allows it. Only `network = True` suppresses the Unix socket warning. |
+| `step(s) with DNS lookups refused` | Each `network = False` command whose DNS queries kizz answered with `REFUSED` (without stopping the build): lists the command, distinct hostname count, cache status, each refused name (with query count when > 1), and any overflow count past 1024 names. Unlisted names refused under an allow-list do not emit a build warning; inspect them with `kizz why`. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
 | `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. The reason, with the count of files, ends with `:`, then each file is on its own line, indented by two spaces. |
@@ -865,6 +877,15 @@ Prints the help of `kizz why` and exits with 0.
   The average is the cumulative time divided by the runs; a step that was never hit has no hit text and no restore time.
   Times are seconds since the Unix epoch with nine decimals, and durations have the form of the build's lines.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
+  IPv4 and IPv6 connections whose address was returned by a DNS lookup during the command are annotated with the matching hostname,
+  such as `140.82.112.3:443 (github.com)`.
+* Intercepted DNS queries for the step, listed after its connections: `names looked up: none`,
+  or one line per hostname showing its returned addresses, `no address`, or `refused` with the reason
+  (`unlisted`, `network=False`, or `not an allowed DNS server`),
+  plus `(N lookups)` when queried more than once—for example, `example.com: refused, unlisted (3 lookups)`.
+  Up to 1024 distinct names are recorded per command; any additional queries are summarized on a trailing line
+  (for example, `+12 more lookups of names past the first 1024`).
+  DNS lookups are diagnostic only and never affect step keys or cache checks.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
 * How many accesses the step's `ignore` patterns left out,
@@ -918,6 +939,7 @@ kizz.md:5 (Count the words) [ci]
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 1 line, stderr: 0 lines
 ```
@@ -940,6 +962,7 @@ kizz.md:5 (Count the words) [ci]
         read  `notes.txt`: size changed from 14 to 19 bytes; last written by something outside kizz
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout:
       4 notes.txt
@@ -989,61 +1012,57 @@ Prints the help of `kizz list` and exits with 0.
 
 ### Output
 
-* One line for each task, in discovery order: its `kizz.md` and line, its heading in parentheses when a heading is above it,
-  its targets in brackets, and its task options, such as `name=count`, `cache=never` or `interactive=true`.
-* At the end of the line of every task that has a name, which [`kizz run`](#kizz-run) can run,
-  `; runnable, interactive` for a task marked `interactive=true`, or `; runnable, not interactive`.
-  The line of a task without a name has no addition.
-  An interactive task has no target, so a target expression never lists it.
-* A summary: the number of tasks and of `kizz.md` files, or, with targets, how many of the tasks they select.
-* Discovery warnings, such as the one for a block with neither a target nor a name, on standard error.
+By default, `kizz list` prints a grouped overview of runnable tasks
+and build tags with one-line summaries from their Markdown documentation.
+With `--raw`, it prints one line per discovered task in discovery order: its `kizz.md` path and line number, heading in parentheses,
+tags in brackets, and options (`runnable`, `cache=never`, `interactive`), followed by a summary count.
+Discovery warnings are written to standard error.
 
 ### Exit statuses
 
 * 0 when the tasks are listed.
-* 2 for an invalid target expression and for a configuration error in any `kizz.md`, which kizz prints with every warning,
-  and for kizz's own errors, such as a current directory that it cannot read.
+* 2 for a configuration error in any `kizz.md` or an I/O error reading the current directory.
 
 ### Examples
 
 ```sh
-kizz --no-banner list
+kizz list --raw
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
-kizz.md:13 (Greet) [] name=greet; runnable, not interactive
+kizz.md:5 (Count the words) [ci] count runnable
+kizz.md:13 (Greet) [] greet runnable
 2 tasks in 1 kizz.md file.
 ```
 
 ```sh
-kizz --no-banner list ci
+kizz list --raw ci
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
+kizz.md:5 (Count the words) [ci] count runnable
 1 of 2 tasks selected by `ci`.
 ```
 
-With an interactive task added at the end of the `kizz.md`:
+With an interactive task added at the end of `kizz.md`:
 
 ````markdown
 ## Shell
 
-```starlark name=shell interactive=true
+```starlark shell runnable interactive
 env.inherit("PATH")
-run("sh", interactive = True)
+run("sh", interactive=True)
 ```
 ````
 
 ```sh
-kizz --no-banner list
+kizz list --raw
 ```
 
 ```text
-kizz.md:5 (Count the words) [ci] name=count; runnable, not interactive
-kizz.md:13 (Greet) [] name=greet; runnable, not interactive
-kizz.md:21 (Shell) [] name=shell interactive=true; runnable, interactive
+kizz.md:5 (Count the words) [ci] count runnable
+kizz.md:13 (Greet) [] greet runnable
+kizz.md:21 (Shell) [] shell runnable interactive
 3 tasks in 1 kizz.md file.
 ```
 
@@ -1321,8 +1340,7 @@ the [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current d
 * It keeps kizz's standard input, output and error, its process group and its session, so it keeps the terminal.
   Kizz prints no banner, writes nothing to standard output, and writes to standard error only its own errors,
   such as a program that could not start, a tracer that failed, or a report that could not be written.
-* Kizz waits for the whole process tree to end,
-  then writes the report to a new hidden file in the directory of `<file>` and renames it over `<file>`,
+* Kizz waits for the whole process tree to end, then writes the report to `<file>`, as `--output` below says,
   so the program never sees the report.
 * The report is written whatever happened: the program exited, was killed or could not start, or tracing failed.
   If kizz itself is killed, the traced processes die with it, and no report is written.
@@ -1337,11 +1355,16 @@ Signals, while the program runs:
 
 ### `--output`
 
-The file that the report replaces: `--output=<file>` or `--output <file>`.
+The file that the report is written to: `--output=<file>` or `--output <file>`.
 It is required; there is no default.
 A relative path is relative to the current directory.
 Before the program starts, kizz checks that the path names a file, not a directory, and that the directory that holds it exists;
 either failure is an error, with status 2, and nothing runs.
+A `<file>` that exists, such as a regular file, a symlink, a FIFO or `/dev/stdout`, is opened, truncated and written in place,
+following a symlink, and stays what it was: its inode, mode, owner and links.
+This write is not atomic: a reader of the file can see it truncated or partly written,
+and a hard link to the file sees the new content.
+A `<file>` that does not exist is created through a new hidden file in its directory renamed to `<file>`.
 
 ### `--compact`
 
@@ -1544,7 +1567,8 @@ repeatable, each value a comma list, with the same spec syntax.
 The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers),
 and the system resolver is always used besides; neither the option nor the variable replaces anything.
 An invalid spec in either source is a usage error with status 2 that quotes the spec and names its source, before anything runs.
-The servers are never added to the network access of the task's commands.
+The servers are never added to the network access of the task's commands, but they are allowed DNS servers,
+as for [`kizz build`](@/reference/command-line.md#dns-server).
 
 ### `--output`
 
@@ -1560,7 +1584,9 @@ By default no report is written.
 * A relative path is relative to the current directory.
   A path that names a directory, or a file in a directory that does not exist, is an error, with status 2,
   found before the cache lock is taken, so nothing waits and nothing runs.
-* The report is written whether the run succeeded, failed or was interrupted, through a new hidden file renamed over `<file>`.
+* The report is written whether the run succeeded, failed or was interrupted,
+  into an existing `<file>` in place or through a new hidden file renamed to a missing one,
+  as `--output` of [`kizz execute`](#kizz-execute) says.
   It is not written when kizz could not run the task at all, such as for an unknown name.
 * A report that cannot be written is an error; a run that otherwise succeeded then exits with 2, and any other status stays.
 * For a task marked `interactive=true`, `--output` is an error, with status 2, because every command of the task runs untraced,
@@ -1694,7 +1720,7 @@ the summary line is `run failed`, and kizz exits with 1:
 run `bash -c exec 3<>/dev/tcp/127.0.0.1/9` (step 1): never run: there is no record for this step
 error: kizz.md:3 (Download) failed:
   <the Starlark stack>
-  error: run(): network call denied: connect to 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
+  error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
   the step's network rules: network=False
    --> kizz.md:5:1
 error: the run stopped at a denied network call: it started nothing new, and the denied run was not recorded

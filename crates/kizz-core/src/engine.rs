@@ -177,26 +177,31 @@ use std::{
 };
 
 use kizz_fetch::Registry;
-use kizz_resolve::{HostName, NameLookup};
+use kizz_resolve::{EndpointFactory, HostName, NameLookup, RefusalReason};
 use kizz_store::{
     AccessBits, BuildId, Capture, ChangedInput, Connection, ContentHash, DiskRecord, Explanation,
-    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, MAX_COUNTER,
-    MAX_MILLIS, MachineChange, MachinePart, MachineStateRecord, MemoryRecord, NotCachedReason,
-    Observation, PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput,
-    RunReason, Stamp, StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store,
-    StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
+    FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, LookupAddress,
+    LookupRefusal, LookupsRecord, MAX_COUNTER, MAX_MILLIS, MachineChange, MachinePart,
+    MachineStateRecord, MemoryRecord, NameLookup as StoredLookup, NotCachedReason, Observation,
+    PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, Stamp,
+    StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId,
+    TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
-    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree, RunRequest,
-    RunResult, Termination, TraceError, Tracer,
+    AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
+    EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
+    RunRequest, RunResult, SoftRefusal, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
 use crate::{
     cells,
     check::{Checked, check_with_ignores},
+    dns::{
+        CommandDecider, CommandRedirect, DnsServers, LookupOutcome, command_decider_redirect,
+        resolver_sockets,
+    },
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
@@ -213,7 +218,7 @@ use crate::{
     outputs::{capture_outputs, plan_restore, refresh_restored_observations, restore_outputs},
     patterns::PathPatterns,
     pool::WorkerPool,
-    report::{CommandInput, CommandOutcome, Execution},
+    report::{CommandInput, CommandOutcome, Execution, denial_text, looked_up_hosts},
     runtime::ProgramHash,
     states::FileStates,
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
@@ -346,6 +351,21 @@ pub struct StepConnections {
     pub cached: bool,
 }
 
+/// A run of a step under `network=False` whose command looked names up, all of
+/// them refused, as the engine keeps it for the build's warnings ("DNS
+/// interception").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepLookupsRefused {
+    /// The step key.
+    pub key: StepKey,
+    /// The names looked up, as the step record keeps them, with the lookups past
+    /// the cap.
+    pub lookups: LookupsRecord,
+    /// Whether the result was cached: refused lookups never keep it out of the
+    /// cache, but another reason may.
+    pub cached: bool,
+}
+
 /// A network call of a step's command that the tracer denied, as the engine keeps
 /// it for the build: the build stops after it ("Network policy of commands").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,11 +383,16 @@ pub struct StepDenial {
     pub rules: String,
     /// The denied call, as the tracer reported it.
     pub denial: NetworkDenial,
+    /// The names that the command looked up and that answered the address of
+    /// the denied call's destination, sorted; empty when none did. Live data,
+    /// never stored.
+    pub hosts: Vec<String>,
 }
 
 impl fmt::Display for StepDenial {
-    /// Two lines: `network call denied: ` and the denied call, then `the step's
-    /// network rules: ` and the rules.
+    /// Two lines: `network call denied: ` and the denied call, with the names
+    /// looked up that answered its destination as [`denial_text`] writes them,
+    /// then `the step's network rules: ` and the rules.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -375,7 +400,8 @@ impl fmt::Display for StepDenial {
         write!(
             f,
             "network call denied: {}\nthe step's network rules: {}",
-            self.denial, self.rules
+            denial_text(&self.denial, &self.hosts),
+            self.rules
         )
     }
 }
@@ -417,6 +443,9 @@ pub struct Engine<'a> {
     unknown_calls: Mutex<Vec<UnknownCalls>>,
     /// The runs of the build that made connections, in the order they ended.
     connections: Mutex<Vec<StepConnections>>,
+    /// The runs of the build under `network=False` that looked names up, in the
+    /// order they ended.
+    lookups_refused: Mutex<Vec<StepLookupsRefused>>,
     /// The first network call of the build that the tracer denied, which
     /// cancelled the build.
     denial: OnceLock<StepDenial>,
@@ -455,14 +484,23 @@ pub struct Engine<'a> {
     /// The resolvers of the invocation, asked for the first time a step with a
     /// list of rules runs: none unless [`Engine::with_name_lookups`] gives them.
     name_lookups: &'a dyn NameLookups,
-    /// The shared name cache of the invocation, made on first use.
-    names: OnceLock<NameCache>,
-    /// The nameservers of the system's `resolv.conf`, asked for the first time a
-    /// step with a list of rules runs: none unless
-    /// [`Engine::with_system_nameservers`] gives them.
+    /// The shared name cache of the invocation, made on first use; the miss hook
+    /// of each command's live list holds it too.
+    names: OnceLock<Arc<NameCache>>,
+    /// The nameservers of the system's `resolv.conf`, the allowed DNS servers of
+    /// each command's endpoint, asked for the first time a traced command gets its
+    /// endpoint: none unless [`Engine::with_system_nameservers`] gives them.
     system_nameservers: &'a dyn SystemNameservers,
     /// The nameservers once asked for.
     nameservers: OnceLock<Vec<IpAddr>>,
+    /// The factory of the DNS endpoint of each traced command and the addresses
+    /// of the extra DNS servers, which every command may ask: none unless
+    /// [`Engine::with_dns_endpoints`] gives them, so that no DNS is intercepted.
+    dns: Option<(&'a dyn EndpointFactory, Vec<IpAddr>)>,
+    /// The Unix sockets of resolver services to which the tracer refuses each
+    /// traced command's `connect` softly: those of [`resolver_sockets`] with
+    /// neither allowed, unless [`Engine::with_refused_sockets`] gives others.
+    refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// The resolvers of an engine that was given none.
@@ -558,6 +596,8 @@ const UNKNOWN_CALLS: &str = "the build's runs that made unknown system calls";
 
 /// What the engine's field `connections` holds, as a [`LockError`] names it.
 const CONNECTIONS: &str = "the build's runs that made connections";
+/// What the engine's field `lookups_refused` holds, as a [`LockError`] names it.
+const LOOKUPS_REFUSED: &str = "the build's runs whose lookups were refused";
 
 /// What the engine's field `machine_compared` holds, as a [`LockError`] names it.
 const MACHINE_COMPARED: &str = "the build's compared machine states";
@@ -617,6 +657,7 @@ impl<'a> Engine<'a> {
             cache_unknown_system_calls: false,
             unknown_calls: Mutex::new(Vec::new()),
             connections: Mutex::new(Vec::new()),
+            lookups_refused: Mutex::new(Vec::new()),
             denial: OnceLock::new(),
             fail_unchecked: false,
             command_name: "kizz build",
@@ -630,6 +671,8 @@ impl<'a> Engine<'a> {
             names: OnceLock::new(),
             system_nameservers: &NO_NAMESERVERS,
             nameservers: OnceLock::new(),
+            dns: None,
+            refused_sockets: resolver_sockets(false, false),
         }
     }
 
@@ -648,15 +691,19 @@ impl<'a> Engine<'a> {
 
     /// The shared name cache, which the first call makes with the resolvers and
     /// their clock.
-    fn name_cache(&self) -> &NameCache {
-        self.names
-            .get_or_init(|| NameCache::new(self.name_lookups.lookups(), self.name_lookups.clock()))
+    fn name_cache(&self) -> &Arc<NameCache> {
+        self.names.get_or_init(|| {
+            Arc::new(NameCache::new(
+                self.name_lookups.lookups(),
+                self.name_lookups.clock(),
+            ))
+        })
     }
 
-    /// The engine, which allows UDP and TCP port 53 of the nameservers that
-    /// `nameservers` gives to every step with a list of rules. They are asked for
-    /// once, when the first such step is about to run. Without it, no nameserver is
-    /// allowed.
+    /// The engine, whose DNS endpoints allow the nameservers that `nameservers`
+    /// gives, as DNS servers of the system. They are asked for once, when the first
+    /// traced command gets its endpoint. No allow-list holds them: port 53 is
+    /// allowed only by a rule. Without it, no nameserver is a DNS server.
     #[must_use]
     pub fn with_system_nameservers(
         mut self,
@@ -672,12 +719,67 @@ impl<'a> Engine<'a> {
             .get_or_init(|| self.system_nameservers.nameservers())
     }
 
+    /// The engine, which opens a DNS endpoint with `endpoints` for each traced
+    /// command that is about to run, and redirects the command's DNS to it
+    /// ("DNS interception" in `architecture.md`). The command's decider allows,
+    /// besides the system's nameservers, the servers at `extra_servers`: the
+    /// addresses of `--dns-server` and `KIZZ_DNS_SERVERS`. Without it, no DNS is
+    /// intercepted. A cache hit and an untraced command open no endpoint.
+    #[must_use]
+    pub fn with_dns_endpoints(
+        mut self,
+        endpoints: &'a dyn EndpointFactory,
+        extra_servers: Vec<IpAddr>,
+    ) -> Self {
+        self.dns = Some((endpoints, extra_servers));
+        self
+    }
+
+    /// The engine, whose traced commands have their `connect` to the Unix
+    /// sockets `sockets` refused softly, in every mode, instead of those of
+    /// [`resolver_sockets`] with neither allowed. The set is never stored or
+    /// hashed into a step key or the cache check.
+    #[must_use]
+    pub fn with_refused_sockets(
+        mut self,
+        sockets: BTreeSet<AbsolutePath>,
+    ) -> Self {
+        self.refused_sockets = sockets;
+        self
+    }
+
+    /// The DNS redirect of the traced command of `step`, whose request asks for
+    /// `network`: its endpoint, opened now for its own decider, or `None` when
+    /// the engine intercepts no DNS. The request holds it, so the endpoint lives
+    /// until the command's result is read.
+    fn command_dns(
+        &self,
+        step: &StepSpec,
+        network: &NetworkAccess,
+    ) -> Option<Arc<CommandRedirect>> {
+        let (endpoints, extra) = self.dns.as_ref()?;
+        let servers = DnsServers {
+            system: self.system_nameservers().to_vec(),
+            extra: extra.clone(),
+        };
+        Some(command_decider_redirect(
+            *endpoints,
+            &step.network,
+            network,
+            || Arc::clone(self.name_cache()),
+            servers,
+        ))
+    }
+
     /// The network access of the command of `step`, which is about to run traced.
     /// For a list of rules, the step's names are warmed in the shared cache first,
     /// and the step fails when one of them is unresolved; the allow-list then holds
-    /// this step's rules alone and port 53 of the system's nameservers. It is read
-    /// once, here, and never changes while the command runs: a name whose addresses
-    /// all expired between the warm and this reading fails the step too.
+    /// this step's rules alone, with no port 53 unless a rule gives it. The cache
+    /// is read here into the command's own live list, which grants may only
+    /// extend while the command runs: a name whose addresses all expired between
+    /// the warm and this reading fails the step too. A check of the list that
+    /// finds nothing re-reads the cache for the step's names, with no lookup
+    /// ([`NetworkPolicy::follow_cache`]).
     fn network_access(
         &self,
         step: &StepSpec,
@@ -694,10 +796,12 @@ impl<'a> Engine<'a> {
         if !unresolved.is_empty() {
             return Err(StepError::new(unresolved_message(cache, &unresolved)));
         }
-        step.network
-            .activate(cache, self.system_nameservers())
-            .map(NetworkAccess::Allow)
-            .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))
+        let list = step
+            .network
+            .activate(cache)
+            .map_err(|expired| StepError::new(unresolved_message(cache, &expired)))?;
+        step.network.follow_cache(Arc::clone(cache), &list);
+        Ok(NetworkAccess::Allow(list))
     }
 
     /// The engine, which asks `terminal` whether an interactive task can have the
@@ -932,6 +1036,17 @@ impl<'a> Engine<'a> {
     /// A [`LockError`] when the runs stay locked.
     pub fn connections(&self) -> Result<Vec<StepConnections>, LockError> {
         Ok(lock(&self.connections, CONNECTIONS, self.lock_patience)?.clone())
+    }
+
+    /// The runs of the build under `network=False` whose command looked names up,
+    /// each refused, in the order they ended, each with its names and whether its
+    /// result was cached. A cache hit is no run, so it adds nothing.
+    ///
+    /// # Errors
+    ///
+    /// A [`LockError`] when the runs stay locked.
+    pub fn lookups_refused(&self) -> Result<Vec<StepLookupsRefused>, LockError> {
+        Ok(lock(&self.lookups_refused, LOOKUPS_REFUSED, self.lock_patience)?.clone())
     }
 
     /// The engine, which makes a task run that leaves a step unchecked fail when
@@ -1427,6 +1542,9 @@ struct Finished {
     /// The connections that the command made, sorted and without repeats; empty
     /// for a command that did not run.
     connections: Vec<Connection>,
+    /// The names that the command looked up through its intercepted DNS, or
+    /// `None` when it looked nothing up or did not run.
+    lookups: Option<LookupsRecord>,
     /// The machine state that the command started with, queried right before the
     /// lookup of its program.
     machine: MachineStateRecord,
@@ -1514,6 +1632,38 @@ fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Con
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The names that `decider` recorded for its command, as a record keeps them:
+/// sorted by name, with the lookups past the cap; `None` when the command looked
+/// nothing up. They are never read by the cache check or hashed into a step key.
+pub(crate) fn stored_lookups(decider: &CommandDecider) -> Option<LookupsRecord> {
+    let names: Vec<StoredLookup> = decider
+        .lookups()
+        .into_iter()
+        .map(|looked_up| {
+            StoredLookup {
+                name: looked_up.name,
+                count: looked_up.count,
+                addresses: looked_up.addresses.into_iter().map(LookupAddress).collect(),
+                refused: match looked_up.outcome {
+                    LookupOutcome::Answered => None,
+                    LookupOutcome::Refused(reason) => Some(stored_refusal(reason)),
+                },
+            }
+        })
+        .collect();
+    let omitted = decider.lookups_omitted();
+    (!names.is_empty() || omitted != 0).then_some(LookupsRecord { names, omitted })
+}
+
+/// The refusal reason `reason` of a decider, as a record keeps it.
+const fn stored_refusal(reason: RefusalReason) -> LookupRefusal {
+    match reason {
+        RefusalReason::Unlisted => LookupRefusal::Unlisted,
+        RefusalReason::NetworkFalse => LookupRefusal::NetworkFalse,
+        RefusalReason::NotAnAllowedDnsServer => LookupRefusal::NotAnAllowedDnsServer,
+    }
 }
 
 /// A step error from a store error.
@@ -1661,6 +1811,8 @@ fn run_request(
         tree,
         terminal: step.interactive,
         network,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     }
 }
 
@@ -1713,14 +1865,16 @@ fn step_argv(step: &StepSpec) -> Vec<OsString> {
 
 /// The command of `step`, which ran, or whose program kizz did not find, for the
 /// observation report: with the found program `program`, if any, how it ended,
-/// the tracer's `tree`, or `None` when kizz started no process, and the lookup's
-/// observations `lookup`.
+/// the tracer's `tree`, or `None` when kizz started no process, the lookup's
+/// observations `lookup`, and the names that it looked up through its
+/// intercepted DNS, `lookups`.
 fn ran_command(
     step: &StepSpec,
     program: Option<AbsolutePath>,
     outcome: CommandOutcome,
     tree: Option<ProcessTree>,
     lookup: Observations,
+    lookups: Option<LookupsRecord>,
 ) -> CommandInput {
     CommandInput {
         argv: step_argv(step),
@@ -1730,6 +1884,7 @@ fn ran_command(
             outcome,
             tree,
             lookup,
+            lookups,
         },
     }
 }
@@ -2512,6 +2667,8 @@ impl TaskSteps<'_> {
             rewritten: Vec::new(),
             interactive: step.interactive,
             denied: false,
+            lookups: None,
+            refusals: BTreeSet::new(),
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2577,10 +2734,36 @@ impl TaskSteps<'_> {
             rewritten: Vec::new(),
             interactive: step.interactive,
             denied: false,
+            lookups: None,
+            refusals: BTreeSet::new(),
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
         Ok(())
+    }
+
+    /// Note in the decision of the step at `position` the names that its command
+    /// looked up, `lookups`, and the calls that the tracer refused softly,
+    /// `refusals`, for the live output of its run.
+    fn note_lookups(
+        &self,
+        position: u32,
+        lookups: Option<LookupsRecord>,
+        refusals: BTreeSet<SoftRefusal>,
+    ) {
+        if lookups.is_none() && refusals.is_empty() {
+            return;
+        }
+        cells::update(&self.decisions, |decisions| {
+            if let Some(decision) = decisions
+                .iter_mut()
+                .rev()
+                .find(|decision| decision.position == position)
+            {
+                decision.lookups = lookups;
+                decision.refusals = refusals;
+            }
+        });
     }
 
     /// Note in the decision of the step at `position` that its command ran for
@@ -2750,8 +2933,10 @@ impl TaskSteps<'_> {
     /// engine writes a report, `machine` the machine state the command starts
     /// with, and `network` the network access of its request. When the engine
     /// writes a report, the request asks for the process tree, and the step's
-    /// command is kept with its outcome, tree and lookup. A tracer failure is kept
-    /// for the rest of the build under the step key.
+    /// command is kept with its outcome, tree and lookup. A traced command's
+    /// request gets its DNS endpoint ([`Engine::with_dns_endpoints`]), which the
+    /// request keeps until this returns, after the result is read. A tracer
+    /// failure is kept for the rest of the build under the step key.
     #[allow(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -2769,16 +2954,33 @@ impl TaskSteps<'_> {
         network: NetworkAccess,
     ) -> Result<StepOutcome, StepError> {
         let tree = self.engine.reports();
-        let request = run_request(
+        let mut redirect = None;
+        let mut request = run_request(
             step,
             program.clone(),
             self.engine.live_output,
             tree,
             network,
         );
+        if !(step.untraced || self.interactive) {
+            redirect = self.engine.command_dns(step, &request.network);
+            request.dns = redirect
+                .clone()
+                .map(|redirect| -> Arc<dyn DnsRedirect> { redirect });
+            request
+                .refused_sockets
+                .clone_from(&self.engine.refused_sockets);
+        }
         let started = Instant::now();
         let result = self.run_command(step, &request);
         let duration = started.elapsed();
+        let lookups = redirect
+            .as_deref()
+            .and_then(|redirect| stored_lookups(redirect.decider()));
+        let refusals = result
+            .as_ref()
+            .map_or_default(|result| result.refusals.clone());
+        self.note_lookups(pending.position, lookups.clone(), refusals);
         self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
         self.keep_run(
@@ -2788,6 +2990,7 @@ impl TaskSteps<'_> {
             &result,
             lookup_checked.as_deref(),
             lookup,
+            lookups.clone(),
         );
         let mut accesses = self.recorded_lookup(checked);
         match result {
@@ -2798,7 +3001,7 @@ impl TaskSteps<'_> {
             }) => {
                 accesses.merge(touched);
                 self.engine.states.forget_written(&accesses);
-                Err(self.denied(step, pending, denial))
+                Err(self.denied(step, pending, denial, lookups.as_ref()))
             },
             Ok(result) => {
                 let why = self.not_cached_reason(&result);
@@ -2820,6 +3023,7 @@ impl TaskSteps<'_> {
                     first_reads: result.first_reads,
                     unknown_system_calls: result.unknown_system_calls.into_iter().collect(),
                     connections: stored_connections(&result.connections),
+                    lookups,
                     machine,
                 };
                 self.finish_run(step, pending, finished, why, Ok(outcome.clone()))?;
@@ -2846,6 +3050,7 @@ impl TaskSteps<'_> {
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
+                    lookups: None,
                     machine,
                 })?;
                 Err(StepError::new(message))
@@ -2867,6 +3072,7 @@ impl TaskSteps<'_> {
                     first_reads: FirstReads::new(),
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
+                    lookups: None,
                     machine,
                 };
                 let why = NotCachedReason::StartFailed { message };
@@ -2878,15 +3084,23 @@ impl TaskSteps<'_> {
     }
 
     /// The failure of the step `step` of `pending`, whose command's network call
-    /// `denial` the tracer denied. The run stores no record and leaves an older
-    /// record of its key as it is; the step's decision is marked denied, and the
-    /// engine keeps the denial and cancels the build.
+    /// `denial` the tracer denied, after it looked up `lookups`. The run stores no
+    /// record and leaves an older record of its key as it is; the step's decision
+    /// is marked denied, and the engine keeps the denial, with the names looked
+    /// up that answered its destination, and cancels the build.
     fn denied(
         &self,
         step: &StepSpec,
         pending: &Pending,
         denial: NetworkDenial,
+        lookups: Option<&LookupsRecord>,
     ) -> StepError {
+        let hosts = denial
+            .destination
+            .zip(lookups)
+            .map_or_default(|(destination, lookups)| {
+                looked_up_hosts(&lookups.names, destination.ip())
+            });
         let kept = StepDenial {
             key: pending.key,
             task: self.identity.as_ref().map(TaskIdentity::label),
@@ -2894,6 +3108,7 @@ impl TaskSteps<'_> {
             command: step.command(),
             rules: network_rules(step),
             denial,
+            hosts,
         };
         let failure = StepError::new(&kept);
         cells::update(&self.decisions, |decisions| {
@@ -2926,9 +3141,14 @@ impl TaskSteps<'_> {
     /// Keep the command of `step`, which ran as `request` and gave `result`, for
     /// the observation report, when the engine writes one: with how it ended, its
     /// process tree, which [`run_tree`] completes with everything that the run
-    /// reports, or the tree of the tracer's error, and the lookup's observations
-    /// `lookup`. A missing or non-executable program's message names the
-    /// locations `checked`, as the step's failure does.
+    /// reports, or the tree of the tracer's error, the lookup's observations
+    /// `lookup`, and the names that it looked up, `lookups`. A missing or
+    /// non-executable program's message names the locations `checked`, as the
+    /// step's failure does.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the parts of one run that the report keeps"
+    )]
     fn keep_run(
         &self,
         step: &StepSpec,
@@ -2937,6 +3157,7 @@ impl TaskSteps<'_> {
         result: &Result<RunResult, TraceError>,
         checked: Option<&str>,
         lookup: Observations,
+        lookups: Option<LookupsRecord>,
     ) {
         self.keep_ran(pending, || {
             let (outcome, tree) = match result {
@@ -2962,7 +3183,14 @@ impl TaskSteps<'_> {
                     (outcome, error.tree().cloned())
                 },
             };
-            ran_command(step, Some(request.program.clone()), outcome, tree, lookup)
+            ran_command(
+                step,
+                Some(request.program.clone()),
+                outcome,
+                tree,
+                lookup,
+                lookups,
+            )
         });
     }
 
@@ -3081,6 +3309,20 @@ impl TaskSteps<'_> {
                 cached: why.is_none(),
             });
         }
+        if matches!(step.network, NetworkPolicy::Deny)
+            && let Some(lookups) = &record.lookups
+        {
+            step_lock(
+                &self.engine.lookups_refused,
+                LOOKUPS_REFUSED,
+                self.engine.lock_patience,
+            )?
+            .push(StepLookupsRefused {
+                key: pending.key,
+                lookups: lookups.clone(),
+                cached: why.is_none(),
+            });
+        }
         let Some(why) = why else {
             record.outputs = Some(capture_outputs(
                 &record.observations,
@@ -3195,6 +3437,7 @@ impl TaskSteps<'_> {
             total_runs: 0,
             cumulative_run_time: 0,
             total_hits: 0,
+            lookups: finished.lookups,
         }
     }
 
@@ -3214,6 +3457,7 @@ impl TaskSteps<'_> {
                 CommandOutcome::NotFound(error.to_string()),
                 None,
                 Observations::new(),
+                None,
             )
         });
     }
@@ -3310,7 +3554,7 @@ impl TaskSteps<'_> {
                     (None, CommandOutcome::NotFound(message.clone()))
                 },
             };
-            ran_command(step, program, outcome, None, observed)
+            ran_command(step, program, outcome, None, observed, None)
         });
         self.note_duration(pending.position, Duration::ZERO);
         let stored = self.store(step, pending, Finished {
@@ -3323,6 +3567,7 @@ impl TaskSteps<'_> {
             first_reads: FirstReads::new(),
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
+            lookups: None,
             machine,
         });
         Attempt::Ran(stored.and(Err(StepError::new(message))))

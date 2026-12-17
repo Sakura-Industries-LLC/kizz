@@ -146,6 +146,7 @@ fn step_record(n: u8) -> StepRecord {
         total_runs: u64::from(n),
         cumulative_run_time: u64::from(n),
         total_hits: u64::from(n),
+        lookups: None,
     }
 }
 

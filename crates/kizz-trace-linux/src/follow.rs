@@ -176,7 +176,9 @@
 //! `SO_PROTOCOL`, so every denial of the call names the protocol when the loop
 //! learned it. Then with [`NetworkAccess::Deny`] it denies the call; with
 //! [`NetworkAccess::Allow`] it denies the call unless the allow-list allows every
-//! destination of it on that protocol ([`kizz_trace::AllowList::allows`]): for
+//! destination of it on that protocol ([`kizz_trace::LiveAllowList::allows`],
+//! which re-checks once through the list's miss hook, such as the engine's
+//! re-read of its warm name cache, before it refuses): for
 //! `sendmmsg`, one refused message denies the whole call, and a socket that
 //! cannot be inspected is a denial too, with
 //! [`DenialReason::UninspectableSocket`]. A UDP `connect` that the list allows
@@ -187,11 +189,12 @@
 //! exactly. A shutdown that fails denies the call, with
 //! [`DenialReason::UninspectableSocket`]. An allowed call keeps the copy of its
 //! socket until it returns, and closes it then. When an allowed `connect`
-//! returns 0 or `EINPROGRESS`, the loop reads the socket's peer with
-//! `getpeername` on that copy: a peer other than the destination that it allowed,
+//! returns 0 or `EINPROGRESS`, the loop reads the socket's peer on that copy
+//! with `SO_PEERNAME`, which names the destination of a TCP connection still in
+//! progress too: a peer other than the destination that it allowed,
 //! as when another thread rewrote the address after the check, is denied with
 //! [`DenialReason::PeerMismatch`] and both addresses, and the tree is killed;
-//! `ENOTCONN`, which a TCP connection still in progress answers, and a failed
+//! `ENOTCONN`, which a socket without a peer answers, and a failed
 //! `connect` prove nothing, so the check at the entry stands. A UDP send is
 //! checked at its entry only. To deny a call, the loop sets the
 //! call number to -1 and the result to `EACCES`, so the kernel skips the call; it
@@ -200,7 +203,9 @@
 //! attributes it to the program; then it sets the [`Escalation`] flag and kills
 //! the tree at once, as after a cancellation's grace period, so the run's
 //! termination is what the kill produced. A Unix socket destination is only
-//! recorded and denies nothing, and `bind` names no destination. A non-native
+//! recorded and denies nothing, except that a `connect` to one of the request's
+//! refused sockets ([`RunRequest::refused_sockets`]) is refused softly, in every
+//! mode, and recorded as no connection; `bind` names no destination. A non-native
 //! network call, through the 32-bit `int 0x80` interface or x32, whose
 //! destination the loop does not read, is denied the same way in both modes,
 //! with no protocol and no destination: the denial says that they are unknown
@@ -221,6 +226,70 @@
 //! nothing.
 //! The program of a denial is the one that the process tree attributes the call
 //! to, and without the tree the target of the link `/proc/<pid>/exe`.
+//!
+//! # The redirect of DNS calls
+//!
+//! When the request has a [`DnsRedirect`] ([`RunRequest::dns`]), the loop
+//! redirects, in every mode, each destination at port 53 of any IPv4 or IPv6
+//! address, the original server, of a `connect`, `sendto`, `sendmsg` or
+//! `sendmmsg` on a UDP or TCP socket, to the loopback endpoint that the redirect
+//! gives for the socket's protocol and that server: the socket address of
+//! `connect` and `sendto`, the `msg_name` of `sendmsg`, and the `msg_name` of
+//! each message of `sendmmsg`. At the call's seccomp stop it inspects the
+//! socket, as the checks do, and writes the endpoint's address and port over
+//! each such socket address in the thread's memory, with its family and length
+//! kept, through the table of patches of [`Patches`], which also writes pages
+//! that the command maps read-only; calls that name the same bytes at once
+//! share one patch. The redirected destinations then run unchecked by the
+//! allow-list, and are not denied in [`NetworkAccess::Deny`]; the call's
+//! connections name the original servers. Every other destination of the call
+//! is checked as before, and one that is refused denies the whole call. At the
+//! call's exit the original bytes are written back, by the last call that
+//! shares them; bytes that another thread changed in between deny the call
+//! with [`DenialReason::RedirectChanged`] in [`NetworkAccess::Deny`] and
+//! [`NetworkAccess::Allow`]. The peer of a `connect` must then be the endpoint,
+//! as [`Tree::check_peer`] checks in those modes; a send has no peer, and that
+//! comparison is its only check. A destination at an endpoint that the
+//! redirect gave counts as redirected: it runs unpatched and undenied. When the
+//! redirect gives no endpoint for a destination, or its patch cannot be
+//! written, the whole call is refused softly, and every patch that it already
+//! made is released: skipped with `ECONNREFUSED`, without a kill, and noted in
+//! the outcome's refusals, so that a resolver moves
+//! to its next server and a call to port 53 never runs without its redirect. A
+//! socket of another protocol, and one that cannot be inspected, are checked as
+//! any other call; with [`NetworkAccess::AllowAll`] such a call runs without a
+//! redirect. The patches of a process go, unwritten, when it ends or runs
+//! `exec`. Without a redirect, nothing of this happens, and with
+//! [`NetworkAccess::AllowAll`] a call to any other port than 53 and 853 makes
+//! no extra system call.
+//!
+//! With a redirect, in every mode, a `connect`, `sendto`, `sendmsg` or
+//! `sendmmsg` on a UDP or TCP socket with a destination at port 853, of
+//! encrypted DNS over TLS or QUIC, is refused softly, as encrypted DNS
+//! ([`RefusalKind::EncryptedDns`]): skipped with `ECONNREFUSED`, without a
+//! kill, and noted in the outcome's refusals, so that the command falls back to
+//! plain DNS, which the loop redirects. The refusal comes before the
+//! allow-list, so no rule opens the port, and one such message of `sendmmsg`
+//! refuses the whole call. A socket of another protocol, and one that cannot be
+//! inspected, are checked as any other call.
+//!
+//! A call that names a socket address overlapping a patch in flight of its
+//! process without being that patch, the same address and length, is refused
+//! softly the same way, as memory not written, in every mode and whatever the
+//! bytes decode as, before anything else is checked or patched
+//! ([`Tree::check_overlap`]); a run with no patch in flight makes no system
+//! call for it.
+//!
+//! Once the run has a UDP endpoint, a `recvfrom`, `recvmsg` or `recvmmsg` waits
+//! for its exit too: the loop reads the capacity of each of its source-address
+//! buffers at its entry, and at the exit of a call that succeeded, writes over
+//! each source address that names a UDP endpoint the address and port of the
+//! endpoint's original server, in the same family and within that capacity
+//! ([`Tree::rewrite_sources`]), so that a resolver that compares a reply's
+//! source with its servers accepts the reply. That write is never restored; a
+//! failed one is noted as a soft refusal. Every other source stays as it is,
+//! so a connected socket's receives, which name no source or the peer that the
+//! program connected to, are untouched unless that peer is an endpoint.
 //!
 //! # The process tree
 //!
@@ -272,16 +341,26 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, Accesses, AllowMatch, BeforeWrite, CallKind, Connection, DenialReason,
-    FirstReads, IncompleteReason, NetworkAccess, NetworkDenial, ProcessTree, Protocol, RunRequest,
-    Termination,
+    DnsRedirect, FirstReads, IncompleteReason, LiveAllowList, NetworkAccess, NetworkDenial,
+    ProcessTree, Protocol, RefusalKind, RunRequest, SoftRefusal, Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
 use crate::{
     decode, filter,
+    patch::{Patches, Release},
     processes::{Creation, Processes, ProgramId},
     sys,
 };
+
+/// The port of plain DNS, whose `connect` and send calls the loop redirects to
+/// the request's DNS endpoints.
+const DNS_PORT: u16 = 53;
+
+/// The port of encrypted DNS, over TLS or QUIC, whose `connect` and send calls
+/// the loop refuses softly when the request has a DNS redirect, so that the
+/// command falls back to plain DNS.
+const ENCRYPTED_DNS_PORT: u16 = 853;
 
 /// The signal of a stop at the exit of a system call, with
 /// `PTRACE_O_TRACESYSGOOD`: `SIGTRAP` with the high bit set.
@@ -291,9 +370,81 @@ const SYSTEM_CALL_STOP: c_int = libc::SIGTRAP | 0x80;
 /// that would say which call it is.
 const UNKNOWN_CALL: &str = "a system call";
 
-/// The mark of a network call that [`Tree::check_network`] denied.
+/// The mark of a network call that [`Tree::check_network`] denied or refused
+/// softly: either way the call does not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Denied;
+
+/// What [`Tree::check_network`] learned of a network call that may run.
+#[derive(Debug, Default)]
+struct Checked {
+    /// The copy of the call's socket, made at its entry, which lives until the
+    /// call returns; `None` when the loop did not inspect the socket.
+    socket: Option<OwnedFd>,
+    /// The socket's protocol, when the loop inspected it.
+    protocol: Option<Protocol>,
+    /// For a `connect`, the peer that the socket must reach (see
+    /// [`Tree::check_peer`]) with the socket's protocol.
+    approved: Option<(SocketAddr, Protocol)>,
+    /// The patches of the call's destinations that the loop redirected to DNS
+    /// endpoints, in the order of the call's destinations.
+    redirects: Vec<Redirect>,
+}
+
+/// The patch of a destination of a call that the loop redirected to a DNS
+/// endpoint, which the call's exit releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Redirect {
+    /// The process whose memory holds the patch, by the ID of the thread that
+    /// leads it.
+    process: pid_t,
+    /// The address of the patched socket address in that memory.
+    address: u64,
+    /// The original destination, which the call's connection names.
+    server: SocketAddr,
+    /// The DNS endpoint that the patch names instead.
+    endpoint: SocketAddr,
+}
+
+/// The IPv4 and IPv6 destinations of a network call, in its order, sorted by
+/// what the loop does with each (see [`Tree::sort_destinations`]).
+#[derive(Debug, Default)]
+struct Sorted {
+    /// The destinations at port 53, which the loop redirects.
+    servers: Vec<decode::DestinationBytes>,
+    /// The destinations at a DNS endpoint whose bytes are a patch in flight,
+    /// which another call wrote, each with its original server: the call
+    /// shares the patch.
+    joins: Vec<(decode::DestinationBytes, SocketAddr)>,
+    /// The other destinations at a DNS endpoint, each with its original
+    /// server, which count as redirected.
+    known: Vec<(SocketAddr, SocketAddr)>,
+    /// Every other destination, which the checks govern.
+    others: Vec<SocketAddr>,
+    /// The process of the calling thread, by the ID of the thread that leads
+    /// it, when the call has a destination at port 53 or at a DNS endpoint and
+    /// the process could be learned.
+    process: Option<pid_t>,
+}
+
+/// Skip the system call that the thread `pid` is entering, with the `registers`
+/// that the loop read at its seccomp stop, so that it returns the error `errno`
+/// without running.
+///
+/// # Errors
+///
+/// The error of writing the registers, after which the call would run.
+fn skip(
+    pid: pid_t,
+    mut registers: libc::user_regs_struct,
+    errno: c_int,
+) -> io::Result<()> {
+    // A call number of -1 makes the kernel skip the call, which then returns
+    // the value of `rax`.
+    registers.orig_rax = c_ulong::MAX;
+    registers.rax = u64::from_ne_bytes(i64::from(errno).wrapping_neg().to_ne_bytes());
+    sys::set_registers(pid, &registers)
+}
 
 /// The live processes of a traced tree, by process ID, which the loop shares with
 /// the cancellation watchdog in [`LiveProcesses`]. It never holds the ID of a
@@ -585,6 +736,8 @@ pub(crate) struct Outcome {
     pub denial: Option<NetworkDenial>,
     /// The process tree, when the request asked for it.
     pub tree: Option<ProcessTree>,
+    /// The calls that the loop refused softly, sorted and without repeats.
+    pub refusals: BTreeSet<SoftRefusal>,
 }
 
 /// A tracked system call that a thread is in, decoded at its entry, until the loop
@@ -604,19 +757,39 @@ struct Pending {
     /// first read and no state before a write yet; noted when the call did not
     /// fail.
     before_writes: Vec<(AbsolutePath, BeforeWrite)>,
-    /// In [`NetworkAccess::Allow`], the copy of the socket of an allowed network
-    /// call, made at its entry, which lives until the call returns and is closed
-    /// then.
+    /// In [`NetworkAccess::Allow`], and for a `connect` that the loop
+    /// redirected to a DNS endpoint, the copy of the socket of an allowed
+    /// network call, made at its entry, which lives until the call returns and
+    /// is closed then.
     socket: Option<OwnedFd>,
     /// For an allowed `connect` in [`NetworkAccess::Allow`], the destination
-    /// that the loop allowed and the socket's protocol: when the call returns,
-    /// the socket's peer must be that destination (see [`Tree::check_peer`]).
+    /// that the loop allowed and the socket's protocol, and for a redirected
+    /// `connect`, the DNS endpoint: when the call returns, the socket's peer
+    /// must be that address (see [`Tree::check_peer`]).
     approved: Option<(SocketAddr, Protocol)>,
-    /// In [`NetworkAccess::Allow`], the protocol of the socket of an allowed
-    /// network call, which its IPv4 and IPv6 connections carry (see
-    /// [`Tree::finish`]); `None` in the other modes, which do not inspect the
-    /// socket of an allowed call.
+    /// In [`NetworkAccess::Allow`], and for a redirected `connect`, the protocol
+    /// of the socket of an allowed network call, which its IPv4 and IPv6
+    /// connections carry (see [`Tree::finish`]); `None` otherwise, since the
+    /// other modes do not inspect the socket of an allowed call.
     protocol: Option<Protocol>,
+    /// The patches of the destinations of a call that the loop redirected to
+    /// DNS endpoints, which the call's exit releases (see [`Tree::release`]).
+    redirects: Vec<Redirect>,
+}
+
+/// A receive call, `recvfrom`, `recvmsg` or `recvmmsg`, that a thread is in
+/// while the run has a UDP DNS endpoint, until the loop rewrites at its exit
+/// the source addresses that name an endpoint (see [`Tree::rewrite_sources`]).
+#[derive(Debug)]
+struct Receive {
+    /// The call's number, one of [`decode::RECEIVE_CALLS`].
+    number: c_long,
+    /// The call's arguments, as its entry gave them.
+    arguments: decode::Arguments,
+    /// The capacity of each source-address buffer of the call, read at its
+    /// entry ([`decode::receive_capacities`]): the rewrite writes no byte past
+    /// it.
+    capacities: Vec<Option<u32>>,
 }
 
 /// What the loop knows about one traced thread.
@@ -631,6 +804,9 @@ struct Tracee {
     announced: bool,
     /// The tracked system call the thread is in, until the loop reads its result.
     pending: Option<Pending>,
+    /// The receive call the thread is in, until the loop rewrites its source
+    /// addresses at its exit.
+    receive: Option<Receive>,
 }
 
 impl Tracee {
@@ -643,6 +819,7 @@ impl Tracee {
             awaiting_initial_stop,
             announced,
             pending: None,
+            receive: None,
         }
     }
 }
@@ -676,6 +853,20 @@ struct Tree<'a> {
     processes: Option<Processes>,
     /// Which IPv4 and IPv6 network calls the tree may make.
     network: NetworkAccess,
+    /// Where the tree's `connect` and send calls to port 53 go instead of their
+    /// original server, or `None` when the request redirects nothing.
+    dns: Option<Arc<dyn DnsRedirect>>,
+    /// The absolute paths of the Unix sockets to which the loop refuses a
+    /// `connect` softly, in every mode ([`RefusalKind::ResolverSocket`]).
+    refused_sockets: BTreeSet<AbsolutePath>,
+    /// The original server of each DNS endpoint that [`Tree::dns`] gave, by the
+    /// protocol and the endpoint's address: a call to that address counts as
+    /// redirected, and its connection names the server.
+    endpoints: BTreeMap<(Protocol, SocketAddr), SocketAddr>,
+    /// The patches of redirected destinations in the memory of the tree's
+    /// processes, while their calls run; a process's patches go when it ends or
+    /// runs `exec`.
+    patches: Patches,
     /// The process descriptors of the processes of the tree whose sockets the
     /// loop inspected, by process ID: each is opened at the first network call
     /// that the loop checks in its process, and closed when the process ends.
@@ -873,9 +1064,14 @@ impl<'a> Tree<'a> {
                 connections: BTreeSet::new(),
                 denial: None,
                 tree: None,
+                refusals: BTreeSet::new(),
             },
             processes: None,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
+            endpoints: BTreeMap::new(),
+            patches: Patches::default(),
             handles: BTreeMap::new(),
             delivered: BTreeMap::new(),
             noters: BTreeMap::new(),
@@ -1025,7 +1221,8 @@ impl<'a> Tree<'a> {
     }
 
     /// Resume a stopped thread, delivering `signal` unless it is zero. A thread in
-    /// a tracked call is resumed to the exit of the call.
+    /// a tracked call, or in a receive call whose source addresses the loop may
+    /// rewrite, is resumed to the exit of the call.
     fn resume(
         &self,
         pid: pid_t,
@@ -1034,7 +1231,7 @@ impl<'a> Tree<'a> {
         let in_call = self
             .tracees
             .get(&pid)
-            .is_some_and(|tracee| tracee.pending.is_some());
+            .is_some_and(|tracee| tracee.pending.is_some() || tracee.receive.is_some());
         unless_vanished(if in_call {
             sys::resume_to_exit(pid, signal)
         } else {
@@ -1093,9 +1290,13 @@ impl<'a> Tree<'a> {
     ) {
         let tracee = self.tracees.remove(&pid);
         // The exit of the thread that leads a process, which Linux reports last,
-        // ends the process, and its descriptor and the signals noted for it go
-        // with it.
+        // ends the process, and its descriptor, the signals noted for it and the
+        // patches of its memory go with it. A thread that exits inside a
+        // redirected call leaves its patch in place, counted, since another
+        // thread's `exec` may already have replaced the memory it named; the
+        // process's end or `exec` drops it without writing.
         self.handles.remove(&pid);
+        self.patches.forget(pid);
         self.forget_notes(pid);
         self.noters.remove(&pid);
         let announced = tracee.as_ref().is_some_and(|tracee| tracee.announced);
@@ -1290,48 +1491,85 @@ impl<'a> Tree<'a> {
     }
 
     /// Handle the stop at the exit of a tracked system call: read the result,
-    /// record the call's paths, and let the thread continue.
+    /// record the call's paths, or rewrite the source addresses of a receive
+    /// call, and let the thread continue.
     fn system_call_exit(
         &mut self,
         pid: pid_t,
     ) -> io::Result<()> {
-        let pending = self
-            .tracees
-            .get_mut(&pid)
-            .and_then(|tracee| tracee.pending.take());
+        let (pending, receive) = self.tracees.get_mut(&pid).map_or((None, None), |tracee| {
+            (tracee.pending.take(), tracee.receive.take())
+        });
+        // Without the registers the result is unknown, so a call is recorded as
+        // one that may or may not have taken effect.
+        let result = (pending.is_some() || receive.is_some())
+            .then(|| sys::registers(pid).ok())
+            .flatten()
+            .map(|registers| i64::from_ne_bytes(registers.rax.to_ne_bytes()));
+        if let Some(receive) = receive {
+            self.rewrite_sources(pid, &receive, result);
+        }
         if let Some(mut pending) = pending {
-            // Without the registers the result is unknown, so the call is recorded
-            // as one that may or may not have taken effect.
-            let result = sys::registers(pid)
-                .ok()
-                .map(|registers| i64::from_ne_bytes(registers.rax.to_ne_bytes()));
             // A descriptor the call returned names the object it actually opened.
             pending.call.opened(result, &sys::Thread(pid));
+            self.release(pid, &pending);
             self.check_peer(pid, &pending, result);
             self.finish(pid, pending, result);
         }
-        // A `connect` whose peer was not the allowed destination escalated just
-        // now.
+        // A `connect` whose peer was not the allowed destination, or whose
+        // redirected destination changed, escalated just now.
         if self.escalation.is_escalated() {
             return self.kill(pid);
         }
         unless_vanished(sys::resume(pid, 0))
     }
 
+    /// Release the patches of a call that the thread `pid` made and that the
+    /// loop redirected to DNS endpoints, now that the call returned: the last
+    /// call that uses a patch writes the original destination back (see
+    /// [`Patches::release`]). When the bytes were no longer the endpoint
+    /// address that the loop wrote, as when another thread rewrote them during
+    /// the call, the call is denied as [`DenialReason::RedirectChanged`] in
+    /// [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`]; with
+    /// [`NetworkAccess::AllowAll`] the original is only written back. For a
+    /// send, which has no peer, this comparison is the only check. A release
+    /// that fails, as for a thread that vanished, changes nothing more.
+    fn release(
+        &mut self,
+        pid: pid_t,
+        pending: &Pending,
+    ) {
+        for redirect in pending.redirects.iter().rev() {
+            let released =
+                self.patches
+                    .release(redirect.process, &sys::Thread(pid), redirect.address);
+            if matches!(released, Ok(Release::Restored { changed: true })) && self.checks() {
+                let name = pending.call.name();
+                let reason = DenialReason::RedirectChanged;
+                let protocol = pending.protocol;
+                self.report(pid, name, protocol, Some(redirect.server), None, reason);
+            }
+        }
+    }
+
     /// Check the peer of an allowed `connect` that the thread `pid` made, in
-    /// [`NetworkAccess::Allow`], which returned `result`: when it returned 0 or
-    /// `EINPROGRESS`, `getpeername` on the copy of its socket, made at the
-    /// entry, must give the destination that the loop allowed
-    /// ([`kizz_trace::same_peer`]). A peer that differs is denied as
-    /// [`DenialReason::PeerMismatch`], with both addresses (see
+    /// [`NetworkAccess::Allow`], or of a `connect` that the loop redirected to
+    /// a DNS endpoint, in [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`],
+    /// which returned `result`: when it returned 0 or `EINPROGRESS`, the peer
+    /// that [`sys::peer_address`] reads on the copy of its socket, made at the
+    /// entry, with `SO_PEERNAME`, which also names the destination of a TCP
+    /// connection still in progress, must be the destination that the loop
+    /// allowed, or the endpoint ([`kizz_trace::same_peer`]). A peer that differs
+    /// is denied as [`DenialReason::PeerMismatch`], with both addresses (see
     /// [`Tree::report`]); a peer that cannot be read, other than with
     /// `ENOTCONN`, or that is not an IPv4 or IPv6 address, is denied as
     /// [`DenialReason::UninspectableSocket`], since the socket may have reached
-    /// another destination.
+    /// another destination. With [`NetworkAccess::AllowAll`] nothing is
+    /// checked.
     ///
-    /// `ENOTCONN`, which a TCP socket whose connection is still in progress
-    /// answers, proves no mismatch, nor does a `connect` that failed otherwise
-    /// or whose result is unknown: the check at the entry stands.
+    /// `ENOTCONN`, which a socket without a peer answers, proves no mismatch,
+    /// nor does a `connect` that failed otherwise or whose result is unknown:
+    /// the check at the entry stands.
     fn check_peer(
         &mut self,
         pid: pid_t,
@@ -1341,6 +1579,9 @@ impl<'a> Tree<'a> {
         let (Some(socket), Some((approved, protocol))) = (&pending.socket, pending.approved) else {
             return;
         };
+        if !self.checks() {
+            return;
+        }
         let in_progress = i64::from(libc::EINPROGRESS).wrapping_neg();
         if result != Some(0) && result != Some(in_progress) {
             return;
@@ -1412,28 +1653,26 @@ impl<'a> Tree<'a> {
             },
         };
         let thread = sys::Thread(pid);
-        let Some((number, call)) = c_long::try_from(registers.orig_rax)
-            .ok()
-            .and_then(|number| {
-                decode::enter(number, arguments(&registers), &thread).map(|call| (number, call))
-            })
+        let number = c_long::try_from(registers.orig_rax).ok();
+        // A receive call makes no pending call: it waits for its exit only to
+        // rewrite its source addresses, once the run has a UDP endpoint.
+        if let Some(number) = number.filter(|number| decode::RECEIVE_CALLS.contains(number)) {
+            self.receive_entry(pid, number, &registers);
+            return;
+        }
+        let Some((number, mut call)) = number.and_then(|number| {
+            decode::enter(number, arguments(&registers), &thread).map(|call| (number, call))
+        }) else {
+            return;
+        };
+        let Ok(Checked {
+            socket,
+            protocol,
+            approved,
+            redirects,
+        }) = self.check_network(pid, registers, &mut call)
         else {
             return;
-        };
-        let Ok(inspected) = self.check_network(pid, registers, &call) else {
-            return;
-        };
-        // Only a `connect` gives its socket a peer, which must be the one
-        // destination that the loop allowed.
-        let (socket, approved, protocol) = match inspected {
-            Some((socket, protocol)) => {
-                let approved = (call.name() == "connect")
-                    .then(|| call.destinations().next())
-                    .flatten()
-                    .map(|destination| (destination, protocol));
-                (Some(socket), approved, Some(protocol))
-            },
-            None => (None, None, None),
         };
         let (caller, vector) = if self.processes.is_some() {
             (
@@ -1457,6 +1696,7 @@ impl<'a> Tree<'a> {
             socket,
             approved,
             protocol,
+            redirects,
         };
         let earlier = self
             .tracees
@@ -1478,15 +1718,34 @@ impl<'a> Tree<'a> {
     /// Check the network call `call` that the thread `pid` is entering, with the
     /// `registers` that the loop read at its seccomp stop, as the request's
     /// network access says, and deny it (see [`Tree::deny`]) when it is not
-    /// allowed: return `Err` for a denied call, and otherwise, in
-    /// [`NetworkAccess::Allow`], the copy of the call's socket, which lives
-    /// until the call returns, with the socket's protocol.
+    /// allowed, or redirect its destinations at port 53 to DNS endpoints (see
+    /// [`Tree::redirect`]): return `Err` for a call that was denied or refused
+    /// softly, and otherwise, in [`NetworkAccess::Allow`] and for a redirected
+    /// call, the copy of the call's socket, which lives until the call returns,
+    /// with the socket's protocol, the peer that a `connect` must reach, and
+    /// the patches of the redirect.
     ///
     /// A call that names no IPv4 or IPv6 destination, and whose destination and
     /// family are known, is not governed and makes no extra system call; nor
-    /// does any call in [`NetworkAccess::AllowAll`]. A governed call's socket is
-    /// inspected first (see [`Tree::inspect`]), so that every denial of it names
-    /// the socket's protocol when the loop learned it. Then:
+    /// does any call in [`NetworkAccess::AllowAll`], except one with a
+    /// destination at port 53 or 853, or whose destination bytes are a patch
+    /// in flight that it shares, when the request has a [`DnsRedirect`]. A
+    /// governed call's socket is inspected first (see [`Tree::inspect`]), so
+    /// that every denial of it names the socket's protocol when the loop learned
+    /// it. Then, when the request has a [`DnsRedirect`], in every mode, on a UDP
+    /// or TCP socket, a call with a destination at port 853 is refused softly
+    /// before any check (see [`Tree::check_encrypted_dns`]); otherwise each
+    /// destination of a `connect`, `sendto`, `sendmsg` or
+    /// `sendmmsg` at port 53 is redirected, and each one at a DNS endpoint that
+    /// the redirect gave counts as redirected already: these run, the call's
+    /// connections name the original servers, and the peer of a `connect` must
+    /// be the endpoint. A send has no peer: the comparison of its patches at
+    /// their release is its only check. Every other destination of the call
+    /// falls under the checks below, and a refused one denies the whole call
+    /// before anything is patched. A socket of another protocol, and one that
+    /// could not be inspected, have all their destinations checked; with
+    /// [`NetworkAccess::AllowAll`] such a call runs without a redirect. The
+    /// checks:
     ///
     /// * In [`NetworkAccess::Deny`], the first IPv4 or IPv6 destination is denied as
     ///   [`DenialReason::NotAllowed`]; a destination that could not be read as
@@ -1495,23 +1754,51 @@ impl<'a> Tree<'a> {
     /// * In [`NetworkAccess::Allow`], a destination that could not be read and the
     ///   unspecified family are denied first, the same way; then a socket that could not
     ///   be inspected is denied as [`DenialReason::UninspectableSocket`], with the first
-    ///   destination; then the first destination that [`kizz_trace::AllowList::allows`]
-    ///   refuses on the socket's protocol is denied as [`DenialReason::NotAllowed`]: for
-    ///   `sendmmsg`, one refused message denies the whole call. A UDP `connect` allowed
-    ///   only as glibc's probe ([`kizz_trace::AllowMatch::Probe`]) has its socket shut
-    ///   down for writing, for good, before it runs; a failed shutdown is denied as
+    ///   destination; then the first destination that
+    ///   [`kizz_trace::LiveAllowList::allows`] refuses on the socket's protocol is denied
+    ///   as [`DenialReason::NotAllowed`]: for `sendmmsg`, one refused message denies the
+    ///   whole call. A UDP `connect` allowed only as glibc's probe
+    ///   ([`kizz_trace::AllowMatch::Probe`]) has its socket shut down for writing, for
+    ///   good, before it runs; a failed shutdown is denied as
     ///   [`DenialReason::UninspectableSocket`].
+    ///
+    /// Before all of this, in every mode, a call that names a socket address
+    /// that overlaps a patch in flight without being it is refused softly (see
+    /// [`Tree::check_overlap`]), so that the policy never judges bytes that the
+    /// loop wrote, and no patch of the call is made.
     fn check_network(
         &mut self,
         pid: pid_t,
         registers: libc::user_regs_struct,
-        call: &decode::Call,
-    ) -> Result<Option<(OwnedFd, Protocol)>, Denied> {
+        call: &mut decode::Call,
+    ) -> Result<Checked, Denied> {
+        self.check_overlap(pid, registers, call)?;
+        self.check_resolver_socket(pid, registers, call)?;
         let first = call.destinations().next();
-        let unread = call.unread_destination();
+        let unread = call.unread_destination().is_some();
         let unspecified = call.unspecified_family();
-        if !self.checks() || (first.is_none() && unread.is_none() && !unspecified) {
-            return Ok(None);
+        let connect = call.name() == "connect";
+        let checks = self.checks();
+        // A call with a destination at port 53 or 853, at a DNS endpoint under
+        // the checks, or whose bytes are a patch in flight, which the loop
+        // redirects, refuses, or counts as redirected. Only a destination at
+        // port 53 or 853 makes a system call more in
+        // [`NetworkAccess::AllowAll`], unless the call shares a patch.
+        let dns = self.dns.is_some()
+            && call.destination_bytes().iter().any(|original| {
+                let destination = original.destination;
+                matches!(destination.port(), DNS_PORT | ENCRYPTED_DNS_PORT)
+                    || (checks
+                        && self
+                            .endpoints
+                            .keys()
+                            .any(|(_, endpoint)| *endpoint == destination))
+                    || self
+                        .patches
+                        .holds_anywhere(original.address, &original.bytes)
+            });
+        if (!checks && !dns) || (first.is_none() && !unread && !unspecified) {
+            return Ok(Checked::default());
         }
         // A governed call is a `connect`, `sendto`, `sendmsg` or `sendmmsg`,
         // whose first argument is the socket; the kernel reads it as an `int`.
@@ -1521,10 +1808,337 @@ impl<'a> Tree<'a> {
                 .to_ne_bytes(),
         );
         let inspected = self.inspect(pid, fd);
+        // The protocol of a socket whose DNS destinations the loop redirects.
+        let redirecting = match &inspected {
+            Ok((_, protocol)) if dns && matches!(protocol, Protocol::Tcp | Protocol::Udp) => {
+                Some(*protocol)
+            },
+            Ok(_) | Err(_) => None,
+        };
+        if let Some(protocol) = redirecting {
+            self.check_encrypted_dns(pid, registers, call, protocol)?;
+        }
+        let sorted = self.sort_destinations(pid, call, redirecting);
+        if checks {
+            self.check_others(pid, registers, call, &sorted.others, (fd, &inspected))?;
+        }
+        let Ok((socket, protocol)) = inspected else {
+            return Ok(Checked::default());
+        };
+        let handled =
+            !sorted.servers.is_empty() || !sorted.joins.is_empty() || !sorted.known.is_empty();
+        if !handled && !matches!(self.network, NetworkAccess::Allow(_)) {
+            return Ok(Checked::default());
+        }
+        let redirects = self.redirect(pid, registers, call, protocol, &sorted)?;
+        for (endpoint, server) in sorted.known {
+            call.name_server(endpoint, server);
+        }
+        for (original, server) in sorted.joins {
+            call.name_server(original.destination, server);
+        }
+        // Only a `connect` gives its socket a peer: the endpoint of a redirect,
+        // or the one destination that the checks allowed.
+        let approved = connect
+            .then(|| {
+                redirects
+                    .first()
+                    .map(|redirect| redirect.endpoint)
+                    .or(first)
+            })
+            .flatten()
+            .map(|destination| (destination, protocol));
+        Ok(Checked {
+            socket: Some(socket),
+            protocol: Some(protocol),
+            approved,
+            redirects,
+        })
+    }
+
+    /// Refuse softly the network call `call` that the thread `pid` is entering,
+    /// with the `registers` that the loop read at its seccomp stop, on a socket
+    /// of `protocol`, UDP or TCP, whose DNS destinations the loop redirects,
+    /// when one of its IPv4 or IPv6 destinations is at port 853, of encrypted
+    /// DNS, in every mode, with [`RefusalKind::EncryptedDns`] (see
+    /// [`Tree::refuse`]): the call is skipped with `ECONNREFUSED`, nothing is
+    /// killed, and the command falls back to plain DNS. This comes before the
+    /// allow-list, so no rule opens the port; for `sendmmsg`, one such message
+    /// refuses the whole call. Return `Err` for a refused call.
+    fn check_encrypted_dns(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+        protocol: Protocol,
+    ) -> Result<(), Denied> {
+        let Some(destination) = call
+            .destinations()
+            .find(|destination| destination.port() == ENCRYPTED_DNS_PORT)
+        else {
+            return Ok(());
+        };
+        let name = call.name();
+        let target = Connection::Ip(destination, Some(protocol));
+        self.refuse(pid, registers, name, RefusalKind::EncryptedDns, target);
+        Err(Denied)
+    }
+
+    /// Refuse softly the network call `call` that the thread `pid` is entering,
+    /// with the `registers` that the loop read at its seccomp stop, when one of
+    /// the socket addresses that it names overlaps a patch in flight of the
+    /// thread's process without being it ([`Patches::overlapped`]): the
+    /// destination of `connect` and `sendto`, the `msg_name` of `sendmsg` and
+    /// each `msg_name` of `sendmmsg`, each with the length that the call gives
+    /// ([`named_ranges`]), in every mode and whatever the bytes decode as. The
+    /// whole call is refused with [`RefusalKind::MemoryNotWritten`] (see
+    /// [`Tree::refuse`]), and named by the destination as it decodes, when it is
+    /// an IPv4 or IPv6 address, and otherwise by the original server of the
+    /// overlapped patch. Return `Err` for a refused call.
+    ///
+    /// A destination with the address and the length of a patch is that patch,
+    /// which [`Tree::redirect`] joins or refuses as before. A run with no patch
+    /// in flight makes no system call here, and the thread's process is read
+    /// only when a range overlaps a patch of some process.
+    fn check_overlap(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+    ) -> Result<(), Denied> {
+        if self.patches.is_empty() {
+            return Ok(());
+        }
+        let ranges = named_ranges(call.name(), &registers, &sys::Thread(pid));
+        if !ranges
+            .iter()
+            .any(|&(address, length)| self.patches.overlapped_anywhere(address, length))
+        {
+            return Ok(());
+        }
+        // A process that cannot be read is taken to be the one whose patch the
+        // range overlaps, so the call never runs over a patch.
+        let process = sys::thread_group(pid).ok();
+        let overlapped = ranges.iter().find_map(|&(address, length)| {
+            match process {
+                Some(process) => {
+                    self.patches
+                        .overlapped(process, address, length)
+                        .map(|(_, original)| (address, ip_socket_address(original)))
+                },
+                None => {
+                    self.patches
+                        .overlapped_anywhere(address, length)
+                        .then_some((address, None))
+                },
+            }
+        });
+        let Some((address, server)) = overlapped else {
+            return Ok(());
+        };
+        let named = call
+            .destination_bytes()
+            .iter()
+            .find(|original| original.address == address)
+            .map(|original| original.destination)
+            .or(server)
+            // A patch is only ever made over an IPv4 or IPv6 address to port
+            // 53, so this names nothing that the loop could have known better.
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DNS_PORT)));
+        let name = call.name();
+        let target = Connection::Ip(named, None);
+        self.refuse(pid, registers, name, RefusalKind::MemoryNotWritten, target);
+        Err(Denied)
+    }
+
+    /// Refuse softly the `connect` `call` that the thread `pid` is entering,
+    /// with the `registers` that the loop read at its seccomp stop, when it
+    /// names a Unix socket whose recorded absolute path is one of the request's
+    /// refused sockets, in every mode, with [`RefusalKind::ResolverSocket`]
+    /// (see [`Tree::refuse`]): the call is skipped with `ECONNREFUSED`, nothing
+    /// is killed, and no connection is recorded. Return `Err` for a refused
+    /// call. A request with no refused socket makes this check nothing.
+    fn check_resolver_socket(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+    ) -> Result<(), Denied> {
+        if self.refused_sockets.is_empty() || call.name() != "connect" {
+            return Ok(());
+        }
+        let refused = call.connections(None).into_iter().find(|connection| {
+            matches!(connection, Connection::UnixPath(path) if self.refused_sockets.contains(path))
+        });
+        let Some(target) = refused else {
+            return Ok(());
+        };
+        let name = call.name();
+        self.refuse(pid, registers, name, RefusalKind::ResolverSocket, target);
+        Err(Denied)
+    }
+
+    /// Whether a receive call waits for its exit, so that the loop can rewrite
+    /// its source addresses: once the run has a UDP endpoint.
+    fn awaits_receives(&self) -> bool {
+        self.endpoints
+            .keys()
+            .any(|(protocol, _)| matches!(protocol, Protocol::Udp))
+    }
+
+    /// The original server of the UDP endpoint at `source`, an IPv4 address or
+    /// the same address mapped into IPv6, or `None` when `source` is no UDP
+    /// endpoint of the run.
+    fn udp_server(
+        &self,
+        source: SocketAddr,
+    ) -> Option<SocketAddr> {
+        self.endpoints
+            .iter()
+            .find(|((protocol, endpoint), _)| {
+                matches!(protocol, Protocol::Udp)
+                    && endpoint.port() == source.port()
+                    && endpoint.ip().to_canonical() == source.ip().to_canonical()
+            })
+            .map(|(_, server)| *server)
+    }
+
+    /// Handle the entry of the receive call `number` of the thread `pid`, with
+    /// the `registers` that the loop read at its seccomp stop: once the run has
+    /// a UDP endpoint, read the capacity of each of its source-address buffers
+    /// and keep the call, so that the thread stops at its exit; before that,
+    /// the call asks for no exit stop.
+    fn receive_entry(
+        &mut self,
+        pid: pid_t,
+        number: c_long,
+        registers: &libc::user_regs_struct,
+    ) {
+        if !self.awaits_receives() {
+            return;
+        }
+        let arguments = arguments(registers);
+        let capacities = decode::receive_capacities(number, arguments, &sys::Thread(pid));
+        if let Some(tracee) = self.tracees.get_mut(&pid) {
+            tracee.receive = Some(Receive {
+                number,
+                arguments,
+                capacities,
+            });
+        }
+    }
+
+    /// Rewrite the source addresses of the receive call `receive` of the thread
+    /// `pid`, which returned `result`: when it succeeded, each source address
+    /// that [`decode::received_sources`] gives and that is a UDP endpoint of
+    /// the run ([`Tree::udp_server`]) gets the address and port of the
+    /// endpoint's original server, in the family of the source address, over
+    /// the bytes that the kernel wrote there and within the buffer's capacity
+    /// at the call's entry ([`decode::redirected_bytes`]): a resolver then sees
+    /// the reply come from the server that it asked. The write is a result of
+    /// the call and is never restored. A write that fails is noted as a soft
+    /// refusal, [`RefusalKind::MemoryNotWritten`] to the server over UDP, and
+    /// changes nothing else. Every other source address stays as it is.
+    fn rewrite_sources(
+        &mut self,
+        pid: pid_t,
+        receive: &Receive,
+        result: Option<i64>,
+    ) {
+        let Some(result) = result.filter(|result| *result >= 0) else {
+            return;
+        };
+        let thread = sys::Thread(pid);
+        let sources = decode::received_sources(
+            receive.number,
+            receive.arguments,
+            result,
+            &receive.capacities,
+            &thread,
+        );
+        for received in sources {
+            let Some(server) = self.udp_server(received.source) else {
+                continue;
+            };
+            let written = in_family(server, received.source)
+                .and_then(|server| decode::redirected_bytes(&received.bytes, server))
+                .filter(|bytes| bytes.len() == received.bytes.len())
+                .map(|bytes| thread.write_memory(received.address, &bytes));
+            if !matches!(written, Some(Ok(()))) {
+                self.note_refusal(pid, SoftRefusal {
+                    kind: RefusalKind::MemoryNotWritten,
+                    target: Connection::Ip(server, Some(Protocol::Udp)),
+                });
+            }
+        }
+    }
+
+    /// Sort the IPv4 and IPv6 destinations of the call `call` that the thread
+    /// `pid` is entering (see [`Sorted`]): with `redirecting`, the protocol of
+    /// a UDP or TCP socket whose DNS destinations the loop redirects, a
+    /// destination at an endpoint that [`Tree::dns`] gave for that protocol is
+    /// a join, when its bytes are a patch in flight in the thread's process,
+    /// and otherwise known; one at port 53 is a server; and every other one is
+    /// for the checks. Without `redirecting`, every destination is for the
+    /// checks.
+    fn sort_destinations(
+        &self,
+        pid: pid_t,
+        call: &decode::Call,
+        redirecting: Option<Protocol>,
+    ) -> Sorted {
+        let mut sorted = Sorted::default();
+        let Some(protocol) = redirecting else {
+            sorted.others = call.destinations().collect();
+            return sorted;
+        };
+        if call.destination_bytes().iter().any(|original| {
+            original.destination.port() == DNS_PORT
+                || self
+                    .endpoints
+                    .contains_key(&(protocol, original.destination))
+        }) {
+            sorted.process = sys::thread_group(pid).ok();
+        }
+        for original in call.destination_bytes() {
+            let destination = original.destination;
+            if let Some(server) = self.endpoints.get(&(protocol, destination)).copied() {
+                if sorted.process.is_some_and(|group| {
+                    self.patches.holds(group, original.address, &original.bytes)
+                }) {
+                    sorted.joins.push((original.clone(), server));
+                } else {
+                    sorted.known.push((destination, server));
+                }
+            } else if destination.port() == DNS_PORT {
+                sorted.servers.push(original.clone());
+            } else {
+                sorted.others.push(destination);
+            }
+        }
+        sorted
+    }
+
+    /// Check the destinations `others` of the network call `call` that the
+    /// thread `pid` is entering, with the `registers` that the loop read at its
+    /// seccomp stop, on its socket `fd` as [`Tree::inspect`] gave it, in
+    /// [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`]: every destination
+    /// of the call that the loop does not redirect, with a destination that
+    /// could not be read and the unspecified family (see
+    /// [`Tree::check_network`]). Return `Err` when the call was denied.
+    fn check_others(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+        others: &[SocketAddr],
+        (fd, inspected): (c_int, &Result<(OwnedFd, Protocol), String>),
+    ) -> Result<(), Denied> {
         let protocol = inspected.as_ref().ok().map(|(_, protocol)| *protocol);
         let name = call.name();
+        let first = others.first().copied();
         let allow = match &self.network {
-            NetworkAccess::AllowAll => return Ok(None),
+            NetworkAccess::AllowAll => return Ok(()),
             NetworkAccess::Deny => None,
             NetworkAccess::Allow(list) => Some(Arc::clone(list)),
         };
@@ -1542,36 +2156,68 @@ impl<'a> Tree<'a> {
             );
             return Err(Denied);
         }
-        if let Some(problem) = unread {
+        if let Some(detail) = call.unread_destination() {
             let reason = DenialReason::UnreadDestination {
-                detail: problem.to_owned(),
+                detail: detail.to_owned(),
             };
             self.deny(pid, Some(registers), name, protocol, None, reason);
             return Err(Denied);
         }
-        if unspecified {
+        if call.unspecified_family() {
             let reason = DenialReason::UnspecifiedFamily;
             self.deny(pid, Some(registers), name, protocol, None, reason);
             return Err(Denied);
         }
         let Some(list) = allow else {
-            return Ok(None);
+            return Ok(());
         };
+        if others.is_empty() {
+            return Ok(());
+        }
         let (socket, protocol) = match inspected {
-            Ok(inspected) => inspected,
+            Ok((socket, protocol)) => (socket, *protocol),
             Err(detail) => {
-                let reason = DenialReason::UninspectableSocket { detail };
+                let reason = DenialReason::UninspectableSocket {
+                    detail: detail.clone(),
+                };
                 self.deny(pid, Some(registers), name, None, first, reason);
                 return Err(Denied);
             },
         };
+        self.check_list(
+            pid,
+            registers,
+            call,
+            (&list, others),
+            (fd, socket),
+            protocol,
+        )
+    }
+
+    /// Check the network call `call` that the thread `pid` is entering, with the
+    /// `registers` that the loop read at its seccomp stop, against `list`, on
+    /// its socket `fd`, of `protocol`, through its copy (see
+    /// [`Tree::check_network`]): deny it unless the list allows every one of
+    /// `destinations`, and shut the socket of a UDP `connect` that the list
+    /// allows only as glibc's probe down for writing, or deny it when that
+    /// fails.
+    fn check_list(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+        (list, destinations): (&LiveAllowList, &[SocketAddr]),
+        (fd, socket): (c_int, &OwnedFd),
+        protocol: Protocol,
+    ) -> Result<(), Denied> {
+        let name = call.name();
         let kind = if name == "connect" {
             CallKind::Connect
         } else {
             CallKind::Send
         };
         let mut probe = false;
-        for destination in call.destinations() {
+        for &destination in destinations {
             match list.matches(kind, Some(protocol), destination) {
                 Some(AllowMatch::Exact) => {},
                 Some(AllowMatch::Probe) => probe = true,
@@ -1593,13 +2239,181 @@ impl<'a> Tree<'a> {
         // sends nothing, since later sends on a connected socket are not
         // stopped. Shutting it down for writing before the call runs leaves no
         // window for another thread; if that fails, the call is denied.
-        if probe && let Err(error) = sys::stop_sending(&socket) {
+        if probe && let Err(error) = sys::stop_sending(socket) {
             let detail = format!("could not stop descriptor {fd} from sending: {error}");
             let reason = DenialReason::UninspectableSocket { detail };
+            let first = destinations.first().copied();
             self.deny(pid, Some(registers), name, Some(protocol), first, reason);
             return Err(Denied);
         }
-        Ok(Some((socket, protocol)))
+        Ok(())
+    }
+
+    /// Redirect each of the sorted `servers` (see [`Sorted`]), a port 53
+    /// destination of the call `call` on a socket of `protocol`, UDP or TCP,
+    /// that the thread `pid` is entering, with the `registers` that the loop
+    /// read at its seccomp stop: for each, ask the request's [`DnsRedirect`] for the
+    /// endpoint of `protocol` and the original server, and patch the socket
+    /// address in the thread's memory, through the table of patches, with the
+    /// endpoint's address and port, keeping its family, its length and the flow
+    /// information of an IPv6 address, with a zero scope
+    /// ([`decode::redirected_bytes`]). This is the socket address of `connect`
+    /// and `sendto`, the `msg_name` of `sendmsg`, and the `msg_name` of each
+    /// message of `sendmmsg` to port 53. An IPv4-mapped server in an IPv6
+    /// socket address is a server of the IPv6 family. Calls that name the same
+    /// bytes at once, from one thread or several, share one patch with the same
+    /// endpoint (see [`Patches::apply`]); each of `joins`, a destination whose
+    /// bytes are already such a patch in flight, with its original server,
+    /// counts as one more user of it, since its call read the endpoint that
+    /// another call wrote. The redirected destinations then run unchecked by
+    /// the allow-list, and are not denied in [`NetworkAccess::Deny`]; the
+    /// call's connections name the original servers, and the peer of a
+    /// `connect` must be the endpoint (see [`Tree::check_peer`]).
+    ///
+    /// When a destination has no endpoint, or its patch cannot be written or
+    /// shared, the whole call is refused softly (see [`Tree::refuse`]), with
+    /// [`RefusalKind::NoEndpoint`] or [`RefusalKind::MemoryNotWritten`], after
+    /// every patch that it already made is released, so that a call to port 53
+    /// never runs without its redirect.
+    fn redirect(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &decode::Call,
+        protocol: Protocol,
+        sorted: &Sorted,
+    ) -> Result<Vec<Redirect>, Denied> {
+        let name = call.name();
+        let process = sorted.process;
+        let mut redirects =
+            Vec::with_capacity(sorted.servers.len().saturating_add(sorted.joins.len()));
+        let planned = sorted
+            .servers
+            .iter()
+            .map(|original| (original, original.destination, None))
+            .chain(
+                sorted
+                    .joins
+                    .iter()
+                    .map(|(original, server)| (original, *server, Some(original.destination))),
+            );
+        for (original, server, joined) in planned {
+            let target = Connection::Ip(server, Some(protocol));
+            let endpoint = match joined {
+                Some(endpoint) => Some(endpoint),
+                None => {
+                    self.dns
+                        .as_ref()
+                        .and_then(|dns| dns.endpoint(protocol, server))
+                },
+            };
+            let Some(endpoint) = endpoint else {
+                self.undo_redirects(pid, &redirects);
+                self.refuse(pid, registers, name, RefusalKind::NoEndpoint, target);
+                return Err(Denied);
+            };
+            // A shared patch writes the bytes that are already in place.
+            let bytes = if joined.is_some() {
+                Some(original.bytes.clone())
+            } else {
+                decode::redirected_bytes(&original.bytes, endpoint)
+            };
+            let address = original.address;
+            let applied = match (bytes, process) {
+                (Some(bytes), Some(process)) => {
+                    self.patches
+                        .apply(process, &sys::Thread(pid), address, &bytes)
+                        .ok()
+                        .map(|()| {
+                            Redirect {
+                                process,
+                                address,
+                                server,
+                                endpoint,
+                            }
+                        })
+                },
+                _ => None,
+            };
+            let Some(redirect) = applied else {
+                self.undo_redirects(pid, &redirects);
+                self.refuse(pid, registers, name, RefusalKind::MemoryNotWritten, target);
+                return Err(Denied);
+            };
+            redirects.push(redirect);
+        }
+        for redirect in &redirects {
+            self.endpoints
+                .insert((protocol, redirect.endpoint), redirect.server);
+        }
+        Ok(redirects)
+    }
+
+    /// Release, last first, the patches `redirects` that the call that the
+    /// thread `pid` is entering made, because the call does not run: the
+    /// original bytes come back when no other call shares a patch. A release
+    /// that fails changes nothing more, and a change that it finds denies
+    /// nothing, since the call does not run.
+    fn undo_redirects(
+        &mut self,
+        pid: pid_t,
+        redirects: &[Redirect],
+    ) {
+        for redirect in redirects.iter().rev() {
+            drop(
+                self.patches
+                    .release(redirect.process, &sys::Thread(pid), redirect.address),
+            );
+        }
+    }
+
+    /// Refuse softly the network call `system_call` to `target` that the thread
+    /// `pid` is entering, with the `registers` that the loop read at its seccomp
+    /// stop, for the reason `kind`: skip the call, so that it returns
+    /// `ECONNREFUSED` without running, and the command goes on, as a resolver
+    /// moves to its next server; note the refusal in the outcome, and with the
+    /// process tree also attribute it to the program that the thread's process
+    /// runs. Nothing is denied and nothing is killed, unless the registers
+    /// cannot be written, which would let the call run: in
+    /// [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`] the call is then
+    /// denied as [`DenialReason::UninspectableSocket`] (see [`Tree::report`]).
+    fn refuse(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        system_call: &str,
+        kind: RefusalKind,
+        target: Connection,
+    ) {
+        if let Err(error) = skip(pid, registers, libc::ECONNREFUSED) {
+            if self.checks() {
+                let (protocol, destination) = match &target {
+                    Connection::Ip(destination, protocol) => (*protocol, Some(*destination)),
+                    Connection::UnixPath(_) | Connection::UnixAbstract(_) => (None, None),
+                };
+                let detail = format!("could not refuse the call softly: {error}");
+                let reason = DenialReason::UninspectableSocket { detail };
+                self.report(pid, system_call, protocol, destination, None, reason);
+            }
+            return;
+        }
+        self.note_refusal(pid, SoftRefusal { kind, target });
+    }
+
+    /// Note the soft refusal `refusal` of a call of the thread `pid` in the
+    /// outcome, and with the process tree also attribute it to the program that
+    /// the thread's process runs.
+    fn note_refusal(
+        &mut self,
+        pid: pid_t,
+        refusal: SoftRefusal,
+    ) {
+        if let Some(caller) = self.current(pid)
+            && let Some(processes) = self.processes.as_mut()
+        {
+            processes.refuse(caller, refusal.clone());
+        }
+        self.outcome.refusals.insert(refusal);
     }
 
     /// Inspect the socket `fd` of the thread `pid`: copy it into this process
@@ -1747,6 +2561,13 @@ impl<'a> Tree<'a> {
                 self.created(pid, message_pid(message)?, event)?;
             },
             libc::PTRACE_EVENT_EXEC => {
+                // The memory of the former program is gone, and the patches in it
+                // with it, and so is a receive call of the former leader, whose
+                // buffers it named.
+                self.patches.forget(pid);
+                if let Some(tracee) = self.tracees.get_mut(&pid) {
+                    tracee.receive = None;
+                }
                 // A thread other than the leader that runs `exec` takes over the
                 // leader's ID, and its former ID disappears without an exit. The
                 // live set never held that ID, so nothing has signaled it. The
@@ -1973,13 +2794,8 @@ impl<'a> Tree<'a> {
         // When the registers cannot be read or written, the call still does not
         // run: the loop does not resume the thread, and the kernel runs no call
         // for a thread that the `SIGKILL` of the escalation reaches at this stop.
-        if let Some(mut registers) = registers {
-            // A call number of -1 makes the kernel skip the call, which then
-            // returns the value of `rax`.
-            registers.orig_rax = c_ulong::MAX;
-            registers.rax =
-                u64::from_ne_bytes(i64::from(libc::EACCES).wrapping_neg().to_ne_bytes());
-            drop(sys::set_registers(pid, &registers));
+        if let Some(registers) = registers {
+            drop(skip(pid, registers, libc::EACCES));
         }
         self.report(pid, system_call, protocol, destination, None, reason);
     }
@@ -2091,9 +2907,110 @@ const fn arguments(registers: &libc::user_regs_struct) -> decode::Arguments {
     ]
 }
 
+/// The size of `struct sockaddr_storage`, to which the kernel cuts a longer
+/// `msg_namelen` of `sendmsg` and `sendmmsg`.
+const NAME_LIMIT: usize = 128;
+/// The size of the start of `struct msghdr` that holds `msg_name`, a pointer,
+/// and then `msg_namelen`.
+const MESSAGE_NAME_SIZE: usize = 12;
+/// The size of `struct mmsghdr`, the elements of the array of `sendmmsg`.
+const MMSGHDR_SIZE: u64 = 64;
+/// The most messages that one `sendmmsg` sends, `UIO_MAXIOV`.
+const MOST_MESSAGES: u64 = 1024;
+
+/// The range in the memory of the thread, which `inspect` reads, of each
+/// socket address that the network call `name`, with the argument
+/// `registers`, names, as its address and its length as the call gives it,
+/// whatever the bytes decode as: the address and `addrlen` of `connect` and of
+/// a `sendto` with an address, the `msg_name` and `msg_namelen` of `sendmsg`,
+/// and of each message of `sendmmsg`, cut to [`MOST_MESSAGES`]; the kernel
+/// reads at most [`NAME_LIMIT`] bytes of a `msg_name`, so its length is cut
+/// there. A null `msg_name`, and a header that cannot be read, name nothing;
+/// any other call names nothing.
+fn named_ranges(
+    name: &str,
+    registers: &libc::user_regs_struct,
+    inspect: &(impl decode::Inspect + ?Sized),
+) -> Vec<(u64, usize)> {
+    let [_, second, third, _, fifth, sixth] = arguments(registers);
+    let low = |value: u64| usize::try_from(value & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+    let message = |header: u64| -> Option<(u64, usize)> {
+        let mut bytes = [0_u8; MESSAGE_NAME_SIZE];
+        if inspect.memory(header, &mut bytes).ok()? != MESSAGE_NAME_SIZE {
+            return None;
+        }
+        let pointer = u64::from_ne_bytes(bytes.get(..8)?.try_into().ok()?);
+        let length = u32::from_ne_bytes(bytes.get(8..MESSAGE_NAME_SIZE)?.try_into().ok()?);
+        (pointer != 0).then(|| (pointer, low(u64::from(length)).min(NAME_LIMIT)))
+    };
+    match name {
+        "connect" => vec![(second, low(third))],
+        "sendto" if fifth != 0 => vec![(fifth, low(sixth))],
+        "sendmsg" => message(second).into_iter().collect(),
+        "sendmmsg" => {
+            (0..(third & u64::from(u32::MAX)).min(MOST_MESSAGES))
+                .filter_map(|index| {
+                    index
+                        .checked_mul(MMSGHDR_SIZE)
+                        .and_then(|offset| second.checked_add(offset))
+                        .and_then(&message)
+                })
+                .collect()
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The IPv4 or IPv6 address and port that the socket address `bytes` names,
+/// or `None` for another family or bytes too short for theirs.
+fn ip_socket_address(bytes: &[u8]) -> Option<SocketAddr> {
+    let family = c_int::from(u16::from_ne_bytes(bytes.get(..2)?.try_into().ok()?));
+    let port = u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?);
+    match family {
+        libc::AF_INET => {
+            let address: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
+            Some(SocketAddr::from((address, port)))
+        },
+        libc::AF_INET6 => {
+            let address: [u8; 16] = bytes.get(8..24)?.try_into().ok()?;
+            Some(SocketAddr::from((address, port)))
+        },
+        _ => None,
+    }
+}
+
+/// The address `server` in the family of `source`: itself in the same family,
+/// an IPv4 server mapped into IPv6 for an IPv6 source, and an IPv4-mapped IPv6
+/// server as IPv4 for an IPv4 source; `None` for any other IPv6 server and an
+/// IPv4 source.
+fn in_family(
+    server: SocketAddr,
+    source: SocketAddr,
+) -> Option<SocketAddr> {
+    match (server, source) {
+        (SocketAddr::V4(_), SocketAddr::V4(_)) | (SocketAddr::V6(_), SocketAddr::V6(_)) => {
+            Some(server)
+        },
+        (SocketAddr::V4(server), SocketAddr::V6(_)) => {
+            Some(SocketAddr::from((
+                server.ip().to_ipv6_mapped(),
+                server.port(),
+            )))
+        },
+        (SocketAddr::V6(server), SocketAddr::V4(_)) => {
+            server
+                .ip()
+                .to_ipv4_mapped()
+                .map(|address| SocketAddr::from((address, server.port())))
+        },
+    }
+}
+
 /// Follow the tree whose first process is `root` until all of it has exited, and
 /// with `tree`, the request that the first process runs, keep its process tree;
-/// check the tree's IPv4 and IPv6 network calls as `network` says.
+/// check the tree's IPv4 and IPv6 network calls as `network` says, and with
+/// `dns`, redirect its `connect`, `sendto`, `sendmsg` and `sendmmsg` calls to
+/// port 53 to the DNS endpoints that it gives.
 ///
 /// `root` must be a resumed tracee, and the only child, of the calling thread.
 /// Until `escalation` is set, the loop follows the tree in full, also during the
@@ -2112,9 +3029,13 @@ pub(crate) fn follow(
     escalation: &Escalation,
     tree: Option<&RunRequest>,
     network: &NetworkAccess,
+    dns: Option<Arc<dyn DnsRedirect>>,
+    refused_sockets: BTreeSet<AbsolutePath>,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
     followed.network = network.clone();
+    followed.dns = dns;
+    followed.refused_sockets = refused_sockets;
     if let Some(request) = tree {
         followed.keep_processes(request);
     }
@@ -2389,6 +3310,8 @@ mod tests {
             tree: false,
             terminal: false,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
         }
     }
 
@@ -3931,5 +4854,88 @@ mod tests {
         assert_eq!(call(x32, bit + 538, 0), Some("sendmmsg"));
         assert_eq!(call(x32, bit + 39, 0), None);
         assert_eq!(call(filter::DATA_TRACKED, 42, 0), None);
+    }
+
+    /// A run whose redirect gave no UDP endpoint, as one that redirected
+    /// nothing or only TCP, makes no pending receive call; once it has a UDP
+    /// endpoint, receives wait for their exit, and a source at that endpoint,
+    /// also mapped into IPv6, names the endpoint's server, while another port
+    /// or a TCP endpoint names nothing.
+    #[test]
+    fn receives_wait_for_their_exit_only_once_the_run_has_a_udp_endpoint() {
+        const FIRST: pid_t = 5_000_011;
+        let live = LiveProcesses::default();
+        let escalation = Escalation::new().unwrap();
+        let mut tree = Tree::new(FIRST, &live, &escalation).unwrap();
+        let endpoint: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let server: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        assert!(!tree.awaits_receives());
+        tree.endpoints.insert((Protocol::Tcp, endpoint), server);
+        assert!(!tree.awaits_receives());
+        assert_eq!(tree.udp_server(endpoint), None);
+        tree.endpoints.insert((Protocol::Udp, endpoint), server);
+        assert!(tree.awaits_receives());
+        assert_eq!(tree.udp_server(endpoint), Some(server));
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:5353".parse().unwrap();
+        assert_eq!(tree.udp_server(mapped), Some(server));
+        let other: SocketAddr = "127.0.0.1:5354".parse().unwrap();
+        assert_eq!(tree.udp_server(other), None);
+    }
+
+    /// A server is written in the family of the source that it replaces.
+    #[test]
+    fn a_server_is_written_in_the_family_of_the_source() {
+        let v4: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:53".parse().unwrap();
+        let source_v4: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let source_v6: SocketAddr = "[::1]:9".parse().unwrap();
+        assert_eq!(in_family(v4, source_v4), Some(v4));
+        assert_eq!(in_family(v6, source_v6), Some(v6));
+        assert_eq!(in_family(v4, source_v6), Some(mapped));
+        assert_eq!(in_family(mapped, source_v4), Some(v4));
+        assert_eq!(in_family(v6, source_v4), None);
+    }
+
+    /// The original bytes of a patch name an IPv4 or IPv6 address and port;
+    /// another family or too few bytes name none.
+    #[test]
+    fn socket_address_bytes_name_their_address() {
+        let mut v4 = vec![0_u8; 16];
+        v4[..2].copy_from_slice(&u16::try_from(libc::AF_INET).unwrap().to_ne_bytes());
+        v4[2..4].copy_from_slice(&53_u16.to_be_bytes());
+        v4[4..8].copy_from_slice(&[192, 0, 2, 1]);
+        assert_eq!(
+            ip_socket_address(&v4),
+            Some("192.0.2.1:53".parse().unwrap())
+        );
+        let mut v6 = vec![0_u8; 28];
+        v6[..2].copy_from_slice(&u16::try_from(libc::AF_INET6).unwrap().to_ne_bytes());
+        v6[2..4].copy_from_slice(&53_u16.to_be_bytes());
+        v6[23] = 1;
+        assert_eq!(ip_socket_address(&v6), Some("[::1]:53".parse().unwrap()));
+        assert_eq!(ip_socket_address(&v4[..6]), None);
+        let mut unix = v4.clone();
+        unix[..2].copy_from_slice(&u16::try_from(libc::AF_UNIX).unwrap().to_ne_bytes());
+        assert_eq!(ip_socket_address(&unix), None);
+    }
+
+    /// `connect` and a `sendto` with an address name the range of their
+    /// argument, whatever it holds; a `sendto` without one, and any other
+    /// call, name none.
+    #[test]
+    fn calls_name_the_range_of_their_socket_address() {
+        // SAFETY: all zero bytes are valid registers.
+        let mut registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+        registers.rsi = 0x1000;
+        registers.rdx = 16;
+        registers.r8 = 0x2000;
+        registers.r9 = 0x1_0000_0080;
+        let thread = sys::Thread(0);
+        assert_eq!(named_ranges("connect", &registers, &thread), [(0x1000, 16)]);
+        assert_eq!(named_ranges("sendto", &registers, &thread), [(0x2000, 128)]);
+        registers.r8 = 0;
+        assert_eq!(named_ranges("sendto", &registers, &thread), []);
+        assert_eq!(named_ranges("openat", &registers, &thread), []);
     }
 }

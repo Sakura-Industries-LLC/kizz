@@ -42,11 +42,11 @@ use std::{
 
 use kizz_store::{
     AccessBits, BuildId, Change, ChangedInput, ChangedRead, ContentHash, Difference, EnvChange,
-    FetchExplanation, LastWriter, ModuleChange, ModuleChangeKind, ModuleHash, ModuleName,
-    Observation, PathKey, PositionKey, Reason, SelfInflicted, StepKey, StepPosition,
+    FetchExplanation, LastWriter, LookupsRecord, ModuleChange, ModuleChangeKind, ModuleHash,
+    ModuleName, Observation, PathKey, PositionKey, Reason, SelfInflicted, StepKey, StepPosition,
     StepSpecRecord, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, Writer, WrittenBy,
 };
-use kizz_trace::AbsolutePath;
+use kizz_trace::{AbsolutePath, SoftRefusal};
 
 use crate::runtime::{ProgramHash, ProgramParts, TaskProgram};
 
@@ -157,6 +157,14 @@ pub struct StepDecision {
     /// Whether the tracer denied a network call of the command in its run of this
     /// decision, so the step's status is `denied` and the run stored no record.
     pub denied: bool,
+    /// The names that the command looked up through its intercepted DNS in its
+    /// run of this decision, as its record keeps them, with the lookups past the
+    /// cap; `None` for a step from the cache, and for a run that looked none up.
+    /// Live output only: `--verbose` prints them under the step's line.
+    pub lookups: Option<LookupsRecord>,
+    /// The calls of the command that the tracer refused softly in its run of this
+    /// decision; empty for a step from the cache. Live data, never stored.
+    pub refusals: BTreeSet<SoftRefusal>,
 }
 
 /// A file that a run rewrote itself after it first read it, with the access kinds

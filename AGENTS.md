@@ -33,6 +33,8 @@ If a seccomp filter refuses calls before kizz's tracer sees them, `KIZZ_TEST_SKI
 
 * Every Rust source file, `build.rs` and tests included, starts with this header, above any `//!` documentation:
   `// Copyright (c) 2026 Sakura Industries LLC.`, then `//`, then `// SPDX-License-Identifier: AGPL-3.0-only`.
+* Every file under `stdlib/` is licensed under Apache-2.0, not AGPL-3.0-only,
+  so it starts with `# Copyright (c) 2026 Sakura Industries LLC.`, then `#`, then `# SPDX-License-Identifier: Apache-2.0`.
 * Add spelling words only by appending lines to `.config/dictionaries/project.dic`, one canonical form per line.
   Never sort or rewrite the file by hand; the build task sorts it and removes duplicates.
 * Tests never use the real cache: every test that runs the engine

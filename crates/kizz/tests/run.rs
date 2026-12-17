@@ -1135,6 +1135,7 @@ fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
             "kind": "ip",
             "address": address.to_string(),
             "protocol": "tcp",
+            "hosts": [],
         });
         assert!(
             connections.contains(&&expected),
@@ -1159,6 +1160,7 @@ fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
         "kind": "ip",
         "address": address.to_string(),
         "protocol": null,
+        "hosts": [],
     });
     assert!(
         report_connections(&report).contains(&&expected),

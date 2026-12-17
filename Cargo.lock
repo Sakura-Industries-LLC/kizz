@@ -2064,6 +2064,7 @@ name = "kizz-trace"
 version = "0.0.4"
 dependencies = [
  "blake3",
+ "dashmap",
  "thiserror",
 ]
 

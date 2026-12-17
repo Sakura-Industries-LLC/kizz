@@ -105,6 +105,18 @@ a {
     min-width: 0;
 }
 
+.diagram {
+    margin: 1.25rem 0;
+}
+
+.content img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+}
+
 code,
 pre {
     font-family: ui-monospace, monospace;

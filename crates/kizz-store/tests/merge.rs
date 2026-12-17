@@ -173,6 +173,7 @@ fn step(
         total_runs: n,
         cumulative_run_time: n,
         total_hits: n,
+        lookups: None,
     }
 }
 

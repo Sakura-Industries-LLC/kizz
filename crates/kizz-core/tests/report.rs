@@ -48,10 +48,14 @@ use kizz_core::{
     ChangedField, CommandInput, CommandOutcome, Execution, InputFacts, InputKind, JSON_FIELDS,
     Report, ReportFormat, ReportMode, TaskProgramInput,
 };
-use kizz_store::{FetchDecision, FetchExplanation, FetchKind};
+use kizz_store::{
+    FetchDecision, FetchExplanation, FetchKind, LookupAddress, LookupRefusal, LookupsRecord,
+    NameLookup,
+};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Connection, DenialReason, IncompleteReason, NetworkDenial,
-    Observations, Outcome, Process, ProcessTree, Program, Protocol, Termination, TraceError,
+    Observations, Outcome, Process, ProcessTree, Program, Protocol, RefusalKind, SoftRefusal,
+    Termination, TraceError,
 };
 use serde::de::{DeserializeSeed, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
@@ -198,7 +202,38 @@ fn compiler(reversed: bool) -> TestResult<Program> {
     .into_iter()
     .collect();
     compiler.unknown_system_calls = BTreeSet::from([335]);
+    compiler.refusals = BTreeSet::from([SoftRefusal {
+        kind: RefusalKind::EncryptedDns,
+        target: Connection::Ip("192.0.2.1:853".parse()?, Some(Protocol::Tcp)),
+    }]);
     Ok(compiler)
+}
+
+/// The names that the full fixture's first command looked up: `cc.example`
+/// twice, answered with the address of the compiler's IP connection, and
+/// `evil.example`, refused as unlisted, with three lookups past the cap of the
+/// record; in reverse order when `reversed` is set.
+fn full_lookups(reversed: bool) -> TestResult<LookupsRecord> {
+    Ok(LookupsRecord {
+        names: ordered(
+            vec![
+                NameLookup {
+                    name: "cc.example".to_owned(),
+                    count: 2,
+                    addresses: vec![LookupAddress("127.0.0.1".parse()?)],
+                    refused: None,
+                },
+                NameLookup {
+                    name: "evil.example".to_owned(),
+                    count: 1,
+                    addresses: Vec::new(),
+                    refused: Some(LookupRefusal::Unlisted),
+                },
+            ],
+            reversed,
+        ),
+        omitted: 3,
+    })
 }
 
 /// The process tree of the full fixture's first command, with its processes and
@@ -297,6 +332,7 @@ fn full_fixture(reversed: bool) -> TestResult<(Vec<CommandInput>, Option<TaskPro
                     ],
                     reversed,
                 )?,
+                lookups: Some(full_lookups(reversed)?),
             },
         },
         CommandInput {
@@ -321,6 +357,7 @@ fn full_fixture(reversed: bool) -> TestResult<(Vec<CommandInput>, Option<TaskPro
                     ],
                     reversed,
                 )?,
+                lookups: None,
             },
         },
         CommandInput {
@@ -331,6 +368,7 @@ fn full_fixture(reversed: bool) -> TestResult<(Vec<CommandInput>, Option<TaskPro
                 outcome: CommandOutcome::Failed("cannot trace: ptrace failed".to_owned()),
                 tree: None,
                 lookup: Observations::new(),
+                lookups: None,
             },
         },
     ];
@@ -476,6 +514,7 @@ fn execute_fixture(reversed: bool) -> TestResult<Vec<CommandInput>> {
                 ],
                 reversed,
             )?,
+            lookups: None,
         },
     }])
 }
@@ -529,6 +568,7 @@ fn escapes_fixture() -> TestResult<(Vec<CommandInput>, Option<TaskProgramInput>)
                     processes: vec![process(1, 10, None, vec![tool], Termination::Exited(0))],
                 }),
                 lookup: Observations::new(),
+                lookups: None,
             },
         },
         CommandInput {
@@ -542,6 +582,7 @@ fn escapes_fixture() -> TestResult<(Vec<CommandInput>, Option<TaskProgramInput>)
                     &[(b"/bin/miss\xe2\x80\xa8ing", AccessKind::Probe, "ENOENT")],
                     false,
                 )?,
+                lookups: None,
             },
         },
     ];
@@ -605,6 +646,7 @@ fn denied_fixture(denial: NetworkDenial) -> TestResult<Vec<CommandInput>> {
                 outcome: CommandOutcome::Signaled(9),
                 tree: Some(ProcessTree { processes }),
                 lookup: Observations::new(),
+                lookups: None,
             },
         },
         CommandInput {
@@ -723,6 +765,12 @@ command 1: sh build.sh 'two words' '' 'caf�'
     probe       `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678; last written by something outside kizz
     list+write  `/work/src`: entries changed: + `c`, - `a`; last written by this command on its previous run
       re-ran because `/work/src` changed; this command writes that file and also reads it
+  names looked up:
+    cc.example: 127.0.0.1 (2 lookups)
+    evil.example: refused, unlisted
+    +3 more lookups of names past the first 1024
+  refused softly:
+    ip TCP 192.0.2.1:853: encrypted DNS
   process 1, pid 100, signaled with 15
     program /bin/sh: sh build.sh 'two words' '' 'caf�'
       read:
@@ -749,7 +797,7 @@ command 1: sh build.sh 'two words' '' 'caf�'
         xattr:
           /work/main.c: ENODATA
         connections:
-          ip TCP 127.0.0.1:80
+          ip TCP 127.0.0.1:80 (cc.example)
           unix /run/cc.sock
       program /usr/bin/ld: ld -o 'hello world'
         read:
@@ -836,6 +884,12 @@ command 1: sh build.sh 'two words' '' 'caf�'
     probe       `/run/.containerenv`: metadata only, not read, so not hashed: inode 1234 → 5678; last written by something outside kizz
     list+write  `/work/src`: entries changed: + `c`, - `a`; last written by this command on its previous run
       re-ran because `/work/src` changed; this command writes that file and also reads it
+  names looked up:
+    cc.example: 127.0.0.1 (2 lookups)
+    evil.example: refused, unlisted
+    +3 more lookups of names past the first 1024
+  refused softly:
+    ip TCP 192.0.2.1:853: encrypted DNS
 
 command 2: cc --version
   program: /usr/bin/cc
@@ -898,7 +952,7 @@ exec:
 xattr:
   /work/main.c: ENODATA
 connections:
-  ip TCP 127.0.0.1:80
+  ip TCP 127.0.0.1:80 (cc.example)
   unix /run/cc.sock
   abstract cc-lock
 ";
@@ -1010,6 +1064,31 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
           "retyped": [],
           "writer": "this command on its previous run",
           "self_inflicted": true
+        }
+      ],
+      "lookups": [
+        {
+          "name": "cc.example",
+          "count": 2,
+          "addresses": [
+            "127.0.0.1"
+          ],
+          "result": "answered",
+          "reason": null
+        },
+        {
+          "name": "evil.example",
+          "count": 1,
+          "addresses": [],
+          "result": "refused",
+          "reason": "unlisted"
+        }
+      ],
+      "lookups_omitted": 3,
+      "refusals": [
+        {
+          "kind": "encrypted_dns",
+          "target": "192.0.2.1:853"
         }
       ],
       "processes": [
@@ -1155,7 +1234,10 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
                 {
                   "kind": "ip",
                   "address": "127.0.0.1:80",
-                  "protocol": "tcp"
+                  "protocol": "tcp",
+                  "hosts": [
+                    "cc.example"
+                  ]
                 },
                 {
                   "kind": "unix",
@@ -1264,6 +1346,9 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
       "denial": null,
       "incomplete": [],
       "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": [],
       "processes": []
     },
     {
@@ -1282,6 +1367,9 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
       "denial": null,
       "incomplete": [],
       "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": [],
       "processes": [
         {
           "id": 4,
@@ -1342,6 +1430,9 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
         }
       ],
       "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": [],
       "processes": [
         {
           "id": 5,
@@ -1543,6 +1634,31 @@ const FULL_COMPACT_JSON: &str = r#"{
           "writer": "this command on its previous run",
           "self_inflicted": true
         }
+      ],
+      "lookups": [
+        {
+          "name": "cc.example",
+          "count": 2,
+          "addresses": [
+            "127.0.0.1"
+          ],
+          "result": "answered",
+          "reason": null
+        },
+        {
+          "name": "evil.example",
+          "count": 1,
+          "addresses": [],
+          "result": "refused",
+          "reason": "unlisted"
+        }
+      ],
+      "lookups_omitted": 3,
+      "refusals": [
+        {
+          "kind": "encrypted_dns",
+          "target": "192.0.2.1:853"
+        }
       ]
     },
     {
@@ -1560,7 +1676,10 @@ const FULL_COMPACT_JSON: &str = r#"{
       "complete": null,
       "denial": null,
       "incomplete": [],
-      "changed_inputs": []
+      "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": []
     },
     {
       "argv": [
@@ -1577,7 +1696,10 @@ const FULL_COMPACT_JSON: &str = r#"{
       "complete": true,
       "denial": null,
       "incomplete": [],
-      "changed_inputs": []
+      "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": []
     },
     {
       "argv": [
@@ -1599,7 +1721,10 @@ const FULL_COMPACT_JSON: &str = r#"{
           "number": null
         }
       ],
-      "changed_inputs": []
+      "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": []
     }
   ],
   "task_program": {
@@ -1798,7 +1923,10 @@ const FULL_COMPACT_JSON: &str = r#"{
     {
       "kind": "ip",
       "address": "127.0.0.1:80",
-      "protocol": "tcp"
+      "protocol": "tcp",
+      "hosts": [
+        "cc.example"
+      ]
     },
     {
       "kind": "unix",
@@ -1907,6 +2035,9 @@ const EXECUTE_HIERARCHICAL_JSON: &str = r#"{
       "denial": null,
       "incomplete": [],
       "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": [],
       "processes": [
         {
           "id": 1,
@@ -2053,7 +2184,10 @@ const EXECUTE_COMPACT_JSON: &str = r#"{
       "complete": true,
       "denial": null,
       "incomplete": [],
-      "changed_inputs": []
+      "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": []
     }
   ],
   "task_program": null,
@@ -2246,6 +2380,9 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
         }
       ],
       "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": [],
       "processes": [
         {
           "id": 1,
@@ -2344,6 +2481,9 @@ const ESCAPES_HIERARCHICAL_JSON: &str = r#"{
       "denial": null,
       "incomplete": [],
       "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": [],
       "processes": [
         {
           "id": 2,
@@ -2437,7 +2577,10 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
           "number": null
         }
       ],
-      "changed_inputs": []
+      "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": []
     },
     {
       "argv": [
@@ -2453,7 +2596,10 @@ const ESCAPES_COMPACT_JSON: &str = r#"{
       "complete": true,
       "denial": null,
       "incomplete": [],
-      "changed_inputs": []
+      "changed_inputs": [],
+      "lookups": [],
+      "lookups_omitted": 0,
+      "refusals": []
     }
   ],
   "task_program": {
@@ -2864,7 +3010,9 @@ fn add_observations(
 
 /// A JSON connection as text shows it: its kind, then the protocol of an IP
 /// connection when it is known, as text names it (`TCP` for `tcp`, `UDP` for
-/// `udp`), then its address, path or name, escaped as [`escaped`] escapes it.
+/// `udp`), then its address, path or name, escaped as [`escaped`] escapes it,
+/// then the `hosts` of an IP connection in parentheses, separated by `, `, when
+/// it has any.
 fn connection_line(connection: &Value) -> TestResult<String> {
     let kind = string(member(connection, "kind")?)?;
     let target = ["address", "path", "name"]
@@ -2881,7 +3029,21 @@ fn connection_line(connection: &Value) -> TestResult<String> {
             }
         },
     };
-    Ok(format!("{kind} {protocol}{}", escaped(string(target)?)))
+    let hosts: Vec<String> = match connection.get("hosts") {
+        None => Vec::new(),
+        Some(_) => {
+            items(connection, "hosts")?
+                .iter()
+                .map(|host| string(host).map(escaped))
+                .collect::<TestResult<_>>()?
+        },
+    };
+    let line = format!("{kind} {protocol}{}", escaped(string(target)?));
+    Ok(if hosts.is_empty() {
+        line
+    } else {
+        format!("{line} ({})", hosts.join(", "))
+    })
 }
 
 /// Every program of every process of every command of the hierarchical JSON
@@ -3488,6 +3650,7 @@ fn one_process_command(
                 processes: vec![process(1, 10, None, vec![tool], Termination::Exited(0))],
             }),
             lookup,
+            lookups: None,
         },
     })
 }
@@ -3591,6 +3754,7 @@ fn outcomes_have_their_kinds() -> TestResult {
                     outcome,
                     tree: None,
                     lookup: Observations::new(),
+                    lookups: None,
                 },
             }],
             None,
@@ -3699,6 +3863,7 @@ fn processes_are_numbered_across_commands() -> TestResult {
                 ],
             }),
             lookup: observations(&[(b"/bin/tool", AccessKind::Probe, "ok")], false)?,
+            lookups: None,
         },
     };
     let mut second = one_process_command(&[], Observations::new())?;
@@ -3706,6 +3871,7 @@ fn processes_are_numbered_across_commands() -> TestResult {
         outcome: CommandOutcome::Exited(0),
         tree: Some(ProcessTree::default()),
         lookup: observations(&[(b"/usr/bin/tool", AccessKind::Probe, "ENOENT")], false)?,
+        lookups: None,
     };
     let report = Report::new(vec![first, cached_command()?, second], None);
     let numbering: Vec<Vec<Numbering>> = report
@@ -3790,6 +3956,7 @@ fn a_denied_command_holds_its_denial_in_every_rendering() -> TestResult {
         "protocol": null,
         "address": "127.0.0.1",
         "port": 9,
+        "hosts": [],
         "peer_address": null,
         "peer_port": null,
         "program": "/usr/bin/curl",
@@ -3851,6 +4018,7 @@ fn a_denial_shows_its_protocol_peer_and_detail() -> TestResult {
             "protocol": "udp",
             "address": "::1",
             "port": 53,
+            "hosts": [],
             "peer_address": "::1",
             "peer_port": 5353,
             "program": null,
@@ -3906,6 +4074,225 @@ fn a_report_without_a_denial_shows_none() -> TestResult {
                 "{name} {mode:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// The entries of each block of `text` whose header line is `header`, two
+/// spaces in, as a command's block shows it: the lines four spaces in that
+/// follow it, without their indentation, block after block.
+fn text_block(
+    text: &str,
+    header: &str,
+) -> Vec<Vec<String>> {
+    let mut blocks = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for line in text.lines() {
+        if line.strip_prefix("  ") == Some(header) {
+            blocks.extend(current.take());
+            current = Some(Vec::new());
+            continue;
+        }
+        match (&mut current, line.strip_prefix("    ")) {
+            (Some(entries), Some(entry)) if !entry.starts_with(' ') => {
+                entries.push(entry.to_owned());
+            },
+            _ => blocks.extend(current.take()),
+        }
+    }
+    blocks.extend(current);
+    blocks
+}
+
+/// The text of a JSON lookup's `reason`, as `kizz why` shows it.
+fn reason_text(reason: &str) -> TestResult<&'static str> {
+    Ok(match reason {
+        "unlisted" => "unlisted",
+        "network_false" => "network=False",
+        "not_an_allowed_dns_server" => "not an allowed DNS server",
+        other => return Err(format!("unknown reason {other}").into()),
+    })
+}
+
+/// The entries of the `names looked up:` block that text should show for the
+/// JSON command `command`, or `None` when it looked nothing up.
+fn json_lookup_lines(command: &Value) -> TestResult<Option<Vec<String>>> {
+    let omitted = member(command, "lookups_omitted")?
+        .as_u64()
+        .ok_or("lookups_omitted is not a number")?;
+    let lookups = items(command, "lookups")?;
+    if lookups.is_empty() && omitted == 0 {
+        return Ok(None);
+    }
+    let mut lines = Vec::new();
+    for looked_up in lookups {
+        let addresses: Vec<&str> = items(looked_up, "addresses")?
+            .iter()
+            .map(string)
+            .collect::<TestResult<_>>()?;
+        let answer = match string(member(looked_up, "result")?)? {
+            "refused" => {
+                format!(
+                    "refused, {}",
+                    reason_text(string(member(looked_up, "reason")?)?)?
+                )
+            },
+            "answered" if addresses.is_empty() => "no address".to_owned(),
+            "answered" => addresses.join(", "),
+            other => return Err(format!("unknown result {other}").into()),
+        };
+        let count = member(looked_up, "count")?
+            .as_u64()
+            .ok_or("count is not a number")?;
+        let note = if count > 1 {
+            format!("{answer} ({count} lookups)")
+        } else {
+            answer
+        };
+        lines.push(format!(
+            "{}: {note}",
+            escaped(string(member(looked_up, "name")?)?)
+        ));
+    }
+    if omitted != 0 {
+        let noun = if omitted == 1 { "lookup" } else { "lookups" };
+        lines.push(format!(
+            "+{omitted} more {noun} of names past the first 1024"
+        ));
+    }
+    Ok(Some(lines))
+}
+
+/// For every fixture and mode, the names looked up and the soft refusals of
+/// each command are the same in text and in JSON: a command that looked names
+/// up has a `names looked up:` block with each name, its answer and count, and
+/// the overflow line only when `lookups_omitted` is not 0; a command that
+/// refused calls softly has a `refused softly:` block with each target and kind.
+/// The full fixture has both, and the others neither.
+#[test]
+fn text_and_json_carry_the_same_lookups_and_refusals() -> TestResult {
+    for (name, report) in every_report()? {
+        for mode in [ReportMode::Hierarchical, ReportMode::Compact] {
+            let text = report.text(mode);
+            let json: Value = serde_json::from_str(&report.json(mode))?;
+            let commands = items(&json, "commands")?;
+            let mut expected = Vec::new();
+            let mut refusals = Vec::new();
+            for command in commands {
+                expected.extend(json_lookup_lines(command)?);
+                let refused: Vec<String> = items(command, "refusals")?
+                    .iter()
+                    .map(|refusal| {
+                        let kind = match string(member(refusal, "kind")?)? {
+                            "resolver_socket" => "resolver socket",
+                            "encrypted_dns" => "encrypted DNS",
+                            "no_endpoint" => "no DNS endpoint",
+                            "memory_not_written" => "memory not written",
+                            other => return Err(format!("unknown kind {other}").into()),
+                        };
+                        Ok(format!(
+                            "{}: {kind}",
+                            escaped(string(member(refusal, "target")?)?)
+                        ))
+                    })
+                    .collect::<TestResult<_>>()?;
+                if !refused.is_empty() {
+                    refusals.push(refused);
+                }
+            }
+            assert_eq!(
+                text_block(&text, "names looked up:"),
+                expected,
+                "{name} {mode:?}"
+            );
+            let shown = text_block(&text, "refused softly:");
+            assert_eq!(shown.len(), refusals.len(), "{name} {mode:?}");
+            for (lines, json_lines) in shown.iter().zip(&refusals) {
+                assert_eq!(lines.len(), json_lines.len(), "{name} {mode:?}");
+                for (line, json_line) in lines.iter().zip(json_lines) {
+                    assert!(line.ends_with(json_line.as_str()), "{line} {json_line}");
+                }
+            }
+            assert_eq!(expected.is_empty(), name != "full", "{name} {mode:?}");
+            assert_eq!(refusals.is_empty(), name != "full", "{name} {mode:?}");
+            if name != "full" {
+                assert!(!text.contains("more lookup"), "{name} {mode:?}: {text}");
+                for command in commands {
+                    assert_eq!(member(command, "lookups_omitted")?, &json!(0));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A denied call whose destination a name that the command looked up answered
+/// names that name: in JSON as the denial's `hosts`, in text after the address,
+/// as `kizz why` names a connection; a name that answered another address is
+/// not named. The command's IP connection to that address shows the name too.
+#[test]
+fn a_denial_names_the_hosts_that_answered_its_destination() -> TestResult {
+    let mut commands = denied_fixture(loopback_denial()?)?;
+    let first = commands.first_mut().ok_or("no command")?;
+    let Execution::Ran { lookups, tree, .. } = &mut first.execution else {
+        return Err("the first command did not run".into());
+    };
+    *lookups = Some(LookupsRecord {
+        names: vec![
+            NameLookup {
+                name: "loop.example".to_owned(),
+                count: 1,
+                addresses: vec![LookupAddress("127.0.0.1".parse()?)],
+                refused: None,
+            },
+            NameLookup {
+                name: "other.example".to_owned(),
+                count: 1,
+                addresses: vec![LookupAddress("192.0.2.7".parse()?)],
+                refused: None,
+            },
+        ],
+        omitted: 0,
+    });
+    let curl = tree
+        .as_mut()
+        .and_then(|tree| tree.processes.last_mut())
+        .and_then(|process| process.programs.first_mut())
+        .ok_or("no curl")?;
+    curl.connections = BTreeSet::from([Connection::Ip("127.0.0.1:443".parse()?, None)]);
+    let report = Report::new(commands, None);
+    for mode in [ReportMode::Hierarchical, ReportMode::Compact] {
+        let denials = json_denials(&report.json(mode))?;
+        let denial = denials.first().ok_or("no command")?;
+        assert_eq!(member(denial, "hosts")?, &json!(["loop.example"]));
+        let json: Value = serde_json::from_str(&report.json(mode))?;
+        let connections: Vec<Value> = match mode {
+            ReportMode::Hierarchical => {
+                json_programs(&json)?
+                    .into_iter()
+                    .filter_map(|program| program.get("connections"))
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .cloned()
+                    .collect()
+            },
+            ReportMode::Compact => items(&json, "connections")?.clone(),
+        };
+        assert_eq!(connections, [json!({
+            "kind": "ip",
+            "address": "127.0.0.1:443",
+            "protocol": null,
+            "hosts": ["loop.example"],
+        })]);
+        let text = report.text(mode);
+        let line = "connect to 127.0.0.1:9 (loop.example) by /usr/bin/curl (process 4301): not \
+                    allowed";
+        let head = match mode {
+            ReportMode::Hierarchical => "denied, process 2",
+            ReportMode::Compact => "denied",
+        };
+        assert_eq!(denial_lines(&text), [format!("{head}: {line}")], "{text}");
+        assert!(text.contains("ip 127.0.0.1:443 (loop.example)\n"), "{text}");
     }
     Ok(())
 }

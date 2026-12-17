@@ -48,6 +48,7 @@
 //! two spaces. No warning is repeated after the build.
 //!
 //! The kinds, in order: unchecked non-zero exits; network or socket connections;
+//! steps with DNS lookups refused, under `network = False`;
 //! self-inflicted reruns, steps that re-ran in consecutive builds for the same
 //! self-inflicted reason; commands traced incompletely, such as by a system call
 //! that kizz cannot trace; files changed by something else during a run, after the
@@ -63,14 +64,19 @@
 //! cannot see what came back and that the result is still cached, and that
 //! `network = True` acknowledges it. A command that rewrote its own input gets no
 //! warning, because its reason says so, and a cache hit warns about none of these.
+//! A refused lookups warning, once per step and build, names the command and each
+//! name it looked up, and says that its result is still cached; a refused
+//! unlisted name under a list of rules gives no warning.
 //!
 //! A build never streams ("No streaming in a build"): no command's output is echoed
 //! live, whatever `stream` says. The lines that `print()` prints are held with the
 //! task's run, for its failure block. With `--verbose`, a step that starts prints
-//! `task  step N  command  started`; its step line and its captured output, each
-//! line prefixed with `task: `, follow when it ends, once kizz knows whether it
-//! failed: when the next step starts or the run ends. Then the run's `print()`
-//! lines, and its task line, then its other lines. A fully cached task's
+//! `task  step N  command  started`; its step line, the names its command looked
+//! up and the calls the tracer refused softly ([`progress::lookup_lines`]), and
+//! its captured output, each line prefixed with `task: `, follow when it ends,
+//! once kizz knows whether it failed: when the next step starts or the run ends.
+//! Then the run's `print()` lines, and its task line, then its other lines. A
+//! fully cached task's
 //! `unchanged` line, under `--verbose`, follows the `print()` lines of its latest
 //! run. A `print(..., debug=True)` line
 //! goes to standard error at once, in every pass, as `<task>  <file>:<line>  pass N:
@@ -84,9 +90,9 @@
 //!
 //! Machine format ([`kizz_core::records`]): `--json` writes the build's records,
 //! JSON Lines, to standard output in place of the text, with no banner, no status
-//! line and no color; `--output=FILE` writes the same records to a new file in
-//! the directory of FILE, renamed over it when the build ends, whether it
-//! succeeded, failed, did not settle or was interrupted, while standard output
+//! line and no color; `--output=FILE` writes the same records into FILE in
+//! place when it exists, or to a new file renamed to FILE, when the build ends,
+//! whether it succeeded, failed, did not settle or was interrupted, while standard output
 //! keeps the text; both together write them to both. The records come from the
 //! same [`BuildReport`], counts and held failures and warnings as the text. An
 //! `--output` that names a directory or a file in a directory that does not exist
@@ -164,12 +170,14 @@ use std::{
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
     FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
-    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepOutcome, TargetExpr,
-    TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning, WorkerPool,
-    build_scoped, cache_knowledge, detail_lines, identities, load, order_to_write, preload,
+    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepLookupsRefused,
+    StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls,
+    Unsettled, Warning, WorkerPool, build_scoped, cache_knowledge, detail_lines, identities, load,
+    order_to_write, preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label,
+    why::{lookup_note, omitted_text},
 };
 use kizz_store::{
     NotCachedReason, StepKey, StepRecord, Store, TaskId, Verdict, cache_dir_from_env,
@@ -187,7 +195,7 @@ use crate::{
     cli::{INTERRUPTED, TASK_FAILED, USAGE_ERROR},
     execute::{checked_output, replace},
     fetchers,
-    resolvers::ResolverSet,
+    resolvers::{ResolverSet, with_resolver_set},
     session,
     signals::InteractiveSignals,
     ui,
@@ -221,7 +229,8 @@ pub(crate) struct EngineOptions {
     /// The resolvers of the engine's name lookups, from `--dns-server` and
     /// `KIZZ_DNS_SERVERS` ([`crate::resolvers`]); none starts until the engine
     /// asks for them. The set also gives the nameservers of `/etc/resolv.conf`,
-    /// whose port 53 every list of rules allows.
+    /// the system's DNS servers of each traced command's DNS endpoint, which no
+    /// allow-list holds.
     pub resolvers: Arc<dyn ResolverSet>,
 }
 
@@ -246,7 +255,7 @@ impl std::fmt::Debug for EngineOptions {
 pub(crate) struct Records {
     /// Write the records to standard output in place of the text, `--json`.
     pub json: bool,
-    /// The file that the records replace when the build ends, `--output`, if any.
+    /// The file that the records are written to when the build ends, `--output`, if any.
     pub output: Option<PathBuf>,
 }
 
@@ -272,7 +281,7 @@ struct RecordSink {
     targets: String,
     /// Whether standard output holds the records.
     json: bool,
-    /// The absolute path of the file that the records replace, if any.
+    /// The absolute path of the file that the records are written to, if any.
     file: Option<PathBuf>,
 }
 
@@ -532,8 +541,8 @@ fn build_selected(
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
     .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
-    .with_name_lookups(&*resolvers)
-    .with_system_nameservers(&*resolvers);
+    .with_refused_sockets(crate::environment::refused_sockets_from_environment());
+    let engine = with_resolver_set(engine, &*resolvers);
     let output = Output::new(
         Render {
             base: cwd.to_path_buf(),
@@ -688,9 +697,10 @@ fn save_preload(
 }
 
 /// Write the records `lines` of a build, one JSON object each, to `sink`: to
-/// standard output with `--json`, and to a new file in the directory of
-/// `--output`, renamed over it. Return the exit status: `status`, the build's own,
-/// or, when the file cannot be written, after kizz prints the error,
+/// standard output with `--json`, and into `--output` with [`replace`]: in
+/// place when it exists, else to a new file renamed to it. Return the exit
+/// status: `status`, the build's own, or, when the file cannot be written,
+/// after kizz prints the error,
 /// [`USAGE_ERROR`] for a build that succeeded and `status` otherwise.
 fn write_records(
     sink: &RecordSink,
@@ -841,6 +851,8 @@ pub(crate) enum WarningKind {
     Unchecked,
     /// A command that connected to the network or to Unix sockets.
     Connections,
+    /// A command under `network=False` whose DNS lookups kizz refused.
+    LookupsRefused,
     /// A step that re-ran in consecutive builds for the same self-inflicted reason.
     SelfInflicted,
     /// A command that was traced incompletely.
@@ -858,9 +870,10 @@ pub(crate) enum WarningKind {
 
 impl WarningKind {
     /// Every kind, in the order of their lines.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Unchecked,
         Self::Connections,
+        Self::LookupsRefused,
         Self::SelfInflicted,
         Self::Incomplete,
         Self::ChangedOutside,
@@ -875,6 +888,7 @@ impl WarningKind {
         match self {
             Self::Unchecked => "unchecked",
             Self::Connections => "connections",
+            Self::LookupsRefused => "lookups_refused",
             Self::SelfInflicted => "self_inflicted",
             Self::Incomplete => "incomplete",
             Self::ChangedOutside => "changed_outside",
@@ -901,6 +915,13 @@ impl WarningKind {
                 )
             },
             Self::Connections => ui::count(count, "network or socket connection"),
+            Self::LookupsRefused => {
+                ui::count_as(
+                    count,
+                    "step with DNS lookups refused",
+                    "steps with DNS lookups refused",
+                )
+            },
             Self::SelfInflicted => ui::count(count, "self-inflicted rerun"),
             Self::Incomplete => {
                 ui::count_as(
@@ -1085,6 +1106,9 @@ pub(crate) struct Output<'a> {
     unknown_shown: Cell<BTreeSet<StepKey>>,
     /// The steps already warned about because their command made connections.
     connections_shown: Cell<BTreeSet<StepKey>>,
+    /// The steps already warned about because their command looked names up under
+    /// `network=False`.
+    lookups_shown: Cell<BTreeSet<StepKey>>,
     /// How many of the engine's warnings of the `"warn"` failure policy are
     /// printed.
     fetch_shown: Cell<usize>,
@@ -1208,6 +1232,7 @@ impl<'a> Output<'a> {
             changed_shown: Cell::new(BTreeSet::new()),
             unknown_shown: Cell::new(BTreeSet::new()),
             connections_shown: Cell::new(BTreeSet::new()),
+            lookups_shown: Cell::new(BTreeSet::new()),
             fetch_shown: Cell::new(0),
             notices_shown: Cell::new(0),
             warnings: Cell::new(warnings),
@@ -1357,9 +1382,16 @@ impl BuildEvents for Output<'_> {
                 |_| Vec::new(),
                 |outcome| output_lines(&task.display_name(), &outcome.output),
             );
+            // The names its command looked up, and the calls refused softly,
+            // come before its captured output.
+            let mut lines: Vec<String> = progress::lookup_lines(decision)
+                .into_iter()
+                .map(|line| format!("{}: {line}", task.display_name()))
+                .collect();
+            lines.extend(output);
             self.pending.set(Some(PendingStep {
                 decision: decision.clone(),
-                output,
+                output: lines,
             }));
         }
     }
@@ -1620,6 +1652,11 @@ impl Output<'_> {
                 self.note(WarningKind::Connections, self.connected(&made));
             }
         }
+        for refused in self.engine.lookups_refused()? {
+            if first_time(&self.lookups_shown, refused.key) {
+                self.note(WarningKind::LookupsRefused, self.lookups_refused(&refused));
+            }
+        }
         let notices = self.engine.load_notices()?;
         for notice in notices.iter().skip(self.notices_shown.get()) {
             let kind = if matches!(notice, LoadNotice::ModuleChanged { .. }) {
@@ -1852,6 +1889,42 @@ impl Output<'_> {
                     Entry::plain(connection.text(|path| format!("`{}`", self.render.path(path))))
                 })
                 .collect(),
+        };
+        detail_lines(&detail, None).join("\n")
+    }
+
+    /// The warning for the run `refused`, under `network=False`, whose command
+    /// looked names up, each of which kizz answered with REFUSED: the command,
+    /// how many names, whether its result is still cached, and how to allow them,
+    /// ending with `:`; then each name with its note as `kizz why` writes it
+    /// ([`lookup_note`]), and the line of the lookups past the cap, each on its
+    /// own indented line ([`detail_lines`]).
+    fn lookups_refused(
+        &self,
+        refused: &StepLookupsRefused,
+    ) -> String {
+        let outcome = if refused.cached {
+            "and its result is still cached"
+        } else {
+            "and its result was not cached for another reason"
+        };
+        let mut entries: Vec<Entry> = refused
+            .lookups
+            .names
+            .iter()
+            .map(|looked_up| Entry::noted(looked_up.name.clone(), lookup_note(looked_up)))
+            .collect();
+        if refused.lookups.omitted != 0 {
+            entries.push(Entry::plain(omitted_text(refused.lookups.omitted)));
+        }
+        let detail = Detail {
+            reason: format!(
+                "{} looked up {} under `network = False`, and kizz refused each lookup, \
+                 {outcome}; list the names in `network` if the command needs them",
+                self.command(&refused.key),
+                plural(refused.lookups.names.len(), "name", "names"),
+            ),
+            entries,
         };
         detail_lines(&detail, None).join("\n")
     }
@@ -2261,6 +2334,7 @@ mod tests {
         assert_eq!(one, [
             format!("warning: 1 unchecked non-zero exit (--fail-unchecked fails it){pointer}"),
             format!("warning: 1 network or socket connection{pointer}"),
+            format!("warning: 1 step with DNS lookups refused{pointer}"),
             format!("warning: 1 self-inflicted rerun{pointer}"),
             format!("warning: 1 command traced incompletely{pointer}"),
             format!("warning: 1 file changed by something else during a run{pointer}"),
@@ -2278,6 +2352,7 @@ mod tests {
         assert_eq!(two, [
             "warning: 2 unchecked non-zero exits (--fail-unchecked fails them)",
             "warning: 2 network or socket connections",
+            "warning: 2 steps with DNS lookups refused",
             "warning: 2 self-inflicted reruns",
             "warning: 2 commands traced incompletely",
             "warning: 2 files changed by something else during a run",
@@ -2376,6 +2451,8 @@ mod tests {
                         rewritten: Vec::new(),
                         interactive: false,
                         denied: false,
+                        lookups: None,
+                        refusals: std::collections::BTreeSet::new(),
                     }
                 })
                 .collect(),

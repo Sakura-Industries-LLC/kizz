@@ -3,19 +3,22 @@ title = "Fetching and vendoring"
 weight = 8
 +++
 
-Kizz can read Starlark modules, files and trees of files from other places than the project: a web server, GitHub,
-a git repository or an S3 bucket.
-This page shows how to share build code that way, how to bring a file into the project, how to mirror a tree of files,
-how to vendor a tree, which means keeping its mirror in the project's Git repository, and how to build without the network.
-The [Starlark reference](@/reference/starlark.md#remote-modules) gives every rule of remote modules,
-and [the `fetch()` entry](@/reference/starlark.md#fetch) every rule of fetching a file,
-[of mirroring a tree](@/reference/starlark.md#mirroring-a-tree) and [of vendoring](@/reference/starlark.md#vendoring).
+Kizz can fetch Starlark modules, files, and directory trees from outside the project: a web server, GitHub, a Git repository,
+or an S3 bucket.
+This page shows how to share build code, fetch a file into the project, mirror a directory tree, vendor a tree into Git,
+and build offline.
+For complete rules and options, see the [Starlark reference](@/reference/starlark.md#remote-modules)
+and [`fetch()`](@/reference/starlark.md#fetch)
+(including [mirroring a tree](@/reference/starlark.md#mirroring-a-tree) and [vendoring](@/reference/starlark.md#vendoring)).
 
-Kizz's own fetches, of remote modules and of `fetch()`, are never restricted by the network policy of commands:
-the [`network`](@/reference/starlark.md#network) argument of `run()` governs only the network access of the command it runs,
-which kizz denies by default, and a `network` list needs no rule for what kizz itself fetches.
-The [standard library](@/guide/stdlib.md) uses `fetch()` this way to read the published address blocks of a service,
-such as GitHub's, and turn them into rules.
+Kizz's own fetches (`load()` of remote modules and `fetch()`) are not restricted by command network policies:
+the [`network`](@/reference/starlark.md#network) argument of `run()` governs only the network access of the command it executes,
+so a `network` allow-list does not need rules for what kizz fetches itself.
+The [standard library](@/guide/stdlib.md) uses `fetch()` this way to download a service's published CIDR blocks
+(such as GitHub's) and turn them into `network` rules.
+
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram showing upstream sources flowing through kizz's freshness gate and fetch store into remote loads, single files, mirrors, and vendored trees](../../diagrams/fetching-and-vendoring.png)
 
 ## Remote modules
 
@@ -33,9 +36,9 @@ go_build("./cmd/server")
 * The module may load its siblings by relative paths, such as `load("helper.star", "x")`.
   For a repository they come from the module's own commit, so a module never mixes two versions of its library.
 * A `ref` that is a full commit ID is never checked again once fetched: pin a commit for builds that must not move.
-* When a module changes upstream, the next build runs again the commands of the tasks that load it,
-  and ends with the line `warning: 1 remote module that changed; first: <file:line>; details: kizz why <file:line>`;
-  `--verbose` follows it with the whole warning, which names the URL and both revisions.
+* When a module changes upstream, the next build re-runs the commands of the tasks that load it,
+  and ends with `warning: 1 remote module that changed; first: <file:line>; details: kizz why <file:line>`;
+  `--verbose` prints the full warning with the URL and both revisions.
 * A module is one file.
   An `https` or `http` URL is always one file, whatever its path ends with, so `https://example.com/kizz/latest/` loads one module;
   a `git+` or `s3` URL whose path ends in `/` names a tree, which `load` refuses.
@@ -76,9 +79,9 @@ fetch(
 )
 ```
 
-* `match` picks the files by their paths in the tree, here every Markdown and SVG file at any depth.
-  Only those files are downloaded, and only when they changed: listing the tree downloads no file content,
-  so a file that `match` skips is never downloaded.
+* `match` picks files by their path in the tree—here, every Markdown and SVG file at any depth.
+  Listing the tree does not download file contents, so files skipped by `match` are never downloaded,
+  and matched files are downloaded only when they change.
 * The directory then holds exactly those files: a file that disappears upstream, or that a changed `match` leaves out, is deleted,
   and a directory that the fetch created goes with its last file.
 * Kizz keeps the list of the files it wrote in the cache.
@@ -98,7 +101,7 @@ A mirror that you do want in Git is a vendored one.
 ````markdown
 ## Vendor the architecture docs
 
-```starlark name=vendor-arch-docs
+```starlark vendor-arch-docs runnable
 fetch(
     "git+https://git.example.com/org/arch.git//docs/?ref=main",
     "vendor/arch-docs/",
@@ -108,13 +111,13 @@ fetch(
 ```
 ````
 
-* Kizz keeps the list of the vendored files in `vendor/arch-docs/.kizz.vendor`, with the SHA-256 hash of each,
-  instead of in the cache, and commits nothing itself: commit the directory with its `.kizz.vendor`.
-  The file holds no URL, revision or time, so it changes only when the vendored files change,
-  and `sha256sum --check .kizz.vendor` in the directory checks the files.
-* Give the task a name and no targets, and run it with `kizz run vendor-arch-docs` when you want to take upstream's changes;
+* Kizz records the vendored files and their SHA-256 hashes in `vendor/arch-docs/.kizz.vendor` instead of the cache,
+  and never runs `git commit` itself: commit the directory along with `.kizz.vendor`.
+  The manifest omits URLs, revisions, and timestamps so it changes only when the vendored files change,
+  and you can verify it directly with `sha256sum --check .kizz.vendor`.
+* Mark the task `runnable` with no `tags=`, and run `kizz run vendor-arch-docs` whenever you want to pull upstream updates;
   review the diff and commit it.
-  `kizz build` never runs the task, so a build in CI never rewrites committed files.
+  `kizz build` never runs untagged tasks, so CI builds never rewrite committed files.
 * The mirror rules hold with `.kizz.vendor` as the record: a vendored file that upstream removed is deleted,
   one you edited is overwritten with a warning when upstream changed it,
   and a file that `.kizz.vendor` does not list stops the task, which names it.
@@ -123,7 +126,7 @@ fetch(
 
 ## Working offline
 
-`kizz build --offline` and `kizz run --offline` use what the cache already holds and ask no upstream:
+`kizz build --offline` and `kizz run --offline` use cached content without contacting upstream servers:
 
 ```text
 kizz build --offline ci
@@ -191,18 +194,18 @@ The [environment reference](@/reference/environment.md) gives every rule of each
 
 ## Checking less often, and the failure policy
 
-By default kizz checks each source upstream once per build.
-`ttl` makes a successful check stay fresh for that many seconds, and `on_failure` says what to do when upstream gives no answer.
-For `fetch()` both are keyword arguments; for a remote module they go in the URL's fragment:
+By default, kizz checks each upstream source once per build.
+`ttl` keeps a successful check fresh for that many seconds, and `on_failure` controls what happens when upstream is unreachable.
+For `fetch()`, both are keyword arguments; for a remote module, they go in the URL fragment:
 
 ```starlark
 load("https://example.com/kizz/lint.star#ttl=${LINT_TTL:-3600}&on_failure=warn", "lint")
 ```
 
-* `ttl`, by default 0, is how many seconds a successful check stays fresh.
-  Kizz has no option and no environment variable of its own for it.
-* `on_failure` applies only when the cache holds a copy and upstream gave no answer, such as a connection or DNS error, a timeout,
-  an HTTP 5xx or 429, a rate limit, or a git transport failure.
+* `ttl` (default `0`) is how many seconds a successful check stays fresh.
+  Kizz does not provide a CLI flag or environment variable to override it.
+* `on_failure` applies only when the cache already holds a copy and upstream is unreachable
+  (connection or DNS errors, timeouts, HTTP 5xx or 429, rate limits, or Git transport failures).
   `"fail"`, the default, fails the task; `"warn"` uses the stored copy with a warning; `"reuse"` does so silently.
   A build holds the warnings of `"warn"` until it ends and counts them on one line,
   `warning: 1 fetch warning; first: kizz.md:3; details: kizz why kizz.md:3`, which `--verbose` follows with each whole warning.
@@ -229,13 +232,12 @@ as [the caching guide](@/guide/caching.md#fetched-content) says.
 Kizz runs `git` with the caller's whole environment, so an ssh agent, credential helpers,
 proxies and git's own configuration work as they do outside kizz.
 
-* Kizz sets no ssh command of its own.
-  The caller's `GIT_SSH_COMMAND` and `GIT_SSH`, and git configuration such as `core.sshCommand`, reach `git` untouched,
-  so a key or a jump host chosen there works in a build.
-* Kizz runs `git` without a terminal.
-  A question for a passphrase, a password or an unknown host key fails the fetch, instead of waiting for an answer on the terminal.
-  So use an ssh agent that holds the key, or a key without a passphrase, and add the host to `known_hosts` before the build,
-  for example by connecting once with `ssh`.
+* Kizz does not override your SSH command.
+  Your `GIT_SSH_COMMAND`, `GIT_SSH`, and Git settings such as `core.sshCommand` reach `git` untouched,
+  so custom keys and jump hosts work as usual.
+* Kizz runs `git` without a controlling terminal.
+  Any prompt for a passphrase, password, or unknown host key fails the fetch instead of hanging.
+  Use an SSH agent or an unencrypted key, and add the host to `known_hosts` beforehand (for example by connecting once with `ssh`).
 * A host or user name that begins with `-` in a `git+ssh` or `git+https` URL is refused before `git` runs.
 * A `git+ssh` URL keeps its user name, which is part of the address,
   so `git+ssh://git@host/...` and `git+ssh://host/...` are two sources.
@@ -278,7 +280,8 @@ The report of `kizz run --output` lists the same fetches, as [the report referen
 
 These are not supported:
 
-* Trees over `https` or `http`: kizz reads no WebDAV and no directory listing, so such a URL is always one file.
+* Trees over `https` or `http`: kizz does not parse WebDAV or HTML directory listings,
+  so `http`/`https` URLs always fetch a single file.
 * Trees over `github://`, which serves single files; use `git+https://github.com/owner/repo.git//path/?ref=<ref>`.
 * A local override that would make a build use a local copy in place of a remote URL.
 * AWS credentials other than static keys: profiles, SSO, instance roles and assumed roles.

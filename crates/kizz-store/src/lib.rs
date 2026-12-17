@@ -9,9 +9,8 @@
 //! * [`lock`]: one process at a time holds `kizz.lock` in the cache directory, and any
 //!   other waits and says what it is waiting for; runs share `clones.lock`, which `clean`
 //!   and `reset` take alone.
-//! * [`store`]: the records live in `SurrealKV`, embedded, in the `db` directory of the
-//!   cache, or in another database directory that the store is opened with, as CBOR
-//!   encoded with `minicbor`; the store starts no thread of its own.
+//! * [`store`]: embedded `SurrealKV` store under `<cache>/db` (or a custom path) storing
+//!   CBOR records encoded with `minicbor`, without spawning background threads.
 //! * [`identity`]: the stamp of the machine and user that the cache belongs to, which the
 //!   store writes into a new database and compares on every later open.
 //! * [`records`]: the record families, their key layout, and their typed records.
@@ -28,10 +27,9 @@
 //!   their BLAKE3 hash and written through a temporary file.
 //! * [`stamp`]: `UUIDv7` stamps of when a value was written, strictly increasing within
 //!   the process.
-//! * [`clone`]: clones of the database under `<cache>/clones/`, made by reflink, hard
-//!   link or copy, which a build or a run uses as its private database and holds locked;
-//!   [`orphans`] finds the clones that no process holds, and [`discard_orphans`] deletes
-//!   them unread.
+//! * [`clone`]: per-invocation database clones under `<cache>/clones/` (via reflink, hard
+//!   link, or copy) locked by the owning process; [`orphans`] finds abandoned clones and
+//!   [`discard_orphans`] removes them.
 //! * [`merge`](mod@merge): the merge of a clone's journal into the canonical database,
 //!   where the newest stamp of each key wins; [`finish`] ends a clone, counting its
 //!   failed attempts, and [`recover`] finishes every clone that no process holds.
@@ -104,11 +102,11 @@ pub use records::{
 pub use stamp::{MAX_COUNTER, MAX_MILLIS, ParseStampError, Stamp, StampError, StampGenerator};
 pub use step::{
     AccessBits, Attribute, Attributes, Capture, Change, ChangedRead, Connection, ContentHash,
-    Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, MAX_LISTED_NAMES,
-    NotCachedReason, Observation, OutputKind, Owner, PERMISSION_BITS, PathState, PathType,
-    ProgramPath, RecordedOutput, RestorableOutput, RunReason, SpecialKind, StepExit, StepRecord,
-    StepSpecRecord, Times, changed_reads_head, connections_text, permission_bits, run_millis,
-    system_call_numbers, time_text, unknown_calls_head,
+    Difference, DirEntry, EntryKind, FieldChange, FileMeta, Listing, LookupAddress, LookupRefusal,
+    LookupsRecord, MAX_LISTED_NAMES, NameLookup, NotCachedReason, Observation, OutputKind, Owner,
+    PERMISSION_BITS, PathState, PathType, ProgramPath, RecordedOutput, RestorableOutput, RunReason,
+    SpecialKind, StepExit, StepRecord, StepSpecRecord, Times, changed_reads_head, connections_text,
+    permission_bits, run_millis, system_call_numbers, time_text, unknown_calls_head,
 };
 pub use store::{
     DATABASE_DIR, EntryCounts, Inventory, RawValue, SCHEMA_VERSION, STALL_THRESHOLD, Store,

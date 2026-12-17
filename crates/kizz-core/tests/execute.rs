@@ -167,6 +167,7 @@ fn finished(
         connections: reported.connections,
         tree: None,
         denial: None,
+        refusals: BTreeSet::new(),
     };
     if request.tree {
         result.tree = Some(ProcessTree::of_run(request, &result));
@@ -221,15 +222,16 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env,
         cwd: root.clone(),
+        refused_sockets: BTreeSet::new(),
     }
 }
 
-/// Run `request` through `tracer` with a new handle.
+/// Run `request` through `tracer` with a new handle, intercepting no DNS.
 fn run(
     tracer: &Fake,
     request: ExecuteRequest,
 ) -> Executed {
-    execute(tracer, request, &Cancellation::new())
+    execute(tracer, request, &Cancellation::new(), None)
 }
 
 /// The first process of the report's one command.

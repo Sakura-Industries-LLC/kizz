@@ -6,5 +6,19 @@
 {% if page.title %}
 <h1>{{ page.title }}</h1>
 {% endif %}
+{% if page.extra.demo %}
+<div id="kizz-demo" class="demo">
+    <img src="{{ get_url(path='demo/kizz-demo.svg') }}" alt="A kizz build, the same build cached, kizz why and kizz execute">
+</div>
+<link rel="stylesheet" href="{{ get_url(path='asciinema-player/asciinema-player.css') }}">
+<script src="{{ get_url(path='asciinema-player/asciinema-player.min.js') }}"></script>
+<script>
+    if (window.AsciinemaPlayer) {
+        const demo = document.getElementById("kizz-demo");
+        demo.replaceChildren();
+        AsciinemaPlayer.create("{{ get_url(path='demo/kizz-demo.cast') }}", demo, { cols: 100, rows: 28, fit: "width" });
+    }
+</script>
+{% endif %}
 {{ page.content | safe }}
 {% endblock content %}

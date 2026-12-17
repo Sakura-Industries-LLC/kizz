@@ -1,6 +1,9 @@
 +++
 title = "What kizz is"
 weight = 1
+
+[extra]
+demo = true
 +++
 
 Kizz is a Linux build engine that treats build definitions as executable Markdown (`kizz.md`)
@@ -25,21 +28,16 @@ It starts by observing *everything* a command and its entire process tree touch 
 * every directory listed,
 * every `stat` / existence probe (including paths that did not exist),
 * every file written, and
-* every network or Unix socket connection; a command's IPv4 and IPv6 calls are even denied,
-  except those that its `run()` allows with a `network` list of rules, or all of them with `network = True`.
+* every network or Unix socket connection
+  (traced commands are denied IPv4 and IPv6 access by default unless `run()` explicitly grants an allow-list or `network=True`).
 
 Instead of guessing what to include, you only **carve out exclusions** with `ignore=[...]` when a tool touches disposable state
 (like a compiler's own incremental cache).
 When a task re-runs, `kizz why <name>` shows the exact paths and access kinds that changed—giving both humans
 and AI agents complete, verifiable ground truth.
 
-```text
-Negative space (Make, Bazel, Moon):
-  Empty graph  ──▶  Human/agent guesses & declares every input  ──▶  Missed input = stale cache
-
-Positive space (kizz):
-  Full syscall trace  ──▶  Every touched path recorded  ──▶  Human/agent carves out noise with ignore=[]
-```
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram comparing negative-space build tools with kizz's positive-space syscall tracing model](../../diagrams/positive-vs-negative-space.png)
 
 ## How kizz works
 

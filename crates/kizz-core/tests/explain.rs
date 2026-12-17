@@ -184,6 +184,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
         unknown_system_calls: unknown,
         connections,
         denial: None,
+        refusals: BTreeSet::new(),
     })
 }
 
@@ -874,6 +875,7 @@ kizz.md:3 (Build) [ci]
         {input}
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "
@@ -1065,6 +1067,7 @@ kizz.md:3 (Build) [ci]
       {option}
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 ",
@@ -1099,6 +1102,7 @@ kizz.md:3 (Build) [ci]
         {input}
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "
@@ -1620,6 +1624,7 @@ kizz.md:3 (Build) [ci]
       `/proc/cpuinfo`: read
       `/sys/kernel`: probe
     connections: none
+    names looked up: none
     ignored accesses: 1
     stdout: 0 lines, stderr: 0 lines
   step 2: `tool second`
@@ -1629,6 +1634,7 @@ kizz.md:3 (Build) [ci]
       never run: there is no record for this step
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "
@@ -1731,6 +1737,7 @@ kizz.md:3 (Build) [ci]
       never run: there is no record for this step
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "
@@ -1860,6 +1867,7 @@ kizz.md:3 (Build) [ci]
 {reasons}
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
     system calls that the tracer does not know:
       system call 400
       system call 1000000
@@ -1942,6 +1950,7 @@ kizz.md:3 (Build) [ci]
       [::1]:443
       Unix socket `run/s.sock`
       abstract Unix socket @kizz
+    names looked up: none
     ignored accesses: 0
     stdout: 0 lines, stderr: 0 lines
 "

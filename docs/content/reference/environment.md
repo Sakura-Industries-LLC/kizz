@@ -19,6 +19,8 @@ This page covers the variables that kizz itself reads, not those that a task giv
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
   together with whether standard output is a terminal.
 * `KIZZ_DNS_SERVERS` adds DNS servers for kizz's own name lookups in `kizz build` and `kizz run`.
+* `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` let traced commands reach the sockets of `systemd-resolved` and `nscd`,
+  which kizz refuses by default.
 * `KIZZ_CACHE_TIMINGS` makes `kizz build` and `kizz run` print how long their clone of the cache and its merge took.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`, `KIZZ_TEST_FAULT`,
@@ -67,7 +69,7 @@ When it is unset or empty, kizz uses `$XDG_CACHE_HOME/kizz`, or else `~/.cache/k
 
 * `kizz build`, `kizz run`, `kizz why`, `kizz cache clean` and `kizz cache reset` read it,
   and create the directory when it does not exist.
-  `kizz cache optimize` reads it too, and creates no database: an empty cache has nothing to optimize.
+  `kizz cache optimize` reads it too, but does not create a database when the cache is empty.
 * `kizz list`, `kizz execute`, `kizz graph` and `kizz image` never use the cache, so they do not read it.
 * Builds and runs on one cache do not wait for each other while their tasks run,
   because each holds the cache's lock only to clone the cache and to merge its results back
@@ -108,8 +110,8 @@ When `PATH` is unset, a name without `/` is not found, and `kizz execute` exits 
 
 `kizz build` and `kizz run` do not use kizz's own `PATH` for commands:
 `run()` looks a program up in the `PATH` of the task environment, which a task usually copies with `env.inherit("PATH")`.
-They use it to find `git` for a remote `load()` or a `fetch()` of a `git+https`, `git`, `git+ssh` or `git+file` URL;
-a build that uses no such URL needs no `git`.
+They use it to find `git` for remote `load()` or `fetch()` calls with `git+https`, `git`, `git+ssh`, or `git+file` URLs;
+builds without those URLs do not need `git`.
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
@@ -117,7 +119,7 @@ PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
 
 ## `NO_COLOR`
 
-Turns color off: when `NO_COLOR` is set, to any value, an empty one included, kizz styles neither of its output streams.
+Disables ANSI styling on both stdout and stderr whenever `NO_COLOR` is set (even if empty).
 It applies only under `--color=auto`, the default: `--color=always` still styles, and `CLICOLOR_FORCE` overrides it.
 It leaves the banner and the live status line of `kizz build` on a terminal as they are: they need a terminal, not color.
 It is unset by default.
@@ -163,8 +165,8 @@ The test of each variable belongs to the terminal library that kizz uses, `conso
 
 ## `KIZZ_CACHE_TIMINGS`
 
-Prints the timings of the cache's clone and merge: when it is `1`, `kizz build` and `kizz run` print two lines on standard error.
-Any other value, an empty one included, and an unset variable print neither line; the output is then the same as without it.
+Prints cache clone and merge timings on stderr when set to `1` during `kizz build` and `kizz run`.
+Any other value (or unset) prints nothing.
 It is unset by default, and no other command reads it.
 
 * The clone's line, printed once the run has made its clone of the cache database:
@@ -189,7 +191,7 @@ KIZZ_CACHE_TIMINGS=1 kizz build ci
 
 ## `HTTPS_PROXY`
 
-The proxy of `https` requests: those of `https://` and `github://` sources, and those of `s3://` sources to an `https` endpoint.
+Proxy for `https` requests (`https://`, `github://`, and `s3://` to an `https` endpoint).
 It is an `http://`, `https://` or `socks5://` URL; an `http` or `https` proxy carries the request through a `CONNECT` tunnel.
 `https_proxy` wins when both are set.
 When neither is set, `ALL_PROXY` applies.
@@ -219,7 +221,7 @@ When both are set, `http_proxy` wins.
 
 ## `ALL_PROXY`
 
-The proxy of every request that its own scheme's variable does not give one.
+Fallback proxy for any request whose scheme-specific proxy variable is unset.
 `all_proxy` wins when both are set.
 It is unset by default.
 
@@ -265,7 +267,7 @@ It is unset by default.
 
 ## `GITHUB_TOKEN`
 
-The token of the requests of `github://` sources to the GitHub API, sent as `Authorization: Bearer` to the API's origin only.
+Bearer token sent to the GitHub API for `github://` sources (sent as `Authorization: Bearer` to the API origin only).
 It wins over `GH_TOKEN`.
 Without either, the requests are anonymous, which works for public repositories within GitHub's lower rate limit;
 a refusal for that limit says when it resets and suggests a token.
@@ -291,10 +293,10 @@ KIZZ_GITHUB_API=https://github.example.com/api/v3 kizz build ci
 
 ## `AWS_ACCESS_KEY_ID`
 
-The access key that signs the requests of `s3://` sources with AWS Signature Version 4.
-Without it, the requests are anonymous, which works for public buckets.
-With it, `AWS_SECRET_ACCESS_KEY` is required.
-Kizz reads no profile, no file under `~/.aws`, no SSO session, no instance role and no assumed role: static keys only.
+Access key used to sign `s3://` requests with AWS Signature Version 4.
+Without it, requests are sent anonymously (which works for public buckets).
+When set, `AWS_SECRET_ACCESS_KEY` is also required.
+Kizz supports static keys only: it does not read `~/.aws` profiles, SSO sessions, instance roles, or assumed roles.
 
 ## `AWS_SECRET_ACCESS_KEY`
 
@@ -348,24 +350,51 @@ The URL of the S3 endpoint when `AWS_ENDPOINT_URL_S3` is not set, with the same 
 
 ## `KIZZ_DNS_SERVERS`
 
-Extra DNS servers for kizz's own name lookups in `kizz build` and `kizz run`,
-the host names of the [`network`](@/reference/starlark.md#names-in-rules) rules of the steps that run,
-as a comma list with the syntax of [`--dns-server`](@/reference/command-line.md#dns-server),
-such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
-It is unset by default, and an empty value names no server.
+Comma-separated list of extra DNS servers for kizz's own hostname lookups in `kizz build` and `kizz run`
+(for [`network`](@/reference/starlark.md#names-in-rules) allow-list rules),
+using the same syntax as [`--dns-server`](@/reference/command-line.md#dns-server), such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+Unset by default; an empty value adds no servers.
 
-The variable and the option add to each other: kizz uses the union of the servers of both, each server once,
-and always the system resolver besides, the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
-Neither the variable nor the option replaces anything.
-An invalid spec, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names `KIZZ_DNS_SERVERS`,
-before anything runs, also when `--dns-server` is valid; so is a value that is not valid UTF-8.
-The servers serve kizz's own lookups only and are never added to the network access of any command,
-so a command that asks such a server itself needs a rule for it, such as `UDP:8.8.8.8:53`.
-They are not part of a step's key, so changing them never runs a cached step again.
+`KIZZ_DNS_SERVERS` and `--dns-server` combine: kizz uses the deduplicated union of both alongside the system resolver
+(`/etc/resolv.conf` and `/etc/hosts`).
+Neither replaces the other.
+An invalid spec (such as `9.9.9.9.9`) or non-UTF-8 value exits with status 2 before anything runs,
+even when `--dns-server` is valid.
+These servers are used only by kizz's own lookups and are never automatically added to a command's `network` allow-list.
+They are allowed DNS servers, though: a command's DNS query to one of them, at port 53, may be forwarded to it,
+as [DNS lookups](@/reference/starlark.md#dns-lookups) describes, with no rule.
+DNS server settings are not part of step keys, so changing them does not invalidate cached steps.
 
 ```sh
 KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
 ```
+
+## `KIZZ_ALLOW_NSS_RESOLVE`
+
+Set to any non-empty value to allow traced commands
+(`kizz build`, `kizz run`, and `kizz execute`)
+to connect to the `systemd-resolved` Unix socket
+(`/run/systemd/resolve/io.systemd.Resolve` and `/var/run/systemd/resolve/io.systemd.Resolve`).
+Unset by default (an empty value counts as unset).
+
+By default, kizz soft-refuses connections to that socket with `ECONNREFUSED` across all `network` modes without stopping the command
+or recording a connection.
+This causes glibc's `nss-resolve` module to fall back to `/etc/hosts` and plain DNS on port 53,
+where kizz intercepts and enforces queries against the step's `network` rules.
+When this variable is set, `systemd-resolved` lookups bypass DNS interception and rely only on the addresses kizz pre-resolved
+for the step's allow-list before the command started.
+Not part of any step key, so changing it does not invalidate cached steps.
+
+## `KIZZ_ALLOW_NSCD_SOCKETS`
+
+Set to any non-empty value to allow traced commands to connect to the `nscd` Unix sockets
+(`/run/nscd/socket` and `/var/run/nscd/socket`).
+Unset by default (an empty value counts as unset).
+
+Works identically to [`KIZZ_ALLOW_NSS_RESOLVE`](@/reference/environment.md#kizz-allow-nss-resolve):
+by default kizz soft-refuses `nscd` socket connections with `ECONNREFUSED` so glibc falls back to `/etc/hosts`
+and plain DNS on port 53.
+Setting this variable lets `nscd` lookups bypass DNS interception and is not part of any step key.
 
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 
@@ -406,11 +435,12 @@ Only builds with debug assertions read it, as the test builds of kizz have, and 
 
 ## `KIZZ_TEST_RESOLV_CONF`
 
-For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build` and `kizz run`,
-so that end-to-end tests can use host names in `network` rules without the machine's resolver or port 53.
-The system resolver then asks the nameservers of the `resolv.conf` file `FILE` at the port `PORT`, without `/etc/hosts`,
-and every list of rules allows UDP and TCP port 53 to the nameservers of `FILE` instead of those of `/etc/resolv.conf`.
-A file that cannot be read, or names no nameserver, leaves a system resolver that fails every name.
+For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build`, `kizz run` and `kizz execute`,
+so that end-to-end tests can use host names in `network` rules and intercepted DNS without the machine's resolver or port 53.
+The system resolver then asks the nameservers of the `resolv.conf` file `FILE` at the port `PORT`, without `/etc/hosts`.
+The intercepted DNS of traced commands takes the nameservers of `FILE` as the system's,
+and every query that kizz forwards goes to the port `PORT` of its server instead of port 53.
+A missing, unreadable, or empty `resolv.conf` leaves a system resolver that fails all lookups.
 Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
 A value that is not a whole number from 0 to 65535, a colon and a file is ignored, and so is the variable when it is unset,
 the default.

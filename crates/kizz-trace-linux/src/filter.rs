@@ -19,8 +19,9 @@
 //!   `setns` only when its namespace type is 0 or includes `CLONE_NEWNS`; `clone3` always
 //!   stops, and the tracer reads the flags in its `struct clone_args`;
 //! * each system call in [`TRACKED_SYSTEM_CALLS`] stops for the tracer, `sendto` only
-//!   with a destination address: a null address names none, so the call, which a
-//!   connected socket makes for every `send`, runs at full speed;
+//!   with a destination address and `recvfrom` only with a source-address argument: a
+//!   null address names none, so the call, which a connected socket makes for every
+//!   `send` or `recv`, runs at full speed; `recvmsg` and `recvmmsg` always stop;
 //! * every other system call runs at full speed.
 
 use std::{num::TryFromIntError, ops::RangeInclusive};
@@ -165,6 +166,9 @@ pub const TRACKED_SYSTEM_CALLS: &[TrackedSystemCall] = &[
     TrackedSystemCall::new("sendto", libc::SYS_sendto),
     TrackedSystemCall::new("sendmsg", libc::SYS_sendmsg),
     TrackedSystemCall::new("sendmmsg", libc::SYS_sendmmsg),
+    TrackedSystemCall::new("recvfrom", libc::SYS_recvfrom),
+    TrackedSystemCall::new("recvmsg", libc::SYS_recvmsg),
+    TrackedSystemCall::new("recvmmsg", libc::SYS_recvmmsg),
 ];
 
 /// Every system call that marks a run as incompletely traced, in the order of the
@@ -384,10 +388,11 @@ fn untraceable(call: &TrackedSystemCall) -> Result<Vec<sock_filter>, TryFromIntE
 }
 
 /// The instructions for `call`, one of [`TRACKED_SYSTEM_CALLS`]: stop for the
-/// tracer. `sendto` stops only with a destination address, a fifth argument that
-/// is not null, which the filter compares in its two 32-bit halves; with a null
-/// one, it runs. The instructions that load an argument end in an action on every
-/// path, so the number that the instructions after them compare stays loaded.
+/// tracer. `sendto` stops only with a destination address, and `recvfrom` only with
+/// a source-address argument, a fifth argument that is not null, which the filter
+/// compares in its two 32-bit halves; with a null one, it runs. The instructions
+/// that load an argument end in an action on every path, so the number that the
+/// instructions after them compare stays loaded.
 ///
 /// # Errors
 ///
@@ -395,20 +400,22 @@ fn untraceable(call: &TrackedSystemCall) -> Result<Vec<sock_filter>, TryFromIntE
 /// comparison.
 fn tracked(call: &TrackedSystemCall) -> Result<Vec<sock_filter>, TryFromIntError> {
     let number = u32::try_from(call.number)?;
-    Ok(if call.number == libc::SYS_sendto {
-        vec![
-            jump(JUMP_IF_EQUAL, number, 0, 7),
-            load(FIFTH_ARGUMENT_OFFSET),
-            jump(JUMP_IF_EQUAL, 0, 1, 0),
-            trace(DATA_TRACKED),
-            load(FIFTH_ARGUMENT_HIGH_OFFSET),
-            jump(JUMP_IF_EQUAL, 0, 1, 0),
-            trace(DATA_TRACKED),
-            allow(),
-        ]
-    } else {
-        vec![unless_equal_skip(number), trace(DATA_TRACKED)]
-    })
+    Ok(
+        if [libc::SYS_sendto, libc::SYS_recvfrom].contains(&call.number) {
+            vec![
+                jump(JUMP_IF_EQUAL, number, 0, 7),
+                load(FIFTH_ARGUMENT_OFFSET),
+                jump(JUMP_IF_EQUAL, 0, 1, 0),
+                trace(DATA_TRACKED),
+                load(FIFTH_ARGUMENT_HIGH_OFFSET),
+                jump(JUMP_IF_EQUAL, 0, 1, 0),
+                trace(DATA_TRACKED),
+                allow(),
+            ]
+        } else {
+            vec![unless_equal_skip(number), trace(DATA_TRACKED)]
+        },
+    )
 }
 
 /// Build the filter program.
@@ -550,7 +557,7 @@ mod tests {
         u32::try_from(nr).unwrap()
     }
 
-    /// The tracked calls are the spec's 76, in the order of its list.
+    /// The tracked calls are the spec's 79, in the order of its list.
     #[test]
     fn tracked_set_is_the_spec_list() {
         let names: Vec<&str> = TRACKED_SYSTEM_CALLS.iter().map(|call| call.name).collect();
@@ -631,8 +638,11 @@ mod tests {
             "sendto",
             "sendmsg",
             "sendmmsg",
+            "recvfrom",
+            "recvmsg",
+            "recvmmsg",
         ]);
-        assert_eq!(names.len(), 76);
+        assert_eq!(names.len(), 79);
     }
 
     #[test]
@@ -675,6 +685,9 @@ mod tests {
             ("sendmsg", 46),
             ("bind", 49),
             ("sendmmsg", 307),
+            ("recvfrom", 45),
+            ("recvmsg", 47),
+            ("recvmmsg", 299),
         ];
         for (name, nr) in known {
             let call = TRACKED_SYSTEM_CALLS
@@ -765,39 +778,38 @@ mod tests {
         }
     }
 
-    /// `sendto` stops for the tracer when its destination address is not null, in
-    /// either half of the register, and runs at full speed with a null one, as a
-    /// `send` on a connected socket makes it; the calls after it in the program are
-    /// still compared.
+    /// `sendto` and `recvfrom` stop for the tracer when their address argument is
+    /// not null, in either half of the register, and run at full speed with a null
+    /// one, as a `send` or `recv` on a connected socket makes it; the calls after
+    /// them in the program are still compared.
     #[test]
-    fn sendto_stops_only_with_a_destination() {
+    fn sendto_and_recvfrom_stop_only_with_an_address() {
         let program = program().unwrap();
         let stop = libc::SECCOMP_RET_TRACE | u32::from(DATA_TRACKED);
-        let sendto = number(libc::SYS_sendto);
-        for address in [
-            1,
-            0x1000,
-            0xFFFF_FFFF,
-            0x1_0000_0000,
-            0x7FFF_0000_1000,
-            u64::MAX,
-        ] {
-            assert_eq!(
-                evaluate_all(&program, AUDIT_ARCH_X86_64, sendto, [
-                    3, 0, 5, 0, address, 16
-                ]),
-                stop,
-                "{address:#x}"
-            );
+        for nr in [number(libc::SYS_sendto), number(libc::SYS_recvfrom)] {
+            for address in [
+                1,
+                0x1000,
+                0xFFFF_FFFF,
+                0x1_0000_0000,
+                0x7FFF_0000_1000,
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    evaluate_all(&program, AUDIT_ARCH_X86_64, nr, [3, 0, 5, 0, address, 16]),
+                    stop,
+                    "{nr} {address:#x}"
+                );
+            }
+            for length in [0, 16] {
+                assert_eq!(
+                    evaluate_all(&program, AUDIT_ARCH_X86_64, nr, [3, 0, 5, 0, 0, length]),
+                    libc::SECCOMP_RET_ALLOW,
+                    "{nr} {length}"
+                );
+            }
         }
-        for length in [0, 16] {
-            assert_eq!(
-                evaluate_all(&program, AUDIT_ARCH_X86_64, sendto, [3, 0, 5, 0, 0, length]),
-                libc::SECCOMP_RET_ALLOW,
-                "{length}"
-            );
-        }
-        for call in ["sendmsg", "sendmmsg"] {
+        for call in ["sendmsg", "sendmmsg", "recvmsg", "recvmmsg"] {
             let nr = TRACKED_SYSTEM_CALLS
                 .iter()
                 .find(|tracked| tracked.name == call)
@@ -1038,9 +1050,9 @@ mod tests {
 
     /// Every native number up to 1,000 gets exactly its stop: `io_uring_setup`
     /// fails, a tracked call and a call that marks the run stop for the tracer
-    /// (`sendto` without a destination, and `clone` and `unshare` without
-    /// arguments, run, and `setns` with type 0 stops), every other known number
-    /// runs, and every number outside the table stops as unknown.
+    /// (`sendto` and `recvfrom` without an address, and `clone` and `unshare`
+    /// without arguments, run, and `setns` with type 0 stops), every other known
+    /// number runs, and every number outside the table stops as unknown.
     #[test]
     fn every_native_number_gets_its_stop() {
         let program = program().unwrap();
@@ -1050,7 +1062,7 @@ mod tests {
             let number = c_long::from(nr);
             let expected = if number == libc::SYS_io_uring_setup {
                 failure
-            } else if number == libc::SYS_sendto {
+            } else if [libc::SYS_sendto, libc::SYS_recvfrom].contains(&number) {
                 libc::SECCOMP_RET_ALLOW
             } else if TRACKED_SYSTEM_CALLS
                 .iter()

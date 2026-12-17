@@ -4,11 +4,6 @@
 
 """Explicit task environment overrides and tool version checks for kizz's build."""
 
-load("../stdlib/service/github.star", "github_meta", "github_rules")
-
-# Where `github()` keeps GitHub's Meta API answer; `/target` is ignored by Git. Relative to the task directory.
-GITHUB_META = "target/stdlib/github-meta.json"
-
 
 def task_env(*names):
     """Inherit only named variables, with matching .env entries taking precedence."""
@@ -45,44 +40,31 @@ def version_parts(version):
     return [int(part) for part in parts]
 
 
-def cargo_ignores():
-    """Ignore Cargo's mutable bookkeeping and compiler intermediates.
-
-    Final binaries in a profile directory, such as `target/release/kizz`, match no pattern and stay tracked.
-    """
-    target_dir = env.get("CARGO_TARGET_DIR", "target")
-    patterns = [
-        target_dir + suffix
-        for suffix in [
-            "/.rustc_info.json",
-            "/.rustdoc_fingerprint.json",
-            "/**/{.cargo-lock,.cargo-artifact-lock,.cargo-build-lock}",
-            "/**/{.fingerprint,incremental,deps}",
-            "/**/{.fingerprint,incremental,deps}/**",
-            "/**/build/*/*/{fingerprint,run}",
-            "/**/build/*/*/{fingerprint,run}/**",
-            "/**/build/*/out",
-            "/**/build/*/out/**",
-            "/**/build/*/*/out",
-            "/**/build/*/*/out/**",
-            "/**/{debug,release}/*.d",
-            "/**/*.{rlib,rmeta,d}",
-        ]
-    ]
-    cargo_home = env.get("CARGO_HOME")
-    if not cargo_home and env.get("HOME"):
-        cargo_home = env.get("HOME") + "/.cargo"
-    if cargo_home:
-        patterns.extend([cargo_home + "/.global-cache" + suffix for suffix in ["", "-journal", "-shm", "-wal"]])
-    return patterns
+def release_env():
+    """Inherit what `git` needs to read the crate version and reach `origin` for the release tasks."""
+    task_env(
+        "PATH",
+        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "XDG_CONFIG_HOME",
+        "SSH_AUTH_SOCK",
+        "SSH_ASKPASS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GPG_TTY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    )
 
 
-# Cargo's sparse index and crate downloads; no `.cargo/config` replaces the crates.io source.
-CRATES_IO = ["index.crates.io", "static.crates.io"]
-
-# What `mise install` reaches for the tools of mise.toml, besides GitHub (`github(https=True)`): mise's version
-# index, the download host of GitHub releases, the Sigstore trust root for release attestations, and, for cspell's
-# npm backend, the npm registry, JSR and the OSV vulnerability database.
+# Hosts contacted by `mise install` for tools in `mise.toml` (in addition to `github(https=True)`):
+# mise's version index, GitHub release assets, the Sigstore trust root for release attestations,
+# and (for cspell's npm backend) the npm registry, JSR, and the OSV vulnerability database.
 MISE_INSTALL = [
     "mise-versions.jdx.dev",
     "release-assets.githubusercontent.com",
@@ -94,27 +76,26 @@ MISE_INSTALL = [
 
 
 def github(ssh=False, https=False):
-    """Return rules for GitHub's published address blocks, read once from its Meta API.
+    """Return hostname-based allow-list rules for GitHub.
 
-    `github.com` rotates its addresses, so no rule names it: `ssh` allows the `git` blocks on TCP port 22 and
-    `https` the `web` blocks on TCP port 443. The Meta API answer is refreshed at most once a day; an offline
-    build uses the stored copy.
+    `https` allows `github.com` and `api.github.com` on port 443; `ssh` allows `github.com` on port 22 and
+    `ssh.github.com` on port 443. Because kizz intercepts the command's DNS lookups and serves addresses from
+    its own cache, connections stay aligned with the allow-list even as GitHub's DNS answers rotate.
     """
-    meta = github_meta(GITHUB_META)
     rules = []
-    if ssh:
-        rules.extend(github_rules(meta, ["git"], port=22))
     if https:
-        rules.extend(github_rules(meta, ["web"], port=443))
+        rules += ["github.com", "api.github.com"]
+    if ssh:
+        rules += ["TCP:github.com:22", "TCP:ssh.github.com:443"]
     return rules
 
 
 def proxy_rules():
-    """Allow the proxies named by the task's proxy variables, which the command connects to instead.
+    """Return `network` rules for any proxy configured via `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY`.
 
-    A variable holds a URL such as `http://user:secret@proxy:3128`; the rule is `TCP:proxy:3128`.
-    Without a port, the clients' defaults differ by scheme: `https://` gives 443, a SOCKS scheme gives 1080, and
-    `http://` or no scheme gives both 80 (reqwest clients, such as mise) and 1080 (libcurl: Cargo and Git).
+    Parses proxy URLs such as `http://user:secret@proxy:3128` into `TCP:proxy:3128`.
+    When no port is specified, defaults depend on scheme: `https://` uses 443, SOCKS schemes use 1080,
+    and `http://` or bare hostnames allow both 80 (reqwest clients like mise) and 1080 (libcurl clients like Cargo and Git).
     """
     rules = []
     for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]:
@@ -156,7 +137,7 @@ def allow(*rules):
 
 
 def mise_tool(tool):
-    """Use a suitable executable on PATH, or resolve the pinned mise install."""
+    """Use a suitable executable on PATH, or resolve the pinned mise install offline."""
     pin = run("mise", "config", "get", "--file", "mise.toml", "tools." + tool, expect=[0]).stdout.strip()
     minimum = version_parts(pin)
     if minimum == None:
@@ -171,4 +152,4 @@ def mise_tool(tool):
         if version.rc == 0 and installed != None and installed >= minimum:
             return executable
 
-    return run("mise", "which", tool, "--tool=" + tool + "@" + pin, expect=[0]).stdout.strip()
+    return run("mise", "which", tool, "--tool=" + tool + "@" + pin, env={"MISE_OFFLINE": "1"}, expect=[0]).stdout.strip()

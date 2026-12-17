@@ -265,32 +265,28 @@ Give this one command the terminal, in a task marked [`interactive`](@/reference
   It stays in kizz's process group and session, so the terminal's signals reach it, as the program of `kizz execute`.
   Only `kizz run` runs an interactive task, and before any of its program runs it checks that kizz's standard input is a terminal;
   without one, the task fails at once.
-* Errors: in a task that is not marked `interactive=true`, the call fails the task, names the call,
-  and says that the task is not marked `interactive=true`, such as
-  ``run(): interactive=True is allowed only in a task marked `interactive=true`, and the task `check` is not marked `interactive=true` ``;
-  nothing runs.
-  Together with `stdin`, it fails the task with
+* Errors: in a task that is not marked `interactive`, the call fails the task and refuses to run.
+  Together with `stdin`, it fails with
   `run(): interactive=True and stdin cannot be used together: an interactive command reads the terminal`.
-  `stream`, `always` and `untraced` together with it are no error and change nothing.
-  `env`, `cwd`, `expect`, `timestamps` and `machine` work as for any command, and `network`,
-  `ignore` and `track` as for any [`untraced`](@/reference/starlark.md#untraced) command.
-* Result: `stdout` and `stderr` with `capture = "split"`, or `output` with `capture = "merged"`, are each the empty string.
-  `rc`, `signal` and `expect` work as for any command, and `cached` is `False`.
-* Step key: part of it, so the same command with and without the mark has two step keys.
+  `stream`, `always`, and `untraced` are accepted alongside `interactive=True` with no effect.
+  `env`, `cwd`, `expect`, `timestamps`, and `machine` work as usual; `network`, `ignore`,
+  and `track` behave as they do for [`untraced`](@/reference/starlark.md#untraced) commands.
+* Result: `stdout` and `stderr` (with `capture="split"`), or `output` (with `capture="merged"`), are empty strings.
+  `rc`, `signal`, and `expect` work as usual, and `cached` is `False`.
+* Step key: included, so the same command with and without `interactive=True` has distinct step keys.
 * Tracks: nothing.
-  The command is untraced and never cached, and its record holds no observed path and no output.
+  The command is untraced and never cached, and its record stores no observed paths or output.
 * Side effects: those of the command, every time its `run()` is reached.
 
-Every command of a task marked `interactive=true`, marked or not, is untraced and never cached,
-as if its `run()` had `untraced = True` and `always = True`: no cache check is made, no record is reused,
-also not that of an identical command earlier in the same run, and each runs every time the program reaches it,
-with `cached` always `False`.
-A command without the mark has `/dev/null`, or the text of `stdin`, as its standard input, never the terminal,
-and is captured as usual.
-`kizz why` shows each of them as untraced because the task is interactive.
-Being untraced, none of them has its network calls checked, by definition, and none needs `network = True`.
+Every command in a task marked `interactive` runs untraced and uncached
+(as if `untraced=True` and `always=True`):
+no cache check is performed, no prior record is reused
+(even for identical commands earlier in the same run), and `cached` is always `False`.
+Commands in an interactive task without `interactive=True` still receive `/dev/null`
+(or `stdin`) instead of the terminal and capture output normally.
+Because they are untraced, their network calls are not filtered and they do not need `network=True`.
 [Interactive tasks](@/guide/run.md#interactive-tasks) has a worked example,
-and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) gives the terminal check and the signals.
+and [the `kizz run` reference](@/reference/command-line.md#interactive-tasks) covers terminal checks and signal handling.
 
 ### `always`
 
@@ -358,41 +354,46 @@ By default kizz denies it.
 
 | Value | What the command may do | Checks |
 | --- | --- | --- |
-| `False` | No IPv4 or IPv6 network call, DNS lookups included. | Every call; the first one is denied. |
-| A list of rules | Only the destinations of its rules, by protocol, address and port, and DNS to the system's nameservers. | Every call, against the step's own allow-list. |
-| `True` | Any traffic. | None; kizz only records the connections. |
+| `False` | No IPv4 or IPv6 connections; DNS queries receive `REFUSED`. | Every call; the first non-DNS call is denied. |
+| A list of rules | Only the rule destinations (by protocol, address, and port) plus DNS lookups for rule hostnames. | Every call, against the step's live allow-list. |
+| `True` | Any traffic, except DNS to unlisted DNS servers, port 853, and resolver service sockets. | None; kizz records connections and queried hostnames. |
 
-* What it does with `False`: kizz checks every IPv4 and IPv6 network call of the traced command: `connect`, and `sendto`,
-  `sendmsg` and `sendmmsg` with a destination address, DNS lookups included.
-  The first such call is denied: it is skipped and fails with `EACCES`, and kizz kills the command's whole process tree at once.
-  Then the whole build stops: kizz cancels the steps still running, starts no further step, and the build fails,
-  with a failure block that names the step, the command, the program, the protocol, the address and port,
-  and the step's network rules, as [failures](@/reference/command-line.md#failures) shows.
-  The denied run stores no record, so the next build runs the step again.
-  Loopback addresses count like any other: a command that talks to `127.0.0.1` or `::1`,
-  such as a local daemon over TCP or a lookup of `localhost` through a local resolver, is denied too.
-  Kizz also fails closed: with the same kill and stop, it denies a non-native form of these calls, `int 0x80` or x32,
-  a send to an address of the unspecified family, and any traced call, file calls included,
-  whose destination or whose thread's registers it cannot read;
-  such a denial gives [its reason](@/reference/execute-report.md#denials).
-* What it does with a list: the command may reach only what its rules allow, described under [allow-lists](#allow-lists) below;
-  any other call is denied exactly as with `False`, with the same kill, stop and report, and the same fail-closed denials.
-* What it does with `True`: nothing is checked, any traffic is allowed, and kizz only records the connections,
-  which observation reports and `kizz why` show.
-* Unix sockets are not governed: with `False` or a list, a command that connects to one still runs,
-  and the build warns about it on the line `network or socket connections` among the
-  [warnings](@/reference/command-line.md#warnings); `True` suppresses that warning.
-* Untraced commands: a command with [`untraced = True`](@/reference/starlark.md#untraced),
-  and every command of an [`interactive`](@/reference/starlark.md#interactive) task, is not checked at all, by definition,
-  needs no `network = True`, and has no name of its rules looked up.
-* Step key: not part of it, neither the value nor the addresses that a rule's name resolves to,
-  so changing it never invalidates a cached step, and a cache hit runs nothing, looks nothing up and checks nothing.
-* Tracks: socket destinations appear in observation reports and `kizz why`.
-* Side effects: with `True` or a list, the command and its caching behave as usual.
-  Use `always = True` if it must fetch fresh data on every build.
-  Kizz's own network use, [`fetch()`](@/reference/starlark.md#fetch), remote modules and its lookups of the rules' names,
-  is never restricted by it.
-* Limits: [what the checks cannot see](#limits-of-the-checks).
+* With `False`: kizz checks every IPv4 and IPv6 network call
+  (`connect`, and `sendto`, `sendmsg`, and `sendmmsg` with a destination address).
+  Port-53 DNS lookups are answered `REFUSED` and recorded rather than killing the command
+  (see [DNS lookups](#dns-lookups));
+  only fail-closed checks and the [limits of the checks](#limits-of-the-checks) can deny a port-53 call.
+  The first other network call is denied with `EACCES`, the command's process tree is killed immediately,
+  and the build stops with a failure block naming the step, command, program, protocol, address, port, and network rules
+  (see [failures](@/reference/command-line.md#failures)).
+  Denied runs are never cached.
+  Loopback destinations (`127.0.0.1`, `::1`) are denied like any other IP.
+  Kizz also fails closed—killing the tree and stopping the build—on non-native syscalls
+  (`int 0x80` or x32),
+  sends to `AF_UNSPEC`, or any traced call whose destination or thread registers cannot be read
+  (see [denials](@/reference/execute-report.md#denials)).
+* With a list: the command may reach only destinations permitted by its rules
+  (see [allow-lists](#allow-lists)); any other call triggers the same denial, kill, stop, and fail-closed behavior as `False`.
+* With `True`: traffic is unrestricted and kizz records connections for observation reports and `kizz why`,
+  while still handling port 53, port 853, and resolver sockets as described under [DNS lookups](#dns-lookups).
+* Unix sockets are not blocked: under `False` or a list,
+  connecting to a Unix socket succeeds and emits a `network or socket connections` [warning](@/reference/command-line.md#warnings)
+  (suppressed by `True`).
+  Resolver service sockets (`systemd-resolved`, `nscd`) are the sole exception; see [DNS lookups](#dns-lookups).
+* Untraced commands: commands with [`untraced = True`](@/reference/starlark.md#untraced)
+  and all commands in an [`interactive`](@/reference/starlark.md#interactive) task are never filtered, do not need `network = True`,
+  and perform no allow-list DNS resolution.
+* Step key: `network`, resolved rule addresses, DNS lookups, answers,
+  and DNS servers are all excluded from step keys and cache checks—changing them never invalidates cached steps,
+  and cache hits perform no DNS lookups.
+* Tracks: socket destinations and queried hostnames
+  (up to 1024 distinct names per command plus an overflow count;
+  see [names looked up](@/reference/execute-report.md#names-looked-up)) appear in observation reports and `kizz why`.
+  They are diagnostic records, never build dependencies.
+* Side effects: commands with `True` or a list cache normally; pass `always = True` if a step must fetch fresh data on every build.
+  Kizz's own network requests ([`fetch()`](@/reference/starlark.md#fetch), remote `load()`, and allow-list DNS lookups) are never
+  restricted by `network`.
+* Limits: see [Limits of the checks](#limits-of-the-checks).
 
 ```starlark
 run("cargo", "fetch", "--locked", network=["index.crates.io", "static.crates.io"], expect=[0])
@@ -419,8 +420,7 @@ A rule is `[PROTO:]HOST[:PORT]`:
 | `ANY:192.30.252.0/22` | any protocol to any address of `192.30.252.0/22`, port 443 |
 | `UDP:[2a0a:a440::/29]:443` | UDP to any address of `2a0a:a440::/29`, port 443 |
 | `2a0a:a440::/29` | `ANY:[2a0a:a440::/29]:443` |
-| `UDP:8.8.8.8:53` | plain DNS to `8.8.8.8` |
-| `TCP:9.9.9.9:853` | DNS over TLS to `9.9.9.9` |
+| `UDP:8.8.8.8:53` | plain DNS to `8.8.8.8`, an allowed DNS server |
 
 * Protocol: a `TCP` rule allows TCP only, MPTCP included, so it blocks UDP to the same address and port,
   and a `UDP` rule allows UDP only; a socket of any other protocol matches only an `ANY` rule.
@@ -447,20 +447,32 @@ A rule is `[PROTO:]HOST[:PORT]`:
   and `2a0a:a440::1/29:22` reads as the prefix `29:22`, whose message says only that this prefix is not a number.
   A rule such as `localhost:abc`, whose prefix is all letters and whose rest is a valid destination,
   is reported as an unknown protocol, `localhost`; for a port, write a number, such as `localhost:8080`.
-* DNS: a list always allows UDP and TCP port 53 of the nameservers of `/etc/resolv.conf`,
-  so a command can look names up through the system's resolver; a missing file, or one that names no nameserver, allows none.
-  Any other DNS server needs its own rules, such as `UDP:8.8.8.8:53` or `TCP:9.9.9.9:853`,
-  and the servers of [`--dns-server`](@/reference/command-line.md#dns-server) are never allowed to a command.
-  An empty list, `network = []`, allows that DNS alone.
+* DNS: kizz answers every DNS lookup of the command itself, as [DNS lookups](#dns-lookups) describes;
+  a list allows no port 53 of any server.
+  An A or AAAA question for a name of the list's rules is answered from kizz's own name cache, whatever server the command asked,
+  and the addresses of the answer join the step's list with that rule's protocol and port before the command gets the answer.
+  The targets of CNAME, HTTPS and SVCB aliases in such an answer may be asked too, and are answered the same way,
+  and the `ipv4hint` and `ipv6hint` addresses of an HTTPS or SVCB answer join the list as well.
+  A question of another type for such a name, such as TXT, MX or SRV, is answered and adds no address:
+  it is forwarded to the server that the command asked when that is an allowed DNS server,
+  and otherwise to the first nameserver of `/etc/resolv.conf` only, with no failover to the others,
+  and the command gets `SERVFAIL` when that server does not answer within 5 seconds.
+  Any other name is answered `REFUSED` as unlisted and recorded, like a probe of a file that does not exist; the command goes on,
+  and the build does not stop.
+  The allowed DNS servers are the nameservers of `/etc/resolv.conf`,
+  the servers of [`--dns-server`](@/reference/command-line.md#dns-server) and `KIZZ_DNS_SERVERS`,
+  and the addresses that a rule allows on port 53 for the query's protocol, such as `UDP:8.8.8.8:53`.
+  Under an empty list, `network = []`, every lookup is answered `REFUSED`.
+  No rule opens port 853, of DNS over TLS or QUIC: kizz refuses it softly in every mode.
 * The address probe of glibc: `getaddrinfo` sorts the addresses it found by connecting a UDP socket to each, which sends nothing,
   often to port 0.
-  So a UDP `connect` is allowed when some rule, of any protocol, allows its address, by name, address or block,
-  and its port is a port that such a rule allows, or 0; the port 53 allowance counts as such a rule.
+  So a UDP `connect` to port 0 is allowed for any address, and a UDP `connect` to another port is allowed when some rule,
+  of any protocol, allows its address, by name, address or block, and that port.
   A socket connected only this way can never send: kizz shuts it down for writing before the `connect` runs, and that is permanent,
   so the socket stays unable to send even after a later `connect` that a rule allows exactly.
   If kizz cannot shut it down, the call is denied as a socket not inspected.
   A `connect` of any other protocol, and every send, needs a rule that matches exactly.
-* Each step has its own list: its command gets the addresses of its own rules only, and the port 53 allowance; another step's rules,
+* Each step has its own list: its command gets the addresses of its own rules only; another step's rules,
   and the names that other steps looked up, grant it nothing.
 
 #### Names in rules
@@ -482,41 +494,98 @@ The cache is a lookup table and grants nothing: it saves lookups, and steps that
 * When a step needs a name whose latest answer is older than half its smallest TTL, kizz looks the name up again;
   steps that need it at the same moment wait for that one lookup.
   Nothing is looked up in the background.
-* An old address stays valid until its own TTL has passed, so a step's list holds the union of the name's unexpired answers,
-  which overlap.
-  A lookup again that gives no address keeps the unexpired ones.
-* A name that has no unexpired address and whose latest lookup gave none stays unresolved for the rest of the invocation,
-  and is not asked again.
-* A step's list is fixed when its command starts: it never changes while the command runs.
+* An old address stays valid until its own TTL expires, so the step's allow-list holds the union of all unexpired answers.
+  If a subsequent refresh returns no addresses, existing unexpired addresses are kept.
+* A hostname with no unexpired addresses whose latest lookup failed remains unresolved for the rest of the invocation
+  and is not queried again.
+* A step's allow-list updates live while the command runs:
+  addresses returned by kizz for the command's DNS queries of rule hostnames
+  (and their CNAME aliases),
+  along with any new addresses added to the name cache, are added to the allow-list and remain valid until the command finishes.
+  The pre-warmed name cache still covers names that bypass plain DNS—such as `/etc/hosts`,
+  [`gethostname()`](#gethostname) via `nss-myhostname`, mDNS, and tools using DNS over HTTPS exclusively.
+
+#### DNS lookups
+
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram showing kizz intercepting port-53 DNS calls to a per-command loopback endpoint, soft-refusing port 853 and resolver sockets, and enforcing the live allow-list on all other IPv4 and IPv6 traffic](../../diagrams/dns-interception.png)
+
+Kizz intercepts every plain-DNS query from a traced command in every `network` mode.
+When a command starts, kizz binds a per-command loopback DNS endpoint on `127.0.0.1` and `[::1]` (UDP and TCP).
+Every `connect`, `sendto`, `sendmsg`, or `sendmmsg` to port 53 is redirected to that endpoint,
+and replies on unconnected sockets rewrite the source address back to the server the command originally queried
+so strict resolvers accept them.
+Untraced commands are not intercepted.
+
+* With `False`: every query receives `REFUSED` and is recorded.
+  The command continues and the build emits a `step(s) with DNS lookups refused` [warning](@/reference/command-line.md#warnings).
+  To inspect what a command queries without blocking it, use [`kizz execute`](@/reference/command-line.md#kizz-execute).
+* With a list: handled according to the step's [allow-lists](#allow-lists)
+  (allowed hostnames and their aliases are answered from kizz's name cache and added to the live allow-list;
+  unlisted names receive `REFUSED`).
+* With `True` (and `kizz execute`): queries are forwarded to the destination server if it is an allowed DNS server
+  (a nameserver in `/etc/resolv.conf`, [`--dns-server`](@/reference/command-line.md#dns-server), or `KIZZ_DNS_SERVERS`)
+  so tools like `dig @server` keep their expected view while kizz records the answers.
+  Queries to any other server receive `REFUSED`.
+* Encrypted DNS: in every mode (including `True`), TCP/UDP calls to port 853
+  (DNS over TLS or QUIC) are soft-refused with `ECONNREFUSED` without killing the command, prompting fallback to plain DNS.
+  DNS over HTTPS (port 443) cannot be distinguished from ordinary HTTPS; its queries are not intercepted,
+  and allow-list rules rely on kizz's pre-warmed name cache.
+* Resolver services: in every mode, connections to `systemd-resolved` (`/run/systemd/resolve/io.systemd.Resolve`) and `nscd`
+  (`/run/nscd/socket`, `/var/run/nscd/socket`)
+  are soft-refused with `ECONNREFUSED` so glibc falls back to `/etc/hosts` and plain DNS.
+  Set [`KIZZ_ALLOW_NSS_RESOLVE`](@/reference/environment.md#kizz-allow-nss-resolve)
+  or [`KIZZ_ALLOW_NSCD_SOCKETS`](@/reference/environment.md#kizz-allow-nscd-sockets) to permit them
+  (lookups then bypass interception and rely on the pre-warmed name cache).
+* IPv6 fallback: port-53 calls to IPv6 nameservers are also soft-refused when `::1` is unavailable,
+  allowing the resolver to try its next server.
+* Reporting: soft refusals appear in observation reports and under `--verbose`
+  (see [soft refusals](@/reference/execute-report.md#soft-refusals)) and are never persisted.
+  Each queried hostname is recorded once with its query count and either its returned addresses or `REFUSED` reason
+  (up to 1024 distinct names per command; see [names looked up](@/reference/execute-report.md#names-looked-up)).
+  Connections and denials annotate IPs with matching hostnames, such as `connect to TCP 140.82.112.3:443 (github.com)`.
+  DNS queries are never part of step keys or cache checks.
 
 #### Shared addresses
 
-Enforcement is by resolved address, protocol and port, never by name.
-A destination that shares its addresses with others, such as a site behind a shared CDN or a shared hosting address,
-is only as exclusive as its operator makes it: a rule for it allows every other site on the same addresses and port.
-A block allows every address in it, so prefer the narrowest blocks that the service publishes.
+Enforcement is by resolved IP address, protocol, and port—never by hostname.
+A rule for a site behind a shared CDN or shared hosting IP also permits other sites served on the same IP and port.
+CIDR rules allow every address in the block, so prefer the narrowest blocks a service publishes.
 
 #### Limits of the checks
 
-* Kizz checks the calls that name a destination: `connect`, and sends with an address.
-  A socket that the command receives already connected, inherited or passed over a Unix socket, is not checked,
-  and `bind` and listening are not governed.
-* A name with several answers at one moment, such as one rotating record, or resolvers that disagree,
-  can give the command an address that kizz's own lookup did not see; that call is denied.
-  The remedy is a rule for the service's published blocks.
-* Kizz checks a call when it enters, then the call runs.
-  Between the two, another thread of the command
-  that shares its descriptor table can `dup2` a socket of another protocol onto the same number, or rewrite the destination.
-  After an allowed `connect`, kizz reads the socket's peer and denies a peer other than the allowed destination,
-  but a UDP send is checked at its entry only, so a swapped socket can send there.
-  The same race can leave a swapped UDP socket not shut down after a `connect` allowed only as glibc's probe.
-* Kizz inspects a socket through the descriptor table of the thread group's leader.
-  Under a list, a call of a thread whose leader has exited, such as after the main thread's `pthread_exit`,
-  or of a thread with a descriptor table of its own, is denied as a socket not inspected: a false denial, never a false allowance.
-  A descriptor of the thread itself (`PIDFD_THREAD`) would avoid this; kizz does not use it.
+* Kizz checks calls that specify a destination (`connect` and destination-addressed sends).
+  Already-connected sockets (inherited or received over a Unix socket), `bind`, and `listen` are not filtered.
+* Rotating DNS records and disagreeing resolvers no longer cause false denials for plain-DNS tools,
+  because kizz answers their queries from its own name cache.
+  Tools that bypass port-53 interception (such as DNS-over-HTTPS-only clients) can still resolve an IP outside kizz's cache
+  and be denied; allow the service's published CIDR blocks for those tools.
+* Syscall checks happen on entry before the kernel executes the call.
+  A concurrent thread sharing the descriptor table could `dup2` a different socket onto the same fd
+  or mutate the destination buffer in between.
+  For `connect`, kizz re-verifies the peer after the call returns; UDP sends are checked on entry only,
+  so a raced fd swap could bypass the check or leave a UDP probe socket un-shut-down.
+  The same TOCTOU window applies to port-53 destination rewrites under `network=False` and allow-lists.
+* Port-53 redirection temporarily overwrites the destination address in the tracee's memory and restores it on syscall exit.
+  A concurrent thread could overwrite an unconnected send's destination between kizz's write and the kernel's read;
+  kizz detects mismatches on exit under `False` and allow-lists, unless the change is reverted before exit.
+  If a thread swaps both the destination and the socket fd via `dup2` during a `connect`,
+  kizz's inspected fd may have no peer and the call passes.
+* If a call's destination memory buffer partially overlaps another in-flight redirect in the same process,
+  kizz soft-refuses it with `ECONNREFUSED` (`memory not written`).
+  Processes sharing memory via `clone(CLONE_VM)` without `CLONE_THREAD` are not tracked together for overlap detection.
+* Mutating receive buffers during `recvfrom`, `recvmsg`,
+  or `recvmmsg` can prevent kizz from rewriting the DNS reply's source address.
+* A socket connected to port 53 is connected to kizz's loopback endpoint,
+  so `getpeername` reports the loopback endpoint rather than the original nameserver.
+* Kizz inspects sockets via the thread-group leader's descriptor table.
+  Under an allow-list, calls from a thread whose leader has exited
+  (e.g. after `pthread_exit` on the main thread)
+  or that uses a private descriptor table are denied fail-closed as `socket not inspected` (never a false allowance).
+  Kizz does not currently use `PIDFD_THREAD`.
 
-For kizz's own lists, see `kizz.md` and `build/common.star` in the kizz repository,
-and the [standard library](@/guide/stdlib.md) for helpers that write rules, such as GitHub's published blocks.
+For working examples, see `kizz.md` and `build/common.star` in the kizz repository,
+and the [standard library](@/guide/stdlib.md) for reusable network helpers.
 
 ### `ignore`
 
@@ -735,42 +804,35 @@ Reading an attribute that the mode does not have is a Starlark error.
   such as `{"rc":0,"signal":null,"stdout":"out\n","stderr":"err\n","cached":false}`.
 * A result exists only while its task runs.
 
-Reading an attribute tracks nothing.
-Reading `rc` or `signal` checks the result, which is its one side effect.
+Reading any attribute tracks nothing.
+Reading `rc` or `signal` (directly or via `getattr`) marks the result as checked; reading `stdout`, `stderr`, `output`,
+or `cached` has no side effects and does not mark the result as checked.
 
 #### `rc`
 
-The exit code, an integer, or `None` when a signal killed the command.
-It takes no parameters and tracks nothing.
-Reading it, as an attribute or with `getattr`, checks the result, which is its one side effect.
+The exit code (`int`), or `None` if the command was killed by a signal.
 
 #### `signal`
 
-The number of the signal that killed the command, an integer, or `None` when it exited.
-It takes no parameters and tracks nothing.
-Reading it, as an attribute or with `getattr`, checks the result, which is its one side effect.
+The terminating signal number (`int`), or `None` if the command exited normally.
 
 #### `stdout`
 
-The command's standard output, a string, with `capture = "split"`.
-The bytes are decoded as UTF-8, with invalid bytes replaced by U+FFFD; the cache keeps the raw bytes.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+The command's standard output (`str`, available with `capture="split"`).
+Decoded as UTF-8 with invalid bytes replaced by U+FFFD; the cache keeps the raw bytes.
 
 #### `stderr`
 
-The command's standard error, a string, with `capture = "split"`, decoded as `stdout` is.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+The command's standard error (`str`, available with `capture="split"`), decoded like `stdout`.
 
 #### `output`
 
-Both output streams in the order they were written, a string, with `capture = "merged"`, decoded as `stdout` is.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+Merged standard output and standard error in write order (`str`, available with `capture="merged"`), decoded like `stdout`.
 
 #### `cached`
 
-Whether kizz returned a recorded result instead of running the command for this call: a bool.
-It is `True` for a cache hit, and for a result that the same build returns again, such as that of an `always` step in a later pass.
-It takes no parameters, tracks nothing and has no side effect: reading it does not check the result.
+`True` if kizz returned a stored result instead of executing the command
+(either a cache hit or a repeated result within the same build, such as an `always` step on a later pass); `False` otherwise.
 
 ### Checking a result
 
@@ -1104,53 +1166,43 @@ None of them is part of the task program's hash: a value reaches a step key only
 
 ### `task.dir`
 
-The task directory, the absolute directory of the task's `kizz.md`, as a string.
-It is the directory that relative paths of `run()`, `env` and `fs` are resolved against.
-It takes no parameters, tracks nothing and has no side effect.
+Absolute directory containing the task's `kizz.md` (`str`), used as the base for relative paths in `run()`, `env`, and `fs`.
+All `task.*` attributes are read-only, track nothing, and have no side effects.
 
 ### `task.file`
 
-The absolute path of the task's `kizz.md`, as a string.
-It takes no parameters, tracks nothing and has no side effect.
+Absolute path to the task's `kizz.md` (`str`).
 
 ### `task.line`
 
-The line of the block's opening fence in its `kizz.md`, counting from 1, as an int.
-It takes no parameters, tracks nothing and has no side effect.
+1-based line number of the block's opening fence in `kizz.md` (`int`).
 
 ### `task.name`
 
-The task's required name from its opening fence, as a string.
-It takes no parameters, tracks nothing, and has no side effect.
+The task's required name from its opening fence (`str`).
 
 ### `task.heading`
 
 The task's matched Markdown heading above the block
-(from `doc="..."`, name matching, or the nearest heading above), as plain text, or `None` when no heading is above it.
-It takes no parameters, tracks nothing, and has no side effect.
+(from `doc="..."`, name matching, or the nearest heading above) as plain text, or `None` if there is no heading above it.
 
 ### `task.tags`
 
-The canonical lowercase build tags on the block (`tags=[...]`), as a list of strings, in the order written and without repeats.
-Empty for a task without `tags=`.
-It takes no parameters, tracks nothing, and has no side effect.
+Canonical lowercase build tags on the block (`tags=[...]`) as a list of strings, in written order without duplicates
+(empty if `tags=` is omitted).
 
 ### `task.selected`
 
-The requested build tags that selected the task, as a list of canonical lowercase strings, in the order given to `kizz build`.
-This is the intersection of the requested tags and `task.tags`.
+Requested build tags that selected this task, as a list of canonical lowercase strings in the order passed to `kizz build`
+(the intersection of requested tags and `task.tags`).
 For `kizz build fix check ci`, a task with `tags=[fix,ci]` sees `["fix", "ci"]` and a task with `tags=[ci]` sees `["ci"]`.
-A task that supports both modes can branch on `"fix" in task.selected`.
-Under `kizz run`, it is an empty list.
-It takes no parameters, tracks nothing, and has no side effect.
+A shared task can branch on `"fix" in task.selected`.
+Empty under `kizz run`.
 
 ### `task.args`
 
-The task's arguments, the words after `--` of `kizz run`, as a list of strings.
-Under `kizz build` it is an empty list.
-The arguments are not part of the task program's hash: they reach commands only through what the program does with them.
-An argument that the program passes to a command is part of that command's step key, so a new value gives it another step key.
-It takes no parameters, tracks nothing and has no side effect.
+Arguments passed after `--` to `kizz run`, as a list of strings (empty under `kizz build`).
+`task.args` is not part of the task program's hash; arguments affect step keys only when passed to a command.
 
 ```starlark
 who = task.args[0] if task.args else "world"
@@ -1235,6 +1287,22 @@ print(len(files), "sources", debug=True)
 ```text
 lint  kizz.md:42  pass 1: 17 sources
 lint  kizz.md:42  pass 2: 17 sources
+```
+
+## `gethostname()`
+
+`gethostname()` returns the local machine's hostname
+(from `/proc/sys/kernel/hostname`, with trailing whitespace trimmed) as a string.
+
+* Parameters: none.
+* Works both inside a task body and while loading a Starlark module.
+* Useful for explicitly allowing the local host in a [`network`](@/reference/starlark.md#network) allow-list
+  (for example, `network=[gethostname()]` or `network=["TCP:" + gethostname() + ":8080"]`).
+* Tracks: nothing.
+* Side effects: none.
+
+```starlark
+run("curl", "https://" + gethostname() + "/health", network=[gethostname()], expect=[0])
 ```
 
 ## `fail()`

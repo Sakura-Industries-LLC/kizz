@@ -55,7 +55,8 @@ kizz execute --output=<file> [--compact] [--json] -- <program> [arguments...]
 * The program gets your whole environment, unchanged, and your current directory, unlike a task, which starts empty.
 * It keeps your terminal: its standard input, output and error are kizz's own, and kizz mixes nothing into them.
   Kizz prints no banner, writes nothing to standard output, and writes to standard error only its own fatal errors.
-* Kizz waits for the whole process tree to end, then replaces `<file>` with the report in one step.
+* Kizz waits for the whole process tree to end, then writes the report to `<file>`,
+  as [`--output`](@/reference/command-line.md#kizz-execute) says.
   The program never sees the report.
 * The report is written whatever happened: the program exited, failed, was killed or could not start, or tracing failed.
   If kizz itself is killed, the traced processes die with it, and no report is written.
@@ -123,6 +124,10 @@ command 1: sh -c 'cat notes.txt | wc -w'
   An incomplete trace lists each reason under its `trace:` line.
   A command whose network call kizz denied, which only `kizz run --output` can report, since `kizz execute` checks no call,
   gives the call on a `denied` line under its outcome.
+  Any DNS queries made by the command appear under `names looked up:` with their answers, and soft-refused bypass calls
+  (such as port 853 or resolver sockets)
+  appear under `refused softly:` (see [names looked up](@/reference/execute-report.md#names-looked-up) and
+  [soft refusals](@/reference/execute-report.md#soft-refusals)).
 * Each process gives its number, its process ID, the process that created it, and how it ended.
   Processes are numbered from 1 in the order they started, and process 1 is the command.
   Each sits under the process that created it, and the threads of a process are part of it.

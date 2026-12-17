@@ -4,15 +4,13 @@
 
 //! The kizz tracer interface.
 //!
-//! The engine never starts a process itself and knows nothing about system calls.
-//! It describes one command in a [`RunRequest`]: the exact program, the argument
-//! vector, the exact environment, the absolute working directory, the `stdin`
-//! content, the capture mode, and whether output is echoed live. A [`Tracer`] runs
-//! the command and returns a [`RunResult`]: how the command ended, its raw captured
-//! output, every path its process tree touched with the combined [`AccessKinds`]
-//! for each path, the [`FirstReads`] of the run, the system calls of the run that
-//! the tracer does not know, the [`Connection`]s of the run, and a report when the
-//! trace is incomplete.
+//! The build engine does not spawn processes directly or handle Linux system calls.
+//! Instead, it describes a command in a [`RunRequest`] (program, arguments,
+//! environment, working directory, `stdin`, capture mode, and live echoing). A
+//! [`Tracer`] executes the command and returns a [`RunResult`] containing its exit
+//! status, raw captured output, every path touched by its process tree with
+//! combined [`AccessKinds`], [`FirstReads`] for race detection, unknown system
+//! call numbers, observed [`Connection`]s, and any incomplete-trace diagnostics.
 //!
 //! The first reads hold, for each path whose first read or run of a regular file
 //! came before any write of that path in the run, the file's [`FileMetadata`] at
@@ -31,12 +29,12 @@
 //! [`RunResult::connections`], and the engine records it, warns about it and still
 //! caches the result.
 //!
-//! A request says with [`RunRequest::network`] which IPv4 and IPv6 network calls
-//! its command may make, in one of three modes: none ([`NetworkAccess::Deny`]),
-//! the destinations of a list of rules (an allow-list, which a later version adds),
-//! or all of them ([`NetworkAccess::AllowAll`]), which only records them as before.
-//! When a call is not allowed, the tracer skips it, kills the command's process
-//! tree and reports a [`NetworkDenial`] in [`RunResult::denial`].
+//! [`RunRequest::network`] controls which IPv4 and IPv6 network calls a command
+//! may make: none ([`NetworkAccess::Deny`]), an explicit allow-list
+//! ([`NetworkAccess::Allow`]), or unrestricted ([`NetworkAccess::AllowAll`]),
+//! which still records connections. When a call is denied, the tracer blocks it,
+//! terminates the command's process tree, and reports a [`NetworkDenial`] in
+//! [`RunResult::denial`].
 //!
 //! A request can also ask, with [`RunRequest::tree`], for the [`ProcessTree`] of the
 //! run, which the result then holds besides the combined accesses: each traced
@@ -46,10 +44,10 @@
 //! its [`Observations`], each path with its access kinds and each kind with its
 //! [`Outcome`]s, `ok`, the name of an error such as `ENOENT`, or `unknown`, and its
 //! connections, unknown system calls and every reason that the trace is incomplete.
-//! The kinds of each path in the tree, combined over every program, are exactly
-//! that path's kinds in the combined accesses. The request flag is off by default,
-//! and builds never set it, so a build's tracer does no more work than before, and
-//! a failed start carries the tree in its [`TraceError`] only when it is set.
+//! That path's kinds in the combined accesses match the union across all programs
+//! in the tree. Tree collection is disabled by default so regular builds pay no
+//! extra overhead, and a failed start attaches the tree to [`TraceError`] only
+//! when requested.
 //!
 //! A request runs in one of two ways. A command of a build runs in a process
 //! group of its own, with pipes or `/dev/null` as its standard streams, so its
@@ -110,7 +108,7 @@ use std::{
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
@@ -845,6 +843,21 @@ pub struct RunRequest {
     /// Which IPv4 and IPv6 network calls the command may make, as
     /// [`NetworkAccess`] describes.
     pub network: NetworkAccess,
+    /// Where the tracer redirects the command's DNS calls to port 53, as
+    /// [`DnsRedirect`] describes, or `None` for no redirect, so that such a call
+    /// is checked like any other. With a redirect, the tracer also refuses
+    /// softly, in every mode, a UDP or TCP call to port 853, of encrypted DNS
+    /// ([`RefusalKind::EncryptedDns`]), before any allow-list check, so that the
+    /// command falls back to plain DNS. It serves the interception of the
+    /// command's DNS queries; it is never stored or hashed into a step key or
+    /// the cache check, and two requests compare it by identity.
+    pub dns: Option<Arc<dyn DnsRedirect>>,
+    /// The absolute paths of the Unix sockets to which the tracer refuses a
+    /// `connect` softly ([`RefusalKind::ResolverSocket`]), such as the sockets of
+    /// `systemd-resolved` and `nscd`, so that name lookups fall back to the DNS
+    /// calls that the tracer redirects. Empty for none. It is never stored or
+    /// hashed into a step key or the cache check.
+    pub refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// The stream a chunk of live output came from.
@@ -1235,10 +1248,14 @@ impl fmt::Display for Protocol {
 /// address, to an IPv4 or IPv6 destination; Unix sockets are only recorded, in
 /// every mode. The engine asks for [`NetworkAccess::Deny`] for a step without
 /// `network`, for [`NetworkAccess::AllowAll`] for a step with `network=True`, and
-/// for [`NetworkAccess::Allow`] with the step's own [`AllowList`] for a step with
-/// a list of rules. A command run without a trace, an `untraced` one, is never
-/// checked.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// for [`NetworkAccess::Allow`] with the step's own [`LiveAllowList`] for a step
+/// with a list of rules. A command run without a trace, an `untraced` one, is
+/// never checked.
+///
+/// Two accesses are equal when their modes are, and, for
+/// [`NetworkAccess::Allow`], when their lists have the same contents now
+/// ([`LiveAllowList::entries`]). It has no hash, since a live list changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkAccess {
     /// Every governed call is denied: the tracer skips it, kills the command's
     /// process tree, and reports the [`NetworkDenial`] in
@@ -1247,9 +1264,11 @@ pub enum NetworkAccess {
     /// Every call is allowed and only recorded in [`RunResult::connections`], with
     /// no check: the tracer's behavior without a network policy.
     AllowAll,
-    /// Only the calls that the allow-list allows ([`AllowList::allows`]); any
-    /// other governed call is denied as with [`NetworkAccess::Deny`].
-    Allow(Arc<AllowList>),
+    /// Only the calls that the live allow-list allows at the time of each call
+    /// ([`LiveAllowList::allows`]); any other governed call is denied as with
+    /// [`NetworkAccess::Deny`]. The list belongs to one command: grants added to
+    /// it while the command runs are honored by its next call.
+    Allow(Arc<LiveAllowList>),
 }
 
 /// The protocols that an [`AllowEntry`] allows.
@@ -1485,13 +1504,13 @@ impl AllowList {
     /// its IPv4 address, and the scope of an IPv6 destination is ignored.
     ///
     /// [`AllowMatch::Probe`]: a UDP `connect` that no entry matches exactly is
-    /// matched more loosely, for the probe that glibc's `getaddrinfo` makes to
-    /// sort the addresses it found: it is allowed when some entry, of any
-    /// protocol, has the destination's address or a block that holds it, and the
-    /// port is either a port that such an entry allows or 0. Port 0 is allowed for a UDP
-    /// `connect` only; a send, and a connect of any other protocol, needs an
-    /// exact match. A socket connected only as a probe must send nothing: the
-    /// tracer shuts it down for writing before the `connect` runs.
+    /// matched more loosely, for the route-lookup probe that glibc's
+    /// `getaddrinfo` makes to sort addresses (RFC 6724). Port 0 is allowed for
+    /// any destination address, and a non-zero port is allowed when some entry
+    /// of any protocol covers the address and port. A send, or a `connect` of
+    /// any other protocol, always requires an exact match. A socket connected
+    /// only as a probe must never send data: the tracer shuts it down for
+    /// writing before `connect` runs.
     #[must_use]
     pub fn matches(
         &self,
@@ -1508,10 +1527,11 @@ impl AllowList {
         }
         let probe = call == CallKind::Connect && protocol == Some(Protocol::Udp);
         (probe
-            && self
-                .entries
-                .iter()
-                .any(|entry| entry.covers(address) && (port == 0 || entry.port == port)))
+            && (port == 0
+                || self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.covers(address) && entry.port == port)))
         .then_some(AllowMatch::Probe)
     }
 }
@@ -1546,6 +1566,251 @@ impl fmt::Display for AllowList {
     }
 }
 
+/// One grant of a [`LiveAllowList`] for an address: a protocol and a port, and the
+/// name whose lookup gave the address. Grants sort by protocol, then port, then
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllowGrant {
+    /// The protocols allowed.
+    pub protocol: AllowedProtocol,
+    /// The port.
+    pub port: u16,
+    /// The name whose lookup gave the address, such as `github.com`.
+    pub name: Arc<str>,
+}
+
+/// The live allow-list of one command: the fixed entries of its IP and block
+/// rules, as an [`AllowList`], and the grants of single addresses that the names
+/// of its rules gave, which can be added while the command runs
+/// ([`Self::allow`]) and are read by the tracer at each check. Nothing is ever
+/// removed. Each command has its own list, so a grant to one is not visible to
+/// another.
+///
+/// Two lists are equal when their contents are now the same
+/// ([`Self::entries`]), whatever part holds an entry and whatever names the
+/// grants have; their miss hooks are not compared.
+#[derive(Default)]
+pub struct LiveAllowList {
+    /// The entries of the IP and block rules, and any other fixed entry.
+    fixed: AllowList,
+    /// The grants of each canonical address ([`IpAddr::to_canonical`]).
+    grants: dashmap::DashMap<IpAddr, BTreeSet<AllowGrant>>,
+    /// The hook that a check which finds nothing calls once, if any
+    /// ([`Self::set_miss`]).
+    miss: OnceLock<AllowMiss>,
+}
+
+/// The miss hook of a [`LiveAllowList`]: called with the list when a check finds
+/// nothing, it may add grants ([`LiveAllowList::allow`]) before the list matches
+/// again. It is called on the tracer's thread, so it must not wait: the engine's
+/// hook only re-reads its warm name cache.
+pub type AllowMiss = Box<dyn Fn(&LiveAllowList) + Send + Sync>;
+
+impl LiveAllowList {
+    /// The list of the fixed entries `fixed`, with no grant yet.
+    #[must_use]
+    pub fn new(fixed: AllowList) -> Self {
+        Self {
+            fixed,
+            grants: dashmap::DashMap::new(),
+            miss: OnceLock::new(),
+        }
+    }
+
+    /// Sets the hook that a check which finds nothing calls once before it
+    /// matches again ([`Self::matches`]). A list has one hook at most: a second
+    /// call leaves the first in place and returns `false`.
+    pub fn set_miss(
+        &self,
+        hook: AllowMiss,
+    ) -> bool {
+        self.miss.set(hook).is_ok()
+    }
+
+    /// The fixed entries.
+    #[must_use]
+    pub const fn fixed(&self) -> &AllowList {
+        &self.fixed
+    }
+
+    /// Grants `address`, on `port` for `protocol`, as an answer for `name`. An
+    /// IPv4-mapped IPv6 address is granted as its IPv4 address, and the scope of
+    /// an IPv6 address is not kept. It takes a shared reference, so the DNS
+    /// endpoint of a command can add grants while the tracer reads the list.
+    pub fn allow(
+        &self,
+        address: IpAddr,
+        protocol: AllowedProtocol,
+        port: u16,
+        name: &str,
+    ) {
+        self.grants
+            .entry(address.to_canonical())
+            .or_default()
+            .insert(AllowGrant {
+                protocol,
+                port,
+                name: Arc::from(name),
+            });
+    }
+
+    /// The names whose lookups gave `address`, sorted and without repeats; none
+    /// when only a fixed entry, or nothing, allows it. An IPv4-mapped IPv6
+    /// address is looked up as its IPv4 address.
+    #[must_use]
+    pub fn names(
+        &self,
+        address: IpAddr,
+    ) -> Vec<Arc<str>> {
+        let names: BTreeSet<Arc<str>> = self
+            .grants
+            .get(&address.to_canonical())
+            .map_or_default(|grants| grants.iter().map(|grant| Arc::clone(&grant.name)).collect());
+        names.into_iter().collect()
+    }
+
+    /// The contents of the list now: its fixed entries, and one host entry
+    /// ([`AllowEntry::host`]) for each grant, without its name, sorted and
+    /// without repeats.
+    #[must_use]
+    pub fn entries(&self) -> BTreeSet<AllowEntry> {
+        let mut entries: BTreeSet<AllowEntry> = self.fixed.entries().copied().collect();
+        for grants in &self.grants {
+            let address = *grants.key();
+            entries.extend(
+                grants
+                    .value()
+                    .iter()
+                    .map(|grant| AllowEntry::host(address, grant.port, grant.protocol)),
+            );
+        }
+        entries
+    }
+
+    /// Whether the list allows nothing now.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.fixed.is_empty() && self.grants.is_empty()
+    }
+
+    /// Whether a call of kind `call` on a socket of `protocol` (`None` when the
+    /// tracer did not learn it) may reach `destination` now; see
+    /// [`Self::matches`].
+    #[must_use]
+    pub fn allows(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> bool {
+        self.matches(call, protocol, destination).is_some()
+    }
+
+    /// How a call of kind `call` on a socket of `protocol` to `destination`
+    /// matches the list now, or `None` when it may not reach it, with the
+    /// semantics of [`AllowList::matches`] over the fixed entries and the grants
+    /// together: a grant counts as the host entry of its address, port and
+    /// protocol, for the exact match and for the probe rule alike.
+    ///
+    /// When nothing matches and the list has a miss hook ([`Self::set_miss`]),
+    /// the hook is called once, for this check, and the list matches again. A
+    /// check that matches calls no hook.
+    #[must_use]
+    pub fn matches(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> Option<AllowMatch> {
+        let found = self.matches_now(call, protocol, destination);
+        if found.is_some() {
+            return found;
+        }
+        let hook = self.miss.get()?;
+        hook(self);
+        self.matches_now(call, protocol, destination)
+    }
+
+    /// [`Self::matches`] without the miss hook.
+    fn matches_now(
+        &self,
+        call: CallKind,
+        protocol: Option<Protocol>,
+        destination: SocketAddr,
+    ) -> Option<AllowMatch> {
+        let fixed = self.fixed.matches(call, protocol, destination);
+        if fixed == Some(AllowMatch::Exact) {
+            return fixed;
+        }
+        let port = destination.port();
+        let (exact, probe) =
+            self.grants
+                .get(&destination.ip().to_canonical())
+                .map_or((false, false), |grants| {
+                    let same_port = || grants.iter().filter(|grant| grant.port == port);
+                    (
+                        same_port().any(|grant| grant.protocol.allows(protocol)),
+                        same_port().next().is_some(),
+                    )
+                });
+        if exact {
+            return Some(AllowMatch::Exact);
+        }
+        if fixed.is_some() {
+            return fixed;
+        }
+        (call == CallKind::Connect && protocol == Some(Protocol::Udp) && probe)
+            .then_some(AllowMatch::Probe)
+    }
+}
+
+impl From<AllowList> for LiveAllowList {
+    fn from(fixed: AllowList) -> Self {
+        Self::new(fixed)
+    }
+}
+
+impl PartialEq for LiveAllowList {
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        self.entries() == other.entries()
+    }
+}
+
+impl Eq for LiveAllowList {}
+
+impl fmt::Debug for LiveAllowList {
+    /// The fixed entries and the grants of each address, sorted, and whether
+    /// the list has a miss hook.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        let grants: BTreeMap<IpAddr, BTreeSet<AllowGrant>> = self
+            .grants
+            .iter()
+            .map(|grants| (*grants.key(), grants.value().clone()))
+            .collect();
+        f.debug_struct("LiveAllowList")
+            .field("fixed", &self.fixed)
+            .field("grants", &grants)
+            .field("miss", &self.miss.get().map(|_| "hook"))
+            .finish()
+    }
+}
+
+impl fmt::Display for LiveAllowList {
+    /// The entries now ([`Self::entries`]), as [`AllowList`] shows them.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        AllowList::new(self.entries()).fmt(f)
+    }
+}
+
 /// Whether `peer`, the peer that a socket reached after an allowed `connect`,
 /// is `approved`, the destination that the tracer allowed: the same address and
 /// port. An IPv4-mapped IPv6 address compares as its IPv4 address, and the scope
@@ -1557,6 +1822,108 @@ pub fn same_peer(
     peer: SocketAddr,
 ) -> bool {
     approved.ip().to_canonical() == peer.ip().to_canonical() && approved.port() == peer.port()
+}
+
+/// Where the tracer redirects the DNS calls of a command: a call to port 53 of
+/// an original server goes to a loopback endpoint of kizz instead, which answers
+/// for that server, so that every query of the command is seen and attributed to
+/// it.
+///
+/// The engine gives one to a request in [`RunRequest::dns`]; the tracer asks it,
+/// for each call to port 53, which address to write in place of the server's.
+/// It serves the redirect of DNS calls and the rewrite of the reply's source
+/// address back to the original server. Nothing of it is stored, and nothing of
+/// it is hashed into a step key or the cache check.
+///
+/// Two redirects are equal only when they are the same object.
+pub trait DnsRedirect: Send + Sync + fmt::Debug {
+    /// The loopback address, of `server`'s family, to which a call of
+    /// `protocol` to the original `server` is redirected, or `None` when there
+    /// is none: as for an IPv6 server when `::1` is not available, or when the
+    /// command already has the most endpoints it may have. The tracer refuses a
+    /// call without an endpoint softly ([`RefusalKind::NoEndpoint`]).
+    fn endpoint(
+        &self,
+        protocol: Protocol,
+        server: SocketAddr,
+    ) -> Option<SocketAddr>;
+}
+
+impl PartialEq for dyn DnsRedirect {
+    /// Whether both are the same object.
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        std::ptr::addr_eq(self, other)
+    }
+}
+
+impl Eq for dyn DnsRedirect {}
+
+/// Why the tracer refused a call softly: it skipped the call with
+/// `ECONNREFUSED`, so that the command moves on, as a resolver moves to its next
+/// server or to plain DNS, and neither denied the call nor stopped the command.
+///
+/// A kind is live data, for the report: never stored, and never hashed into a
+/// step key or the cache check.
+///
+/// Kinds sort in the order below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefusalKind {
+    /// A `connect` to a Unix socket of a resolver service, such as
+    /// `systemd-resolved` or `nscd`, which would look names up outside the
+    /// redirect of DNS calls ([`RunRequest::refused_sockets`]).
+    ResolverSocket,
+    /// A call to port 853, of encrypted DNS (DNS over TLS or QUIC), so that the
+    /// command falls back to plain DNS, which the tracer redirects.
+    EncryptedDns,
+    /// A call to port 53 for which the [`DnsRedirect`] gave no endpoint.
+    NoEndpoint,
+    /// A call to port 53 whose destination the tracer could not rewrite in the
+    /// command's memory, so that it never runs without its redirect.
+    MemoryNotWritten,
+}
+
+impl fmt::Display for RefusalKind {
+    /// `resolver socket`, `encrypted DNS`, `no DNS endpoint` or `memory not
+    /// written`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        match self {
+            Self::ResolverSocket => write!(f, "resolver socket"),
+            Self::EncryptedDns => write!(f, "encrypted DNS"),
+            Self::NoEndpoint => write!(f, "no DNS endpoint"),
+            Self::MemoryNotWritten => write!(f, "memory not written"),
+        }
+    }
+}
+
+/// A call that the tracer refused softly, by its kind and its target: the
+/// address or Unix socket that the call named.
+///
+/// Refusals sort by kind, then by target, so a set of them is sorted and
+/// without repeats. They are live data, for the report and the verbose output:
+/// never stored, and never hashed into a step key or the cache check.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SoftRefusal {
+    /// Why the call was refused.
+    pub kind: RefusalKind,
+    /// What the call named, as [`Connection`] describes it.
+    pub target: Connection,
+}
+
+impl fmt::Display for SoftRefusal {
+    /// The target, then the kind, such as `Unix socket /run/nscd/socket refused
+    /// softly: resolver socket` or `192.0.2.1:853 refused softly: encrypted DNS`.
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(f, "{} refused softly: {}", self.target, self.kind)
+    }
 }
 
 /// Why the tracer denied a network call.
@@ -1597,12 +1964,21 @@ pub enum DenialReason {
     /// address between the tracer's check and the kernel's read of it. The
     /// denial names both: the destination, and the peer that the socket reached.
     PeerMismatch,
+    /// At the exit of a call whose destination the tracer redirected to a DNS
+    /// endpoint ([`RunRequest::dns`]), the destination in the command's memory
+    /// was no longer the endpoint address that the tracer wrote, as when another
+    /// thread rewrote it during the call. Under a list of rules or without
+    /// network access the call is denied; with every call allowed the address is
+    /// only left as the command wrote it. The denial is live data, like every
+    /// denial: never stored or hashed.
+    RedirectChanged,
 }
 
 impl fmt::Display for DenialReason {
     /// `not allowed`, `non-native call` and its detail, `destination not read`
     /// and its detail, `unspecified address family`, `socket not inspected` and
-    /// its detail, or `peer not the allowed destination`.
+    /// its detail, `peer not the allowed destination`, or `redirected destination
+    /// changed during the call`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -1614,6 +1990,7 @@ impl fmt::Display for DenialReason {
             Self::UnspecifiedFamily => write!(f, "unspecified address family"),
             Self::UninspectableSocket { detail } => write!(f, "socket not inspected ({detail})"),
             Self::PeerMismatch => write!(f, "peer not the allowed destination"),
+            Self::RedirectChanged => write!(f, "redirected destination changed during the call"),
         }
     }
 }
@@ -1872,6 +2249,10 @@ pub struct Program {
     pub observations: Observations,
     /// The connections that the program made.
     pub connections: BTreeSet<Connection>,
+    /// The calls of the program that the tracer refused softly, as
+    /// [`RunResult::refusals`] describes them: live data, never stored or
+    /// hashed.
+    pub refusals: BTreeSet<SoftRefusal>,
     /// The native numbers of the system calls that the program made and that the
     /// tracer does not know.
     pub unknown_system_calls: BTreeSet<u32>,
@@ -1899,6 +2280,7 @@ impl Program {
                 paths: BTreeMap::new(),
             },
             connections: BTreeSet::new(),
+            refusals: BTreeSet::new(),
             unknown_system_calls: BTreeSet::new(),
             incomplete: Vec::new(),
             denial: None,
@@ -1906,11 +2288,12 @@ impl Program {
     }
 
     /// Whether nothing is attributed to the program: no observation, connection,
-    /// unknown system call, incomplete reason or denial.
+    /// soft refusal, unknown system call, incomplete reason or denial.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.observations.is_empty()
             && self.connections.is_empty()
+            && self.refusals.is_empty()
             && self.unknown_system_calls.is_empty()
             && self.incomplete.is_empty()
             && self.denial.is_none()
@@ -1976,8 +2359,9 @@ impl ProcessTree {
     /// The tree of one process, the command of `request`, built from the run's
     /// whole `result`, as [`ProcessTree::of_request`] builds it from the result's
     /// accesses and termination, with the result's reason that the trace is
-    /// incomplete, when it has one, its unknown system calls, its connections and
-    /// its network denial on the one program, where the Linux tracer puts them: on
+    /// incomplete, when it has one, its unknown system calls, its connections, its
+    /// soft refusals and its network denial on the one program, where the Linux
+    /// tracer puts them: on
     /// the program that made them. So the tree carries everything that the run
     /// reports, and a report
     /// built from it says what the run says. Fake tracers whose runs a test builds a
@@ -1998,6 +2382,7 @@ impl ProcessTree {
                 program
                     .connections
                     .extend(result.connections.iter().cloned());
+                program.refusals.extend(result.refusals.iter().cloned());
                 program.denial.clone_from(&result.denial);
             }
         }
@@ -2089,6 +2474,12 @@ pub struct RunResult {
     /// The first network call that the tracer denied in the run, or `None` when it
     /// denied none.
     pub denial: Option<NetworkDenial>,
+    /// The calls that a process of the tree made and that the tracer refused
+    /// softly, sorted and without repeats, as [`SoftRefusal`] describes them.
+    /// They do not make the trace incomplete and do not stop the command. They
+    /// are live data, for the report: never stored, and never hashed into a step
+    /// key or the cache check.
+    pub refusals: BTreeSet<SoftRefusal>,
 }
 
 impl RunResult {
@@ -2379,15 +2770,17 @@ mod tests {
         ffi::OsString,
         fs, io,
         path::Path,
+        sync::Arc,
     };
 
     use super::{
         AbsolutePath, AccessKind, AccessKinds, Accesses, AllowEntry, AllowList, AllowMatch,
         AllowedProtocol, BeforeWrite, CallKind, Cancellation, CaptureMode, CapturedOutput,
-        Connection, DenialReason, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
-        IncompleteReason, MachineState, NetworkAccess, NetworkDenial, NotAbsoluteError,
-        Observations, Outcome, Process, ProcessTree, Program, Protocol, RunRequest, RunResult,
-        Signal, Termination, TraceError, Tracer, same_peer, unnamed_error,
+        Connection, DenialReason, DnsRedirect, EchoSink, ExtendedAttributes, FileMetadata,
+        FirstReads, IncompleteReason, LiveAllowList, MachineState, NetworkAccess, NetworkDenial,
+        NotAbsoluteError, Observations, Outcome, Process, ProcessTree, Program, Protocol,
+        RefusalKind, RunRequest, RunResult, Signal, SoftRefusal, Termination, TraceError, Tracer,
+        same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
@@ -2725,6 +3118,7 @@ mod tests {
             connections: BTreeSet::new(),
             tree: None,
             denial: None,
+            refusals: BTreeSet::new(),
         };
         assert!(result.is_complete());
         result.incomplete = Some(IncompleteReason::NonNativeSystemCall {
@@ -2865,6 +3259,8 @@ mod tests {
             tree: true,
             terminal: false,
             network: NetworkAccess::AllowAll,
+            dns: None,
+            refused_sockets: BTreeSet::new(),
         }
     }
 
@@ -3094,6 +3490,7 @@ mod tests {
             connections: connections.clone(),
             tree: None,
             denial: Some(denial.clone()),
+            refusals: BTreeSet::new(),
         };
         let tree = ProcessTree::of_run(&request, &result);
         assert_eq!(tree.accesses(), accesses);
@@ -3182,6 +3579,202 @@ mod tests {
         destination: &str,
     ) -> bool {
         list.allows(CallKind::Send, protocol, destination.parse().unwrap())
+    }
+
+    /// The live list of `fixed`, with each of `grants` added: an address, a
+    /// protocol, a port and a name.
+    fn live(
+        fixed: impl IntoIterator<Item = AllowEntry>,
+        grants: &[(&str, AllowedProtocol, u16, &str)],
+    ) -> LiveAllowList {
+        let list = LiveAllowList::new(AllowList::new(fixed));
+        for &(address, protocol, port, name) in grants {
+            list.allow(address.parse().unwrap(), protocol, port, name);
+        }
+        list
+    }
+
+    /// A grant allows its own protocol and port only, like an entry; an
+    /// IPv4-mapped destination, or a mapped grant, matches as IPv4.
+    #[test]
+    fn a_grant_matches_its_protocol_and_port() {
+        let list = live([], &[
+            ("10.0.0.1", AllowedProtocol::Tcp, 443, "a.example"),
+            ("::ffff:10.0.0.2", AllowedProtocol::Udp, 53, "b.example"),
+            ("2001:db8::1", AllowedProtocol::Any, 22, "c.example"),
+        ]);
+        let at = |text: &str| text.parse().unwrap();
+        assert!(list.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:443")));
+        assert!(list.allows(
+            CallKind::Connect,
+            Some(Protocol::Tcp),
+            at("[::ffff:10.0.0.1]:443")
+        ));
+        assert!(!list.allows(CallKind::Send, Some(Protocol::Udp), at("10.0.0.1:443")));
+        assert!(!list.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:80")));
+        assert!(!list.allows(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.3:443")));
+        assert!(list.allows(CallKind::Send, Some(Protocol::Udp), at("10.0.0.2:53")));
+        assert!(!list.allows(CallKind::Send, None, at("10.0.0.2:53")));
+        assert!(list.allows(CallKind::Send, None, at("[2001:db8::1]:22")));
+        assert_eq!(
+            list.entries(),
+            BTreeSet::from([
+                entry(AllowedProtocol::Tcp, "10.0.0.1", 443),
+                entry(AllowedProtocol::Udp, "10.0.0.2", 53),
+                entry(AllowedProtocol::Any, "2001:db8::1", 22),
+            ])
+        );
+    }
+
+    /// The probe rule sees grants as it sees entries: a UDP `connect` reaches a
+    /// granted address on the grant's port whatever its protocol, and port 0
+    /// anywhere; a send never matches loosely.
+    #[test]
+    fn the_probe_rule_sees_grants() {
+        let list = live([], &[("10.0.0.1", AllowedProtocol::Tcp, 443, "a.example")]);
+        let at = |text: &str| text.parse().unwrap();
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.1:443")),
+            Some(AllowMatch::Probe)
+        );
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.9:0")),
+            Some(AllowMatch::Probe)
+        );
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.1:80")),
+            None
+        );
+        assert_eq!(
+            list.matches(CallKind::Send, Some(Protocol::Udp), at("10.0.0.1:443")),
+            None
+        );
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:443")),
+            Some(AllowMatch::Exact)
+        );
+        let both = live([block(AllowedProtocol::Tcp, "10.0.0.0", 24, 443)], &[(
+            "10.0.0.1",
+            AllowedProtocol::Udp,
+            443,
+            "a.example",
+        )]);
+        assert_eq!(
+            both.matches(CallKind::Connect, Some(Protocol::Udp), at("10.0.0.1:443")),
+            Some(AllowMatch::Exact)
+        );
+    }
+
+    /// The names of an address are those of its grants, sorted and once each; a
+    /// fixed entry has none.
+    #[test]
+    fn the_names_of_an_address_come_from_its_grants() {
+        let list = live([entry(AllowedProtocol::Any, "10.0.0.9", 443)], &[
+            ("10.0.0.1", AllowedProtocol::Tcp, 443, "b.example"),
+            ("10.0.0.1", AllowedProtocol::Tcp, 22, "a.example"),
+            ("::ffff:10.0.0.1", AllowedProtocol::Udp, 443, "b.example"),
+        ]);
+        let names = |text: &str| -> Vec<String> {
+            list.names(text.parse().unwrap())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(names("10.0.0.1"), ["a.example", "b.example"]);
+        assert_eq!(names("::ffff:10.0.0.1"), ["a.example", "b.example"]);
+        assert_eq!(names("10.0.0.9"), Vec::<String>::new());
+        assert_eq!(names("10.0.0.2"), Vec::<String>::new());
+    }
+
+    /// Two lists are equal when their contents are, whichever part holds an
+    /// entry; two lists share no grant; and an access compares its list's
+    /// contents now.
+    #[test]
+    fn live_lists_compare_their_contents_and_share_nothing() {
+        let fixed = live([entry(AllowedProtocol::Tcp, "10.0.0.1", 443)], &[]);
+        let granted = live([], &[("10.0.0.1", AllowedProtocol::Tcp, 443, "a.example")]);
+        assert_eq!(fixed, granted);
+        let one = Arc::new(LiveAllowList::default());
+        let other = Arc::new(LiveAllowList::default());
+        let access = NetworkAccess::Allow(Arc::clone(&one));
+        assert_eq!(access, NetworkAccess::Allow(Arc::clone(&other)));
+        one.allow(
+            "10.0.0.1".parse().unwrap(),
+            AllowedProtocol::Any,
+            443,
+            "a.example",
+        );
+        assert!(other.is_empty());
+        assert!(!one.is_empty());
+        assert_ne!(access, NetworkAccess::Allow(other));
+        assert_eq!(one.to_string(), "ANY:10.0.0.1:443");
+    }
+
+    /// Grants added from many threads while others read are all kept, and a
+    /// reader sees each grant once it was added.
+    #[test]
+    fn grants_are_added_and_read_concurrently() {
+        let list = LiveAllowList::default();
+        std::thread::scope(|scope| {
+            for thread in 0..4_u8 {
+                let list = &list;
+                scope.spawn(move || {
+                    for port in 1..=50_u16 {
+                        let address = std::net::IpAddr::from([10, 0, 0, thread]);
+                        list.allow(address, AllowedProtocol::Tcp, port, "a.example");
+                        assert!(list.allows(
+                            CallKind::Connect,
+                            Some(Protocol::Tcp),
+                            std::net::SocketAddr::new(address, port)
+                        ));
+                        assert!(list.entries().len() >= usize::from(port));
+                    }
+                });
+            }
+        });
+        assert_eq!(list.entries().len(), 200);
+    }
+
+    /// A check that finds nothing calls the miss hook once and matches again,
+    /// so a grant that the hook adds allows the call; a check that the list
+    /// answers calls no hook; and a list has one hook at most.
+    #[test]
+    fn a_miss_calls_the_hook_once_and_matches_again() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        let calls = Arc::new(AtomicU8::new(0));
+        let list = live([entry(AllowedProtocol::Tcp, "10.0.0.9", 443)], &[]);
+        let counted = Arc::clone(&calls);
+        assert!(list.set_miss(Box::new(move |list: &LiveAllowList| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            list.allow(
+                "10.0.0.1".parse().unwrap(),
+                AllowedProtocol::Tcp,
+                443,
+                "a.example",
+            );
+        })));
+        assert!(!list.set_miss(Box::new(|_: &LiveAllowList| {})));
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.9:443")),
+            Some(AllowMatch::Exact)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.1:443")),
+            Some(AllowMatch::Exact)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(list.names("10.0.0.1".parse().unwrap()).len(), 1);
+        assert!(list.allows(CallKind::Send, Some(Protocol::Tcp), at("10.0.0.1:443")));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            list.matches(CallKind::Connect, Some(Protocol::Tcp), at("10.0.0.2:443")),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!list.allows(CallKind::Send, Some(Protocol::Udp), at("10.0.0.2:53")));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     /// A `Tcp` entry allows TCP (MPTCP included) and no other protocol, a `Udp`
@@ -3293,15 +3886,16 @@ mod tests {
         // The port of another rule for the same address.
         assert!(connects(&list, udp, "127.0.0.1:9090"));
         assert!(connects(&list, udp, "[::ffff:127.0.0.1]:8080"));
-        // Port 0.
+        // Port 0 is allowed as a probe for any address (the tracer shuts the
+        // socket down for writing before `connect`).
         assert!(connects(&list, udp, "127.0.0.1:0"));
         assert!(connects(&list, udp, "[::1]:0"));
+        assert!(connects(&list, udp, "127.0.0.2:0"));
         assert!(connects(&list, udp, "[::1]:22"));
-        // A port no rule names.
+        // A non-zero port no rule names.
         assert!(!connects(&list, udp, "127.0.0.1:7070"));
         assert!(!connects(&list, udp, "[::1]:23"));
-        // An address no rule names, with port 0 or a named port.
-        assert!(!connects(&list, udp, "127.0.0.2:0"));
+        // An address no rule names, with a non-zero port.
         assert!(!connects(&list, udp, "127.0.0.2:8080"));
         // A TCP connect to port 0, or to the UDP rule's port.
         assert!(!connects(&list, tcp, "127.0.0.1:0"));
@@ -3313,6 +3907,7 @@ mod tests {
         // Sends stay under the exact match.
         assert!(!sends(&list, udp, "127.0.0.1:8080"));
         assert!(!sends(&list, udp, "127.0.0.1:0"));
+        assert!(!sends(&list, udp, "127.0.0.2:0"));
         assert!(sends(&list, udp, "127.0.0.1:9090"));
         // Only an exact match lets the socket send afterwards.
         let at = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
@@ -3320,6 +3915,7 @@ mod tests {
         assert_eq!(connect(udp, "127.0.0.1:9090"), Some(AllowMatch::Exact));
         assert_eq!(connect(udp, "127.0.0.1:8080"), Some(AllowMatch::Probe));
         assert_eq!(connect(udp, "127.0.0.1:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect(udp, "127.0.0.2:0"), Some(AllowMatch::Probe));
         assert_eq!(connect(tcp, "127.0.0.1:8080"), Some(AllowMatch::Exact));
         assert_eq!(connect(udp, "127.0.0.1:7070"), None);
     }
@@ -3423,8 +4019,10 @@ mod tests {
         assert_eq!(connect("[2001:db8::1]:0"), Some(AllowMatch::Probe));
         assert_eq!(connect("[2001:db8::1]:22"), Some(AllowMatch::Probe));
         assert_eq!(connect("127.9.9.9:22"), None);
-        assert_eq!(connect("128.0.0.1:0"), None);
+        assert_eq!(connect("128.0.0.1:0"), Some(AllowMatch::Probe));
+        assert_eq!(connect("128.0.0.1:8080"), None);
         assert!(!sends(&list, udp, "127.9.9.9:0"));
+        assert!(!sends(&list, udp, "128.0.0.1:0"));
         assert!(!sends(&list, udp, "127.9.9.9:8080"));
         assert!(!connects(&list, Some(Protocol::Tcp), "127.9.9.9:0"));
         assert!(connects(&list, Some(Protocol::Tcp), "127.9.9.9:8080"));
@@ -3471,6 +4069,100 @@ mod tests {
         );
     }
 
+    /// A changed redirect shows the destination and its reason.
+    #[test]
+    fn a_changed_redirect_shows_its_reason() {
+        let denial = NetworkDenial {
+            system_call: "sendto".to_owned(),
+            protocol: Some(Protocol::Udp),
+            destination: Some("192.0.2.53:53".parse().unwrap()),
+            peer: None,
+            program: None,
+            pid: 42,
+            reason: DenialReason::RedirectChanged,
+        };
+        assert_eq!(
+            denial.to_string(),
+            "sendto to UDP 192.0.2.53:53 (process 42): redirected destination changed during the \
+             call"
+        );
+    }
+
+    /// A soft refusal shows its target, then its kind, for each kind, and
+    /// refusals sort by kind, then by target.
+    #[test]
+    fn a_soft_refusal_displays_its_target_and_kind() {
+        let socket = SoftRefusal {
+            kind: RefusalKind::ResolverSocket,
+            target: Connection::UnixPath(path("/run/nscd/socket")),
+        };
+        assert_eq!(
+            socket.to_string(),
+            "Unix socket /run/nscd/socket refused softly: resolver socket"
+        );
+        let at = |kind, address: &str| {
+            SoftRefusal {
+                kind,
+                target: Connection::Ip(address.parse().unwrap(), Some(Protocol::Tcp)),
+            }
+        };
+        let encrypted = at(RefusalKind::EncryptedDns, "192.0.2.1:853");
+        assert_eq!(
+            encrypted.to_string(),
+            "192.0.2.1:853 refused softly: encrypted DNS"
+        );
+        let no_endpoint = at(RefusalKind::NoEndpoint, "[2001:db8::1]:53");
+        assert_eq!(
+            no_endpoint.to_string(),
+            "[2001:db8::1]:53 refused softly: no DNS endpoint"
+        );
+        let unwritten = at(RefusalKind::MemoryNotWritten, "192.0.2.1:53");
+        assert_eq!(
+            unwritten.to_string(),
+            "192.0.2.1:53 refused softly: memory not written"
+        );
+        let sorted: Vec<_> = BTreeSet::from([
+            unwritten.clone(),
+            no_endpoint.clone(),
+            encrypted.clone(),
+            socket.clone(),
+        ])
+        .into_iter()
+        .collect();
+        assert_eq!(sorted, [socket, encrypted, no_endpoint, unwritten]);
+    }
+
+    /// A redirect that always gives the IPv4 loopback endpoint.
+    #[derive(Debug)]
+    struct LoopbackRedirect;
+
+    impl DnsRedirect for LoopbackRedirect {
+        fn endpoint(
+            &self,
+            _protocol: Protocol,
+            server: std::net::SocketAddr,
+        ) -> Option<std::net::SocketAddr> {
+            server.is_ipv4().then(|| "127.0.0.1:5353".parse().unwrap())
+        }
+    }
+
+    /// Two redirects are equal only when they are the same object.
+    #[test]
+    fn redirects_compare_by_identity() {
+        let one: Arc<dyn DnsRedirect> = Arc::new(LoopbackRedirect);
+        let other: Arc<dyn DnsRedirect> = Arc::new(LoopbackRedirect);
+        assert_eq!(Some(Arc::clone(&one)), Some(Arc::clone(&one)));
+        assert_ne!(Some(Arc::clone(&one)), Some(other));
+        assert_eq!(
+            one.endpoint(Protocol::Udp, "192.0.2.1:53".parse().unwrap()),
+            Some("127.0.0.1:5353".parse().unwrap())
+        );
+        assert_eq!(
+            one.endpoint(Protocol::Udp, "[2001:db8::1]:53".parse().unwrap()),
+            None
+        );
+    }
+
     /// The empty list allows nothing.
     #[test]
     fn the_empty_allow_list_allows_nothing() {
@@ -3480,7 +4172,7 @@ mod tests {
         assert!(!connects(&list, None, "[::1]:443"));
         assert_eq!(list.to_string(), "nothing");
         assert_ne!(
-            NetworkAccess::Allow(std::sync::Arc::new(list)),
+            NetworkAccess::Allow(Arc::new(LiveAllowList::new(list))),
             NetworkAccess::Deny
         );
     }

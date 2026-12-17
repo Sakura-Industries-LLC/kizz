@@ -76,6 +76,13 @@
 //! `EACCES`, which say that its path was not found. A null address, a family other
 //! than these, and an address that the kernel rejects for its length name nothing.
 //!
+//! The receive calls `recvfrom`, `recvmsg` and `recvmmsg` touch no path and make no
+//! connection, so [`enter`] decodes none of them. At their entry,
+//! [`receive_capacities`] reads the capacity of each source-address buffer that
+//! they name, and at their exit, [`received_sources`] gives each IPv4 or IPv6
+//! source address that the kernel wrote: where, how long, what it names, and its
+//! bytes within that capacity.
+//!
 //! When the request asks for the process tree, [`Call::finish_observed`] also
 //! records each path into the observations of the program that made the call, each
 //! kind with the call's [`Outcome`]: `ok` for a success, the name of its error for a
@@ -557,7 +564,8 @@ const fn call(
     }
 }
 
-/// How every tracked system call is decoded, in the order of the filter's list.
+/// How every tracked system call but the receive calls is decoded, in the order of
+/// the filter's list.
 ///
 /// Arguments are counted from zero. The kinds are those of a call that succeeded;
 /// a failed call records a probe for each path instead.
@@ -846,6 +854,71 @@ pub(crate) struct Call {
     /// unspecified family (`AF_UNSPEC`) at least as long as a `struct
     /// sockaddr_in`: see [`Call::unspecified_family`].
     unspecified_family: bool,
+    /// Where each IPv4 or IPv6 destination of [`Call::destinations`] sits in the
+    /// thread's memory, with its bytes as the call gave them, in the same order:
+    /// see [`Call::destination_bytes`].
+    destination_bytes: Vec<DestinationBytes>,
+}
+
+/// A socket address that a call names as an IPv4 or IPv6 destination: where it
+/// sits in the memory of the calling thread, and its bytes as the call gave them,
+/// read at the call's entry, so that the tracer can rewrite it in place and
+/// restore it at the call's exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DestinationBytes {
+    /// The destination that the bytes name.
+    pub destination: SocketAddr,
+    /// The address of the first byte in the thread's memory.
+    pub address: u64,
+    /// The bytes of the socket address, as long as the call gave it, or cut as
+    /// the kernel cuts the name of a message.
+    pub bytes: Vec<u8>,
+}
+
+/// The bytes of the socket address `original`, an IPv4 or IPv6 address as the
+/// kernel reads it, with its address and port replaced by those of `endpoint`,
+/// which must be of the same family: the family and the length stay, and so do
+/// the flow information of an IPv6 address and every byte after the address;
+/// the scope of an IPv6 address, when the bytes hold one, becomes 0. `None` when
+/// `original` is neither, or the families differ.
+pub(crate) fn redirected_bytes(
+    original: &[u8],
+    endpoint: SocketAddr,
+) -> Option<Vec<u8>> {
+    let mut bytes = original.to_vec();
+    let family = c_int::from(u16_at(original, 0)?);
+    let port = endpoint.port().to_be_bytes();
+    match endpoint {
+        SocketAddr::V4(endpoint) if family == libc::AF_INET && bytes.len() >= SOCKADDR_IN_SIZE => {
+            put(&mut bytes, 2, &port)?;
+            put(&mut bytes, 4, &endpoint.ip().octets())?;
+        },
+        SocketAddr::V6(endpoint)
+            if family == libc::AF_INET6 && bytes.len() >= SOCKADDR_IN6_MINIMUM =>
+        {
+            put(&mut bytes, 2, &port)?;
+            put(&mut bytes, 8, &endpoint.ip().octets())?;
+            if let Some(scope) = bytes.get_mut(SOCKADDR_IN6_MINIMUM..SOCKADDR_IN6_SIZE) {
+                scope.fill(0);
+            }
+        },
+        SocketAddr::V4(_) | SocketAddr::V6(_) => return None,
+    }
+    Some(bytes)
+}
+
+/// Write `source` over `bytes` from the index `at`, or return `None`, changing
+/// nothing, when `bytes` is too short.
+fn put(
+    bytes: &mut [u8],
+    at: usize,
+    source: &[u8],
+) -> Option<()> {
+    let slot = bytes.get_mut(at..at.checked_add(source.len())?)?;
+    for (to, from) in slot.iter_mut().zip(source) {
+        *to = *from;
+    }
+    Some(())
 }
 
 /// The files whose metadata a call gives when it succeeds, as reads or runs that
@@ -1116,6 +1189,32 @@ impl Call {
     /// no address.
     pub(crate) const fn unspecified_family(&self) -> bool {
         self.unspecified_family
+    }
+
+    /// Where each IPv4 or IPv6 destination of the call sits in the thread's
+    /// memory, with its bytes as read at the entry, in the order of
+    /// [`Call::destinations`]: the socket address of `connect` and `sendto`, and
+    /// the `msg_name` of `sendmsg` and of each message of `sendmmsg`.
+    pub(crate) fn destination_bytes(&self) -> &[DestinationBytes] {
+        &self.destination_bytes
+    }
+
+    /// Record that the destination `endpoint`, an address of a DNS endpoint that
+    /// the tracer gave for the original `server`, is that server: the call's
+    /// connections then name the server, as for a call whose destination the
+    /// tracer redirected itself.
+    pub(crate) fn name_server(
+        &mut self,
+        endpoint: SocketAddr,
+        server: SocketAddr,
+    ) {
+        for connection in &mut self.connections {
+            if let Connection::Ip(destination, _) = connection
+                && *destination == endpoint
+            {
+                *destination = server;
+            }
+        }
     }
 
     /// Record the paths of the call, now that it returned `result`, or `None` when
@@ -2216,7 +2315,16 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         }
         let connection = match socket_name(bytes) {
             None => return,
-            Some(SocketName::Ip(destination)) => Connection::Ip(destination, None),
+            Some(SocketName::Ip(destination)) => {
+                if connects {
+                    self.call.destination_bytes.push(DestinationBytes {
+                        destination,
+                        address,
+                        bytes: bytes.to_vec(),
+                    });
+                }
+                Connection::Ip(destination, None)
+            },
             Some(SocketName::Abstract(name)) => Connection::UnixAbstract(name),
             Some(SocketName::Path(path)) => {
                 let Some(resolved) = self.socket_path(&path, kinds) else {
@@ -2416,6 +2524,218 @@ pub(crate) fn system_call(number: c_long) -> Option<&'static SystemCall> {
     SYSTEM_CALLS.iter().find(|call| call.number == number)
 }
 
+/// The receive calls of the filter's list: `recvfrom`, which stops only with a
+/// source-address argument, `recvmsg` and `recvmmsg`. They touch no path and make
+/// no connection, so [`enter`] decodes none of them and the loop makes no pending
+/// call for them; [`received_sources`] gives what they return.
+pub(crate) const RECEIVE_CALLS: [c_long; 3] =
+    [libc::SYS_recvfrom, libc::SYS_recvmsg, libc::SYS_recvmmsg];
+
+/// The size of `socklen_t`, the length that `recvfrom` reads and writes through its
+/// sixth argument.
+const SOCKLEN_SIZE: usize = 4;
+
+/// A source address that a receive call returned: where in the thread's memory the
+/// kernel wrote it, the length of its bytes, the IPv4 or IPv6 address and port
+/// that they name, and its bytes within the buffer's capacity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReceivedSource {
+    /// The address in the thread's memory of the socket address.
+    pub(crate) address: u64,
+    /// The length of the socket address, as the kernel gave it back, which may
+    /// be longer than the buffer that held it.
+    pub(crate) length: usize,
+    /// The IPv4 or IPv6 address and port.
+    pub(crate) source: SocketAddr,
+    /// The bytes of the socket address in the thread's memory, as many as the
+    /// smallest of [`ReceivedSource::length`], the buffer's capacity at the
+    /// call's entry and [`SOCKADDR_STORAGE_SIZE`]: bytes that the kernel wrote.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// The capacity of each source-address buffer that the receive call `number`, one
+/// of [`RECEIVE_CALLS`], names with `arguments`, read at the call's entry, in the
+/// order of [`received_sources`]: the `*addrlen` of `recvfrom`, the `msg_namelen`
+/// of the header of `recvmsg`, and the `msg_namelen` of each header of the vector
+/// of `recvmmsg`, cut to its third argument and to [`UIO_MAXIOV`]. A capacity that
+/// cannot be read, and one for a null address, is `None`, which allows no rewrite.
+pub(crate) fn receive_capacities(
+    number: c_long,
+    arguments: Arguments,
+    inspect: &(impl Inspect + ?Sized),
+) -> Vec<Option<u32>> {
+    let [_, second, third, _, fifth, sixth] = arguments;
+    match number {
+        libc::SYS_recvfrom => vec![(fifth != 0).then(|| read_length(inspect, sixth)).flatten()],
+        libc::SYS_recvmsg => vec![message_capacity(inspect, second)],
+        libc::SYS_recvmmsg => {
+            let count = u32::try_from(third & u64::from(u32::MAX))
+                .unwrap_or_default()
+                .min(UIO_MAXIOV);
+            (0..count)
+                .map(|index| {
+                    u64::from(index)
+                        .checked_mul(MMSGHDR_SIZE)
+                        .and_then(|offset| second.checked_add(offset))
+                        .and_then(|header| message_capacity(inspect, header))
+                })
+                .collect()
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The `msg_namelen` of the `struct msghdr` at `header`, or `None` for a null
+/// name or a header that cannot be read.
+fn message_capacity(
+    inspect: &(impl Inspect + ?Sized),
+    header: u64,
+) -> Option<u32> {
+    let mut bytes = [0_u8; MSGHDR_NAME_SIZE];
+    if read_memory(inspect, header, &mut bytes, false).ok()? != MSGHDR_NAME_SIZE {
+        return None;
+    }
+    (u64_at(&bytes, 0)? != 0)
+        .then(|| u32_at(&bytes, MSGHDR_NAMELEN))
+        .flatten()
+}
+
+/// Each IPv4 or IPv6 source address that the receive call `number`, one of
+/// [`RECEIVE_CALLS`], with `arguments`, returned with `result`, read at the call's
+/// exit from the stopped thread, as the kernel wrote it, within `capacities`, the
+/// capacities that [`receive_capacities`] read at the call's entry:
+///
+/// * `recvfrom`: the address that the fifth argument points to, with the length that the
+///   sixth argument points to;
+/// * `recvmsg`: the `msg_name` of the `struct msghdr` that the second argument points to,
+///   with its `msg_namelen`;
+/// * `recvmmsg`: the same in each of the first `result` elements of the array of `struct
+///   mmsghdr` that the second argument points to, the messages that the call returned,
+///   cut to its third argument and to [`UIO_MAXIOV`].
+///
+/// The kernel gives back the address's own length even when a shorter buffer cut
+/// it, so only the smaller of that length and the buffer's capacity is read; an
+/// address whose bytes within it are shorter than its family's address names
+/// nothing, and so does one without a capacity. A failed call, a null address, a
+/// Unix or other family, and memory that cannot be read give nothing, and so does
+/// any other call. Nothing is a path or a connection.
+pub(crate) fn received_sources(
+    number: c_long,
+    arguments: Arguments,
+    result: i64,
+    capacities: &[Option<u32>],
+    inspect: &(impl Inspect + ?Sized),
+) -> Vec<ReceivedSource> {
+    if result < 0 {
+        return Vec::new();
+    }
+    let capacity = |index: u32| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| capacities.get(index).copied().flatten())
+    };
+    let [_, second, third, _, fifth, sixth] = arguments;
+    match number {
+        libc::SYS_recvfrom => {
+            read_length(inspect, sixth)
+                .zip(capacity(0))
+                .and_then(|(length, capacity)| received_source(inspect, fifth, length, capacity))
+                .into_iter()
+                .collect()
+        },
+        libc::SYS_recvmsg => {
+            capacity(0)
+                .and_then(|capacity| message_source(inspect, second, capacity))
+                .into_iter()
+                .collect()
+        },
+        libc::SYS_recvmmsg => {
+            let count = u32::try_from(result)
+                .unwrap_or(u32::MAX)
+                .min(u32::try_from(third & u64::from(u32::MAX)).unwrap_or_default())
+                .min(UIO_MAXIOV);
+            (0..count)
+                .map_while(|index| {
+                    u64::from(index)
+                        .checked_mul(MMSGHDR_SIZE)
+                        .and_then(|offset| second.checked_add(offset))
+                        .map(|header| (index, header))
+                })
+                .filter_map(|(index, header)| message_source(inspect, header, capacity(index)?))
+                .collect()
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The `socklen_t` at `pointer` in the thread's memory, or `None` for a null
+/// pointer or memory that cannot be read.
+fn read_length(
+    inspect: &(impl Inspect + ?Sized),
+    pointer: u64,
+) -> Option<u32> {
+    if pointer == 0 {
+        return None;
+    }
+    let mut bytes = [0_u8; SOCKLEN_SIZE];
+    (read_memory(inspect, pointer, &mut bytes, false).ok()? == SOCKLEN_SIZE)
+        .then(|| u32_at(&bytes, 0))
+        .flatten()
+}
+
+/// The source address in the `msg_name` of the `struct msghdr` at `header`, with
+/// its `msg_namelen`, within `capacity`, as [`received_sources`] gives it.
+fn message_source(
+    inspect: &(impl Inspect + ?Sized),
+    header: u64,
+    capacity: u32,
+) -> Option<ReceivedSource> {
+    let mut bytes = [0_u8; MSGHDR_NAME_SIZE];
+    if read_memory(inspect, header, &mut bytes, false).ok()? != MSGHDR_NAME_SIZE {
+        return None;
+    }
+    received_source(
+        inspect,
+        u64_at(&bytes, 0)?,
+        u32_at(&bytes, MSGHDR_NAMELEN)?,
+        capacity,
+    )
+}
+
+/// The IPv4 or IPv6 source address of `length` bytes at `address`, of which only
+/// as many as `capacity` are read, cut to [`SOCKADDR_STORAGE_SIZE`], or `None` for
+/// a null address, bytes that cannot be read, and bytes that name no IPv4 or IPv6
+/// address.
+fn received_source(
+    inspect: &(impl Inspect + ?Sized),
+    address: u64,
+    length: u32,
+    capacity: u32,
+) -> Option<ReceivedSource> {
+    if address == 0 {
+        return None;
+    }
+    let reported = usize::try_from(length).ok()?;
+    let within = reported
+        .min(usize::try_from(capacity).ok()?)
+        .min(SOCKADDR_STORAGE_SIZE);
+    let mut bytes = vec![0_u8; within];
+    if read_memory(inspect, address, &mut bytes, false).ok()? != within {
+        return None;
+    }
+    match socket_name(&bytes)? {
+        SocketName::Ip(source) => {
+            Some(ReceivedSource {
+                address,
+                length: reported,
+                source,
+                bytes,
+            })
+        },
+        SocketName::Path(_) | SocketName::Abstract(_) => None,
+    }
+}
+
 /// Decode the tracked call `number` with `arguments` at its entry, reading what it
 /// needs from the stopped thread. Return `None` when the call is not tracked.
 ///
@@ -2442,6 +2762,7 @@ pub(crate) fn enter(
             race_abandons: false,
             unread_destination: None,
             unspecified_family: false,
+            destination_bytes: Vec::new(),
         },
         open_flags: None,
     };
@@ -2993,6 +3314,7 @@ mod tests {
             .collect();
         let tracked: Vec<(&str, c_long)> = TRACKED_SYSTEM_CALLS
             .iter()
+            .filter(|call| !RECEIVE_CALLS.contains(&call.number))
             .map(|call| (call.name, call.number))
             .collect();
         assert_eq!(decoded, tracked);
@@ -5594,6 +5916,73 @@ mod tests {
         );
     }
 
+    /// The destination bytes of a socket call at its entry: each IP destination,
+    /// the address of its socket address, and the bytes of that address.
+    fn bytes_of(
+        name: &str,
+        arguments: &[u64],
+    ) -> Vec<(String, u64, Vec<u8>)> {
+        decode(&socket_thread(), name, arguments)
+            .destination_bytes()
+            .iter()
+            .map(|bytes| {
+                (
+                    bytes.destination.to_string(),
+                    bytes.address,
+                    bytes.bytes.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// `connect`, `sendto`, `sendmsg` and `sendmmsg` give, for each IP
+    /// destination, where its socket address sits and its bytes as long as the
+    /// call gives them, with `msg_namelen` cut to 128 bytes; the `msg_name` of
+    /// `sendmsg` and of each message of `sendmmsg` is the address in its header,
+    /// and a Unix socket, a missing address and `bind` give none.
+    #[test]
+    fn send_calls_give_the_addresses_of_their_destination_bytes() {
+        let v4 = sockaddr_in([127, 0, 0, 1], 80, 128);
+        let v6 = sockaddr_in6(LINK_LOCAL, 443, 2);
+        let first = |bytes: &[u8], length: usize| -> Vec<u8> {
+            bytes.iter().take(length).copied().collect()
+        };
+        let v4_named = ("127.0.0.1:80".to_owned(), SOCK_V4, first(&v4, 16));
+        assert_eq!(
+            bytes_of("connect", &[3, SOCK_V4, 16]),
+            std::slice::from_ref(&v4_named)
+        );
+        assert_eq!(
+            bytes_of("sendto", &[3, REL, 1, 0, SOCK_V4, 16]),
+            std::slice::from_ref(&v4_named)
+        );
+        assert_eq!(bytes_of("sendto", &[3, REL, 1, 0, SOCK_V4, 20]), [(
+            "127.0.0.1:80".to_owned(),
+            SOCK_V4,
+            first(&v4, 20)
+        )]);
+        assert_eq!(bytes_of("sendmsg", &[3, MSG_V4, 0]), [v4_named]);
+        assert_eq!(bytes_of("sendmsg", &[3, MSG_LONG, 0]), [(
+            "127.0.0.1:80".to_owned(),
+            SOCK_V4,
+            v4
+        )]);
+        assert_eq!(bytes_of("sendmmsg", &[3, MMSG, 2, 0]), [(
+            "[fe80::1%2]:443".to_owned(),
+            SOCK_V6,
+            v6
+        )]);
+        for (name, arguments) in [
+            ("sendmmsg", vec![3, MMSG, 1, 0]),
+            ("sendmsg", vec![3, MSG_NULL, 0]),
+            ("sendto", vec![3, REL, 1, 0, 0, 0]),
+            ("sendto", vec![3, REL, 1, 0, SOCK_ABSTRACT, 6]),
+            ("bind", vec![3, SOCK_V4, 16]),
+        ] {
+            assert_eq!(bytes_of(name, &arguments), Vec::new(), "{name}");
+        }
+    }
+
     /// Whether the socket call `name` with `arguments` has a destination that
     /// could not be read at its entry.
     fn unread(
@@ -5778,6 +6167,46 @@ mod tests {
         assert_eq!(socket_name(&family(libc::AF_INET6)), None);
         assert_eq!(socket_name(&[]), None);
         assert_eq!(socket_name(&[1]), None);
+    }
+
+    /// A redirected socket address keeps its family, its length, the flow
+    /// information of IPv6 and the bytes after the address, takes the
+    /// endpoint's address and port, and gets a zero scope; another family, a
+    /// short address and an endpoint of the other family give nothing.
+    #[test]
+    fn redirected_bytes_keep_family_length_and_flow_information() {
+        use std::net::Ipv6Addr;
+
+        let v4 = SocketAddr::from(([127, 0, 0, 1], 4053));
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 6053));
+        assert_eq!(
+            redirected_bytes(&sockaddr_in([192, 0, 2, 1], 53, 128), v4),
+            Some(sockaddr_in([127, 0, 0, 1], 4053, 128))
+        );
+        let mut server = [0_u8; 16];
+        server[0] = 0x20;
+        server[1] = 0x01;
+        server[15] = 1;
+        assert_eq!(
+            redirected_bytes(&sockaddr_in6(server, 53, 3), v6),
+            Some(sockaddr_in6(Ipv6Addr::LOCALHOST.octets(), 6053, 0))
+        );
+        let mut short = sockaddr_in6(server, 53, 3);
+        short.truncate(SOCKADDR_IN6_MINIMUM);
+        let mut expected = sockaddr_in6(Ipv6Addr::LOCALHOST.octets(), 6053, 0);
+        expected.truncate(SOCKADDR_IN6_MINIMUM);
+        assert_eq!(redirected_bytes(&short, v6), Some(expected));
+        assert_eq!(
+            redirected_bytes(&sockaddr_in([192, 0, 2, 1], 53, 16), v6),
+            None
+        );
+        assert_eq!(redirected_bytes(&sockaddr_in6(server, 53, 0), v4), None);
+        assert_eq!(
+            redirected_bytes(&sockaddr_in([192, 0, 2, 1], 53, 8), v4),
+            None
+        );
+        assert_eq!(redirected_bytes(&sockaddr_un(b"/x", 0), v4), None);
+        assert_eq!(redirected_bytes(&[], v4), None);
     }
 
     /// The observations of the call `name` with `arguments` in `fake` when it
@@ -6048,5 +6477,270 @@ mod tests {
             Some("/work/rel".to_owned())
         );
         assert_eq!(decode(&fake, "openat", &[CWD, REL, 0]).program(), None);
+    }
+
+    /// The address of a `struct sockaddr_in` for `192.0.2.1:53` that a receive call
+    /// returned.
+    const RECV_V4: u64 = 0x4_0000;
+    /// The address of a `struct sockaddr_in6` for `[::1]:53` that a receive call
+    /// returned.
+    const RECV_V6: u64 = 0x4_1000;
+    /// The address of a `socklen_t` of 16.
+    const RECV_LENGTH_V4: u64 = 0x4_2000;
+    /// The address of a `socklen_t` of 28.
+    const RECV_LENGTH_V6: u64 = 0x4_3000;
+    /// The address of a `socklen_t` of 8, shorter than an IPv4 address.
+    const RECV_LENGTH_SHORT: u64 = 0x4_4000;
+    /// The address of a `struct msghdr` whose name is [`RECV_V4`], 16 bytes.
+    const RECV_MESSAGE_V4: u64 = 0x4_5000;
+    /// The address of a `struct msghdr` whose name is [`RECV_V6`], 28 bytes.
+    const RECV_MESSAGE_V6: u64 = 0x4_6000;
+    /// The address of a `struct msghdr` with a null name.
+    const RECV_MESSAGE_NULL: u64 = 0x4_7000;
+    /// The address of a `struct msghdr` whose name is [`RECV_V4`], 8 bytes.
+    const RECV_MESSAGE_SHORT: u64 = 0x4_8000;
+    /// The address of an array of three `struct mmsghdr`, whose names are
+    /// [`RECV_V4`], [`RECV_V6`] and [`RECV_V4`] again.
+    const RECV_MESSAGES: u64 = 0x4_9000;
+    /// The address of a `struct sockaddr_un` for the path `sock`.
+    const RECV_UNIX: u64 = 0x4_A000;
+    /// The address of a `socklen_t` of 7, the length of [`RECV_UNIX`].
+    const RECV_LENGTH_UNIX: u64 = 0x4_B000;
+
+    /// The IPv6 loopback address, `::1`.
+    const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    /// The fake thread of every test, with the source addresses, lengths and
+    /// message headers of the receive tests in its memory, as the kernel left them
+    /// at the exit of a receive call.
+    fn receive_thread() -> Fake {
+        let mut fake = Fake::new();
+        let mut messages = msghdr(RECV_V4, 16);
+        messages.resize(64, 0);
+        messages.extend(msghdr(RECV_V6, 28));
+        messages.resize(128, 0);
+        messages.extend(msghdr(RECV_V4, 16));
+        messages.resize(192, 0);
+        fake.memory.extend([
+            (RECV_V4, sockaddr_in([192, 0, 2, 1], 53, 16)),
+            (RECV_V6, sockaddr_in6(LOOPBACK_V6, 53, 0)),
+            (RECV_LENGTH_V4, 16_u32.to_ne_bytes().to_vec()),
+            (RECV_LENGTH_V6, 28_u32.to_ne_bytes().to_vec()),
+            (RECV_LENGTH_SHORT, 8_u32.to_ne_bytes().to_vec()),
+            (RECV_MESSAGE_V4, msghdr(RECV_V4, 16)),
+            (RECV_MESSAGE_V6, msghdr(RECV_V6, 28)),
+            (RECV_MESSAGE_NULL, msghdr(0, 16)),
+            (RECV_MESSAGE_SHORT, msghdr(RECV_V4, 8)),
+            (RECV_MESSAGES, messages),
+            (RECV_UNIX, sockaddr_un(b"sock\0", 0)),
+            (RECV_LENGTH_UNIX, 7_u32.to_ne_bytes().to_vec()),
+        ]);
+        fake
+    }
+
+    /// The source addresses that the call `name` with `arguments`, padded with
+    /// zeros, returned with `result`, each with its address and length, as text,
+    /// within the capacities that its entry read from the same memory.
+    fn sources(
+        name: &str,
+        arguments: &[u64],
+        result: i64,
+    ) -> Vec<(u64, usize, String)> {
+        let number = TRACKED_SYSTEM_CALLS
+            .iter()
+            .find(|call| call.name == name)
+            .unwrap()
+            .number;
+        let mut all = [0_u64; 6];
+        all[..arguments.len()].copy_from_slice(arguments);
+        let thread = receive_thread();
+        let capacities = receive_capacities(number, all, &thread);
+        received_sources(number, all, result, &capacities, &thread)
+            .into_iter()
+            .map(|source| {
+                assert_eq!(source.bytes.len(), source.length.min(SOCKADDR_STORAGE_SIZE));
+                (source.address, source.length, source.source.to_string())
+            })
+            .collect()
+    }
+
+    /// The three receive calls are tracked, decode no path and no connection at
+    /// their entry, and are the calls that [`RECEIVE_CALLS`] names.
+    #[test]
+    fn receive_calls_are_tracked_and_decode_nothing_at_their_entry() {
+        let tracked: Vec<c_long> = TRACKED_SYSTEM_CALLS
+            .iter()
+            .filter(|call| ["recvfrom", "recvmsg", "recvmmsg"].contains(&call.name))
+            .map(|call| call.number)
+            .collect();
+        assert_eq!(tracked, RECEIVE_CALLS);
+        for number in RECEIVE_CALLS {
+            assert_eq!(
+                enter(
+                    number,
+                    [3, RECV_MESSAGE_V4, 0, 0, RECV_V4, RECV_LENGTH_V4],
+                    &receive_thread()
+                ),
+                None
+            );
+        }
+    }
+
+    /// `recvfrom` gives the IPv4 or IPv6 source address of its fifth argument, with
+    /// the length of its sixth; a length shorter than the address, a Unix socket, a
+    /// null address or length, unmapped memory and a failure give none.
+    #[test]
+    fn recvfrom_gives_its_source_address() {
+        assert_eq!(
+            sources("recvfrom", &[3, 0, 512, 0, RECV_V4, RECV_LENGTH_V4], 40),
+            vec![(RECV_V4, 16, "192.0.2.1:53".to_owned())]
+        );
+        assert_eq!(
+            sources("recvfrom", &[3, 0, 512, 0, RECV_V6, RECV_LENGTH_V6], 0),
+            vec![(RECV_V6, 28, "[::1]:53".to_owned())]
+        );
+        for (arguments, result) in [
+            ([3, 0, 512, 0, RECV_V4, RECV_LENGTH_SHORT], 40),
+            ([3, 0, 512, 0, RECV_UNIX, RECV_LENGTH_UNIX], 40),
+            ([3, 0, 512, 0, 0, RECV_LENGTH_V4], 40),
+            ([3, 0, 512, 0, RECV_V4, 0], 40),
+            ([3, 0, 512, 0, UNMAPPED, RECV_LENGTH_V4], 40),
+            ([3, 0, 512, 0, RECV_V4, UNMAPPED], 40),
+            ([3, 0, 512, 0, RECV_V4, RECV_LENGTH_V4], -11),
+        ] {
+            assert_eq!(
+                sources("recvfrom", &arguments, result),
+                Vec::new(),
+                "{arguments:x?} {result}"
+            );
+        }
+    }
+
+    /// `recvmsg` gives the IPv4 or IPv6 source address of its `msg_name`, with its
+    /// `msg_namelen`; a null name, a length shorter than the address, an unmapped
+    /// header and a failure give none.
+    #[test]
+    fn recvmsg_gives_its_source_address() {
+        assert_eq!(sources("recvmsg", &[3, RECV_MESSAGE_V4, 0], 40), vec![(
+            RECV_V4,
+            16,
+            "192.0.2.1:53".to_owned()
+        )]);
+        assert_eq!(sources("recvmsg", &[3, RECV_MESSAGE_V6, 0], 40), vec![(
+            RECV_V6,
+            28,
+            "[::1]:53".to_owned()
+        )]);
+        for (header, result) in [
+            (RECV_MESSAGE_NULL, 40),
+            (RECV_MESSAGE_SHORT, 40),
+            (UNMAPPED, 40),
+            (RECV_MESSAGE_V4, -11),
+        ] {
+            assert_eq!(
+                sources("recvmsg", &[3, header, 0], result),
+                Vec::new(),
+                "{header:#x} {result}"
+            );
+        }
+    }
+
+    /// `recvmmsg` gives the source address of each message that it returned, which
+    /// its result counts, cut to its vector's length; a failure gives none, and so
+    /// does any call that is not a receive call.
+    #[test]
+    fn recvmmsg_gives_the_source_address_of_each_returned_message() {
+        let v4 = (RECV_V4, 16, "192.0.2.1:53".to_owned());
+        let v6 = (RECV_V6, 28, "[::1]:53".to_owned());
+        assert_eq!(sources("recvmmsg", &[3, RECV_MESSAGES, 3, 0, 0], 3), vec![
+            v4.clone(),
+            v6.clone(),
+            v4.clone()
+        ]);
+        assert_eq!(sources("recvmmsg", &[3, RECV_MESSAGES, 3, 0, 0], 2), vec![
+            v4.clone(),
+            v6.clone()
+        ]);
+        assert_eq!(sources("recvmmsg", &[3, RECV_MESSAGES, 2, 0, 0], 3), vec![
+            v4.clone(),
+            v6
+        ]);
+        assert_eq!(sources("recvmmsg", &[3, RECV_MESSAGES, 3, 0, 0], 1), vec![
+            v4
+        ]);
+        assert_eq!(
+            sources("recvmmsg", &[3, RECV_MESSAGES, 3, 0, 0], 0),
+            Vec::new()
+        );
+        assert_eq!(
+            sources("recvmmsg", &[3, RECV_MESSAGES, 3, 0, 0], -11),
+            Vec::new()
+        );
+        assert_eq!(
+            sources("sendto", &[3, 0, 512, 0, RECV_V4, RECV_LENGTH_V4], 40),
+            Vec::new()
+        );
+    }
+
+    /// The capacities that a receive call names at its entry are its `*addrlen`
+    /// and the `msg_namelen` of each header, with none for a null address or
+    /// length, and the vector's length cuts them.
+    #[test]
+    fn receive_capacities_are_read_at_the_entry() {
+        let thread = receive_thread();
+        let from = |arguments: [u64; 6]| receive_capacities(libc::SYS_recvfrom, arguments, &thread);
+        assert_eq!(from([3, 0, 512, 0, RECV_V6, RECV_LENGTH_V6]), vec![Some(
+            28
+        )]);
+        assert_eq!(from([3, 0, 512, 0, 0, RECV_LENGTH_V6]), vec![None]);
+        assert_eq!(from([3, 0, 512, 0, RECV_V6, 0]), vec![None]);
+        let message =
+            |header| receive_capacities(libc::SYS_recvmsg, [3, header, 0, 0, 0, 0], &thread);
+        assert_eq!(message(RECV_MESSAGE_V6), vec![Some(28)]);
+        assert_eq!(message(RECV_MESSAGE_NULL), vec![None]);
+        assert_eq!(message(UNMAPPED), vec![None]);
+        assert_eq!(
+            receive_capacities(libc::SYS_recvmmsg, [3, RECV_MESSAGES, 3, 0, 0, 0], &thread),
+            vec![Some(16), Some(28), Some(16)]
+        );
+        assert_eq!(
+            receive_capacities(libc::SYS_recvmmsg, [3, RECV_MESSAGES, 2, 0, 0, 0], &thread),
+            vec![Some(16), Some(28)]
+        );
+    }
+
+    /// A source address is read only within the capacity of its buffer at the
+    /// call's entry, which the kernel's longer reported length does not widen:
+    /// its bytes stop there, and an address cut below its family's shortest
+    /// length, or without a capacity, gives nothing.
+    #[test]
+    fn received_sources_stay_within_the_capacity_at_the_entry() {
+        let thread = receive_thread();
+        let recvfrom = [3, 0, 512, 0, RECV_V6, RECV_LENGTH_V6];
+        let cut = received_sources(libc::SYS_recvfrom, recvfrom, 40, &[Some(24)], &thread);
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].length, 28);
+        assert_eq!(cut[0].bytes.len(), 24);
+        assert_eq!(cut[0].source.to_string(), "[::1]:53");
+        for capacities in [[Some(16)], [None]] {
+            assert_eq!(
+                received_sources(libc::SYS_recvfrom, recvfrom, 40, &capacities, &thread),
+                Vec::new()
+            );
+        }
+        assert_eq!(
+            received_sources(libc::SYS_recvfrom, recvfrom, 40, &[], &thread),
+            Vec::new()
+        );
+        let messages = [3, RECV_MESSAGES, 3, 0, 0, 0];
+        let sources = received_sources(
+            libc::SYS_recvmmsg,
+            messages,
+            3,
+            &[Some(16), None, Some(8)],
+            &thread,
+        );
+        assert_eq!(sources.len(), 1);
+        assert_eq!((sources[0].address, sources[0].bytes.len()), (RECV_V4, 16));
     }
 }

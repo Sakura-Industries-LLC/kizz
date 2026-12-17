@@ -44,10 +44,10 @@
 //! tracer saw is checked in full.
 //!
 //! The socket tests open a listener, a receiver or a Unix socket in the test
-//! process, which no tracer follows, and run a helper that connects or sends to it:
-//! the run lists exactly the connection the helper made, and a Unix socket path is
-//! recorded like any path. Every socket call exists on every kernel that the
-//! tracer runs on, so none is gated.
+//! process, which no tracer follows, and run a helper that connects or sends to it,
+//! or receives from it: the run lists exactly the connection the helper made, and a
+//! Unix socket path is recorded like any path. Every socket call exists on every
+//! kernel that the tracer runs on, so none is gated.
 
 #![allow(
     clippy::disallowed_macros,
@@ -59,7 +59,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::{CString, OsStr, OsString},
     fmt, fs,
@@ -67,6 +67,7 @@ use std::{
     mem,
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::{
+        fd::AsRawFd as _,
         linux::net::SocketAddrExt as _,
         unix::{
             ffi::OsStrExt as _,
@@ -195,6 +196,8 @@ fn request(
         tree: false,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 
@@ -286,6 +289,7 @@ fn helper_process() {
         "tcp_connect" => helper_tcp_connect(false).unwrap(),
         "tcp_refused" => helper_tcp_connect(true).unwrap(),
         "udp_sendto" => helper_udp_sendto().unwrap(),
+        "udp_receive" => helper_udp_receive().unwrap(),
         "unix_stream" => helper_unix_stream().unwrap(),
         "unix_missing" => helper_unix_missing().unwrap(),
         "unix_abstract" => helper_unix_abstract().unwrap(),
@@ -3131,6 +3135,7 @@ fn finished(
         connections: std::collections::BTreeSet::new(),
         tree: None,
         denial: None,
+        refusals: BTreeSet::new(),
     }
 }
 
@@ -3309,6 +3314,101 @@ fn helper_udp_sendto() -> Outcome<()> {
     Ok(())
 }
 
+/// Bind a UDP socket on 127.0.0.1, send `ready` to 127.0.0.1 on the port of
+/// [`target`], and receive the four datagrams that the test sends back, each with
+/// a buffer for its source address: one with `recvfrom`, one with `recvmsg`, and
+/// two with one `recvmmsg`. Each must come from the test's socket.
+fn helper_udp_receive() -> Outcome<()> {
+    let sender = loopback(&target()?)?;
+    let socket = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    socket.set_read_timeout(Some(PATIENCE))?;
+    socket.send_to(b"ready", sender)?;
+    let mut datagram = [0_u8; 16];
+    let (_, first) = socket.recv_from(&mut datagram)?;
+    let fd = socket.as_raw_fd();
+    let second = receive_message(fd)?;
+    let [third, fourth] = receive_messages(fd)?;
+    for source in [first, second, third, fourth] {
+        if source != sender {
+            return Err(format!("received from {source}, not from {sender}").into());
+        }
+    }
+    Ok(())
+}
+
+/// The length of a `struct sockaddr_in`, as a `socklen_t`.
+fn sockaddr_in_length() -> Outcome<libc::socklen_t> {
+    Ok(libc::socklen_t::try_from(
+        mem::size_of::<libc::sockaddr_in>(),
+    )?)
+}
+
+/// The IPv4 address and port of `name`.
+fn received_from(name: &libc::sockaddr_in) -> SocketAddr {
+    SocketAddr::from((
+        name.sin_addr.s_addr.to_ne_bytes(),
+        u16::from_be(name.sin_port),
+    ))
+}
+
+/// Receive one datagram on the socket `fd` with `recvmsg`, and return its source.
+fn receive_message(fd: c_int) -> Outcome<SocketAddr> {
+    let mut datagram = [0_u8; 16];
+    // SAFETY: all zeros is a valid `struct sockaddr_in` and `struct msghdr`.
+    let mut name: libc::sockaddr_in = unsafe { mem::zeroed() };
+    let mut vector = libc::iovec {
+        iov_base: datagram.as_mut_ptr().cast(),
+        iov_len: datagram.len(),
+    };
+    // SAFETY: as above.
+    let mut header: libc::msghdr = unsafe { mem::zeroed() };
+    header.msg_name = (&raw mut name).cast();
+    header.msg_namelen = sockaddr_in_length()?;
+    header.msg_iov = &raw mut vector;
+    header.msg_iovlen = 1;
+    // SAFETY: the header points to live buffers as long as it says.
+    if unsafe { libc::recvmsg(fd, &raw mut header, 0) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(received_from(&name))
+}
+
+/// Receive two datagrams on the socket `fd` with one `recvmmsg`, and return their
+/// sources.
+fn receive_messages(fd: c_int) -> Outcome<[SocketAddr; 2]> {
+    let mut datagrams = [[0_u8; 16]; 2];
+    // SAFETY: all zeros is a valid `struct sockaddr_in` and `struct mmsghdr`.
+    let mut names: [libc::sockaddr_in; 2] = unsafe { mem::zeroed() };
+    let mut vectors = datagrams.each_mut().map(|datagram| {
+        libc::iovec {
+            iov_base: datagram.as_mut_ptr().cast(),
+            iov_len: datagram.len(),
+        }
+    });
+    // SAFETY: as above.
+    let mut messages: [libc::mmsghdr; 2] = unsafe { mem::zeroed() };
+    let length = sockaddr_in_length()?;
+    for ((message, name), vector) in messages
+        .iter_mut()
+        .zip(names.iter_mut())
+        .zip(vectors.iter_mut())
+    {
+        message.msg_hdr.msg_name = ptr::from_mut(name).cast();
+        message.msg_hdr.msg_namelen = length;
+        message.msg_hdr.msg_iov = ptr::from_mut(vector);
+        message.msg_hdr.msg_iovlen = 1;
+    }
+    // SAFETY: every header points to live buffers as long as it says.
+    let count = unsafe { libc::recvmmsg(fd, messages.as_mut_ptr(), 2, 0, ptr::null_mut()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if count != 2 {
+        return Err(format!("recvmmsg received {count} datagrams, not 2").into());
+    }
+    Ok(names.each_ref().map(received_from))
+}
+
 /// Bind a Unix stream socket of its own to `bound.sock`, and connect to the one
 /// that the test listens on at `server.sock`, both by relative paths.
 fn helper_unix_stream() -> Outcome<()> {
@@ -3394,6 +3494,33 @@ fn a_udp_sendto_is_recorded() {
     let mut datagram = [0_u8; 16];
     let length = receiver.recv(&mut datagram).unwrap();
     assert_eq!(datagram.get(..length), Some(&b"kizz"[..]));
+}
+
+/// A helper that receives datagrams with `recvfrom`, `recvmsg` and `recvmmsg`, each
+/// with a source-address buffer, runs as before: it succeeds, sees each datagram's
+/// true source, and records only the one destination that it sent to.
+#[test]
+fn udp_receives_with_a_source_address_run_unchanged() {
+    let workspace = Workspace::new().unwrap();
+    let sender = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    sender.set_read_timeout(Some(PATIENCE)).unwrap();
+    let port = sender.local_addr().unwrap().port().to_string();
+    let replies = {
+        let sender = sender.try_clone().unwrap();
+        thread::spawn(move || -> io::Result<()> {
+            let mut datagram = [0_u8; 16];
+            let (length, helper) = sender.recv_from(&mut datagram)?;
+            assert_eq!(datagram.get(..length), Some(&b"ready"[..]));
+            for _ in 0..4 {
+                sender.send_to(b"reply", helper)?;
+            }
+            Ok(())
+        })
+    };
+    let request = socket_helper("udp_receive", &workspace.root, &port).unwrap();
+    let result = run_successfully(&request).unwrap();
+    replies.join().unwrap().unwrap();
+    assert_eq!(connections(&result), [format!("127.0.0.1:{port}")]);
 }
 
 /// A Unix stream socket is recorded by its path: connecting to the socket that the

@@ -74,6 +74,7 @@ kizz.md:3 (Build) [ci]
       `/proc/cpuinfo`: read
       `/sys/kernel`: probe
     connections: none
+    names looked up: none
     ignored accesses: 1
     stdout: 0 lines, stderr: 0 lines
 ";
@@ -174,6 +175,7 @@ impl Tracer for FakeTracer {
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
             denial: None,
+            refusals: BTreeSet::new(),
         })
     }
 
@@ -617,6 +619,7 @@ kizz.md:3 (Build) [ci]
       `/proc/cpuinfo`: read
       `/sys/kernel`: probe
     connections: none
+    names looked up: none
 {machine}    ignored accesses: 1
 {output}"
         )
@@ -747,6 +750,7 @@ kizz.md:3 (Runs) [ci]
       `/proc/cpuinfo`: read
       `/sys/kernel`: probe
     connections: none
+    names looked up: none
     ignored accesses: 1
     stdout: 0 lines, stderr: 0 lines
 {fetch}
@@ -815,6 +819,7 @@ fn task_report(
       never run: there is no record for this step
     untracked /proc and /sys accesses: none
     connections: none
+    names looked up: none
 {extra}    ignored accesses: 0
 {output}"
     )

@@ -28,7 +28,8 @@
 //! tracked system call that `architecture.md` lists, the same list as
 //! [`TRACKED_SYSTEM_CALLS`], has an entry for its success and, for a call that takes a
 //! path, one for its failure with `ENOENT`, on which a tracer that missed the call
-//! would record something else. The same holds for the kernel's implicit loads of
+//! would record something else. The receive calls, [`RECEIVE_CALLS`], record nothing,
+//! so they have no entry. The same holds for the kernel's implicit loads of
 //! [`IMPLICIT_LOADS`]. Unit tests cover the parser and the comparison.
 //!
 //! The expectation file also lists the connections that the run must record, on
@@ -248,6 +249,11 @@ const DESCRIPTOR_CALLS: [&str; 12] = [
     "fallocate",
 ];
 
+/// The tracked system calls that record nothing: the receive calls, which stop
+/// only so that the tracer can rewrite the source address of a reply, touch no path
+/// and make no connection, so they have no entry.
+const RECEIVE_CALLS: [&str; 3] = ["recvfrom", "recvmsg", "recvmmsg"];
+
 /// The errors with which a call that reads or lists extended attributes fails and
 /// still adds the xattr kind, because each answers from the attributes.
 const ATTRIBUTE_ANSWERS: [&str; 3] = ["ENODATA", "ERANGE", "EOPNOTSUPP"];
@@ -306,7 +312,7 @@ const CONNECTING_CALLS: [&str; 4] = ["connect", "sendto", "sendmsg", "sendmmsg"]
 
 /// The number of system calls that the tracer tracks, as `architecture.md` lists
 /// them.
-const TRACKED_COUNT: usize = 76;
+const TRACKED_COUNT: usize = 79;
 
 /// An access kind, as "What is recorded" names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1216,16 +1222,16 @@ fn detects(
 }
 
 /// The problems of the coverage of `tracked` by `entries`, which are the entries for
-/// one platform: a call without an entry on which it succeeded, or for a call that
-/// takes a path, failed with `ENOENT`, and that would be recorded differently
-/// without it; and an implicit load of [`IMPLICIT_LOADS`] without an entry with
-/// its outcome that would be recorded differently without it.
+/// one platform: a call other than [`RECEIVE_CALLS`] without an entry on which it
+/// succeeded, or for a call that takes a path, failed with `ENOENT`, and that would
+/// be recorded differently without it; and an implicit load of [`IMPLICIT_LOADS`]
+/// without an entry with its outcome that would be recorded differently without it.
 fn coverage_problems(
     entries: &[&Entry],
     tracked: &[&str],
 ) -> Vec<String> {
     let mut problems = Vec::new();
-    for name in tracked {
+    for name in tracked.iter().filter(|name| !RECEIVE_CALLS.contains(name)) {
         let mut outcomes = vec!["ok"];
         if !DESCRIPTOR_CALLS.contains(name) {
             outcomes.push("ENOENT");
@@ -3065,6 +3071,8 @@ fn coverage_request(
         tree: true,
         terminal: false,
         network: NetworkAccess::AllowAll,
+        dns: None,
+        refused_sockets: BTreeSet::new(),
     })
 }
 
@@ -4727,6 +4735,7 @@ fn incomplete_step(
         total_runs: 0,
         cumulative_run_time: 0,
         total_hits: 0,
+        lookups: None,
     }
 }
 

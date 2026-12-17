@@ -2,27 +2,26 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The network policy of a step: the `network` argument of `run()`.
+//! Per-step network policy (`run(..., network=...)`).
 //!
-//! `network=False`, the default, is [`NetworkPolicy::Deny`]; `network=True` is
-//! [`NetworkPolicy::AllowAll`]; a list of rules is [`NetworkPolicy::Rules`]. A rule
-//! is written `[PROTO:]HOST[:PORT]` ("Network policy of commands" in
-//! `architecture.md`):
+//! `network=False` (the default) maps to [`NetworkPolicy::Deny`],
+//! `network=True` maps to [`NetworkPolicy::AllowAll`], and a list of rule
+//! strings maps to [`NetworkPolicy::Rules`]. Each rule has the form
+//! `[PROTO:]HOST[:PORT]` (see "Network policy of commands" in `architecture.md`):
 //!
-//! * PROTO is `TCP`, `UDP` or `ANY`, in any case, and defaults to `ANY`;
-//! * HOST is an IPv4 address, an IPv6 address, a block of addresses in CIDR form
-//!   (`140.82.112.0/20`, `2a0a:a440::/29`), or a host name; an IPv6 address or block with
-//!   a port is written in brackets, `[2001:db8::1]:22`, `[2a0a:a440::/29]:22`, and a bare
-//!   IPv6 address or block takes no port;
-//! * PORT is 1 to 65535 and defaults to 443.
+//! * `PROTO` is `TCP`, `UDP`, or `ANY` (case-insensitive; defaults to `ANY`).
+//! * `HOST` is an IPv4 address, an IPv6 address, a CIDR block (`140.82.112.0/20`,
+//!   `2a0a:a440::/29`), or a hostname. IPv6 addresses and blocks with a port must be
+//!   bracketed (`[2001:db8::1]:22`, `[2a0a:a440::/29]:22`); bare IPv6 literals cannot
+//!   include a port.
+//! * `PORT` is `1..=65535` (defaults to `443`).
 //!
-//! A host name is lower-cased and kept without a trailing dot. A wildcard, such as
-//! `*.example.com`, is not a host name. A block's prefix is 0 to 32 for IPv4 and 0
-//! to 128 for IPv6, its host bits are clear, and it is not a block of IPv4-mapped
-//! IPv6 addresses. [`NetworkRule::parse`] rejects every
-//! invalid rule with a [`RuleError`] that names the rule and the problem.
+//! Hostnames are lower-cased with any trailing dot stripped; wildcards such as
+//! `*.example.com` are rejected. CIDR prefix lengths must be `0..=32` (IPv4) or
+//! `0..=128` (IPv6) with host bits cleared, and IPv4-mapped IPv6 ranges are
+//! rejected. [`NetworkRule::parse`] reports invalid rules via [`RuleError`].
 //!
-//! The policy is never part of a step's key and is never stored.
+//! Network policy is excluded from step keys and is never persisted.
 
 use std::{
     fmt,
@@ -31,11 +30,13 @@ use std::{
 };
 
 use kizz_resolve::HostName;
-use kizz_trace::{AllowEntry, AllowList, AllowedProtocol, full_prefix, network_address};
+use kizz_trace::{
+    AllowEntry, AllowList, AllowedProtocol, LiveAllowList, full_prefix, network_address,
+};
 
 use crate::names::NameCache;
 
-/// The port of a rule that names none.
+/// Default port when a network rule omits `:PORT`.
 pub const DEFAULT_PORT: u16 = 443;
 
 /// The longest host name, without a trailing dot, in characters.
@@ -71,15 +72,16 @@ impl NetworkPolicy {
         }
     }
 
-    /// The allow-list of this step alone, from the shared name `cache`: an IP rule
-    /// gives its address, a block rule its block, and a name rule every address
-    /// that the cache holds for the name and that has not expired, the union of
-    /// all its unexpired answers; each entry has its rule's protocol and port. A
-    /// block is never looked up. The cache is read once, now; the list never
-    /// changes afterwards.
-    /// A list of rules also gets UDP and TCP port 53 of each of `nameservers`, the
-    /// nameservers of the system's `resolv.conf`, and nothing more: no other port and
-    /// no other DNS server, which only a rule allows.
+    /// The live allow-list of this step alone, from the shared name `cache`: an IP
+    /// rule gives its address and a block rule its block, as fixed entries, and a
+    /// name rule a grant, with the name, for every address that the cache holds for
+    /// the name and that has not expired, the union of all its unexpired answers;
+    /// each has its rule's protocol and port. A block is never looked up. The cache
+    /// is read once, now; grants may be added to the list later, while its command
+    /// runs, and nothing is ever removed.
+    /// A list of rules allows no DNS server by itself: port 53 of an address is
+    /// allowed only by a rule that names it, and the command's DNS goes to its
+    /// endpoint ("DNS interception" in `architecture.md`).
     /// `network=False` and `network=True` give the empty list. The cache grants
     /// nothing by itself: only the names of this step's rules are read.
     ///
@@ -90,63 +92,109 @@ impl NetworkPolicy {
     pub fn activate(
         &self,
         cache: &NameCache,
-        nameservers: &[IpAddr],
-    ) -> Result<Arc<AllowList>, Vec<HostName>> {
+    ) -> Result<Arc<LiveAllowList>, Vec<HostName>> {
         let Self::Rules(rules) = self else {
-            return Ok(Arc::new(AllowList::default()));
+            return Ok(Arc::new(LiveAllowList::default()));
         };
         let mut entries = Vec::new();
+        let mut grants = Vec::new();
         let mut missing: Vec<HostName> = Vec::new();
         for rule in rules {
-            let blocks: Vec<(IpAddr, u8)> = match &rule.host {
-                RuleHost::Ip(address) => vec![(*address, full_prefix(*address))],
-                RuleHost::Block { address, prefix } => vec![(*address, *prefix)],
+            let protocol = rule.protocol.allowed();
+            let port = rule.port;
+            let (address, prefix) = match &rule.host {
+                RuleHost::Ip(address) => (*address, full_prefix(*address)),
+                RuleHost::Block { address, prefix } => (*address, *prefix),
                 RuleHost::Name(name) => {
                     let Ok(name) = HostName::new(name) else {
                         continue;
                     };
                     if let Some(addresses) = cache.addresses(&name) {
-                        addresses
-                            .into_iter()
-                            .map(|address| (address, full_prefix(address)))
-                            .collect()
-                    } else {
-                        if !missing.contains(&name) {
-                            missing.push(name);
-                        }
-                        continue;
+                        grants.extend(
+                            addresses
+                                .into_iter()
+                                .map(|address| (address, protocol, port, name.clone())),
+                        );
+                    } else if !missing.contains(&name) {
+                        missing.push(name);
                     }
+                    continue;
                 },
             };
-            let protocol = rule.protocol.allowed();
-            let port = rule.port;
-            entries.extend(blocks.into_iter().map(|(address, prefix)| {
-                AllowEntry {
-                    address,
-                    prefix,
-                    port,
-                    protocol,
-                }
-            }));
+            entries.push(AllowEntry {
+                address,
+                prefix,
+                port,
+                protocol,
+            });
         }
         if !missing.is_empty() {
             return Err(missing);
         }
-        let dns = nameservers.iter().flat_map(|&address| {
-            [AllowedProtocol::Udp, AllowedProtocol::Tcp]
-                .map(|protocol| AllowEntry::host(address, DNS_PORT, protocol))
-        });
-        Ok(Arc::new(AllowList::new(entries.into_iter().chain(dns))))
+        let list = LiveAllowList::new(AllowList::new(entries));
+        for (address, protocol, port, name) in grants {
+            list.allow(address, protocol, port, name.as_str());
+        }
+        Ok(Arc::new(list))
+    }
+
+    /// Gives `list`, the live list of this step that [`Self::activate`] made, a
+    /// miss hook ([`LiveAllowList::set_miss`]) that re-reads the shared name
+    /// `cache` for the names of this step's rules, the fallback through the warm
+    /// cache: when a check finds nothing, every address that the cache holds for
+    /// one of these names and that has not expired is granted, with its rule's
+    /// protocol and port and the name, so an address that another step's lookup
+    /// put into the cache after the command started is allowed. The hook looks
+    /// nothing up and waits for no lookup, and it grants nothing for a name that
+    /// this step does not list. A step without a name rule gets no hook.
+    pub fn follow_cache(
+        &self,
+        cache: Arc<NameCache>,
+        list: &LiveAllowList,
+    ) {
+        let names = self.name_rules();
+        if names.is_empty() {
+            return;
+        }
+        list.set_miss(Box::new(move |list: &LiveAllowList| {
+            for (name, protocol, port) in &names {
+                for address in cache.addresses(name).into_iter().flatten() {
+                    list.allow(address, *protocol, *port, name.as_str());
+                }
+            }
+        }));
+    }
+
+    /// The name rules of a list of rules, each name with its rule's protocol and
+    /// port, in order and once each; none for `network=False` or `network=True`.
+    fn name_rules(&self) -> Vec<(HostName, AllowedProtocol, u16)> {
+        let Self::Rules(rules) = self else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for rule in rules {
+            if let RuleHost::Name(name) = &rule.host
+                && let Ok(name) = HostName::new(name)
+            {
+                let grant = (name, rule.protocol.allowed(), rule.port);
+                if !names.contains(&grant) {
+                    names.push(grant);
+                }
+            }
+        }
+        names
     }
 }
 
-/// The port of DNS, which a list of rules allows on the system's nameservers.
+/// The port of DNS: a rule that allows an address on it makes the address an
+/// allowed DNS server.
 pub const DNS_PORT: u16 = 53;
 
-/// The nameservers of the system's `resolv.conf`, which every list of rules allows
-/// on UDP and TCP port 53 ("Network policy of commands" in `architecture.md`).
-/// The engine asks for them the first time a step with a list of rules runs, and
-/// once only.
+/// The nameservers of the system's `resolv.conf`: the allowed DNS servers of a
+/// command's endpoint, besides the extra servers, and the server that a query to a
+/// server that is not allowed goes to ("DNS interception" in `architecture.md`).
+/// No allow-list holds them. The engine asks for them the first time a traced
+/// command gets its endpoint, and once only.
 pub trait SystemNameservers: Sync {
     /// The nameservers, none when the file is missing, unreadable or names none.
     fn nameservers(&self) -> Vec<IpAddr>;

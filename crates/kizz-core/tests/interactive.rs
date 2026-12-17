@@ -150,6 +150,7 @@ impl FakeTracer {
             unknown_system_calls: BTreeSet::new(),
             connections: BTreeSet::new(),
             denial: None,
+            refusals: BTreeSet::new(),
         }
     }
 }

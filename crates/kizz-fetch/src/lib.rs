@@ -2,35 +2,27 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The kizz fetch interface.
+//! Pure, offline fetch interfaces and URL parsing for remote `load()` and `fetch()`.
 //!
-//! Kizz reads two kinds of asset over the network itself: Starlark modules,
-//! through a remote `load()`, and files or trees of files, through `fetch()`.
-//! This crate holds the parts of that feature that need no network: it opens no
-//! socket and starts no thread.
+//! This crate contains the network-free parts of kizz's asset-fetching
+//! subsystem: it does not open sockets or spawn threads.
 //!
-//! * [`Source`] parses a source URL by the grammar of "Sources and URLs" in
-//!   `architecture.md`, with its scheme, its kind (file or tree), whether it is
-//!   immutable, its canonical URL, which is its identity in the cache, and a display form
-//!   that holds no credential. It also resolves a relative module path against a remote
-//!   module and names the file that a `fetch()` into a directory writes.
-//! * [`is_remote`] tells a remote `load` target from a local path.
-//! * [`parse_fragment`] reads the options of a remote `load()` URL's fragment, `ttl` and
-//!   `on_failure`, expanding `${VAR}` and `${VAR:-default}` against the caller
-//!   environment.
-//! * [`validate_entry_path`] checks the relative path of a tree entry before anything is
-//!   written.
-//! * [`Fetcher`] is the fetcher contract: [`Fetcher::resolve`], the cheap check against
-//!   the previous [`Validator`], and the content operations, [`Fetcher::get`] for a file,
-//!   which also reports its executable bit as a [`FileInfo`], and [`Fetcher::list`],
-//!   [`Fetcher::get_entry`] and [`Fetcher::get_batch`] for a tree, each with a
-//!   [`Request`] that carries the cancellation signal and the request's headers. A
-//!   fetcher is stateless and decides no policy.
-//! * [`FetchError`] is a fetcher's error, whose [`ErrorClass`] tells "no answer" from a
-//!   "definite" answer, a cancellation, a usage error and a local failure.
-//! * [`Registry`] is the scheme registry, which the binary builds from the fetchers it is
-//!   compiled with.
-//! * [`fake`] holds an in-memory fake fetcher for the tests of kizz's crates.
+//! * [`Source`] — parses source URLs (`https`, `http`, `github`, `git+`, `s3`), exposes
+//!   canonical cache keys and credential-free display forms, resolves relative module
+//!   paths, and computes destination filenames.
+//! * [`is_remote`] — distinguishes remote `load()` targets from local paths.
+//! * [`parse_fragment`] — parses `ttl` and `on_failure` options from remote `load()` URL
+//!   fragments, expanding `${VAR}` and `${VAR:-default}` against the caller environment.
+//! * [`validate_entry_path`] — validates relative paths within mirrored trees before
+//!   writing to disk.
+//! * [`Fetcher`] — stateless transport trait providing [`Fetcher::resolve`] for cheap
+//!   freshness checks, [`Fetcher::get`] for single files, and [`Fetcher::list`],
+//!   [`Fetcher::get_entry`], and [`Fetcher::get_batch`] for directory trees.
+//! * [`FetchError`] — categorized fetch error whose [`ErrorClass`] separates transient
+//!   transport failures from definite errors, cancellations, usage errors, and local
+//!   failures.
+//! * [`Registry`] — scheme-to-fetcher dispatch table constructed by the `kizz` binary.
+//! * [`fake`] — in-memory fake fetcher for workspace tests.
 
 mod entry;
 mod error;

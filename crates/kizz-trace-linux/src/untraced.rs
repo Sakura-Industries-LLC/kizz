@@ -362,6 +362,7 @@ pub(crate) fn run(
         connections: BTreeSet::new(),
         tree: None,
         denial: None,
+        refusals: BTreeSet::new(),
     };
     if request.tree {
         result.tree = Some(ProcessTree::of_run(request, &result));

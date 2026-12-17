@@ -1,67 +1,53 @@
 # The kizz standard library
 
-`stdlib/` holds reusable Starlark scripts for kizz task programs.
-Each script is built only on kizz's generic primitives, such as `fetch()`, `fs.read_json()` and `json`,
-and on the Starlark language, so that kizz itself stays unaware of services:
-kizz has no builtin that knows GitHub or any other service, and knowledge of a service lives here instead.
+`stdlib/` contains reusable Starlark modules for kizz task programs.
+Each module is built purely on kizz's generic primitives
+(`fetch()`, `fs`, `json`, and `run()`),
+keeping kizz itself free of built-in knowledge of specific services, languages, or build tools.
 
-* `service/` holds scripts for services.
-* Scripts for languages and other common reusable things come later, in directories of their own.
+* `service/` — helpers for external services (for example, `service/github.star`).
+* `language/` — helpers for languages and toolchains (for example, `language/rust.star` and `language/python.star`).
 
-## Loading a script
+## Loading a module
 
-A task program loads a script as it loads any module, and kizz does not embed the scripts in its binary:
+Kizz does not embed `stdlib/` in its binary.
+Load modules the same way as any other Starlark file:
 
-* by local path, relative to the file that holds the `load`,
-  such as `load("../stdlib/service/github.star", "github_meta", "github_rules")` from a file under `build/`;
-* or as a remote module, by URL, from a copy of this repository.
-
-A loaded script is part of the task program's hash, like any module, so a change to it gives the tasks that load it new step keys.
-
-## `service/github.star`
-
-Helpers for the address blocks of GitHub's Meta API, `https://api.github.com/meta`, whose keys, such as `git`, `web` and `api`,
-hold lists of CIDR blocks.
+* **Locally**, by path relative to the file containing `load()`,
+  such as `load("../stdlib/service/github.star", "github_meta", "github_network")` from `build/`.
+* **Remotely**, by pinned URL from this repository (replace `<tag>` or `<commit>` with a release tag or full commit SHA):
 
 ```starlark
-load("../stdlib/service/github.star", "github_meta", "github_rules")
-
-meta = github_meta("target/github-meta.json")
-run("git", "fetch", network=github_rules(meta, ["git"], port=22))
+load("github://Sakura-Industries-LLC/kizz//stdlib/language/rust.star?ref=<tag>", "crate_version")
+load("github://Sakura-Industries-LLC/kizz//stdlib/service/github.star?ref=<commit>", "github_release")
 ```
 
-### `META_URL`
+Tagged URLs are re-checked when their remote-module `ttl` expires; full commit SHAs are immutable and cached once.
+Like any loaded module, a script's contents are included in the task program hash, so updating it invalidates tasks that load it.
 
-`"https://api.github.com/meta"`, the default `url` of `github_meta`.
+## Conventions
 
-### `github_meta()`
+* Modules do not modify the task environment; callers choose which variables to inherit or set.
+* Command helpers forward `network`, `env`, `ignore`, and all other keyword options to `run()`,
+  defaulting to `expect=[0]` and `stream=True` unless documented otherwise.
 
-`github_meta(to, url = META_URL, ttl = 86400, on_failure = "warn", headers = None)` fetches the Meta API with `fetch()`
-and returns its JSON value, read with `fs.read_json()`.
+## API documentation
 
-* `to`: the file that holds the fetched copy, relative to the task directory unless absolute.
-  The caller chooses it, in a directory that the project's Git ignores.
-  `fetch()` has no in-memory form, so the copy is a file of the project, and its first write gives the build another pass.
-* `url`: another server, such as a GitHub Enterprise server.
-* `ttl`: as in `fetch()`, the seconds during which a successful check is not repeated.
-  A task program runs on every build, also when every command is cached,
-  so the default of one day keeps builds from checking GitHub each time; an anonymous caller has a low hourly request limit there.
-* `on_failure`: as in `fetch()`.
-  The default, `"warn"`, uses the stored copy with a fetch warning when GitHub gives no answer; with no stored copy, the task fails.
-* `headers`: as in `fetch()`, such as an `Authorization` header.
+Every module, constant, and function is documented directly in its `.star` source file in pydoc style.
+The documentation site builds the **Standard library appendix** directly from those docstrings:
 
-A build therefore checks GitHub once, then at most once per `ttl`, and not at all under `--offline` once the cache holds a copy.
-A check is one conditional request, answered 304 when the content is unchanged; when the content is new or changed,
-a second request downloads it.
+* [service/github.star](service/github.star) — GitHub Meta API CIDR allow-lists
+  (`github_meta`, `github_cidrs`, `github_rules`, `github_network`)
+  and release tag management (`github_release`, `github_unrelease`).
+* [language/rust.star](language/rust.star) — Cargo ignore patterns (`cargo_ignores`), crates.io host list (`CRATES_IO`),
+  and Cargo wrappers (`cargo`, `cargo_metadata`, `crate_version`, `cargo_fmt`, `cargo_clippy`, `cargo_test`, `cargo_build`,
+  `cargo_doc`, `cargo_rustdoc`, `cargo_deny`).
+* [language/python.star](language/python.star) — Python bytecode ignore patterns (`PYTHON_IGNORES`), isolated script execution
+  (`uv_run`), and `pyproject.toml` version lookup (`pyproject_version`).
 
-### `github_cidrs()`
+Run `kizz build docs` to generate the full HTML appendix under `docs/public/stdlib/`.
 
-`github_cidrs(meta, keys)` returns the CIDR blocks under the given keys of `meta`, in order and without duplicates.
-A key that is missing, or that does not hold a list of strings, fails the task, and the message names the key.
+## License
 
-### `github_rules()`
-
-`github_rules(meta, keys, port = 443, protocol = "TCP")` returns the `network` rules of the blocks that `github_cidrs()` returns:
-`TCP:140.82.112.0/20:22` for an IPv4 block and `TCP:[2a0a:a440::/29]:22` for an IPv6 block.
-The blocks pass through unchanged, so a published block with host bits set would be an error of the rule that names it.
-A changed list of blocks re-runs no cached command, since a step's `network` is not part of its step key.
+Unlike the rest of kizz (AGPL-3.0-only), every file under `stdlib/` is licensed under **Apache-2.0**; see [LICENSE](LICENSE).
+Projects can load or vendor these scripts without taking on AGPL obligations.

@@ -2,56 +2,33 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The kizz fetchers that reach the network.
+//! Network-backed implementations of [`kizz_fetch::Fetcher`].
 //!
-//! `kizz-fetch` holds the fetcher contract; this crate holds the fetchers that
-//! implement it over the network ("Credentials and transport" in
-//! `architecture.md`). Only the `kizz` binary depends on it: it builds the scheme
-//! registry from these fetchers and gives it to the engine.
+//! Only the `kizz` binary depends on this crate to assemble the scheme
+//! [`kizz_fetch::Registry`] passed to the engine (see "Credentials and
+//! transport" in `architecture.md`).
 //!
-//! * [`HttpFetcher`] serves `https` and `http` URLs: a conditional request is the cheap
-//!   check, a body is streamed to the sink, redirects are followed (at most
-//!   [`MAX_REDIRECTS`], never from `https` to `http`), proxies and the trust store come
-//!   from the caller environment, and [`CONNECT_TIMEOUT`] and [`INACTIVITY_TIMEOUT`]
-//!   bound a transfer.
-//! * [`GithubFetcher`] serves `github` URLs through the GitHub REST API: the commits
-//!   endpoint resolves the `ref` to a commit, a conditional request is the cheap check,
-//!   and the contents endpoint gives the file at that commit. It sends its requests
-//!   through the transport of the HTTP fetcher, with the token of [`GITHUB_TOKEN`] or
-//!   [`GH_TOKEN`], to [`GITHUB_API`] or the URL that [`KIZZ_GITHUB_API`] names.
-//! * [`GitFetcher`] serves `git+https` URLs (and their alias `git`), `git+ssh` URLs and
-//!   `git+file` URLs through the `git` binary on the caller's [`PATH`], an untraced
-//!   helper that runs in a new session with no controlling terminal, with
-//!   `GIT_TERMINAL_PROMPT=0` and standard input from `/dev/null`, so that neither git nor
-//!   ssh can prompt; kizz sets neither `GIT_SSH_COMMAND` nor `GIT_SSH`, and the caller's
-//!   own ssh settings pass through. Each remote has one bare, partial repository in the
-//!   directory that the fetcher is given, `<cache>/fetch/git`: `git ls-remote` is the
-//!   cheap check, listing a tree transfers no blob, and only the blobs of the file or
-//!   entries asked for that the repository lacks are fetched.
-//! * [`S3Fetcher`] serves `s3` URLs: one object, or every object under a prefix, listed
-//!   with `ListObjectsV2`. Requests are anonymous without [`AWS_ACCESS_KEY_ID`], and
-//!   otherwise signed with AWS Signature Version 4 with [`AWS_ACCESS_KEY_ID`],
-//!   [`AWS_SECRET_ACCESS_KEY`] and [`AWS_SESSION_TOKEN`], over `https`, or over `http`
-//!   only straight to an address of the local network address space: loopback
-//!   (`127.0.0.0/8`, `::1`), private IPv4 (`10.0.0.0/8`, `172.16.0.0/12`,
-//!   `192.168.0.0/16`), IPv6 unique local (`fc00::/7`) or link-local (`169.254.0.0/16`,
-//!   `fe80::/10`), with an IPv4-mapped IPv6 address judged by its IPv4 address; every
-//!   other address, carrier-grade NAT `100.64.0.0/10` included, is refused. The region is
-//!   [`AWS_REGION`], then [`AWS_DEFAULT_REGION`], else [`DEFAULT_REGION`], and the
-//!   endpoint [`AWS_ENDPOINT_URL_S3`], then [`AWS_ENDPOINT_URL`], else the AWS endpoint
-//!   of the region. It sends its requests through the transport of the HTTP fetcher.
+//! * [`HttpFetcher`] — serves `https://` and `http://` URLs with conditional requests,
+//!   streaming downloads, redirect limits ([`MAX_REDIRECTS`], never downgrading `https`
+//!   to `http`), caller-environment proxies and CA bundles, and [`CONNECT_TIMEOUT`] /
+//!   [`INACTIVITY_TIMEOUT`] bounds.
+//! * [`GithubFetcher`] — serves `github://` URLs via the GitHub REST API, authenticating
+//!   with [`GITHUB_TOKEN`] or [`GH_TOKEN`] against [`GITHUB_API`] or [`KIZZ_GITHUB_API`].
+//! * [`GitFetcher`] — serves `git+https://` (and `git://`), `git+ssh://`, and `git+file://`
+//!   URLs via the `git` binary on [`PATH`], running without a controlling terminal
+//!   (`GIT_TERMINAL_PROMPT=0`) while preserving the caller's SSH configuration. Maintains
+//!   one bare, partial repository per remote under `<cache>/fetch/git`, downloading only
+//!   requested blobs.
+//! * [`S3Fetcher`] — serves `s3://` objects and prefixes (`ListObjectsV2`) with
+//!   anonymous requests or AWS Signature Version 4 static credentials
+//!   ([`AWS_ACCESS_KEY_ID`], [`AWS_SECRET_ACCESS_KEY`], [`AWS_SESSION_TOKEN`]).
+//!   Signed `http://` requests are permitted only to loopback, RFC 1918 private,
+//!   ULA, or link-local addresses (rejecting CGNAT `100.64.0.0/10` and proxies).
 //!
-//! A fetcher is built from the caller environment, a map that the binary collects
-//! once; it never reads the process environment itself. [`VARIABLES`] names what the
-//! fetchers read there.
-//!
-//! Threads: the fetchers start no thread. The HTTP client, `ureq`, runs on the
-//! calling thread; this crate gives it its own name resolver, which looks names up
-//! on the calling thread (the resolver of `ureq` starts a thread for each lookup
-//! that has a time limit), and its own connector, which connects without blocking
-//! and waits for input in short slices, so that the request's cancellation ends a
-//! transfer within a fraction of a second. The git fetcher reads the output of its
-//! helper on the calling thread too, waiting for it in short slices.
+//! Fetchers read only from the caller-environment map collected once by the
+//! binary (listed in [`VARIABLES`]) and do not spawn background threads:
+//! HTTP transfers use a custom synchronous resolver and non-blocking connector
+//! on the calling thread so cancellations take effect promptly.
 
 mod git;
 mod github;

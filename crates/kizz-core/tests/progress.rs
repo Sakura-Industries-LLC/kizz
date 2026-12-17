@@ -18,7 +18,7 @@
     reason = "test code: the tests assert and build fixed paths"
 )]
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use kizz_core::{
     BuildOutcome, BuildReport, Pass, Render, StepDecision, TaskFailure, TaskInfo, TaskResult,
@@ -95,6 +95,8 @@ fn step(
         rewritten: Vec::new(),
         interactive: false,
         denied: false,
+        lookups: None,
+        refusals: BTreeSet::new(),
     }
 }
 
@@ -2022,4 +2024,65 @@ fn a_detail_is_a_reason_line_then_one_indented_line_for_each_entry() {
         kizz_core::detail_lines(&kizz_core::Detail::line("one reason"), Some(0)),
         ["one reason"]
     );
+}
+
+/// The lines that `--verbose` prints for a step that ran: each name looked up
+/// with its note as `kizz why` writes it, the line of the lookups past the cap
+/// only when there are any, then each soft refusal; a step from the cache, and a
+/// step that looked nothing up, has none.
+#[test]
+fn the_lookup_lines_of_a_step_name_each_name_then_the_overflow_then_the_refusals() {
+    use kizz_store::{LookupAddress, LookupRefusal, LookupsRecord, NameLookup};
+    use kizz_trace::{Connection, Protocol, RefusalKind, SoftRefusal};
+
+    let lookups = |omitted| {
+        LookupsRecord {
+            names: vec![
+                NameLookup {
+                    name: "a.example".to_owned(),
+                    count: 1,
+                    addresses: vec![
+                        LookupAddress("192.0.2.1".parse().unwrap()),
+                        LookupAddress("2001:db8::1".parse().unwrap()),
+                    ],
+                    refused: None,
+                },
+                NameLookup {
+                    name: "b.example".to_owned(),
+                    count: 3,
+                    addresses: Vec::new(),
+                    refused: Some(LookupRefusal::NetworkFalse),
+                },
+                NameLookup {
+                    name: "c.example".to_owned(),
+                    count: 2,
+                    addresses: Vec::new(),
+                    refused: None,
+                },
+            ],
+            omitted,
+        }
+    };
+    let mut decision = step(0, "tool", ran(vec![Reason::NeverRun]), Some(ms(1)), None);
+    assert_eq!(progress::lookup_lines(&decision), Vec::<String>::new());
+    decision.lookups = Some(lookups(0));
+    let names = [
+        "looked up a.example: 192.0.2.1, 2001:db8::1",
+        "looked up b.example: refused, network=False (3 lookups)",
+        "looked up c.example: no address (2 lookups)",
+    ];
+    assert_eq!(progress::lookup_lines(&decision), names);
+    decision.lookups = Some(lookups(1));
+    decision.refusals = BTreeSet::from([SoftRefusal {
+        kind: RefusalKind::EncryptedDns,
+        target: Connection::Ip("192.0.2.1:853".parse().unwrap(), Some(Protocol::Tcp)),
+    }]);
+    let mut all: Vec<&str> = names.to_vec();
+    all.extend([
+        "+1 more lookup of names past the first 1024",
+        "refused softly: ip TCP 192.0.2.1:853: encrypted DNS",
+    ]);
+    assert_eq!(progress::lookup_lines(&decision), all);
+    decision.verdict = Verdict::Cached;
+    assert_eq!(progress::lookup_lines(&decision), Vec::<String>::new());
 }

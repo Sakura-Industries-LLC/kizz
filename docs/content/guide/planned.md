@@ -1,6 +1,6 @@
 +++
 title = "Planned features"
-weight = 8
+weight = 10
 +++
 
 This page lists the features that are planned but not built yet, and says for each what exists today.

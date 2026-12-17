@@ -29,6 +29,10 @@
         ".rumdl_cache/**",
         "docs/public/**",
         "docs/static/rustdoc/**",
+        "docs/static/diagrams/**",
+        "docs/static/demo/**",
+        "docs/static/asciinema-player/**",
+        "docs/content/stdlib/**",
         "target/**",
         "Cargo.lock",
         "vendor/**"
