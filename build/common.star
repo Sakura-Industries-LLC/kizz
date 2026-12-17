@@ -75,11 +75,12 @@ MISE_INSTALL = [
 ]
 
 
-def github(ssh=False, https=False):
+def github(ssh=False, https=False, lfs=False):
     """Return hostname-based allow-list rules for GitHub.
 
     `https` allows `github.com` and `api.github.com` on port 443; `ssh` allows `github.com` on port 22 and
-    `ssh.github.com` on port 443. Because kizz intercepts the command's DNS lookups and serves addresses from
+    `ssh.github.com` on port 443; `lfs` allows `lfs.github.com` and `github-cloud.githubusercontent.com` on port 443
+    for Git LFS `pre-push` hooks. Because kizz intercepts the command's DNS lookups and serves addresses from
     its own cache, connections stay aligned with the allow-list even as GitHub's DNS answers rotate.
     """
     rules = []
@@ -87,6 +88,8 @@ def github(ssh=False, https=False):
         rules += ["github.com", "api.github.com"]
     if ssh:
         rules += ["TCP:github.com:22", "TCP:ssh.github.com:443"]
+    if lfs:
+        rules += ["TCP:lfs.github.com:443", "TCP:github-cloud.githubusercontent.com:443"]
     return rules
 
 
