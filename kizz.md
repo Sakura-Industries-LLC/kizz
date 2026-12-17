@@ -460,8 +460,10 @@ The recording is 100 columns by 28 rows, with simulated typing and idle gaps cap
 It shows `kizz build ci` with a fresh temporary `KIZZ_CACHE_DIR` and the caller's warm `CARGO_TARGET_DIR` and `CARGO_HOME`,
 so every task runs, and then the same build again, so every task is cached.
 Then it shows `kizz why clippy` and `kizz execute --output=/tmp/kizz-demo/report.txt -- sh -c 'wc -l README.md'`,
-which writes its report into the temporary directory and nothing into the checkout.
-Every command runs with `--no-banner`, using the kizz that runs the task.
+which writes its report into the temporary directory and nothing into the checkout, and `cat` of that report.
+Last, it shows `kizz execute --json --output=/tmp/kizz-demo/report.json -- sh -c 'wc -l README.md'` and `cat` of its JSON report.
+The first build runs with `--banner` and shows the banner; every later command runs with `--no-banner`,
+using the kizz that runs the task.
 The recording replaces the checkout, the temporary cache and the home directory with fixed, short names.
 It writes `docs/static/demo/kizz-demo.cast` for the documentation site's player and `docs/static/demo/kizz-demo.svg`,
 made from it with `svg-term`, for the README.

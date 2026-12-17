@@ -6,7 +6,7 @@
 # Record the terminal demo of the README and the documentation site.
 # Usage: sh build/demo.sh <output directory>, from the checkout's root; `kizz run demo` runs it.
 # Writes <output directory>/kizz-demo.cast with asciinema and kizz-demo.svg from it with svg-term.
-# `sh build/demo.sh --session` is the recorded session itself: it types and runs four kizz commands.
+# `sh build/demo.sh --session` is the recorded session itself: it types and runs the kizz commands and shows both reports.
 set -eu
 
 COLS=100
@@ -31,10 +31,13 @@ type_and_run() {
 }
 
 if [ "${1:-}" = --session ]; then
-    type_and_run "kizz --no-banner build ci"
+    type_and_run "kizz --banner build ci"
     type_and_run "kizz --no-banner build ci"
     type_and_run "kizz --no-banner why clippy"
     type_and_run "kizz --no-banner execute --output=\$DEMO_WORK/report.txt -- sh -c 'wc -l README.md'"
+    type_and_run "cat \$DEMO_WORK/report.txt"
+    type_and_run "kizz --no-banner execute --json --output=\$DEMO_WORK/report.json -- sh -c 'wc -l README.md'"
+    type_and_run "cat \$DEMO_WORK/report.json"
     printf '\033[1;32m$\033[0m '
     sleep 1
     exit 0

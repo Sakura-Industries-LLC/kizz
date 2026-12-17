@@ -4285,8 +4285,8 @@ Depends on phase 29.
 1. A runnable `demo` task, untraced and in neither `fix` nor `ci`, documented to run before `kizz run release`.
    It records, at a fixed terminal size with simulated typing and short pauses,
    `kizz build` with a fresh temporary cache and warm Cargo directories, the same build again, `kizz why` of a task,
-   and `kizz execute` of a small command, with idle gaps capped near 0.3 seconds,
-   machine-specific paths normalized and `--no-banner`.
+   and `kizz execute` of a small command, with idle gaps capped near 0.3 seconds, machine-specific paths normalized,
+   `--banner` for the first build and `--no-banner` after it.
    It writes an animated SVG through `svg-term` for the README, under `docs/static/`,
    and the `.cast` for the asciinema web player of the documentation site.
    The recording is produced and committed by the user's release flow, never by the gate.
