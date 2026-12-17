@@ -13,6 +13,7 @@ are emitted—function bodies are never included.
 
 from __future__ import annotations
 
+import argparse
 import ast
 from dataclasses import dataclass
 from pathlib import Path
@@ -401,24 +402,34 @@ def write_if_changed(path: Path, content: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate the Zola Standard Library Appendix.")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=OUT_DIR,
+        help="Output directory for generated Markdown pages (default: docs/content/stdlib).",
+    )
+    args = parser.parse_args()
+    out_dir: Path = args.out
+
     star_files = sorted(STDLIB_DIR.rglob("*.star"))
     modules = [parse_module(path) for path in star_files]
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     expected_files: set[Path] = set()
 
-    index_path = OUT_DIR / "_index.md"
+    index_path = out_dir / "_index.md"
     write_if_changed(index_path, render_index_page(modules))
     expected_files.add(index_path)
 
     for weight, module in enumerate(modules, start=1):
-        page_path = OUT_DIR / f"{module.slug}.md"
+        page_path = out_dir / f"{module.slug}.md"
         write_if_changed(page_path, render_module_page(module, weight=weight))
         expected_files.add(page_path)
 
     # Remove stale generated pages if a module was deleted or renamed.
-    for existing in OUT_DIR.glob("*.md"):
+    for existing in out_dir.glob("*.md"):
         if existing not in expected_files:
             existing.unlink()
 

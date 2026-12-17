@@ -150,8 +150,12 @@ def mise_tool(tool):
     if found.rc == 0:
         executable = found.stdout.strip()
         version = run(executable, "--version")
-        words = version.stdout.split()
-        installed = version_parts(words[-1]) if words else None
+        installed = None
+        for word in version.stdout.split():
+            parts = version_parts(word)
+            if parts != None:
+                installed = parts
+                break
         if version.rc == 0 and installed != None and installed >= minimum:
             return executable
 
