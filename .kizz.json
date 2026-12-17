@@ -45,17 +45,17 @@
         "kizz.md#sort-dictionary",
         "kizz.md#rustfmt",
         "kizz.md#rustdoc",
+        "kizz.md#clippy",
         "kizz.md#stdlib-docs",
         "kizz.md#spelling",
         "kizz.md#advisories",
         "kizz.md#diagrams",
         "kizz.md#site",
-        "kizz.md#clippy",
         "kizz.md#format-markdown",
         "kizz.md#format-starlark",
         "kizz.md#test",
-        "kizz.md#licenses",
-        "kizz.md#build-release"
+        "kizz.md#build-release",
+        "kizz.md#licenses"
       ],
       "fix docs": [
         "kizz.md#check-rumdl",
