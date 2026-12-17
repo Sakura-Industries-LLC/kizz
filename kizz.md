@@ -487,9 +487,9 @@ Run `kizz run demo` first and commit the recording, so the README and the docume
 If the push fails, rerunning from the same commit retries the push cleanly.
 Pushing the tag triggers the [GitHub release workflow](.github/workflows/release.yml).
 The remote `git` push to `origin` (`git@github.com:Sakura-Industries-LLC/kizz.git`) allows GitHub's SSH names
-(`github.com` on port 22, `ssh.github.com` on port 443) and GitHub's LFS endpoints (`lfs.github.com` and
-`github-cloud.githubusercontent.com` on port 443, used by the `git-lfs` `pre-push` hook) via `github(ssh=True, lfs=True)`;
-all other `git` commands are local.
+(`github.com` on port 22, `ssh.github.com` on port 443)
+and GitHub's LFS endpoints (`lfs.github.com` and `github-cloud.githubusercontent.com` on port 443,
+used by the `git-lfs` `pre-push` hook) via `github(ssh=True, lfs=True)`; all other `git` commands are local.
 `release_env()` from [build/common.star](build/common.star) inherits the variables that Cargo and `git` need.
 
 ```starlark release runnable cache=never
