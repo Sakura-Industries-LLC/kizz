@@ -27,7 +27,8 @@ Run the workspace test suite under Cargo.
 
 ## Tag: docs
 
-Build the workspace Rustdoc API reference, the Starlark standard library appendix, and the Zola documentation site.
+Build the workspace Rustdoc API reference, the Starlark standard library appendix, the Typst documentation diagrams,
+and the Zola documentation site.
 
 ## Tag: build
 
@@ -69,7 +70,7 @@ You can also install each pinned tool with its named task.
 Node.js and npm must be available for mise's cspell backend.
 No kizz build target installs tools automatically.
 
-Cargo, nightly rustfmt and Zola must already be installed.
+Cargo, nightly rustfmt, Zola, and Typst must already be installed.
 No project Cargo command requires an up-to-date lock file; Cargo may refresh `Cargo.lock`, which is committed.
 Commands whose exit status matters use `expect = [0]`; the advisory check deliberately only reports findings.
 
@@ -183,7 +184,7 @@ cargo_fmt(check="fix" not in task.selected, toolchain="nightly")
 
 Ruff recursively discovers `*.star` through [ruff.toml](ruff.toml), including `build/` and `stdlib/`.
 It excludes `target/`, `vendor/`, and the generated `.rumdl_cache/`, `docs/content/stdlib/`, `docs/public/`,
-and `docs/static/rustdoc/` directories;
+`docs/static/diagrams/`, and `docs/static/rustdoc/` directories;
 rumdl and cspell exclude the same generated paths in [.rumdl.toml](.rumdl.toml) and [cspell.json](cspell.json)
 so tree scans never race with another task's output.
 Ruff treats Starlark as Python-compatible syntax and formats it without Python lint rules.
@@ -311,7 +312,7 @@ cargo_test("--workspace", "--all-features", untraced=True)
 Cargo generates the workspace API reference and symlinks it into `docs/static/rustdoc` for Zola.
 `cargo doc` allows `CRATES_IO` in case any crates are missing from `CARGO_HOME`.
 
-```starlark rustdoc tags=[docs,ci] runnable
+```starlark rustdoc tags=[docs,ci]
 load("build/docs.star", "build_rustdoc")
 build_rustdoc()
 ```
@@ -321,9 +322,19 @@ build_rustdoc()
 [build/gen_stdlib_docs.py](build/gen_stdlib_docs.py) extracts module docstrings, constants,
 and function signatures/docstrings from `stdlib/**/*.star` and writes the Zola appendix pages into `docs/content/stdlib/`.
 
-```starlark stdlib-docs tags=[docs,ci] runnable
+```starlark stdlib-docs tags=[docs,ci]
 load("build/docs.star", "build_stdlib_docs")
 build_stdlib_docs()
+```
+
+## Render documentation diagrams
+
+[build/diagrams.star](build/diagrams.star) compiles every Typst diagram under `docs/diagrams/`
+(except `theme.typ`) into the ignored `docs/static/diagrams/` directory using `typst` on `PATH` (no network access needed).
+
+```starlark diagrams tags=[docs,ci]
+load("build/diagrams.star", "build_diagrams")
+build_diagrams()
 ```
 
 ## Check spelling
@@ -337,18 +348,12 @@ run(mise_tool("cspell"), "lint", "--config", "cspell.json", "--no-progress", "."
 ## Build the documentation site
 
 Zola builds the site into the ignored `docs/public/` directory and validates all internal links.
-It includes the generated Standard library appendix (`docs/content/stdlib/`) and workspace Rustdoc (`docs/static/rustdoc/`).
-Running `kizz run site` on its own generates both appendices first.
+It includes the generated Standard library appendix (`docs/content/stdlib/`), Typst diagrams (`docs/static/diagrams/`),
+and workspace Rustdoc (`docs/static/rustdoc/`).
 GitHub sets `ZOLA_BASE_URL` to the Pages URL for release builds; local builds default to [docs/config.toml](docs/config.toml).
 
-```starlark site tags=[docs,ci] runnable
+```starlark site tags=[docs,ci]
 load("build/common.star", "task_env")
-load("build/docs.star", "build_rustdoc", "build_stdlib_docs")
-if not task.selected:
-    build_rustdoc()
-    env.clear()
-    build_stdlib_docs()
-    env.clear()
 task_env("PATH", "ZOLA_BASE_URL")
 base_url = env.get("ZOLA_BASE_URL")
 url_args = ["--base-url", base_url] if base_url else []
@@ -455,25 +460,17 @@ cargo_build("--workspace", "--release", network=allow(CRATES_IO))
 
 ## Record the demo
 
-`kizz run demo` records the terminal demo of the README and the documentation site with [build/demo.sh](build/demo.sh).
-The recording is 100 columns by 28 rows, with simulated typing and idle gaps capped at 0.3 seconds.
-It shows `kizz build ci` with a fresh temporary `KIZZ_CACHE_DIR` and the caller's warm `CARGO_TARGET_DIR` and `CARGO_HOME`,
-so every task runs, and then the same build again, so every task is cached.
-Then it shows `kizz why clippy` and `kizz execute --output=/tmp/kizz-demo/report.txt -- sh -c 'wc -l README.md'`,
-which writes its report into the temporary directory and nothing into the checkout, and `cat` of that report.
-Last, it shows `kizz execute --json --output=/tmp/kizz-demo/report.json -- sh -c 'wc -l README.md'` and `cat` of its JSON report.
-The first build runs with `--banner` and shows the banner; every later command runs with `--no-banner`,
-using the kizz that runs the task.
-The recording replaces the checkout, the temporary cache and the home directory with fixed, short names.
-It writes `docs/static/demo/kizz-demo.cast` for the documentation site's player and `docs/static/demo/kizz-demo.svg`,
-made from it with `svg-term`, for the README.
-The task also fetches the asciinema web player, pinned by version and SHA-256, into `docs/static/asciinema-player/`.
-The spelling check skips `docs/static/demo/`
-and `docs/static/asciinema-player/` through `ignorePaths` in [cspell.json](cspell.json).
-It needs `asciinema` and `svg-term` on `PATH`, besides the `python3` of the documentation tasks; mise does not manage them,
-and no task installs them.
-It records a whole build of kizz, so it takes as long as one.
-No build tag runs it: run it before `kizz run release`, and commit its output.
+`kizz run demo` records the terminal demo for the README and documentation site using [build/demo.sh](build/demo.sh)
+(100×28 terminal, simulated typing, idle gaps capped at 0.3s).
+It runs `kizz build ci` against a fresh temporary `KIZZ_CACHE_DIR`
+(with warm `CARGO_TARGET_DIR` and `CARGO_HOME`),
+re-runs it to show a cached build, inspects `kizz why clippy`, and demonstrates `kizz execute` in both text and JSON formats
+(writing reports into `/tmp/kizz-demo/` so the checkout stays clean).
+It writes `docs/static/demo/kizz-demo.cast` for the site's player,
+renders `docs/static/demo/kizz-demo.svg` with `svg-term` for the README,
+and fetches the version- and SHA-256-pinned asciinema web player into `docs/static/asciinema-player/`.
+Requires `asciinema` and `svg-term` on `PATH` (not managed by mise).
+Run it before `kizz run release` and commit the updated assets.
 
 ```starlark demo runnable cache=never
 load("build/demo.star", "record_demo")

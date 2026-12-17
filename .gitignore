@@ -4,4 +4,6 @@
 /mise.*.local.toml
 /docs/public
 /docs/static/rustdoc
+/docs/static/diagrams
 /docs/content/stdlib
+docs/static/diagrams/

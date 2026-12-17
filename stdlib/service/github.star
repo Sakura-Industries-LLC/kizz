@@ -9,12 +9,12 @@ generic primitives (`fetch()`, `fs.read_json()`, and `run()`) to fetch GitHub's
 published IP address ranges from the Meta API, convert them into `network`
 allow-list rules, and manage Git release tags.
 
-Kizz answers the DNS lookups of a traced command itself, from the addresses that
-it allows, so a hostname rule like `"github.com"` works for tools that look names
-up through plain DNS, although `github.com` rotates across many IP addresses.
-A tool that uses DNS over HTTPS only can still resolve a different IP than kizz
-did. For such tools, use `github_meta()` with `github_network()` or
-`github_rules()` to allow GitHub's published CIDR blocks instead.
+Because kizz intercepts plain DNS lookups and answers them from its own cache,
+hostname rules like `"github.com"` work reliably for most tools even as
+GitHub's IPs rotate. Tools that use DNS over HTTPS exclusively bypass port-53
+interception and can still resolve an IP outside kizz's cache; for those tools,
+use `github_meta()` with `github_network()` or `github_rules()` to allow
+GitHub's published CIDR blocks instead.
 
 Example:
     ```starlark
@@ -136,10 +136,10 @@ def github_network(meta, ssh=False, https=False):
     """Build kizz `network` rules for reaching GitHub over SSH and/or HTTPS.
 
     Uses GitHub's published CIDR blocks rather than `github.com` so rotating DNS
-    addresses do not cause spurious denials for tools that use DNS over HTTPS
-    only. When `ssh=True`, allows the `git`
-    blocks on every port in `SSH_PORTS` (22 and 443). When `https=True`, allows
-    the `web` blocks on `HTTPS_PORT` (443).
+    addresses do not cause denials for tools that use DNS over HTTPS exclusively.
+    When `ssh=True`, allows the `git` blocks on every port in `SSH_PORTS`
+    (22 and 443). When `https=True`, allows the `web` blocks on `HTTPS_PORT`
+    (443).
 
     Args:
         meta: Decoded Meta API dictionary, as returned by `github_meta()`.

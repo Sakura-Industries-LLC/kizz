@@ -145,19 +145,18 @@ The names are live data from the run: a cached command has none, and they never 
 
 ## Soft refusals
 
-Some calls of a traced command are refused softly: kizz skips the call with `ECONNREFUSED`, so that the command moves on,
-as a resolver moves to its next server or to plain DNS, and neither denies it nor stops the command.
-The report lists each such call of a command once, with its target and its kind,
-which JSON names in the first form and text in the second:
+Some calls from a traced command are soft-refused: kizz skips the call with `ECONNREFUSED` without denying or stopping the command,
+allowing resolvers to fall back to plain DNS or their next server.
+The report lists each soft-refused call once with its target and kind (JSON name first, text label second):
 
-* `resolver_socket`, `resolver socket`: a `connect` to a Unix socket of a resolver service, such as `systemd-resolved` or `nscd`,
-  which would look names up outside kizz.
-* `encrypted_dns`, `encrypted DNS`: a call to port 853, of DNS over TLS or QUIC, so that the command falls back to plain DNS.
-* `no_endpoint`, `no DNS endpoint`: a call to port 53 for which kizz had no DNS endpoint.
-* `memory_not_written`, `memory not written`: a call to port 53 whose destination kizz could not rewrite in the command's memory,
-  so that it never runs without going to the command's own DNS endpoint.
+* `resolver_socket`, `resolver socket`: a `connect` to a local resolver Unix socket
+  (`systemd-resolved` or `nscd`) that would otherwise bypass kizz's DNS interception.
+* `encrypted_dns`, `encrypted DNS`: a call to port 853 (DNS over TLS or QUIC), prompting fallback to plain DNS.
+* `no_endpoint`, `no DNS endpoint`: a port-53 call when kizz had no loopback DNS endpoint available.
+* `memory_not_written`, `memory not written`:
+  a port-53 call whose destination address could not be safely rewritten in the tracee's memory.
 
-Refusals are live data from the run: a cached command has none, and kizz never stores them.
+Soft refusals are live data from the run: cached commands have none and kizz never persists them.
 
 ## Text
 
@@ -194,13 +193,14 @@ Each command block starts with `command`, the command's number from 1, and its a
   then each changed input on a line of its own, as an explanation shows it: its kinds,
   joined with `+` and padded to the longest of the list, two spaces, the path in backticks, `:`,
   the change and `; last written by` and the writer, and under a self-inflicted input the line that says why;
-* for a command that looked names up, `names looked up:`, then each name on a line of its own, as `kizz why` shows it: the name,
-  `:` and its addresses, `no address`, or `refused,` and the reason, `unlisted`, `network=False` or `not an allowed DNS server`,
-  followed by the count of its lookups in parentheses when it is more than 1,
-  such as `other.example: refused, unlisted (2 lookups)`; then, when the command looked up more than 1024 distinct names,
-  a last line such as `+3 more lookups of names past the first 1024`;
-* for a command whose calls kizz refused softly, `refused softly:`, then each call on a line of its own:
-  its target as a connection shows it, `:` and the kind, such as `ip TCP 192.0.2.1:853: encrypted DNS`.
+* for a command that queried DNS, `names looked up:` followed by one line per hostname
+  (matching `kizz why`):
+  the name, `:`, and either its addresses, `no address`, or `refused,` with the reason
+  (`unlisted`, `network=False`, or `not an allowed DNS server`),
+  plus `(N lookups)` when queried more than once—for example, `other.example: refused, unlisted (2 lookups)`.
+  If more than 1024 distinct names were queried, a final summary line reports the overflow count;
+* for a command with soft-refused calls, `refused softly:` followed by one line per call: its target and kind,
+  such as `ip TCP 192.0.2.1:853: encrypted DNS`.
 
 Arguments are separated by spaces and quoted as a POSIX shell would read them: an argument that is empty,
 or holds a character other than a letter, a digit or one of `-_./=:,+@%^`, is put in single quotes,
@@ -220,8 +220,8 @@ in the order they started:
 * Under each program, its paths grouped by access kind: a line with the kind, then each path with its outcomes,
   and last a `connections:` group with each connection: `ip`, the protocol when kizz knows it, and the address,
   such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path; or `abstract` and the name.
-  An IP connection whose address a name that the command looked up answered is followed by the names in parentheses,
-  such as `ip TCP 140.82.112.3:443 (github.com)`.
+  IP connections whose address was returned by a DNS lookup during the command are annotated with the matching hostnames in
+  parentheses, such as `ip TCP 140.82.112.3:443 (github.com)`.
   Kizz knows the protocol of a connection only when it inspected the socket to check the call,
   so `kizz execute` and a step with `network=True`, whose calls kizz does not check, do not show it.
   The protocol is live data: the record of a step never keeps it,

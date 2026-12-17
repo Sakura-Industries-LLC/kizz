@@ -362,6 +362,7 @@ nonblocking
 nosort
 NOSYSTEM
 NOTIF
+Noto
 npmjs
 nscd
 nsec
@@ -432,6 +433,7 @@ reflog
 refspecs
 regs
 REMOVEDIR
+removesuffix
 removexattr
 removexattrat
 renameat
@@ -558,6 +560,7 @@ TIOCSWINSZ
 TKILL
 tmpfs
 tmpline
+TOCTOU
 tomllib
 totalram
 TRACECLONE
@@ -572,6 +575,8 @@ TRACEVFORK
 trimpath
 TRUNC
 TSTP
+Turborepo
+typst
 uapi
 uncacheable
 undercount

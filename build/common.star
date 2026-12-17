@@ -76,11 +76,11 @@ MISE_INSTALL = [
 
 
 def github(ssh=False, https=False):
-    """Return allow-list rules for GitHub by name.
+    """Return hostname-based allow-list rules for GitHub.
 
     `https` allows `github.com` and `api.github.com` on port 443; `ssh` allows `github.com` on port 22 and
-    `ssh.github.com` on port 443. Kizz answers the command's own lookups, so the addresses it connects to are
-    the ones kizz allowed, however GitHub's DNS answers rotate.
+    `ssh.github.com` on port 443. Because kizz intercepts the command's DNS lookups and serves addresses from
+    its own cache, connections stay aligned with the allow-list even as GitHub's DNS answers rotate.
     """
     rules = []
     if https:

@@ -63,18 +63,24 @@ env.load_file(".env", defaults={"RUST_LOG": "info"}, required=False)
 Kizz denies IPv4 and IPv6 network access to every traced command by default, and a denied call fails the build.
 Pass `network` only to commands that actually need network access,
 and prefer a tight [allow-list](@/reference/starlark.md#allow-lists) over `network=True`.
+
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram showing kizz intercepting port-53 DNS calls to a per-command loopback endpoint, soft-refusing port 853 and resolver sockets, and enforcing the live allow-list on all other IPv4 and IPv6 traffic](../../diagrams/dns-interception.png)
+
 Keep reusable lists in shared modules, as kizz's own build does:
 [`stdlib/language/rust.star`](@/stdlib/language-rust.md) defines `CRATES_IO`,
-and `build/common.star` wraps [`github_network()`](@/stdlib/service-github.md#github-network):
+and `build/common.star` defines hostname rules for GitHub:
 
 ```starlark
 # build/common.star
-load("../stdlib/service/github.star", "github_meta", "github_network")
-
-
 def github(ssh=False, https=False):
-    """GitHub's published CIDR blocks: `git` on ports 22 and 443 for SSH, `web` on port 443 for HTTPS."""
-    return github_network(github_meta("target/stdlib/github-meta.json"), ssh=ssh, https=https)
+    """Hostname rules for GitHub over HTTPS and/or SSH."""
+    rules = []
+    if https:
+        rules += ["github.com", "api.github.com"]
+    if ssh:
+        rules += ["TCP:github.com:22", "TCP:ssh.github.com:443"]
+    return rules
 ```
 
 ```starlark
@@ -88,11 +94,13 @@ run("cargo", "fetch", "--locked", network=CRATES_IO, expect=[0])
 github_release(crate_version("kizz"), network=github(ssh=True))
 ```
 
-* Use hostnames (such as `index.crates.io` or `github.com`); kizz resolves them before starting the command,
-  and answers the command's own DNS lookups of them, so rotating IP addresses do not cause denials.
-* For tools that use DNS over HTTPS only, and so bypass kizz's answers,
-  allow the service's published CIDR blocks instead—the [standard library](@/guide/stdlib.md) fetches GitHub's automatically,
-  and services with fixed ranges can be listed directly.
+* Use hostnames (such as `index.crates.io` or `github.com`):
+  kizz resolves them before starting the command and intercepts the command's own plain-DNS lookups so rotating CDN
+  or GitHub IPs stay aligned with the allow-list.
+* For tools that use DNS over HTTPS exclusively
+  (bypassing port-53 interception),
+  allow the service's published CIDR blocks instead—[`stdlib/service/github.star`](@/stdlib/service-github.md) fetches GitHub's
+  ranges automatically, and services with static ranges can be listed directly.
 * Commands behind an HTTP or SOCKS proxy connect to the proxy itself, so include a rule for it (such as `TCP:proxy.example:3128`).
 * Rules are enforced by IP address, protocol, and port,
   so allowing a host behind a shared CDN also permits other hosts sharing those IP addresses.

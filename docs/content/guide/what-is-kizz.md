@@ -36,13 +36,8 @@ Instead of guessing what to include, you only **carve out exclusions** with `ign
 When a task re-runs, `kizz why <name>` shows the exact paths and access kinds that changed—giving both humans
 and AI agents complete, verifiable ground truth.
 
-```text
-Negative space (Make, Bazel, Moon):
-  Empty graph  ──▶  Human/agent guesses & declares every input  ──▶  Missed input = stale cache
-
-Positive space (kizz):
-  Full syscall trace  ──▶  Every touched path recorded  ──▶  Human/agent carves out noise with ignore=[]
-```
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram comparing negative-space build tools with kizz's positive-space syscall tracing model](../../diagrams/positive-vs-negative-space.png)
 
 ## How kizz works
 

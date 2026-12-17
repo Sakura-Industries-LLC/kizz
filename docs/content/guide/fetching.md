@@ -17,6 +17,9 @@ so a `network` allow-list does not need rules for what kizz fetches itself.
 The [standard library](@/guide/stdlib.md) uses `fetch()` this way to download a service's published CIDR blocks
 (such as GitHub's) and turn them into `network` rules.
 
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram showing upstream sources flowing through kizz's freshness gate and fetch store into remote loads, single files, mirrors, and vendored trees](../../diagrams/fetching-and-vendoring.png)
+
 ## Remote modules
 
 A `load` whose target starts with a scheme and `://` loads a remote module:

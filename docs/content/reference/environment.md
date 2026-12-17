@@ -371,30 +371,30 @@ KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
 
 ## `KIZZ_ALLOW_NSS_RESOLVE`
 
-Set to any non-empty value to let the traced commands of `kizz build`,
-`kizz run` and `kizz execute` connect to the socket of `systemd-resolved`, `/run/systemd/resolve/io.systemd.Resolve`
-(also under `/var/run`).
-Unset by default; an empty value counts as unset.
+Set to any non-empty value to allow traced commands
+(`kizz build`, `kizz run`, and `kizz execute`)
+to connect to the `systemd-resolved` Unix socket
+(`/run/systemd/resolve/io.systemd.Resolve` and `/var/run/systemd/resolve/io.systemd.Resolve`).
+Unset by default (an empty value counts as unset).
 
-By default kizz refuses such a `connect` softly, in every `network` mode: the command gets `ECONNREFUSED` and goes on,
-it is not stopped, and no connection is recorded. glibc's `nss-resolve` then reports itself unavailable,
-and glibc falls back to `/etc/hosts` and plain DNS, whose queries kizz intercepts and answers by the command's `network` rules.
-With the variable set, those lookups bypass the interception, and only the warm cache covers them:
-the addresses of the names of the command's rules, which kizz looked up before the command started, are still allowed.
-The variable is not part of any step key, so changing it does not invalidate cached steps.
+By default, kizz soft-refuses connections to that socket with `ECONNREFUSED` across all `network` modes without stopping the command
+or recording a connection.
+This causes glibc's `nss-resolve` module to fall back to `/etc/hosts` and plain DNS on port 53,
+where kizz intercepts and enforces queries against the step's `network` rules.
+When this variable is set, `systemd-resolved` lookups bypass DNS interception and rely only on the addresses kizz pre-resolved
+for the step's allow-list before the command started.
+Not part of any step key, so changing it does not invalidate cached steps.
 
 ## `KIZZ_ALLOW_NSCD_SOCKETS`
 
-Set to any non-empty value to let the traced commands of `kizz build`,
-`kizz run` and `kizz execute` connect to the sockets of `nscd`, `/run/nscd/socket` and `/var/run/nscd/socket`.
-Unset by default; an empty value counts as unset.
+Set to any non-empty value to allow traced commands to connect to the `nscd` Unix sockets
+(`/run/nscd/socket` and `/var/run/nscd/socket`).
+Unset by default (an empty value counts as unset).
 
-By default kizz refuses such a `connect` softly, in every `network` mode: the command gets `ECONNREFUSED` and goes on,
-it is not stopped, and no connection is recorded. glibc's `nscd` client then falls back to looking names up itself,
-through `/etc/hosts` and plain DNS, whose queries kizz intercepts and answers by the command's `network` rules.
-With the variable set, those lookups bypass the interception, and only the warm cache covers them:
-the addresses of the names of the command's rules, which kizz looked up before the command started, are still allowed.
-The variable is not part of any step key, so changing it does not invalidate cached steps.
+Works identically to [`KIZZ_ALLOW_NSS_RESOLVE`](@/reference/environment.md#kizz-allow-nss-resolve):
+by default kizz soft-refuses `nscd` socket connections with `ECONNREFUSED` so glibc falls back to `/etc/hosts`
+and plain DNS on port 53.
+Setting this variable lets `nscd` lookups bypass DNS interception and is not part of any step key.
 
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 

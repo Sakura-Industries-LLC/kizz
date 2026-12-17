@@ -43,8 +43,9 @@ Load a standard library module in one of two ways:
   Because a Git tag can move, kizz re-checks tagged URLs when their [`ttl`](@/reference/starlark.md#ttl) expires.
   A full commit SHA is immutable, so kizz caches it once and never re-fetches it.
 
-Kizz's own build loads the scripts locally: `build/common.star` loads `../stdlib/service/github.star`,
-and `kizz.md` loads `stdlib/language/rust.star` for Cargo tasks and `stdlib/service/github.star` for releases.
+Kizz's own build loads the scripts locally: `kizz.md` loads `stdlib/language/rust.star` for Cargo tasks,
+`build/docs.star` loads `stdlib/language/python.star` for Python ignore patterns,
+and `kizz.md` loads `stdlib/service/github.star` for release tags.
 
 ## Design conventions
 
@@ -61,10 +62,11 @@ and `kizz.md` loads `stdlib/language/rust.star` for Cargo tasks and `stdlib/serv
 
 ### GitHub network allow-lists and releases
 
-Kizz answers a traced command's DNS lookups itself, so a hostname rule like `"github.com"` works for tools that use plain DNS,
-although `github.com` rotates across many IP addresses.
-A tool that uses DNS over HTTPS only can still resolve a different address than kizz did.
-For such tools, [`stdlib/service/github.star`](@/stdlib/service-github.md) fetches GitHub's published CIDR blocks from the Meta API
+Because kizz intercepts plain DNS lookups and answers them from its own cache,
+hostname rules like `"github.com"` work reliably for most tools even as GitHub's IP addresses rotate.
+For tools that use DNS over HTTPS exclusively
+(bypassing port-53 interception),
+[`stdlib/service/github.star`](@/stdlib/service-github.md) fetches GitHub's published CIDR blocks from the Meta API
 (cached locally with a 24-hour TTL) and converts them into `network` rules:
 
 ```starlark

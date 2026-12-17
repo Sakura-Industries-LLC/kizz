@@ -124,10 +124,10 @@ command 1: sh -c 'cat notes.txt | wc -w'
   An incomplete trace lists each reason under its `trace:` line.
   A command whose network call kizz denied, which only `kizz run --output` can report, since `kizz execute` checks no call,
   gives the call on a `denied` line under its outcome.
-  A command that looked names up through DNS lists them after `names looked up:`, each with its answer,
-  and the calls that kizz refused softly, such as one to port 853, after `refused softly:`,
-  as [names looked up](@/reference/execute-report.md#names-looked-up)
-  and [soft refusals](@/reference/execute-report.md#soft-refusals) describe.
+  Any DNS queries made by the command appear under `names looked up:` with their answers, and soft-refused bypass calls
+  (such as port 853 or resolver sockets)
+  appear under `refused softly:` (see [names looked up](@/reference/execute-report.md#names-looked-up) and
+  [soft refusals](@/reference/execute-report.md#soft-refusals)).
 * Each process gives its number, its process ID, the process that created it, and how it ended.
   Processes are numbered from 1 in the order they started, and process 1 is the command.
   Each sits under the process that created it, and the threads of a process are part of it.

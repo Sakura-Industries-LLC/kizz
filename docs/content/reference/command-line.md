@@ -282,19 +282,15 @@ A spec is `[udp:|tcp:|dot:|doh:]IP[:port][#tls-name]`:
 * TLS verifies the server's certificate against its IP address, unless `#tls-name` names the host to verify instead,
   such as `dot:9.9.9.9#dns.quad9.net`; a `#name` needs `dot:` or `doh:`.
 
-The servers add to each other and to those of [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers):
-kizz uses the union of both sources, each server once, and always the system resolver besides,
-the nameservers of `/etc/resolv.conf` and the names of `/etc/hosts`.
-Neither the option nor the variable replaces anything.
-An invalid spec in either source, such as `9.9.9.9.9`, is a usage error with status 2 that quotes the spec and names its source,
-`--dns-server` or `KIZZ_DNS_SERVERS`, before anything runs, also when the other source is valid.
-The servers serve kizz's own lookups, never a command's: they are never added to the network access of any `run()`.
-They are allowed DNS servers, though: a DNS query that a command asks one of them, at port 53, may be forwarded to it,
-as [DNS lookups](@/reference/starlark.md#dns-lookups) describes, and needs no rule.
-A name that no resolver, the system resolver included, gives an address for fails the step that names it,
-as [failures](#failures) describes.
-Starting a resolver waits until kizz first looks a name up, so a build that looks up no name starts none.
-The option is not part of a step's key, so changing the servers never runs a cached step again.
+Repeated `--dns-server` options and [`KIZZ_DNS_SERVERS`](@/reference/environment.md#kizz-dns-servers) combine into a deduplicated
+union alongside the system resolver (`/etc/resolv.conf` and `/etc/hosts`); neither replaces the other.
+An invalid spec in either source (such as `9.9.9.9.9`) exits with status 2 before anything runs, even if the other source is valid.
+These servers are used for kizz's own lookups and are never added to a command's allow-list,
+though commands under `network = True` or `kizz execute` may forward port-53 queries to them without a separate rule
+(see [DNS lookups](@/reference/starlark.md#dns-lookups)).
+If no resolver can resolve a hostname in a rule, that step fails (see [failures](#failures)).
+Resolvers start lazily on the first hostname lookup, so builds with no lookups spawn no resolver threads.
+Not part of step keys, so changing DNS servers never invalidates cached steps.
 
 ### `--json`
 
@@ -688,7 +684,7 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
 | `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, a list allows the calls its rules match and denies the others, and `network = True` allows it. Only `network = True` suppresses the Unix socket warning. |
-| `step(s) with DNS lookups refused` | Each command of a step under `network = False` that looked names up, each of which kizz answered with `REFUSED`, without stopping the build: the command, the count of its names and whether its result is still cached, ended with `:`, then each name with `refused, network=False` and, when it was looked up more than once, its count of lookups, and the count of the lookups past the first 1024 names when there are any, each on its own line, indented by two spaces. A name refused under a list, because the list does not name it, gives no warning; `kizz why` shows it. |
+| `step(s) with DNS lookups refused` | Each `network = False` command whose DNS queries kizz answered with `REFUSED` (without stopping the build): lists the command, distinct hostname count, cache status, each refused name (with query count when > 1), and any overflow count past 1024 names. Unlisted names refused under an allow-list do not emit a build warning; inspect them with `kizz why`. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
 | `file(s) changed by something else during a run` | Each command during whose run something else changed a file after the command read it; its result is not cached. The reason, with the count of files, ends with `:`, then each file is on its own line, indented by two spaces. |
@@ -881,17 +877,15 @@ Prints the help of `kizz why` and exits with 0.
   The average is the cumulative time divided by the runs; a step that was never hit has no hit text and no restore time.
   Times are seconds since the Unix epoch with nine decimals, and durations have the form of the build's lines.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
-  An IPv4 or IPv6 connection to an address that a name looked up by the command answered shows the name after it,
+  IPv4 and IPv6 connections whose address was returned by a DNS lookup during the command are annotated with the matching hostname,
   such as `140.82.112.3:443 (github.com)`.
-* The names that the step's command looked up through its intercepted DNS, after its connections: `names looked up: none`,
-  or one line for each name with its answered addresses, `no address`, or `refused` with the reason
-  (`unlisted`, `network=False` or `not an allowed DNS server`),
-  and the number of lookups when it is more than 1, such as `example.com: refused, unlisted (3 lookups)`.
-  The record of one command keeps at most 1024 distinct names.
-  Past them, a lookup of a name that the record does not keep is only counted, each time,
-  since kizz cannot tell whether it saw the name before, and one line after the names gives that count,
-  such as `+12 more lookups of names past the first 1024`.
-  The names are a record of what the command did: they are never part of the step key or of the cache check.
+* Intercepted DNS queries for the step, listed after its connections: `names looked up: none`,
+  or one line per hostname showing its returned addresses, `no address`, or `refused` with the reason
+  (`unlisted`, `network=False`, or `not an allowed DNS server`),
+  plus `(N lookups)` when queried more than once—for example, `example.com: refused, unlisted (3 lookups)`.
+  Up to 1024 distinct names are recorded per command; any additional queries are summarized on a trailing line
+  (for example, `+12 more lookups of names past the first 1024`).
+  DNS lookups are diagnostic only and never affect step keys or cache checks.
 * The system calls that the step made and that the tracer does not know, when there are any.
 * The recorded machine state of each part that the step names, or of every part with `--verbose`.
 * How many accesses the step's `ignore` patterns left out,
@@ -1726,7 +1720,7 @@ the summary line is `run failed`, and kizz exits with 1:
 run `bash -c exec 3<>/dev/tcp/127.0.0.1/9` (step 1): never run: there is no record for this step
 error: kizz.md:3 (Download) failed:
   <the Starlark stack>
-  error: run(): network call denied: connect to 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
+  error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
   the step's network rules: network=False
    --> kizz.md:5:1
 error: the run stopped at a denied network call: it started nothing new, and the denied run was not recorded

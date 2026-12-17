@@ -65,10 +65,10 @@ Because `network` is not in the key, changing allow-lists, resolved DNS addresse
 never invalidates a cached step, and cache hits perform no DNS lookups.
 Kizz resolves hostnames only on a cache miss, right before starting the command, using an in-memory per-invocation name cache
 (see [Names in rules](@/reference/starlark.md#names-in-rules)).
-The names that a command looks up through kizz's [DNS interception](@/reference/starlark.md#dns-lookups) are recorded with the step,
-at most 1024 distinct names for one command with a count of the lookups past them,
-so that [`kizz why`](@/reference/command-line.md#kizz-why) shows them, but they are not dependencies: no name,
-answer or DNS server is part of the step key or of the cache check.
+Hostnames queried through kizz's [DNS interception](@/reference/starlark.md#dns-lookups) are recorded with the step
+(up to 1024 distinct names per command, plus an overflow count)
+so [`kizz why`](@/reference/command-line.md#kizz-why) can display them, but DNS lookups, answers,
+and servers are never part of the step key or cache check.
 Task options are not part of the step key either.
 
 Keys use the absolute directory of each task, not the directory where kizz started.
@@ -76,6 +76,9 @@ So building deep in a tree and then several directories higher reuses the result
 Moving a project to a new path builds it again; relocatable caches are [planned](@/guide/planned.md).
 
 ## The cache check
+
+<!-- rumdl-disable-next-line MD057 -->
+![Flowchart showing step key lookup, parallel input validation, cache hit replay, pure-output restoration, and ptrace tracing on cache miss](../../diagrams/build-cache-lifecycle.png)
 
 For a step with a record, kizz compares every recorded path with the file system, concurrently.
 If everything matches, the step is a cache hit: `run()` returns the recorded exit status and output, and nothing runs.
@@ -354,6 +357,9 @@ If any of them differs later, kizz refuses to use the cache, names each value th
 `kizz cache reset --all` still wipes such a cache, and a different cache, set with `KIZZ_CACHE_DIR`, avoids the conflict.
 
 ## Builds that share the cache
+
+<!-- rumdl-disable-next-line MD057 -->
+![Diagram showing concurrent builds cloning the cache database, running lock-free in parallel, and merging journals back under a brief lock](../../diagrams/cache-clone-merge.png)
 
 Several builds and runs can use one cache at the same time, and none waits for another to finish.
 Each holds the cache lock only for moments: at its start, to copy the cache database into a clone of its own, and at its end,
