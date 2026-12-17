@@ -36,7 +36,7 @@ Build all workspace release binaries.
 
 ## Tag: tools
 
-Check the minimum installed versions of cspell, rumdl, and Ruff.
+Check the minimum installed versions of cspell, rumdl, Ruff, and Typst.
 
 ---
 
@@ -57,7 +57,7 @@ Cargo compilation tasks declare their toolchain and native build settings;
 only the test task accepts `TMPDIR` and `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`.
 Proxy settings belong only to network operations.
 For example, `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS=1` skips checks of system calls blocked by an outer seccomp filter.
-[mise.toml](mise.toml) is the single source of the cargo-deny, cspell, rumdl and Ruff version pins.
+[mise.toml](mise.toml) is the single source of the cargo-deny, cspell, rumdl, Ruff, and Typst version pins.
 Each managed tool task first checks the executable on its `PATH` against the minimum in that file.
 If the executable is missing or unsuitable, the task runs the pinned executable resolved by `mise which`,
 which runs offline and so needs the pinned tool installed.
@@ -70,7 +70,7 @@ You can also install each pinned tool with its named task.
 Node.js and npm must be available for mise's cspell backend.
 No kizz build target installs tools automatically.
 
-Cargo, nightly rustfmt, Zola, and Typst must already be installed.
+Cargo, nightly rustfmt, and Zola must already be installed.
 No project Cargo command requires an up-to-date lock file; Cargo may refresh `Cargo.lock`, which is committed.
 Commands whose exit status matters use `expect = [0]`; the advisory check deliberately only reports findings.
 
@@ -122,6 +122,17 @@ mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
 run("mise", "install", "ruff", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
 ```
 
+## Install typst
+
+`kizz run install-typst` installs the exact [mise.toml](mise.toml) pin through mise.
+It is opt-in, runs on every invocation, and needs network access only when the tool is missing.
+
+```starlark install-typst runnable cache=never
+load("build/common.star", "MISE_INSTALL", "allow", "github", "mise_task_env")
+mise_task_env("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
+run("mise", "install", "typst", network=allow(MISE_INSTALL, github(https=True)), stream=True, expect=[0])
+```
+
 ## Check cspell version
 
 `kizz run check-cspell` checks the minimum version independently of spelling.
@@ -152,6 +163,16 @@ The standalone Starlark tasks and Markdown tasks also check this minimum before 
 load("build/common.star", "mise_task_env", "mise_tool")
 mise_task_env()
 run(mise_tool("ruff"), "--version", expect=[0])
+```
+
+## Check Typst version
+
+The diagram task also checks this minimum before compiling Typst sources.
+
+```starlark check-typst tags=[tools,ci] runnable
+load("build/common.star", "mise_task_env", "mise_tool")
+mise_task_env()
+run(mise_tool("typst"), "--version", expect=[0])
 ```
 
 ## Sort the spelling dictionary
@@ -330,7 +351,8 @@ build_stdlib_docs()
 ## Render documentation diagrams
 
 [build/diagrams.star](build/diagrams.star) compiles every Typst diagram under `docs/diagrams/`
-(except `theme.typ`) into the ignored `docs/static/diagrams/` directory using `typst` on `PATH` (no network access needed).
+(except `theme.typ`)
+into the ignored `docs/static/diagrams/` directory using the pinned Typst executable (no network access needed).
 
 ```starlark diagrams tags=[docs,ci]
 load("build/diagrams.star", "build_diagrams")

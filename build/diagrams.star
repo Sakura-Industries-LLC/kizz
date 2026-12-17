@@ -4,12 +4,13 @@
 
 """Render Typst diagrams in `docs/diagrams/` to PNGs under `docs/static/diagrams/`."""
 
-load("common.star", "task_env")
+load("common.star", "mise_task_env", "mise_tool")
 
 
 def build_diagrams():
     """Compile every diagram `.typ` file (excluding `theme.typ`) into `docs/static/diagrams/*.png`."""
-    task_env("PATH", "HOME", "XDG_CACHE_HOME")
+    mise_task_env()
+    typst = mise_tool("typst")
     if not fs.exists("docs/static/diagrams"):
         run("mkdir", "-p", "docs/static/diagrams", expect=[0])
     for source in fs.glob("docs/diagrams/*.typ"):
@@ -19,7 +20,7 @@ def build_diagrams():
         stem = name.removesuffix(".typ")
         out = "docs/static/diagrams/" + stem + ".png"
         run(
-            "typst",
+            typst,
             "compile",
             "--root",
             ".",
