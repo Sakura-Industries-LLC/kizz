@@ -34,7 +34,11 @@ use std::{
     fs,
     io::{self, Write as _},
     net::{Ipv4Addr, SocketAddr, UdpSocket},
-    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, process::CommandExt as _},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _, symlink},
+        process::CommandExt as _,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::mpsc,
@@ -849,10 +853,10 @@ fn command_line_errors_exit_with_2_before_the_program_runs() -> TestResult {
     Ok(())
 }
 
-/// An existing `--output` file is replaced by the report, and the program reads its
-/// old content, not the report; no temporary file stays behind.
+/// An existing `--output` file is written in place with the report, and the program
+/// reads its old content, not the report; no temporary file stays behind.
 #[test]
-fn the_report_replaces_its_file_after_the_program() -> TestResult {
+fn the_report_is_written_into_its_file_after_the_program() -> TestResult {
     let fixture = Fixture::new()?;
     fs::write(fixture.path("report.txt"), "old content\n")?;
     let run = run_kizz(
@@ -878,6 +882,99 @@ fn the_report_replaces_its_file_after_the_program() -> TestResult {
     assert_eq!(
         entries(&fixture.dir)?,
         BTreeSet::from([PathBuf::from("report.txt"), PathBuf::from("seen.txt")])
+    );
+    Ok(())
+}
+
+/// An existing `--output` file with a hard link keeps its inode and mode, and the
+/// hard link reads the report.
+#[test]
+fn the_report_keeps_an_existing_file_and_its_hard_link() -> TestResult {
+    let fixture = Fixture::new()?;
+    let path = fixture.path("report.txt");
+    fs::write(&path, "old content\n")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+    fs::hard_link(&path, fixture.path("hard.txt"))?;
+    let inode = fs::metadata(&path)?.ino();
+    let run = run_kizz(
+        &mut fixture.command(&["execute", "--output=report.txt", "--", "true"]),
+        None,
+    )?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let after = fs::metadata(&path)?;
+    assert_eq!(after.ino(), inode);
+    assert_eq!(after.mode() & 0o7777, 0o640);
+    assert!(
+        fs::read_to_string(fixture.path("hard.txt"))?
+            .starts_with("kizz observation report, version 1, hierarchical\n")
+    );
+    assert_eq!(
+        entries(&fixture.dir)?,
+        BTreeSet::from([PathBuf::from("hard.txt"), PathBuf::from("report.txt")])
+    );
+    Ok(())
+}
+
+/// An `--output` that is a symlink to a file stays the same symlink, and its
+/// target holds the report.
+#[test]
+fn the_report_is_written_through_a_symlink() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.path("target.txt"), "old content\n")?;
+    symlink("target.txt", fixture.path("report.txt"))?;
+    let run = run_kizz(
+        &mut fixture.command(&["execute", "--output=report.txt", "--", "true"]),
+        None,
+    )?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        fs::symlink_metadata(fixture.path("report.txt"))?
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(fixture.path("report.txt"))?,
+        Path::new("target.txt")
+    );
+    assert!(
+        fs::read_to_string(fixture.path("target.txt"))?
+            .starts_with("kizz observation report, version 1, hierarchical\n")
+    );
+    assert_eq!(
+        entries(&fixture.dir)?,
+        BTreeSet::from([PathBuf::from("report.txt"), PathBuf::from("target.txt")])
+    );
+    Ok(())
+}
+
+/// An `--output` that is a FIFO in the test's directory delivers the report to
+/// its reader, which starts before kizz, and stays a FIFO. The reader's result
+/// is awaited for a bounded time, so a kizz that never opens the FIFO fails the
+/// test instead of blocking it.
+#[test]
+fn the_report_is_written_into_a_fifo() -> TestResult {
+    let fixture = Fixture::new()?;
+    let path = fixture.path("report.fifo");
+    // The standard library cannot make a FIFO, so the POSIX `mkfifo` command makes
+    // it.
+    let status = Command::new("mkfifo").arg(&path).status()?;
+    assert!(status.success(), "mkfifo failed: {status}");
+    let reading = path.clone();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || drop(sender.send(fs::read_to_string(reading))));
+    let run = run_kizz(
+        &mut fixture.command(&["execute", "--output=report.fifo", "--", "true"]),
+        None,
+    )?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let report = receiver
+        .recv_timeout(PATIENCE)
+        .map_err(|_| "the reader did not receive the report in time")??;
+    assert!(report.starts_with("kizz observation report, version 1, hierarchical\n"));
+    assert!(fs::symlink_metadata(&path)?.file_type().is_fifo());
+    assert_eq!(
+        entries(&fixture.dir)?,
+        BTreeSet::from([PathBuf::from("report.fifo")])
     );
     Ok(())
 }

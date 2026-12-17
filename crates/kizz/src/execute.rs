@@ -43,11 +43,13 @@
 //! [`STATUS_FAILED`].
 //!
 //! Once the whole process tree has ended, kizz writes the report, in the form that
-//! `--json` and `--compact` choose, to a new file in the directory of `--output`,
-//! and renames it over `--output`, so the program never sees it and `--output` is
-//! replaced at once. The report is written whatever happened to the program. Kizz
-//! exits with the status of [`kizz_core::exit_status`], or with [`STATUS_FAILED`]
-//! when the report could not be written, after it prints the error.
+//! `--json` and `--compact` choose, so the program never sees it. An `--output`
+//! that exists, whatever it is, is truncated and written in place, through a
+//! symlink; one that does not exist is created as a new file in its directory,
+//! renamed to `--output`. The report is written whatever happened to the
+//! program. Kizz exits with the status of [`kizz_core::exit_status`], or with
+//! [`STATUS_FAILED`] when the report could not be written, after it prints the
+//! error.
 //!
 //! Kizz never opens the cache, never takes its lock, and never creates a cache
 //! directory.
@@ -89,7 +91,7 @@ const TEMPORARY_ATTEMPTS: u32 = 100;
 /// The parsed command line of `kizz execute`.
 #[derive(Debug, Clone)]
 pub(crate) struct Options {
-    /// The file that the report replaces, `--output`.
+    /// The file that the report is written to, `--output`.
     pub output: PathBuf,
     /// Whether the report combines every process's observations, `--compact`.
     pub compact: bool,
@@ -296,17 +298,27 @@ fn failure(outcome: &CommandOutcome) -> Option<String> {
     }
 }
 
-/// Write `content` to a new file in the directory of `path` and rename it over
-/// `path`, so `path` is replaced at once; the new file is removed when a step
-/// fails. `kizz run --output` writes its report with it too.
+/// Write `content` to `path`. A `path` that exists, whatever it is (a regular
+/// file, a symlink, a device, a FIFO), is opened for writing, following a
+/// symlink, truncated and written in place, so it keeps its inode, mode, owner
+/// and links; it is synced when it is a regular file. A `path` that does not
+/// exist is created: `content` goes to a new file in the directory of `path`,
+/// which is renamed to `path`, and the new file is removed when a step fails.
+/// `kizz run --output` writes its report with it too.
 ///
 /// # Errors
 ///
-/// The error of creating, writing or renaming the new file.
+/// The error of reading `path`, or of opening, writing or syncing it; or the
+/// error of creating, writing or renaming the new file.
 pub(crate) fn replace(
     path: &Path,
     content: &[u8],
 ) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return write_in_place(path, content),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("the path names no file"));
     };
@@ -335,7 +347,23 @@ pub(crate) fn replace(
     Err(taken.unwrap_or_else(|| io::Error::other("no name for a temporary file was free")))
 }
 
-/// The name of the temporary file of the report that replaces the file `name`, for
+/// Write `content` into the existing `path`: open it for writing, following a
+/// symlink, without creating anything, truncate it and write the whole content.
+/// Only a regular file is synced, since a FIFO, a terminal or `/dev/null` may
+/// refuse it.
+fn write_in_place(
+    path: &Path,
+    content: &[u8],
+) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.write_all(content)?;
+    if file.metadata()?.is_file() {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The name of the temporary file of the report that creates the file `name`, for
 /// the attempt `attempt`: hidden, with kizz's process ID, such as
 /// `.report.txt.kizz-4242-0.tmp`.
 fn temporary_name(
@@ -348,13 +376,39 @@ fn temporary_name(
     temporary
 }
 
-/// Unit tests of the checks of `--output` and the replacement of the report.
+/// Unit tests of the checks of `--output` and the writing of the report.
 #[cfg(test)]
 #[allow(clippy::disallowed_macros, reason = "test code: the tests assert")]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        ffi::OsString,
+        fs::{self, OpenOptions},
+        io::Read as _,
+        os::unix::fs::{
+            FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+        },
+        path::Path,
+        process::Command,
+    };
 
     use super::{checked_output, replace};
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<OsString> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Make a FIFO at `path` with the POSIX `mkfifo` command, since the standard
+    /// library cannot make one.
+    fn mkfifo(path: &Path) {
+        let status = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+    }
 
     /// A relative `--output` is relative to the working directory, and an absolute
     /// one stays as it is, once its directory exists.
@@ -391,20 +445,118 @@ mod tests {
         }
     }
 
-    /// The report replaces an existing file, and no temporary file stays behind; a
-    /// directory that is gone is an error.
+    /// A missing path is created with the content, and no temporary file stays
+    /// behind; a directory that is gone is an error.
     #[test]
-    fn the_report_replaces_its_file() {
+    fn the_report_creates_a_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("report.txt");
-        fs::write(&path, "old").unwrap();
         replace(&path, b"new").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-        let names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("report.txt")]);
+        assert_eq!(names(dir.path()), vec![OsString::from("report.txt")]);
         assert!(replace(&dir.path().join("gone/report.txt"), b"new").is_err());
+    }
+
+    /// An existing regular file is written in place: it keeps its inode and mode,
+    /// holds only the new content, a hard link to it reads that content, and no
+    /// other entry appears.
+    #[test]
+    fn the_report_is_written_into_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        let link = dir.path().join("hard.txt");
+        fs::write(&path, "the old, longer content").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::hard_link(&path, &link).unwrap();
+        let before = fs::metadata(&path).unwrap();
+        replace(&path, b"new").unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.mode() & 0o7777, 0o640);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "new");
+        assert_eq!(fs::metadata(&link).unwrap().ino(), before.ino());
+        assert_eq!(names(dir.path()), vec![
+            OsString::from("hard.txt"),
+            OsString::from("report.txt")
+        ]);
+    }
+
+    /// A symlink to a regular file stays the same symlink, and its target holds
+    /// only the new content.
+    #[test]
+    fn the_report_is_written_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let path = dir.path().join("report.txt");
+        fs::write(&target, "the old, longer content").unwrap();
+        symlink("target.txt", &path).unwrap();
+        replace(&path, b"new").unwrap();
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("target.txt"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(names(dir.path()), vec![
+            OsString::from("report.txt"),
+            OsString::from("target.txt")
+        ]);
+    }
+
+    /// A FIFO with a reader delivers exactly the content and stays a FIFO. The
+    /// test opens the read end itself, without blocking, before the write, so a
+    /// `replace()` that does not write into the FIFO fails the test at once
+    /// instead of blocking it.
+    #[test]
+    fn the_report_is_written_into_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.fifo");
+        mkfifo(&path);
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        replace(&path, b"new").unwrap();
+        let mut content = Vec::new();
+        reader.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"new");
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
+        assert_eq!(names(dir.path()), vec![OsString::from("report.fifo")]);
+    }
+
+    /// A symlink to `/dev/null` in the test's own directory is written through:
+    /// the link stays, and `/dev/null` is still a character device.
+    #[test]
+    fn the_report_is_written_through_a_symlink_to_the_null_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        symlink("/dev/null", &path).unwrap();
+        replace(&path, b"new").unwrap();
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("/dev/null"));
+        assert!(fs::metadata(&path).unwrap().file_type().is_char_device());
+        assert_eq!(names(dir.path()), vec![OsString::from("report.txt")]);
+    }
+
+    /// A dangling symlink is an error: the link stays and its target is not
+    /// created.
+    #[test]
+    fn a_dangling_symlink_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        symlink("missing.txt", &path).unwrap();
+        assert!(replace(&path, b"new").is_err());
+        assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing.txt"));
+        assert!(!dir.path().join("missing.txt").exists());
+        assert_eq!(names(dir.path()), vec![OsString::from("report.txt")]);
     }
 }

@@ -56,9 +56,10 @@
 //! `--output` that names a directory or a file in a directory that does not
 //! exist, are usage
 //! errors, checked before the cache lock is taken, so nothing waits and nothing
-//! runs. The report is written to a new file in the directory of `--output` and
-//! renamed over it, whether the run succeeded, failed or was interrupted; it is not
-//! written when kizz could not run the task at all, such as for an unknown name or
+//! runs. The report is written into `--output` in place when it exists, or to a
+//! new file in its directory renamed to it, whether the run succeeded, failed or
+//! was interrupted; it is not written when kizz could not run the task at all,
+//! such as for an unknown name or
 //! a cache that cannot be used. A report that cannot be written is an error, and a
 //! run that otherwise succeeded then exits with [`USAGE_ERROR`]; any other status
 //! stays what the run gave.
@@ -133,7 +134,7 @@ pub(crate) struct Options {
     /// Print what a build prints, with no live output and no replayed output,
     /// `kizz run --quiet`.
     pub quiet: bool,
-    /// The file that the observation report replaces, `--output`, if any.
+    /// The file that the observation report is written to, `--output`, if any.
     pub output: Option<PathBuf>,
     /// Whether the report combines every process's observations, `--compact`.
     pub compact: bool,
@@ -147,7 +148,7 @@ pub(crate) struct Options {
 /// Where and how `kizz run --output` writes its observation report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Destination {
-    /// The absolute path of the file that the report replaces.
+    /// The absolute path of the file that the report is written to.
     path: PathBuf,
     /// Text or JSON, as `--json` chooses.
     format: ReportFormat,

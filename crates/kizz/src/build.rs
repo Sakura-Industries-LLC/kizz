@@ -90,9 +90,9 @@
 //!
 //! Machine format ([`kizz_core::records`]): `--json` writes the build's records,
 //! JSON Lines, to standard output in place of the text, with no banner, no status
-//! line and no color; `--output=FILE` writes the same records to a new file in
-//! the directory of FILE, renamed over it when the build ends, whether it
-//! succeeded, failed, did not settle or was interrupted, while standard output
+//! line and no color; `--output=FILE` writes the same records into FILE in
+//! place when it exists, or to a new file renamed to FILE, when the build ends,
+//! whether it succeeded, failed, did not settle or was interrupted, while standard output
 //! keeps the text; both together write them to both. The records come from the
 //! same [`BuildReport`], counts and held failures and warnings as the text. An
 //! `--output` that names a directory or a file in a directory that does not exist
@@ -255,7 +255,7 @@ impl std::fmt::Debug for EngineOptions {
 pub(crate) struct Records {
     /// Write the records to standard output in place of the text, `--json`.
     pub json: bool,
-    /// The file that the records replace when the build ends, `--output`, if any.
+    /// The file that the records are written to when the build ends, `--output`, if any.
     pub output: Option<PathBuf>,
 }
 
@@ -281,7 +281,7 @@ struct RecordSink {
     targets: String,
     /// Whether standard output holds the records.
     json: bool,
-    /// The absolute path of the file that the records replace, if any.
+    /// The absolute path of the file that the records are written to, if any.
     file: Option<PathBuf>,
 }
 
@@ -697,9 +697,10 @@ fn save_preload(
 }
 
 /// Write the records `lines` of a build, one JSON object each, to `sink`: to
-/// standard output with `--json`, and to a new file in the directory of
-/// `--output`, renamed over it. Return the exit status: `status`, the build's own,
-/// or, when the file cannot be written, after kizz prints the error,
+/// standard output with `--json`, and into `--output` with [`replace`]: in
+/// place when it exists, else to a new file renamed to it. Return the exit
+/// status: `status`, the build's own, or, when the file cannot be written,
+/// after kizz prints the error,
 /// [`USAGE_ERROR`] for a build that succeeded and `status` otherwise.
 fn write_records(
     sink: &RecordSink,

@@ -55,7 +55,8 @@ kizz execute --output=<file> [--compact] [--json] -- <program> [arguments...]
 * The program gets your whole environment, unchanged, and your current directory, unlike a task, which starts empty.
 * It keeps your terminal: its standard input, output and error are kizz's own, and kizz mixes nothing into them.
   Kizz prints no banner, writes nothing to standard output, and writes to standard error only its own fatal errors.
-* Kizz waits for the whole process tree to end, then replaces `<file>` with the report in one step.
+* Kizz waits for the whole process tree to end, then writes the report to `<file>`,
+  as [`--output`](@/reference/command-line.md#kizz-execute) says.
   The program never sees the report.
 * The report is written whatever happened: the program exited, failed, was killed or could not start, or tracing failed.
   If kizz itself is killed, the traced processes die with it, and no report is written.

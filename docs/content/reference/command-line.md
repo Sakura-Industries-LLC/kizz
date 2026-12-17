@@ -308,9 +308,9 @@ Unlike `kizz run --json`, it needs no `--output`.
 
 ### `--output`
 
-`--output=<file>` writes the same records as `--json` to `<file>`, in an existing directory,
-to a new hidden file in that directory renamed over `<file>` when the build ends, whether it succeeded, failed,
-did not settle or was interrupted.
+`--output=<file>` writes the same records as `--json` to `<file>`, in an existing directory, when the build ends,
+whether it succeeded, failed, did not settle or was interrupted: into `<file>` in place when it exists,
+or through a new hidden file renamed to `<file>` when it does not, as `--output` of [`kizz execute`](#kizz-execute) says.
 Standard output keeps the text; with `--json` too, both hold the records.
 An `--output` that names a directory, or a file in a directory that does not exist, is a usage error with status 2,
 checked before the cache lock is taken, so nothing waits and nothing runs.
@@ -1346,8 +1346,7 @@ the [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current d
 * It keeps kizz's standard input, output and error, its process group and its session, so it keeps the terminal.
   Kizz prints no banner, writes nothing to standard output, and writes to standard error only its own errors,
   such as a program that could not start, a tracer that failed, or a report that could not be written.
-* Kizz waits for the whole process tree to end,
-  then writes the report to a new hidden file in the directory of `<file>` and renames it over `<file>`,
+* Kizz waits for the whole process tree to end, then writes the report to `<file>`, as `--output` below says,
   so the program never sees the report.
 * The report is written whatever happened: the program exited, was killed or could not start, or tracing failed.
   If kizz itself is killed, the traced processes die with it, and no report is written.
@@ -1362,11 +1361,16 @@ Signals, while the program runs:
 
 ### `--output`
 
-The file that the report replaces: `--output=<file>` or `--output <file>`.
+The file that the report is written to: `--output=<file>` or `--output <file>`.
 It is required; there is no default.
 A relative path is relative to the current directory.
 Before the program starts, kizz checks that the path names a file, not a directory, and that the directory that holds it exists;
 either failure is an error, with status 2, and nothing runs.
+A `<file>` that exists, such as a regular file, a symlink, a FIFO or `/dev/stdout`, is opened, truncated and written in place,
+following a symlink, and stays what it was: its inode, mode, owner and links.
+This write is not atomic: a reader of the file can see it truncated or partly written,
+and a hard link to the file sees the new content.
+A `<file>` that does not exist is created through a new hidden file in its directory renamed to `<file>`.
 
 ### `--compact`
 
@@ -1586,7 +1590,9 @@ By default no report is written.
 * A relative path is relative to the current directory.
   A path that names a directory, or a file in a directory that does not exist, is an error, with status 2,
   found before the cache lock is taken, so nothing waits and nothing runs.
-* The report is written whether the run succeeded, failed or was interrupted, through a new hidden file renamed over `<file>`.
+* The report is written whether the run succeeded, failed or was interrupted,
+  into an existing `<file>` in place or through a new hidden file renamed to a missing one,
+  as `--output` of [`kizz execute`](#kizz-execute) says.
   It is not written when kizz could not run the task at all, such as for an unknown name.
 * A report that cannot be written is an error; a run that otherwise succeeded then exits with 2, and any other status stays.
 * For a task marked `interactive=true`, `--output` is an error, with status 2, because every command of the task runs untraced,

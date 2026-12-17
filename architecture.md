@@ -660,8 +660,8 @@ build succeeded: T tasks, F failed, R ran, C cached[; intermediate failures: N] 
 #### Machine format
 
 `kizz build --json` writes JSON Lines to standard output in place of the text, and nothing else is written there.
-`kizz build --output=<file>` writes the same records to `<file>`, in a directory that exists,
-as a new file renamed over `<file>` when the build ends, while standard output keeps the text.
+`kizz build --output=<file>` writes the same records to `<file>`, in a directory that exists, when the build ends:
+into `<file>` in place when it exists, or as a new file renamed to `<file>` when it does not, while standard output keeps the text.
 Both options together write the records to both.
 Under `kizz run`, `--output` and `--json` keep their meaning for the [observation report](#observation-reports),
 which is a different document.
@@ -3088,7 +3088,8 @@ Its program's network access is allowed and recorded, as under `network = True`,
 * Ctrl-Z stops kizz with the program, and `fg` continues both.
   A traced process may still run after Ctrl-Z until its next traced system call or signal, where it waits for kizz.
   A stop signal sent to a traced process alone, such as `kill -STOP`, does not keep it stopped.
-* Kizz waits for the whole process tree to end, then replaces `<file>` with the report atomically.
+* Kizz waits for the whole process tree to end, then writes the report to `<file>`.
+  An existing `<file>` is written in place, truncated first; a missing one is created through a hidden file renamed to it.
   The program never sees the report, and the directory that holds `<file>` must exist before the program starts.
 * The report is written whatever happened: the program exited, failed, was killed or could not start, or tracing failed.
 * If kizz itself is killed, the traced processes die with it, and no report is written.

@@ -17,7 +17,8 @@ All four forms come from the same observations.
 
 A report aggregates what the tracer saw: each path appears once in its scope, with every access kind and outcome it had.
 Every observation is reported, `/proc` and `/sys` included; the `ignore` patterns and other rules of builds do not apply.
-The report is written to a new hidden file in the directory of the output file, which is then renamed over the output file.
+An output file that exists is written in place, truncated first, and stays what it was;
+one that does not exist is created through a new hidden file in its directory, which is then renamed to it.
 [Observing a command](@/guide/execute.md) explains how to read a report.
 
 Both formats follow these rules:
