@@ -364,6 +364,7 @@ nofile
 NOGLOB
 NONBLOCK
 nonblocking
+norc
 nosort
 NOSYSTEM
 NOTIF
@@ -492,6 +493,7 @@ SETSIGMASK
 setuid
 setxattr
 setxattrat
+shellcheck
 SHLVL
 SIGABRT
 sigaction

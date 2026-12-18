@@ -31,6 +31,8 @@
 //!   rule type and its parser.
 //! * [`sockets`]: the Unix socket policy of a step, `run()`'s `sockets` argument, with
 //!   the pattern type and its parser.
+//! * [`shell`]: the detection of a shell that `run()` gives an inline script, a
+//!   best-effort check of the `run()` call alone.
 //! * [`names`]: the shared name cache of one invocation, which looks up the host names of
 //!   the steps' `network` lists once each, through every resolver, with one lookup in
 //!   flight for each name.
@@ -114,6 +116,7 @@ pub mod render;
 pub mod report;
 pub mod run;
 pub mod runtime;
+pub mod shell;
 pub mod sockets;
 pub mod states;
 pub mod step;
