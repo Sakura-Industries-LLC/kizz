@@ -119,6 +119,7 @@ use crate::{
     files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
     mirror::{self, TreeMatch},
     network::{NetworkPolicy, NetworkRule, RuleError},
+    sockets::{SocketPattern, SocketPatternError, SocketsPolicy},
     step::{StepError, StepExecutor, StepOutcome, StepSpec},
     tasks::Task,
 };
@@ -630,6 +631,42 @@ fn network_policy(value: Option<Value<'_>>) -> Result<NetworkPolicy, RunError> {
     Ok(NetworkPolicy::Rules(rules))
 }
 
+/// The Unix socket policy that `run()`'s `sockets` argument gives: `False` or no
+/// argument denies, `True` allows all, and a list or tuple of strings is a list of
+/// patterns, each parsed by [`SocketPattern::parse`]; an empty list is valid.
+///
+/// # Errors
+///
+/// Returns [`RunError::SocketsType`] for a value of another type,
+/// [`RunError::SocketsElement`] for an element that is not a string, and
+/// [`RunError::SocketsPattern`] for an invalid pattern.
+fn sockets_policy(value: Option<Value<'_>>) -> Result<SocketsPolicy, RunError> {
+    let Some(value) = value else {
+        return Ok(SocketsPolicy::Deny);
+    };
+    if let Some(allow) = value.unpack_bool() {
+        return Ok(if allow {
+            SocketsPolicy::AllowAll
+        } else {
+            SocketsPolicy::Deny
+        });
+    }
+    let Some((items, _)) = list_or_tuple_items(value) else {
+        return Err(RunError::SocketsType(value.get_type()));
+    };
+    let mut patterns = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.unpack_str() else {
+            return Err(RunError::SocketsElement {
+                position: index.saturating_add(1),
+                kind: item.get_type(),
+            });
+        };
+        patterns.push(SocketPattern::parse(text)?);
+    }
+    Ok(SocketsPolicy::Patterns(patterns))
+}
+
 /// Errors that `run()`, the `env` and `fs` functions, and module loading raise
 /// inside Starlark.
 #[derive(Debug, thiserror::Error)]
@@ -694,6 +731,20 @@ enum RunError {
     /// A `network` rule is invalid.
     #[error("run(): {0}")]
     NetworkRule(#[from] RuleError),
+    /// `sockets` was neither a boolean nor a list or tuple.
+    #[error("run(): sockets must be True, False, or a list or tuple of patterns, not {0}")]
+    SocketsType(&'static str),
+    /// An element of a `sockets` list or tuple was not a string.
+    #[error("run(): sockets pattern {position} is of type {kind}, not a string")]
+    SocketsElement {
+        /// The element's position, from 1.
+        position: usize,
+        /// The element's type, as Starlark's `type()` names it.
+        kind: &'static str,
+    },
+    /// A `sockets` pattern is invalid.
+    #[error("run(): {0}")]
+    SocketsPattern(#[from] SocketPatternError),
     /// `interactive=True` in a task that is not marked `interactive=true`.
     #[error(
         "run(): interactive=True is allowed only in a task marked `interactive=true`, and the \
@@ -1974,6 +2025,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] always: bool,
         #[starlark(require = named, default = false)] untraced: bool,
         #[starlark(require = named)] network: Option<Value<'v>>,
+        #[starlark(require = named)] sockets: Option<Value<'v>>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         ignore: UnpackListOrTuple<String>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
@@ -2025,6 +2077,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         machine.sort();
         machine.dedup();
         let network = network_policy(network).map_err(starlark::Error::new_other)?;
+        let sockets = sockets_policy(sockets).map_err(starlark::Error::new_other)?;
         let mut step_env = cells::cloned(&state.env);
         if let NoneOr::Other(entries) = env {
             for (name, value) in entries.entries {
@@ -2053,6 +2106,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             untraced: untraced || state.task.interactive,
             interactive,
             network,
+            sockets,
             ignore: ignore.items,
             track: track.items,
             timestamps,
@@ -4392,6 +4446,7 @@ mod names_tests {
             "always",
             "untraced",
             "network",
+            "sockets",
             "ignore",
             "track",
             "timestamps",

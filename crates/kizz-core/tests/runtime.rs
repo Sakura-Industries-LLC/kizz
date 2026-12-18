@@ -27,8 +27,9 @@ use std::{
 };
 
 use kizz_core::{
-    NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepError, StepExecutor, StepOutcome,
-    StepSpec, TaskFailure, TaskInfo, TaskProgram, TaskRun, UncheckedExit, parse_tasks,
+    NetworkPolicy, NetworkRule, PrintSink, ProgramHash, SocketPattern, SocketsPolicy, StepError,
+    StepExecutor, StepOutcome, StepSpec, TaskFailure, TaskInfo, TaskProgram, TaskRun,
+    UncheckedExit, parse_tasks,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, Termination};
 use tempfile::TempDir;
@@ -377,6 +378,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
@@ -394,6 +396,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec!["*.log".to_owned(), "tmp/**".to_owned()],
             track: vec!["/proc/cpuinfo".to_owned()],
             timestamps: true,
@@ -411,6 +414,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
@@ -602,6 +606,89 @@ fn an_invalid_network_value_fails_the_task_with_its_location() -> TestResult {
         (
             "x = 1\nrun(\"p\", network = [\"*.dogs.com/24\"])\n",
             "is a wildcard",
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+        // The call is on the second line of the block, line 5 of `kizz.md`.
+        assert!(message.contains("kizz.md:5"), "the location in {message}");
+        assert_eq!(executor.steps(), []);
+    }
+    Ok(())
+}
+
+/// `sockets` takes a boolean, or a list or tuple of patterns, an empty one
+/// included; no argument is `sockets=False`. The policy is in no step key.
+#[test]
+fn sockets_takes_a_boolean_or_a_list_of_patterns() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"p\")\nrun(\"p\", sockets = False)\nrun(\"p\", sockets = True)\nrun(\"p\", sockets \
+         = [])\nrun(\"p\", sockets = [\"/run/user/*/ssh-agent.socket\", \"@kizz*\", \
+         \"/tmp/**\"])\nrun(\"p\", sockets = (\"/var/run/nscd/socket\",))\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let pattern = |text: &str| SocketPattern::parse(text);
+    let steps = executor.steps();
+    let program = hash(fixture.block("run(\"p\")\n"))?;
+    let first = steps.first().ok_or("no step")?;
+    let key = kizz_core::step_key(program, first, 0)?;
+    for step in &steps {
+        assert_eq!(kizz_core::step_key(program, step, 0)?, key);
+    }
+    let policies: Vec<SocketsPolicy> = steps.into_iter().map(|step| step.sockets).collect();
+    assert_eq!(policies, [
+        SocketsPolicy::Deny,
+        SocketsPolicy::Deny,
+        SocketsPolicy::AllowAll,
+        SocketsPolicy::Patterns(vec![]),
+        SocketsPolicy::Patterns(vec![
+            pattern("/run/user/*/ssh-agent.socket")?,
+            pattern("@kizz*")?,
+            pattern("/tmp/**")?,
+        ]),
+        SocketsPolicy::Patterns(vec![pattern("/var/run/nscd/socket")?]),
+    ]);
+    Ok(())
+}
+
+/// A `sockets` value of another type, an element that is not a string, and an
+/// invalid pattern fail the task at evaluation with the file, the line and the
+/// pattern, before any step runs.
+#[test]
+fn an_invalid_sockets_value_fails_the_task_with_its_location() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "x = 1\nrun(\"p\", sockets = 1)\n",
+            "run(): sockets must be True, False, or a list or tuple of patterns, not int",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = \"/tmp/x\")\n",
+            "run(): sockets must be True, False, or a list or tuple of patterns, not string",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"/a\", 2])\n",
+            "run(): sockets pattern 2 is of type int, not a string",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"relative\"])\n",
+            "run(): sockets pattern \"relative\": a pattern must be an absolute path",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"\"])\n",
+            "run(): sockets pattern \"\": the pattern is empty",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = (\"@\",))\n",
+            "run(): sockets pattern \"@\": an abstract socket pattern needs a name after `@`",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"/tmp/[ab\"])\n",
+            "run(): sockets pattern \"/tmp/[ab\": ",
         ),
     ] {
         let executor = FakeExecutor::new();

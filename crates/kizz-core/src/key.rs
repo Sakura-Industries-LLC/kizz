@@ -202,7 +202,10 @@ mod tests {
     use kizz_trace::AbsolutePath;
 
     use super::*;
-    use crate::network::{NetworkPolicy, NetworkRule};
+    use crate::{
+        network::{NetworkPolicy, NetworkRule},
+        sockets::{SocketPattern, SocketsPolicy},
+    };
 
     /// A step that runs `echo hi` in `/work`.
     fn spec() -> StepSpec {
@@ -217,6 +220,7 @@ mod tests {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
@@ -302,6 +306,26 @@ mod tests {
         ] {
             let mut step = spec();
             step.network = network;
+            assert_eq!(step_key(program, &step, 0).unwrap(), key);
+        }
+    }
+
+    /// `sockets=False`, `sockets=True` and two different lists of patterns give the
+    /// same key.
+    #[test]
+    fn the_sockets_policy_is_not_in_the_key() {
+        let program = ProgramHash::from_bytes([6; 32]);
+        let key = step_key(program, &spec(), 0).unwrap();
+        for sockets in [
+            SocketsPolicy::AllowAll,
+            SocketsPolicy::Patterns(Vec::new()),
+            SocketsPolicy::Patterns(vec![
+                SocketPattern::parse("/run/user/*/ssh-agent.socket").unwrap(),
+            ]),
+            SocketsPolicy::Patterns(vec![SocketPattern::parse("@kizz").unwrap()]),
+        ] {
+            let mut step = spec();
+            step.sockets = sockets;
             assert_eq!(step_key(program, &step, 0).unwrap(), key);
         }
     }

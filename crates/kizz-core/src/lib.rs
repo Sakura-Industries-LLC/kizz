@@ -29,6 +29,8 @@
 //! * [`patterns`]: the path patterns of `ignore` and `track`.
 //! * [`network`]: the network policy of a step, `run()`'s `network` argument, with the
 //!   rule type and its parser.
+//! * [`sockets`]: the Unix socket policy of a step, `run()`'s `sockets` argument, with
+//!   the pattern type and its parser.
 //! * [`names`]: the shared name cache of one invocation, which looks up the host names of
 //!   the steps' `network` lists once each, through every resolver, with one lookup in
 //!   flight for each name.
@@ -112,6 +114,7 @@ pub mod render;
 pub mod report;
 pub mod run;
 pub mod runtime;
+pub mod sockets;
 pub mod states;
 pub mod step;
 pub mod targets;
@@ -195,6 +198,7 @@ pub use runtime::{
     PrintSink, ProgramHash, ProgramLoad, ProgramParts, RemoteLoads, TaskFailure, TaskInfo,
     TaskProgram, TaskRun, UncheckedExit, UnexpectedExit,
 };
+pub use sockets::{SocketPattern, SocketPatternError, SocketPatternProblem, SocketsPolicy};
 pub use states::FileStates;
 pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};
 pub use targets::{

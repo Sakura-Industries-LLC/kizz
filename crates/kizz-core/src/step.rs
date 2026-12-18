@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, fmt};
 
 use kizz_trace::{AbsolutePath, CaptureMode, CapturedOutput, Termination};
 
-use crate::network::NetworkPolicy;
+use crate::{network::NetworkPolicy, sockets::SocketsPolicy};
 
 /// One step, as a `run()` call in a task program specifies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,10 @@ pub struct StepSpec {
     /// Which network calls the command may make: `network=False` (the default),
     /// `network=True`, or a list of rules. It is never part of the step key.
     pub network: NetworkPolicy,
+    /// Which Unix sockets the command may connect to: `sockets=False` (the
+    /// default), `sockets=True`, or a list of patterns. It is never part of the step
+    /// key, and nothing enforces it yet.
+    pub sockets: SocketsPolicy,
     /// The user exceptions: patterns of paths not recorded as dependencies.
     pub ignore: Vec<String>,
     /// The `/proc` and `/sys` files whose content counts as an input.

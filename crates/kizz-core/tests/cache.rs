@@ -38,9 +38,9 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepConnections, StepExecutor,
-    StepOutcome, StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool, observe::listing,
-    parse_tasks, step_key,
+    Engine, NetworkPolicy, NetworkRule, PrintSink, ProgramHash, SocketsPolicy, StepConnections,
+    StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool,
+    observe::listing, parse_tasks, step_key,
 };
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, Connection as StoredConnection, ContentHash,
@@ -407,6 +407,7 @@ impl Fixture {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,

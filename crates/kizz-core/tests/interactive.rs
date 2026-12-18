@@ -39,7 +39,7 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, NoEvents, NoTerminal, PrintSink, ProgramHash, RunReport,
+    Engine, NetworkPolicy, NoEvents, NoTerminal, PrintSink, ProgramHash, RunReport, SocketsPolicy,
     StepExecutor as _, StepSpec, TaskFailure, TaskInfo, TerminalCheck, WorkerPool, build, load,
     run, select_by_name,
 };
@@ -798,6 +798,7 @@ fn the_engine_refuses_an_interactive_step_outside_an_interactive_task() -> TestR
         untraced: true,
         interactive: true,
         network: NetworkPolicy::Deny,
+        sockets: SocketsPolicy::Deny,
         ignore: Vec::new(),
         track: Vec::new(),
         timestamps: false,

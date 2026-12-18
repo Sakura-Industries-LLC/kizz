@@ -30,8 +30,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity,
-    WorkerPool, progress,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, SocketsPolicy, StepExecutor as _, StepSpec,
+    TaskIdentity, WorkerPool, progress,
 };
 use kizz_store::{
     CacheLock, FetchDecision, FetchExplanation, FetchKind, LockDetails, Stamp, StepPosition,
@@ -318,6 +318,7 @@ impl Fixture {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec!["*.tmp".to_owned()],
             track: Vec::new(),
             timestamps: false,

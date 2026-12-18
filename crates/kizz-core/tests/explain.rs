@@ -59,8 +59,8 @@ use std::{
 
 use kizz_core::{
     Engine, NetworkPolicy, PrintSink, ProgramHash, ProgramParts, Render, RepeatedWarning,
-    StepDecision, StepExecutor as _, StepSpec, TaskIdentity, TaskInfo, TaskProgram, TaskSteps,
-    WorkerPool, observe, parse_tasks, why,
+    SocketsPolicy, StepDecision, StepExecutor as _, StepSpec, TaskIdentity, TaskInfo, TaskProgram,
+    TaskSteps, WorkerPool, observe, parse_tasks, why,
 };
 use kizz_store::{
     AccessBits, Explanation, Owner, PathState, Reason, SelfInflicted, Stamp, StepPosition,
@@ -352,6 +352,7 @@ impl Fixture {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
