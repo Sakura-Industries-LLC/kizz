@@ -16,8 +16,9 @@
 //! `CARGO_HOME`, and the release helpers push to a bare repository in a
 //! temporary directory, by path. Git, in the tests and in the tasks, reads no
 //! system or global configuration. Stand-in programs in a temporary directory
-//! print the commands that the Cargo and uv helpers build. The socket tests
-//! connect only to Unix sockets in the project's temporary directory.
+//! print the commands that the Cargo and uv helpers build, and a `git` wrapper
+//! stands in for an SSH remote's use of an agent. The socket tests connect
+//! only to Unix sockets in the project's temporary directory.
 
 #![allow(
     clippy::disallowed_macros,
@@ -236,13 +237,23 @@ impl Project {
         &self,
         extra: &[(&str, &str)],
     ) -> TestResult<Run> {
+        self.kizz(&["--verbose", "build", "ci"], extra)
+    }
+
+    /// Run `kizz` with `args` in the project, with the explicit environment,
+    /// the variables `extra`, and the test resolver configuration.
+    fn kizz(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+    ) -> TestResult<Run> {
         let resolv_conf = format!(
             "{UNUSED_PORT}:{}",
             self.home.path().join("resolv.conf").display()
         );
         let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
             .args(PLAIN)
-            .args(["--verbose", "build", "ci"])
+            .args(args)
             .env_clear()
             .envs(self.environment()?)
             .envs(extra.iter().copied())
@@ -592,15 +603,28 @@ impl Repository {
         &self,
         function: &str,
     ) -> TestResult<Run> {
+        self.call_with(function, "", "", &[])
+    }
+
+    /// [`Repository::call`] with the task's lines `before` ahead of the call,
+    /// the arguments `arguments` added to it, and the variables `extra` added
+    /// to the explicit environment of the build.
+    fn call_with(
+        &self,
+        function: &str,
+        before: &str,
+        arguments: &str,
+        extra: &[(&str, &str)],
+    ) -> TestResult<Run> {
         self.project.kizz_md(
             &[("service/github.star", &[function])],
             &format!(
-                "print(\"{MARK}\" + json.encode({function}(\"{VERSION}\", remote = \"{}\", network \
-                 = [])))",
+                "{before}print(\"{MARK}\" + json.encode({function}(\"{VERSION}\", remote = \
+                 \"{}\", network = []{arguments})))",
                 self.remote()?
             ),
         )?;
-        self.project.build()
+        self.project.build_with(extra)
     }
 
     /// The tag's object locally and in the remote.
@@ -860,5 +884,172 @@ fn ssh_agent_sockets_escapes_the_agent_path() -> TestResult {
         !accepted(&sibling_listener)?,
         "the sibling accepted a connection"
     );
+    Ok(())
+}
+
+/// The number of connections that `listener` has waiting, which this accepts.
+fn accepts(listener: &UnixListener) -> TestResult<usize> {
+    let mut count: usize = 0;
+    while accepted(listener)? {
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
+/// A [`Repository`] with an SSH agent stand-in: a listener at `agent.sock` in
+/// the project, and a `git` wrapper first on `PATH` that, when `SSH_AUTH_SOCK`
+/// is set, as it is only in the tasks, connects to its socket with `client`,
+/// appends the Git subcommand and the client's exit status to `git.log` of the
+/// project, and, as an SSH remote would without its agent, fails `push` and
+/// `ls-remote` when the connection failed, before it runs the system's `git`.
+struct Agent {
+    /// The repository.
+    repository: Repository,
+    /// The listener at the agent's socket.
+    listener: UnixListener,
+    /// The agent's socket, as text.
+    socket: String,
+}
+
+impl Agent {
+    /// The repository, the listener, the wrapper and `client`.
+    fn new() -> TestResult<Self> {
+        let repository = Repository::new()?;
+        let project = &repository.project;
+        unix_client(project)?;
+        let path = project.root.join("agent.sock");
+        let listener = listener(&path)?;
+        let socket = path.to_str().ok_or("not UTF-8")?.to_owned();
+        let git = ["/usr/bin/git", "/bin/git"]
+            .into_iter()
+            .find(|git| Path::new(git).exists())
+            .ok_or("no system git")?;
+        let root = project.root.to_str().ok_or("not UTF-8")?;
+        let wrapper = project.bin.path().join("git");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n[ -n \"$SSH_AUTH_SOCK\" ] || exec {git} \"$@\"\n{root}/client \
+                 \"$SSH_AUTH_SOCK\"\nstatus=$?\necho \"$1 $status\" >> {root}/git.log\nif [ \
+                 \"$status\" != 0 ] && {{ [ \"$1\" = push ] || [ \"$1\" = ls-remote ]; }}; then\n    \
+                 echo 'the SSH agent refused' >&2\n    exit 128\nfi\nexec {git} \"$@\"\n"
+            ),
+        )?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+        Ok(Self {
+            repository,
+            listener,
+            socket,
+        })
+    }
+
+    /// Build a task that inherits `SSH_AUTH_SOCK`, set to the agent's socket,
+    /// and calls `function`, with `sockets` naming that socket when `allowed`.
+    fn call(
+        &self,
+        function: &str,
+        allowed: bool,
+    ) -> TestResult<Run> {
+        let arguments = if allowed {
+            format!(", sockets = [\"{}\"]", self.socket)
+        } else {
+            String::new()
+        };
+        self.repository
+            .call_with(function, "env.inherit(\"SSH_AUTH_SOCK\")\n", &arguments, &[
+                ("SSH_AUTH_SOCK", &self.socket),
+            ])
+    }
+
+    /// The lines of `git.log`, `<subcommand> <client status>` each, which this
+    /// then removes.
+    fn log(&self) -> TestResult<Vec<String>> {
+        let path = self.repository.project.root.join("git.log");
+        let lines = fs::read_to_string(&path)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        fs::remove_file(path)?;
+        Ok(lines)
+    }
+}
+
+/// Whether every line of `log` of a remote command, `push` or `ls-remote`,
+/// has the status `remote`, every other line has the status `local`, and the
+/// subcommands of the remote lines are `expected`, in order.
+fn logged(
+    log: &[String],
+    remote: &str,
+    local: &str,
+    expected: &[&str],
+) -> bool {
+    let mut remotes = Vec::new();
+    for line in log {
+        let Some((subcommand, status)) = line.split_once(' ') else {
+            return false;
+        };
+        if matches!(subcommand, "push" | "ls-remote") {
+            remotes.push(subcommand);
+            if status != remote {
+                return false;
+            }
+        } else if status != local {
+            return false;
+        }
+    }
+    remotes == expected
+}
+
+/// `github_release` and `github_unrelease` pass `sockets` to `git push` and
+/// `git ls-remote` only: with the agent's socket allowed, those reach the
+/// agent and succeed, while every local `git` command is refused the socket
+/// (`ECONNREFUSED`, the client's status 1).
+#[test]
+fn the_release_helpers_pass_sockets_to_the_remote_commands_only() -> TestResult {
+    let agent = Agent::new()?;
+    let head = agent.repository.head()?;
+    let run = agent.call("github_release", true)?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(agent.repository.tags()?, (Some(head.clone()), Some(head)));
+    let log = agent.log()?;
+    assert!(logged(&log, "0", "1", &["push"]), "{log:?}");
+    assert_eq!(accepts(&agent.listener)?, 1, "{run:?}");
+
+    let run = agent.call("github_unrelease", true)?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(agent.repository.tags()?, (None, None));
+    let log = agent.log()?;
+    assert!(logged(&log, "0", "1", &["ls-remote", "push"]), "{log:?}");
+    assert_eq!(accepts(&agent.listener)?, 2, "{run:?}");
+    Ok(())
+}
+
+/// Without `sockets`, the release helpers' `git push` and `git ls-remote` are
+/// refused the agent's socket softly (`ECONNREFUSED`), so they fail, and `kizz
+/// why` lists the refused socket.
+#[test]
+fn the_release_helpers_without_sockets_are_refused_the_agent() -> TestResult {
+    let agent = Agent::new()?;
+    let head = agent.repository.head()?;
+    let run = agent.call("github_release", false)?;
+    assert_ne!(run.status, Some(0), "{run:?}");
+    assert!(run.says("the SSH agent refused"), "{run:?}");
+    assert_eq!(agent.repository.tags()?, (Some(head), None));
+    let log = agent.log()?;
+    assert!(logged(&log, "1", "1", &["push"]), "{log:?}");
+    assert_eq!(accepts(&agent.listener)?, 0, "{run:?}");
+    let why = agent.repository.project.kizz(&["why", "kizz.md:3"], &[])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains("    sockets refused:\n      Unix socket `agent.sock`: add it to sockets"),
+        "{why:?}"
+    );
+
+    let run = agent.call("github_unrelease", false)?;
+    assert_ne!(run.status, Some(0), "{run:?}");
+    let log = agent.log()?;
+    assert!(logged(&log, "1", "1", &["ls-remote"]), "{log:?}");
+    assert_eq!(accepts(&agent.listener)?, 0, "{run:?}");
     Ok(())
 }

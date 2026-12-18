@@ -80,14 +80,20 @@ run("git", "fetch", "origin", network=github_network(meta, ssh=True, https=True)
 
 Combine [`crate_version()`](@/stdlib/language-rust.md#crate-version)
 (or [`pyproject_version()`](@/stdlib/language-python.md#pyproject-version))
-with [`github_release()`](@/stdlib/service-github.md#github-release) to tag and push a release:
+with [`github_release()`](@/stdlib/service-github.md#github-release) to tag and push a release.
+Pass [`ssh_agent_sockets()`](@/stdlib/os-linux.md#ssh-agent-sockets) as `sockets` so that the push can reach an SSH agent:
 
 ```starlark
 load("github://Sakura-Industries-LLC/kizz//stdlib/language/rust.star?ref=<tag>", "crate_version")
+load("github://Sakura-Industries-LLC/kizz//stdlib/os/linux.star?ref=<tag>", "ssh_agent_sockets")
 load("github://Sakura-Industries-LLC/kizz//stdlib/service/github.star?ref=<tag>", "github_meta", "github_release")
 
 env.inherit("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "SSH_AUTH_SOCK")
-github_release(crate_version("my-crate"), meta=github_meta("target/stdlib/github-meta.json"))
+github_release(
+    crate_version("my-crate"),
+    meta=github_meta("target/stdlib/github-meta.json"),
+    sockets=ssh_agent_sockets(),
+)
 ```
 
 ### Cargo and Python helpers

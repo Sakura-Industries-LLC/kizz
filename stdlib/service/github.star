@@ -169,18 +169,22 @@ def _release_network(meta, network):
     return False
 
 
+def _release_sockets(sockets):
+    return sockets if sockets != None else False
+
+
 def _local_oid(ref):
     result = run("git", "rev-parse", "--verify", "--quiet", ref, expect=[0, 1])
     return result.stdout.strip() if result.rc == 0 else None
 
 
-def github_release(version, meta=None, remote="origin", prefix="v", network=None):
+def github_release(version, meta=None, remote="origin", prefix="v", network=None, sockets=None):
     """Tag the current `HEAD` commit as `prefix + version` and push it to `remote`.
 
     Creates a lightweight tag on `HEAD` if it does not already exist, or keeps
     it if it already points to `HEAD` (so rerunning after a failed push retries
     cleanly). Pushes only `refs/tags/<tag>` with `--no-follow-tags`. All other
-    `git` commands run locally without network access.
+    `git` commands run locally without network access or Unix sockets.
 
     Args:
         version: Version string (for example, from `crate_version()` or
@@ -194,6 +198,9 @@ def github_release(version, meta=None, remote="origin", prefix="v", network=None
             to `github_network(meta, ssh=True, https=True)` when `meta` is
             provided, or `False` (no network, suitable for local path or
             `file://` remotes) otherwise.
+        sockets: Explicit `sockets` policy for `git push`, for example
+            `ssh_agent_sockets()` from `stdlib/os/linux.star` for an SSH agent.
+            If `None`, defaults to `False` (no Unix sockets).
 
     Returns:
         The created or pushed tag name (`prefix + version`).
@@ -220,13 +227,14 @@ def github_release(version, meta=None, remote="origin", prefix="v", network=None
         remote,
         ref + ":" + ref,
         network=_release_network(meta, network),
+        sockets=_release_sockets(sockets),
         stream=True,
         expect=[0],
     )
     return tag
 
 
-def github_unrelease(version, meta=None, remote="origin", prefix="v", network=None):
+def github_unrelease(version, meta=None, remote="origin", prefix="v", network=None, sockets=None):
     """Delete the release tag `prefix + version` from `remote` and locally.
 
     Checks the remote tag with `git ls-remote`, deletes it with
@@ -243,6 +251,8 @@ def github_unrelease(version, meta=None, remote="origin", prefix="v", network=No
             `"v"`.
         network: Explicit `network` policy for `git ls-remote` and `git push`.
             Follows the same default rules as `github_release()`.
+        sockets: Explicit `sockets` policy for `git ls-remote` and `git push`.
+            Follows the same default rules as `github_release()`.
 
     Returns:
         The removed tag name (`prefix + version`).
@@ -255,7 +265,18 @@ def github_unrelease(version, meta=None, remote="origin", prefix="v", network=No
     ref = "refs/tags/" + tag
     local = _local_oid(ref)
     network = _release_network(meta, network)
-    found = run("git", "ls-remote", "--refs", "--exit-code", remote, ref, network=network, expect=[0, 2])
+    sockets = _release_sockets(sockets)
+    found = run(
+        "git",
+        "ls-remote",
+        "--refs",
+        "--exit-code",
+        remote,
+        ref,
+        network=network,
+        sockets=sockets,
+        expect=[0, 2],
+    )
     if found.rc == 0:
         oid = found.stdout.partition("\t")[0]
         if local != None and local != oid:
@@ -268,6 +289,7 @@ def github_unrelease(version, meta=None, remote="origin", prefix="v", network=No
             remote,
             ":" + ref,
             network=network,
+            sockets=sockets,
             stream=True,
             expect=[0],
         )

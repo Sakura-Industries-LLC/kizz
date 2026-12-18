@@ -511,21 +511,24 @@ Pushing the tag triggers the [GitHub release workflow](.github/workflows/release
 The remote `git` push to `origin` (`git@github.com:Sakura-Industries-LLC/kizz.git`) allows GitHub's SSH names
 (`github.com` on port 22, `ssh.github.com` on port 443)
 and GitHub's LFS endpoints (`lfs.github.com` and `github-cloud.githubusercontent.com` on port 443,
-used by the `git-lfs` `pre-push` hook) via `github(ssh=True, lfs=True)`; all other `git` commands are local.
+used by the `git-lfs` `pre-push` hook) via `github(ssh=True, lfs=True)`,
+and the SSH agent's Unix socket via `ssh_agent_sockets()` from [stdlib/os/linux.star](stdlib/os/linux.star);
+all other `git` commands are local.
 `release_env()` from [build/common.star](build/common.star) inherits the variables that Cargo and `git` need.
 
 ```starlark release runnable cache=never
 load("build/common.star", "allow", "github", "release_env")
 load("stdlib/language/rust.star", "crate_version")
+load("stdlib/os/linux.star", "ssh_agent_sockets")
 load("stdlib/service/github.star", "github_release")
 release_env()
-github_release(crate_version("kizz"), network=allow(github(ssh=True, lfs=True)))
+github_release(crate_version("kizz"), network=allow(github(ssh=True, lfs=True)), sockets=ssh_agent_sockets())
 ```
 
 ## Remove a failed release tag
 
 After a failed workflow, `kizz run unrelease` reads the same crate version and removes its tag from `origin` and the local checkout,
-with `github_unrelease` and the same network rules.
+with `github_unrelease` and the same network rules and SSH agent socket.
 Run it before changing the crate version.
 If the local and remote tags differ, the task stops so you can check which tag to keep.
 Once GitHub has published a release, its release entry and assets are managed separately from the tag.
@@ -533,7 +536,8 @@ Once GitHub has published a release, its release entry and assets are managed se
 ```starlark unrelease runnable cache=never
 load("build/common.star", "allow", "github", "release_env")
 load("stdlib/language/rust.star", "crate_version")
+load("stdlib/os/linux.star", "ssh_agent_sockets")
 load("stdlib/service/github.star", "github_unrelease")
 release_env()
-github_unrelease(crate_version("kizz"), network=allow(github(ssh=True, lfs=True)))
+github_unrelease(crate_version("kizz"), network=allow(github(ssh=True, lfs=True)), sockets=ssh_agent_sockets())
 ```
