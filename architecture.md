@@ -73,7 +73,7 @@ These decisions came out of the review of the original outline.
 | Directory listings | Directory listings are dependencies, including the order in which the file system returns the entries. |
 | Explanations | Kizz says exactly why it ran each command and which things changed. |
 | Hermeticity | Not a goal. The goal is fast, cacheable, reliable builds without hand-written dependency lists, which nobody can maintain accurately. |
-| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Since the decision of 2026-12-13, the IPv4 and IPv6 network access of a traced command is governed by its `network` argument, as [Network policy of commands](#network-policy-of-commands) says: by default it is denied, the build stops and the denial is reported; `network = True` allows any traffic and only records it, except DNS, port 853 and the resolver sockets, which since 2026-12-16 are intercepted or refused softly in every mode; a list allows only the listed destinations. Kizz warns about Unix socket connections unless the step sets `network = True`, and that result is still cached. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
+| Untrackable behavior | Assumed absent. A user who knows a command breaks that assumption marks it to run on every build. Its dependencies are still tracked, and if it changes nothing other steps depend on, the cost is time, not a broken cache. A system call that the tracer does not know makes the result not cached unless `kizz build --cache-unknown-syscalls` is given, and kizz warns about it either way. Connections to the network and to Unix sockets are recorded. Since the decision of 2026-12-13, the IPv4 and IPv6 network access of a traced command is governed by its `network` argument, as [Network policy of commands](#network-policy-of-commands) says: by default it is denied, the build stops and the denial is reported; `network = True` allows any traffic and only records it, except DNS, port 853 and the resolver sockets, which since 2026-12-16 are intercepted or refused softly in every mode; a list allows only the listed destinations. Kizz warns about Unix socket connections unless the step sets `network = True`, and that result is still cached. Since the decision of 2026-12-18, Unix sockets have a policy of their own, the `sockets` argument of `run()`, and `network` covers IPv4 and IPv6 only: a Unix socket that `sockets` does not allow is refused softly, an allowed one is recorded, there is no Unix socket warning any more, and the resolver sockets are no longer refused by a special case in builds, only by `kizz execute`. Machine and process state is recorded with each step and counts as an input only for a step that names it. Network access that kizz performs and validates itself, for remote modules and `fetch()`, is the exception: kizz checks those sources upstream, and stores and hashes what it gets. |
 | Tool awareness | None. Tool caches are tracked at file level like any other files. A tool that makes itself uncacheable is uncacheable, and kizz reports exactly why, for example that something else changed a file while the command ran, or that the build changes a command's input on every build. Users may ignore a file, glob, or regular expression, or a set of them. Users drive exceptions, not dependencies. Kizz adds exactly one exception of its own: the run directory's `.kizz.json`, which is [never a dependency](#never-a-dependency) and is not configurable. |
 | Inputs | Anything read during the build is an input. To exclude a file, stop the tool from reading it, or add an exception. Kizz itself stays oblivious. |
 | Change detection | Different size: changed. Same size and same metadata: unchanged. Same size but different metadata: maybe changed, so compare hashes. A different type, permission bits or owner is always a change, whatever the content. A command run with `timestamps = True` also counts a different timestamp as a change. |
@@ -211,22 +211,53 @@ and each row that it contradicts is amended in place with that date.
 
 | Topic | Decision |
 | --- | --- |
-| Scope | Only commands that a task program starts with `run()` are checked; kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted. Only IPv4 and IPv6 are governed, and Unix sockets keep their record and their warning. An untraced command is not checked, by definition, and needs no `network = True`. There is no backward compatibility: no environment variable and no warn mode, and `network = False` now blocks. |
-| Three modes | `network = False`, the default, denies every IPv4 and IPv6 network call other than DNS: the call is skipped, the command's process tree is killed at once, the whole build is cancelled and the denial is reported. Since 2026-12-16 DNS under `False` is trapped instead: every query is answered REFUSED, recorded and logged, and it no longer kills the command. A list of rules allows only the listed destinations, protocol and port aware; anything else is denied the same way. Since 2026-12-16 a list no longer adds UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`: DNS interception replaces that allowance. `network = True` keeps the earlier behavior for every other call: no checks, any traffic, and connections only recorded and shown by `kizz why`. Since 2026-12-16 it is no longer "any traffic" for ports 53 and 853 and the resolver sockets: its DNS is intercepted and forwarded only to an allowed DNS server, and port 853 and the `systemd-resolved` and `nscd` sockets are refused softly. |
+| Scope | Only commands that a task program starts with `run()` are checked; kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted. Only IPv4 and IPv6 are governed, and Unix sockets keep their record and their warning. An untraced command is not checked, by definition, and needs no `network = True`. There is no backward compatibility: no environment variable and no warn mode, and `network = False` now blocks. Since the decision of 2026-12-18, Unix sockets are governed by `sockets`, not by `network`, and their warning is gone. |
+| Three modes | `network = False`, the default, denies every IPv4 and IPv6 network call other than DNS: the call is skipped, the command's process tree is killed at once, the whole build is cancelled and the denial is reported. Since 2026-12-16 DNS under `False` is trapped instead: every query is answered REFUSED, recorded and logged, and it no longer kills the command. A list of rules allows only the listed destinations, protocol and port aware; anything else is denied the same way. Since 2026-12-16 a list no longer adds UDP and TCP port 53 to the nameservers of `/etc/resolv.conf`: DNS interception replaces that allowance. `network = True` keeps the earlier behavior for every other call: no checks, any traffic, and connections only recorded and shown by `kizz why`. Since 2026-12-16 it is no longer "any traffic" for ports 53 and 853 and the resolver sockets: its DNS is intercepted and forwarded only to an allowed DNS server, and port 853 and the `systemd-resolved` and `nscd` sockets are refused softly. Since the decision of 2026-12-18, the resolver sockets are left to `sockets` in every `network` mode, whose default `False` refuses them softly like any other Unix socket. |
 | Rule syntax | `[PROTO:]HOST[:PORT]`, with `TCP`, `UDP` or `ANY` in any case, by default `ANY`, and port 443 by default. IPv6 needs brackets with a port. An invalid rule, a wildcard domain included, is a Starlark error with its location. A TCP rule blocks UDP to its address and the reverse; MPTCP counts as TCP, other protocols match only `ANY`, and an IPv4-mapped IPv6 address matches as IPv4. Since 2026-12-16 no DNS server needs a rule of its own, because every port 53 query is intercepted; a rule that allows an address on port 53 makes it an allowed DNS server, to which kizz may forward a query. A UDP `connect`, which sends nothing, is allowed when any rule allows its address for any protocol and its port is a port that a rule allows for that address, or 0. |
 | CIDR rules | Decided on 2026-12-15. `HOST` may be a block of addresses in CIDR form: `TCP:140.82.112.0/20:22`, `ANY:192.30.252.0/22` (port 443 by default), and IPv6 in brackets, `UDP:[2a0a:a440::/29]:443`, or bare without a port. A block matches every address in it, and an IPv4-mapped IPv6 destination matches as IPv4. A block whose host bits are set, a prefix longer than 32 or 128, a prefix on a host name, and a block of IPv4-mapped IPv6 addresses are Starlark errors; wildcard names stay rejected. The matching is in `AllowList`, and the probe rule works with blocks too; since 2026-12-16 a block that allows port 53 makes its addresses allowed DNS servers, in place of the port 53 allowance. A block is never looked up and never enters the name cache. |
 | Name cache and activation | One in-memory name cache per invocation, shared by all steps; concurrent requests for a name share the lookup in flight, and it grants nothing. The cache is TTL aware, as the user decided on 2026-12-15: a lookup gives each address with the TTL of its record, every TTL has a floor of 30 seconds, and a step that needs a name whose latest answer is older than half its TTL looks it up again. Old addresses stay valid until their own TTL has fully expired, so a step's list holds the union of all unexpired answers, which overlap. Only a step whose cache check missed warms its names or looks them up again, and an unresolved name fails that step before its command starts. The step's allow-list holds only its own rules' addresses, with their protocols and ports, and travels in its run request. Since 2026-12-16 the list is live: it is seeded at activation and only grows while its command runs, as the row "Live allow-list" says. A cache hit runs nothing: no lookup and no check. Nothing looks a name up in the background, and the cache is never stored. |
 | DNS servers | hickory-dns, on a tokio runtime on its own thread, with the system configuration, and DoT and DoH through `aws-lc-rs`, as the fetchers use it. The interface crate is `kizz-resolve`, and `kizz-dns` holds the hickory implementation, on which only the binary depends. The system resolver is always used. `--dns-server` on `kizz build` and `kizz run`, and `KIZZ_DNS_SERVERS`, add servers: the two are additive, kizz uses the union of both, and neither replaces the other. These servers serve kizz's own lookups. Since 2026-12-16 they, the nameservers of `resolv.conf`, and under a list an address that a rule allows on port 53, are the allowed DNS servers: kizz forwards a command's intercepted query to the server it asked only when that server is one of them. |
-| Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination, or since 2026-12-16 the endpoint of a redirect. A non-native socket call is a denial. `AllowAll` takes the earlier path for every other call; since 2026-12-16 it still redirects port 53, rewrites reply sources, and refuses port 853 and the resolver sockets softly. |
-| Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. |
+| Enforcement | `RunRequest` carries `NetworkAccess`: `Deny`, `AllowAll`, or `Allow` with an allow-list; the matching is pure, in `kizz-trace`. Under `Deny` and `Allow` the tracer reads the socket's protocol at the call's entry; a destination that is not allowed skips the call with `EACCES`, kills the tree at once and reports the denial. After an allowed `connect` the peer must equal the approved destination, or since 2026-12-16 the endpoint of a redirect. A non-native socket call is a denial. `AllowAll` takes the earlier path for every other call; since 2026-12-16 it still redirects port 53, rewrites reply sources, and refuses port 853 and the resolver sockets softly. Since the decision of 2026-12-18, the resolver sockets are refused only when the request lists them, which only `kizz execute` does, and the request also carries a `SocketAccess` for Unix sockets, checked in every `network` mode. |
+| Engine and reporting | A denial kills the command and cancels the whole build through the existing cancellation: no further step runs, the build fails, and the report names the step, the program, the protocol, the address and port, and the step's rules. A denied run stores no record. The warning for network or socket connections now concerns Unix sockets only. The observation report gains protocol and denial fields, as live data only. Since the decision of 2026-12-18, the warning for network or socket connections is removed: a Unix socket is either allowed by `sockets` or refused softly and reported. |
 | No database change | The policy is never in the step key, never stored, and in neither the step specification record nor the step record. It adds no change to the schema, connection records stay address and port, and changing a step's list or the DNS servers never invalidates a cached step. Since 2026-12-16 the step record also stores the names that the command looked up, as optional fields appended after the last index, with no schema change: they record what the command did, like its connections, and are not the policy, never in the step key and never part of the cache check. |
 | Service knowledge | Decided on 2026-12-15. Kizz is not service aware: it has no builtin that knows GitHub or any other service. Knowledge of services, such as the address blocks of GitHub's Meta API, lives in Starlark scripts under the repository's `stdlib/`, built only on kizz's generic primitives (`fetch()`, `fs.read_json()`, `json`), which a project loads as a local or remote module; they are not embedded in the binary. A service whose ranges are static just lists them. See [The standard library](#the-standard-library). |
 | Standard library license | Decided on 2026-12-16. Every file under `stdlib/` is licensed under Apache-2.0, with `stdlib/LICENSE` holding its text, so that projects can load or copy the scripts without AGPL obligations; the rest of kizz stays AGPL-3.0-only. |
 | DNS interception | Decided on 2026-12-16 (D1, D2). When a traced command starts, kizz gives it a DNS endpoint of its own on `127.0.0.1` and `[::1]`, UDP and TCP, on ephemeral ports, so every query is attributed to its command; untraced commands have no interception and no checks. A `connect`, `sendto`, `sendmsg` or `sendmmsg` to port 53 of any address, UDP or TCP, has its destination rewritten in tracee memory, same family and length, to the endpoint before the call runs, through `/proc/<pid>/mem`, and restored at the call's exit; `msg_name` likewise. On unconnected sockets a `recvfrom`, `recvmsg` or `recvmmsg` whose source is the endpoint has it rewritten back to the original server. The peer check treats a redirect as expected. An IPv6 nameserver without `[::1]` is refused softly (`ECONNREFUSED`). The writes are race-safe, restored, and never panic. |
 | DNS answering | Decided on 2026-12-16 (D3), with the user's reading A1. `hickory-proto` gives the wire format; there is no `hickory-server`. Under a list, an A or AAAA question for a listed name or an allowed alias is answered from the shared name cache, whatever server was asked, with the remaining TTL, and its addresses join the live list with the rule's protocol and port before the reply is sent; another type is forwarded to the asked server when it is an allowed DNS server, and otherwise to the system nameservers. Under `network = True` and in `kizz execute` every question is forwarded to the asked server when it is allowed, and answered REFUSED as "not an allowed DNS server" otherwise. An unlisted name is REFUSED and recorded, like probing a missing file, and never stops the build; under `False` every name is REFUSED. CNAME and HTTPS/SVCB alias targets of an allowed answer become queryable, and SVCB `ipv4hint` and `ipv6hint` addresses are allowed. Each distinct name is recorded once for each step, with a count. |
 | Live allow-list | Decided on 2026-12-16 (D4, D5), with A2. A command's allow-list is a `DashMap` from address to protocols, ports and source name, written by its DNS endpoint and read by the tracer at each check. An address is allowed when the command's own lookup of a listed name or allowed alias returned it, when the warm name cache holds it for a listed name, or when a listed IP or CIDR rule matches it; protocol, port and probe matching are unchanged. Kizz still warms every listed name before a step whose cache check missed, which covers `/etc/hosts`, `nss-myhostname`, mDNS and DoH; the list is seeded from it at activation, and a check that finds nothing re-reads the cache for the step's names without a lookup. Entries are only added while a command runs. |
-| Resolver-bypass sockets and encrypted DNS | Decided on 2026-12-16 (D6, D7). In every mode a `connect` to the `systemd-resolved` varlink socket `/run/systemd/resolve/io.systemd.Resolve` or to the `nscd` socket (`/run/nscd/socket`, `/var/run/nscd/socket`) is refused softly with `ECONNREFUSED`, so glibc falls back to `files` and `dns`; `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS`, documented in the environment reference and not in the step key, turn either off. A `connect` or send to TCP or UDP port 853 (DoT, DoQ) is refused softly in every mode, `True` included; DoH on port 443 cannot be told apart and is covered by the live list and the warm cache. |
+| Resolver-bypass sockets and encrypted DNS | Decided on 2026-12-16 (D6, D7). In every mode a `connect` to the `systemd-resolved` varlink socket `/run/systemd/resolve/io.systemd.Resolve` or to the `nscd` socket (`/run/nscd/socket`, `/var/run/nscd/socket`) is refused softly with `ECONNREFUSED`, so glibc falls back to `files` and `dns`; `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS`, documented in the environment reference and not in the step key, turn either off. A `connect` or send to TCP or UDP port 853 (DoT, DoQ) is refused softly in every mode, `True` included; DoH on port 443 cannot be told apart and is covered by the live list and the warm cache. Since the decision of 2026-12-18, the hard-coded refusal is replaced by `sockets` for builds and `kizz run`: with the default `sockets = False` these sockets are refused like any other Unix socket, so glibc still falls back to intercepted DNS. `kizz execute` keeps refusing them, always, and allows and records every other Unix socket. `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` no longer exist. Encrypted DNS stays as decided. |
 | Names looked up | Decided on 2026-12-16 (D8), with A3. For each command kizz reports each distinct name, its answered addresses or REFUSED with the reason (unlisted, `network = False`, or not an allowed DNS server), and its count, up to 1024 distinct names for one command; past them, a lookup of a name that the record does not hold is only counted, in one saturating overflow count of the lookups that were not kept, and changes no answer or grant. It annotates connections and denials with the name they came from, in every mode. They appear in live output, in the observation report, and in the step record as optional fields shown by `kizz why`. DNS is never a dependency: names and lookups are never in the step key or the cache check. |
+
+Unix sockets, the kinds of standard input and the inline-shell check were decided on 2026-12-18.
+The user agreed the design "kizz: `sockets=`, `stdin` and `fs.file()`, inline-shell check" with the orchestrator,
+then answered its open questions: `kizz execute` keeps refusing the resolver sockets (Q1),
+and a socket that the command's own tree bound is always allowed (Q4); every other default was accepted.
+Phases 31, 32 and 33 of the [implementation plan](#implementation-plan) build it.
+Crate versions stay frozen while they are built; the work is then released as kizz 0.1.1,
+each library crate that it changed gets one patch bump from its own version, an unchanged crate keeps its version (Q27),
+and the demo is recorded again after the bump.
+Each row that it contradicts is amended in place with that date.
+
+| Topic | Decision |
+| --- | --- |
+| `sockets` | `run()` gains `sockets`: `False`, the default, `True`, or a list of patterns; it mirrors `network`, and `network` then covers IPv4 and IPv6 only. Under `False` or a list, a `connect` to a Unix socket that no pattern matches is refused softly: `ECONNREFUSED`, recorded as a soft refusal and reported in the report, `kizz why` and verbose output like other soft refusals; the command is not killed and there is no denial. A Unix datagram `sendto` to a path, such as `/dev/log`, a `sendmsg` and a `sendmmsg` are handled the same way, and a `sendmmsg` with one destination that is not allowed is refused whole (Q8). Under `True` every Unix socket is allowed and recorded, with no warning. A `connect` or send whose destination the tracer cannot read keeps the behavior of `network`: it runs under `network = True` and is denied under `False` or a list (Q6). `sockets` is not in the step key and is never stored as a policy. |
+| Socket patterns | Globs over the normalized absolute socket path that kizz records, a relative `connect` resolved against the working directory: `*` does not cross `/`, `**` does, and `?` and `[...]` as usual (Q5). A path pattern starts with `/`; an abstract socket is written `@name`, and its glob applies after the `@` to the escaped form that kizz prints, each byte that is not printable ASCII as `\xNN`, with `**` like `*`. Anything else, and an invalid glob, is an error at evaluation with its source location. `~` and variables are not expanded. Symbolic links are not resolved, so `/run` and `/var/run` are different spellings. A path that is not valid UTF-8 matches no pattern and is allowed only by `True`. An empty list equals `False`. |
+| Own sockets | Q4, answered on 2026-12-18. The tracer follows the `bind` of a Unix socket by any process of the command's tree. On a successful `bind` it records the bound path with the device and inode numbers of the socket file, or the abstract name. A later `connect` or send to that path is allowed and recorded, never refused, while the path resolves to the same device and inode numbers; an abstract name that the tree bound is allowed by name. The rule applies under every `sockets` mode. A path that an outside process bound again, with another inode, falls under the policy. `bind` itself is never refused. |
+| Socket refusals | The refusal kind `UnixSocket`, shown as `Unix socket not allowed` and `unix_socket` in JSON (Q7). The Unix sockets that a run refused are stored in its step record as an optional appended field, at most 1024 distinct sockets and an overflow count, and `kizz why` lists them; the other soft refusal kinds stay live only (Q2). A refused socket gives no build warning: the warning kind for network or socket connections is removed, and a refusal shows under `--verbose`, in the observation report and in `kizz why` (Q3). |
+| Resolver sockets | The special case goes away for builds and `kizz run`: no hard-coded refusal of the `systemd-resolved` and `nscd` sockets, and no `KIZZ_ALLOW_NSS_RESOLVE` or `KIZZ_ALLOW_NSCD_SOCKETS` anywhere, in the code, the environment reference or the tests. `kizz execute`, a probe and not a secure command, keeps refusing the four sockets softly, always and with no variable, with the kind `resolver_socket`, and allows and records every other Unix socket (Q1); its request carries the four paths, no build request carries any, and that list is checked before everything else, the own-socket rule included. `stdlib/os/linux.star` (Q9) gains `resolver_sockets()`, which returns the four paths; allowing them lets lookups bypass the DNS interception: under a list of network rules the connections are still checked through the warm-cache fallback, and under `network = True` those lookups are not recorded. `stdlib/os/linux.star` starts with the Apache-2.0 header, as every file under `stdlib/` does. |
+| Limits of `sockets` | Not covered: sockets inherited already connected, `socketpair`, and a socket inherited already bound or bound without a name. `bind` and `listen` are never refused. The file of an own socket can be replaced between the check and the kernel's lookup, an inode number can be reused after the tree's socket is gone, and an abstract name stays allowed for the rest of the run. |
+| SSH agent | `stdlib/os/linux.star` also gains `ssh_agent_sockets()`: the value of `env.caller("SSH_AUTH_SOCK")` when it is set, with its glob characters escaped, then `/run/user/*/ssh-agent.socket`, `/tmp/ssh-*/agent.*` and `/run/user/*/gnupg/S.gpg-agent.ssh` (Q10). `github_release` and `github_unrelease` take `sockets = None`, which means `False`, and pass it to their `git push` and `git ls-remote` only; kizz's `release` and `unrelease` pass `sockets = ssh_agent_sockets()`. Every task of kizz's own build passes under the default, observed with `-v why`. |
+| The `file` type | `fs.file(path)` creates a Starlark value of type `file`, with the path relative to the task directory like other `fs` paths (Q11). It takes one positional string, records no access and does not check that the path exists; it has the attribute `path`, the string as written; `str()` gives the path and `repr()` gives `fs.file("...")`; two files are equal when their paths are, and it is hashable; it works while a module loads and exists only while its task runs. A `file` is not accepted among the positional arguments of `run()`. |
+| Paths that accept a `file` | Every path-taking parameter (Q12): `path` of `fs.read`, `fs.write`, `fs.read_json`, `fs.write_json`, `fs.exists` and `fs.list`; `fs.file` itself, which returns an equal file; `path` of `env.load_file` and `env.read`; `to` of `fetch`; and `cwd` and `stdin` of `run`. The pattern of `fs.glob`, `ignore` and `track` patterns, `load()` module names, URLs and the arguments of a command are not paths and are unchanged. |
+| `stdin` kinds | `run(stdin=...)` accepts text, UTF-8 as before, bytes, passed unchanged, or a `file`, which kizz opens as the command's standard input without reading it into memory. Bytes literals and the `bytes` type of starlark-rust are enabled under the existing dialect with no new dependency, or bytes come only from results and a clarification is recorded (Q13). `fs.write()` takes no bytes and there is no `fs.read_bytes()` (Q25). `interactive = True` with any `stdin` stays an error. |
+| A `stdin` file | Its path is resolved against the task directory, not against `cwd` (Q15). Before the command starts the engine checks that it is a readable regular file, and otherwise fails the step with `run(): stdin file <path>: <reason>`, storing what a command that did not start stores. The tracer opens it read-only as descriptor 0 and reports it as a read with its first-read state, so the cache check and the changed-after-read check treat it like any file the command read, and `ignore` patterns apply to it. It is not hashed into the step key, which gets only its kind and path. An untraced command gets the file the same way and records nothing. The explanation that `stdin` changed gains optional fields for the old and new kind and path: text renders as before, bytes as `<N bytes>`, and a file as its path (Q16). |
+| Binary output | `run_result` gains `stdout_bytes` and `stderr_bytes` with `capture = "split"`, and `output_bytes` with `capture = "merged"`: the raw captured bytes (Q14). `dir()`, `hasattr` and `getattr` know them, and reading one does not check the result; they are not in `str()`, not in equality and not in the JSON encoding of `json.encode()` and `fs.write_json()`. |
+| Inline-shell check | At task evaluation, never at trace time, a `run()` whose program is a shell and which is given an inline script is an error unless `inline_shell_reason` gives a reason; the `sh -c` children of build tools are never checked, and a shell on a script file is not affected. Detection is broad and best-effort (Q18): the program's base name, at any path, is `sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash` or `fish`, or `busybox sh` or `busybox ash`, after a leading `env` with its options (`-i`, `-u NAME`, `-C DIR`, `--`; `-S` is not unpacked) and `NAME=value` arguments; no other wrapper is looked through. Options are scanned up to the first operand or `--`; `-o`, `+o`, `-O`, `+O`, `--rcfile` and `--init-file` take an argument; an inline script is a short option group that contains `c` (`-c`, `-ec`, `-euxc`), `fish`'s `--command`, `-C` and `--init-command`, `-s`, or no script operand with a `stdin` of text or bytes. `-s` counts only with a `stdin` of text or bytes; a shell that reads a `file` on standard input, or has neither operand nor `stdin`, is not checked (Q17). The check applies to every `run()`, `interactive` and `untraced` ones included. Interpreters such as `python -c` and `node -e` are not checked now. |
+| `inline_shell_reason` | A string of at least 20 characters, Unicode scalar values, after trimming white space; a shorter one is an error of `run()` that says so. Given on a call that is not an inline shell, it is accepted and ignored, not stored and not listed (Q19). It is not in the step key; `kizz why` and verbose output show it, and `kizz why --inline-shell-reasons [<target>]` lists, for the tasks of the most recent build under the target, each step with a reason: the task's `file:line` and name, the step number, the command and the reason (Q20). A changed literal reason changes the task program hash, so its step runs again; a reason computed from a value outside the program can be stale in a cached record, as the reference says. The error message names `https://sakura-industries-llc.github.io/kizz/guide/recommended-usage/#prefer-steps-to-inline-shell-scripts` and says to add a reason only if the step cannot be expressed as steps or doing so is worse (Q21). |
+| Kizz's own shells | `sh -c 'command -v "$1"'` in `build/common.star` is replaced by a `which(tool)` function built on `env.get("PATH")` and `fs.exists()`, with no new builtin (Q23). A test fixture whose shell is the subject or the simplest stand-in for a build tool keeps it with a truthful reason, one wording for each test file, and another is rewritten to a plain command (Q22). A documentation example whose point is not the shell is rewritten to a plain command with the same output, and otherwise given a reason (Q24). Any other inline shell in `kizz.md`, `build/`, `stdlib/` and the test fixtures is fixed or given a real reason. |
+| Documentation | A section "Prefer steps to inline shell scripts" in the guide's recommended usage says why steps chained through files under `tmp/` or `stdin` beat pipes and inline scripts, gives the alternatives for the common uses of `sh -c`, and says when an inline shell is still right. The reference documents `sockets`, the `stdin` kinds, `inline_shell_reason`, `fs.file()`, the `file` type, the binary fields and the listing, and the environment reference loses the two variables. The sentence of `starlark.md` "Use `run("sh", "-c", "...")` for shell features" becomes a pointer to that section. A `process()` builder, which chains pending commands with `add()` through real pipes and runs them with `process.run([...])`, is deferred until a need appears (see [later extensions](#later-extensions)). |
+| Storage | No schema change: `SCHEMA_VERSION` stays 31 and the step key's context version stays 6. The step specification record gains optional appended fields for the `stdin` bytes, the `stdin` file and the inline-shell reason, and the step record one for the refused sockets; a record of kizz 0.1.0 still decodes. The step key keeps the encoding of a text `stdin` and of none, so every existing key stays; bytes are encoded as a CBOR byte string, and a file as a two-element array of its kind and path bytes, which no text or bytes value encodes to. |
+| Crate boundaries | `kizz-trace` holds the socket access of a request, `SocketAccess` with `Deny`, `AllowAll` and `Allow` of a `SocketPolicy` trait, compared by identity, with no new dependency; `kizz-trace-linux` holds the soft refusal and the own-socket rule; `kizz-core` holds the patterns, with `globset`, and the parsing of `run(sockets=...)`. |
 
 Cache clones were decided on 2026-12-14, in the agreed design "Kizz: per-run cache clones with merge-back",
 and [Cache clones](#cache-clones) describes them.
@@ -299,6 +330,9 @@ These build on the core and come after it:
 * More sections of `.kizz.json`, preloading other things that kizz would otherwise discover or infer.
 * A local override for remote URLs, which would let a build use a local copy in place of a source.
 * AWS credentials beyond static keys: profiles, SSO, instance roles and assumed roles.
+* A `process()` builder, deferred until a need appears: it chains pending commands with `add()`, connects them with real pipes,
+  and runs them with `process.run([...])`.
+  The decision of 2026-12-18 prefers steps chained through files or `stdin` to pipes for now.
 
 ### Non-goals
 
@@ -587,6 +621,7 @@ warning: <N> <kind text>[; first: <file:line>]; details: kizz why <file:line>
 
 * unchecked non-zero exits, `(--fail-unchecked fails them)`;
 * network or socket connections, which since 2026-12-13 counts only Unix socket connections of steps without `network = True`;
+  since the decision of 2026-12-18 this kind is removed: a Unix socket is allowed by `sockets` or refused softly;
 * DNS lookups refused, since 2026-12-16 the queries that `network = False` refused;
   an unlisted name refused under a list gives none;
 * self-inflicted reruns;
@@ -776,7 +811,7 @@ result = run(
     "cargo",
     "build",
     "--release",  # argv: the program, then its arguments
-    stdin=None,  # text for standard input; None: /dev/null, or the terminal if interactive
+    stdin=None,  # text, bytes or fs.file(); None: /dev/null, or the terminal if interactive (kinds since 2026-12-18)
     env=None,  # extra variables for this run only; a None value removes a variable
     cwd=None,  # directory relative to the task directory; None means the task directory
     capture="split",  # "split": stdout and stderr separately; "merged": one stream in exact order
@@ -785,6 +820,8 @@ result = run(
     always=False,  # run on every build, even when cached
     untraced=False,  # disable dependency tracing; run once per build
     network=False,  # False: deny IP network calls; True: allow any; or a list of allowed destinations
+    sockets=False,  # since 2026-12-18: False: refuse Unix sockets softly; True: allow any; or a list of patterns
+    inline_shell_reason=None,  # since 2026-12-18: why this step needs a shell with an inline script
     ignore=[],  # user exceptions: paths not recorded as dependencies of this step
     track=[],  # /proc and /sys files whose content counts as an input of this step
     timestamps=False,  # also compare the timestamps of what the step read, ran, listed or checked
@@ -795,6 +832,9 @@ result = run(
 
 * Kizz runs the program directly, without a shell.
   Use `run("sh", "-c", "...")` when shell features are wanted.
+  Since the decision of 2026-12-18, a shell given an inline script, such as `run("sh", "-c", "...")`,
+  is an error at task evaluation unless `inline_shell_reason` gives a reason of at least 20 characters;
+  steps chained through files or `stdin` are preferred, and a shell on a script file is not affected.
 * Each positional argument is a string, or a list or tuple whose elements are strings, lists or tuples.
   Each list or tuple expands in place, in order and at any depth, so the command is the flat sequence of its strings.
   An empty list or tuple adds nothing, and each string stays exactly one argument, never split on spaces.
@@ -817,6 +857,8 @@ result = run(
 * The result has `rc` (the exit code, or `None` when a signal killed the process), `signal`, `stdout` and `stderr`
   (with `split`), `output` (with `merged`), and `cached` (whether the result came from the cache).
 * Output is decoded as UTF-8 for the program, with invalid bytes replaced; the cache stores the raw bytes.
+  Since the decision of 2026-12-18, the result also has the raw captured bytes: `stdout_bytes` and `stderr_bytes`
+  (with `split`), or `output_bytes` (with `merged`); they are not in `str()`, equality or the JSON encoding.
 * With `timestamps = True`, a new timestamp of a file or directory that the step used runs it again,
   even when the content is the same, for tools such as `tar` and `zip` that store timestamps.
   See [Cache check](#cache-check).
@@ -828,6 +870,16 @@ result = run(
   and port 853 and the resolver sockets are refused softly.
   A list of rules `[PROTO:]HOST[:PORT]` allows only those destinations.
   `network` is not part of the step key, and an untraced command is never checked, whatever it says.
+* `sockets`, decided on 2026-12-18, is the step's policy for Unix sockets, and `network` then covers IPv4 and IPv6 only.
+  `False`, the default, refuses softly, with `ECONNREFUSED` and without killing, a `connect` or send to a Unix socket;
+  `True` allows any; a list of globs over the socket path, or `@name` for an abstract socket, allows only those.
+  A socket that the command's own tree bound is always allowed, and `bind` is never refused.
+  Since then `network = True` no longer refuses the resolver sockets: `sockets` decides about them.
+  `sockets` is not part of the step key.
+* `stdin`, since the decision of 2026-12-18, is text, bytes, or a `file` from `fs.file()`,
+  which kizz opens as standard input without reading it into memory and records as an input of the step.
+* `inline_shell_reason`, decided on 2026-12-18, is the reason that a shell with an inline script is right for the step.
+  It is not part of the step key; `kizz why` and verbose output show it.
 
 ### Interactive commands
 
@@ -972,6 +1024,9 @@ Paths are relative to the task directory; absolute paths and paths outside the t
 * `fs.read_json(path)` returns a Starlark value,
   and `fs.write_json(path, value, indent = 2)` writes stable JSON with a trailing newline.
 * `fs.exists(path)`, `fs.list(path = ".")` (sorted names) and `fs.glob(pattern)` (sorted matches) inspect the file system.
+* Since the decision of 2026-12-18, `fs.file(path)` returns a `file` value for a path, without checking or recording it.
+  Every path-taking parameter, `fs.read`, `fs.write`, `fs.read_json`, `fs.write_json`, `fs.exists`, `fs.list`, `fs.file`,
+  `env.load_file`, `env.read`, `to` of `fetch()`, and `cwd` and `stdin` of `run()`, also accepts a `file`.
 * Writes happen only when the content differs, so unchanged files keep their timestamps.
   A write that changes a file counts as work in its pass, as a command that runs does, so another pass follows.
   Kizz records the task as the file's last writer, for the learned order and for explanations; a write to a device is no output,
@@ -1214,6 +1269,10 @@ Since the decision of 2026-12-13, the tracer also enforces the request's network
 Since the decision of 2026-12-16, in every mode, it redirects port 53 to the command's DNS endpoint,
 rewrites the source of a reply from it, and refuses port 853 and the resolver sockets softly,
 as [DNS interception](#dns-interception) says.
+Since the decision of 2026-12-18, the tracer also applies the request's socket access to the Unix destinations of those calls,
+in every `network` mode, refusing softly one that is not allowed,
+and it follows `bind` so that a socket that the command's own tree bound is always allowed;
+the resolver sockets are refused only for `kizz execute`.
 This is the tracer's one write to tracee memory: it rewrites a destination or source address, same family and length,
 through `/proc/<pid>/mem`, and restores the original bytes at the call's exit.
 
@@ -1308,6 +1367,8 @@ as [Results that are not cached](#results-that-are-not-cached) says.
 Directory listings are compared by their final state only.
 The listing of the directory where kizz runs, both the recorded one and the one a check compares with it,
 leaves out the entry of the preload file `.kizz.json`, which is [never a dependency](#never-a-dependency).
+Since the decision of 2026-12-18, a file given as `stdin` is recorded as a read of the command, with its first-read state,
+and the step record also stores the Unix sockets that the run refused, as an optional appended field.
 
 ### Path states
 
@@ -1383,6 +1444,9 @@ An IP destination can appear even when a call fails or only selects a route, inc
 `network = True` acknowledges expected Unix socket activity and suppresses this warning; `network = False` and a list do not.
 The option does not change the step key.
 A result with Unix socket connections is still cached, and `kizz why` lists the step's connections.
+Since the decision of 2026-12-18, Unix socket connections are governed by the step's `sockets` argument,
+and the Unix socket warning above and the acknowledgment by `network = True` no longer exist:
+a socket that `sockets` does not allow is refused softly and reported, and an allowed one is recorded and cached without a warning.
 Wherever the warning is printed whole, under `--verbose` and in a build's summary when warnings are not held,
 it is a [detail](#explaining-decisions): the command, the count of its targets and the rest of the reason, ended with `:`,
 then each address or socket on its own line, indented by two spaces.
@@ -1677,7 +1741,8 @@ A step's key is a BLAKE3 hash, derived with a versioned context string, of a CBO
 * the absolute working directory
 * the arguments
 * the environment passed to the process
-* the `stdin` content
+* the `stdin` content; since the decision of 2026-12-18 its kind: text as before, bytes as a CBOR byte string,
+  and a file as its kind and path, never its content, which is a recorded input instead
 * the capture mode
 * the ignore patterns
 * the `track` patterns
@@ -1695,6 +1760,7 @@ so the same step always produces the same key.
 not what the command does.
 The `network` list, the addresses that kizz resolved for it and the DNS servers are not in the key either, and are never stored,
 as decided on 2026-12-13, so changing them never invalidates a cached step.
+`sockets` and `inline_shell_reason`, decided on 2026-12-18, are not in the key either, and the reason is stored only for display.
 `timestamps` is in the key, because a record made without it keeps the timestamps of its latest cache hit.
 `interactive` is in the key, so that the key of a marked command differs from the key of the same command unmarked.
 No record of an interactive task is ever reused, because each of its commands is untraced, so the flag guards no replay;
@@ -2326,6 +2392,7 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
   Kizz's own network use, for its name lookups, `fetch()` and remote modules, is trusted and never restricted.
 * Only IPv4 and IPv6 are governed.
   Unix sockets keep their record and their warning, as [Behavior kizz cannot see](#behavior-kizz-cannot-see) says.
+  Since the decision of 2026-12-18, Unix sockets have their own policy, `sockets`, and no warning.
 * An untraced command, with `untraced = True` or in an interactive task, has no network checks, by definition.
   It needs no `network = True`, and the documentation says so.
 * There is no backward compatibility: no environment variable and no warn mode.
@@ -2339,7 +2406,7 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
 | --- | --- |
 | `False`, the default | Every IPv4 and IPv6 network call is denied: `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an address. Since 2026-12-16 DNS is the exception: every query is intercepted, answered REFUSED, recorded and logged, and it does not kill. |
 | A list of strings | Only the listed destinations are allowed, protocol and port aware. Since 2026-12-16 a list no longer adds port 53 of the nameservers of `/etc/resolv.conf`: DNS is intercepted and answered for the listed names. Only this mode uses the name cache and the protocol and port checks. |
-| `True` | The earlier behavior for every other call: no checks, any traffic, and connections only recorded and shown by `kizz why`. Since 2026-12-16 its DNS is intercepted and forwarded only to an allowed DNS server, and port 853 and the resolver sockets are refused softly. |
+| `True` | The earlier behavior for every other call: no checks, any traffic, and connections only recorded and shown by `kizz why`. Since 2026-12-16 its DNS is intercepted and forwarded only to an allowed DNS server, and port 853 and the resolver sockets are refused softly. Since the decision of 2026-12-18 the resolver sockets are left to `sockets`. |
 
 * A denied call is skipped, the command's process tree is killed at once, the whole build is cancelled, and the denial is reported.
   Running steps are cancelled, and no further step starts.
@@ -2453,8 +2520,20 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
 * While checks are on, a non-native socket call (`int 0x80` or x32) is a denial.
 * `AllowAll` takes the earlier path for every other call, with no extra system call; since 2026-12-16 it still redirects port 53,
   rewrites reply sources, and refuses port 853 and the resolver sockets softly.
+  Since the decision of 2026-12-18, it refuses the resolver sockets only when the request lists them,
+  which only `kizz execute` does.
 * The program of a denial is the link `/proc/<pid>/exe` of the stopped thread; with a process tree,
   the denial also belongs to the program that its process ran.
+* Since the decision of 2026-12-18, `RunRequest` also carries `SocketAccess`: `Deny`, `AllowAll`, or `Allow` with a `SocketPolicy`,
+  compared by identity.
+  In every `network` mode, a Unix destination of `connect`, `sendto`,
+  `sendmsg` or `sendmmsg` that the access does not allow refuses the whole call softly with `ECONNREFUSED`, with no kill,
+  no denial and no connection recorded; `AllowAll` costs nothing.
+* The own-socket rule, from the same decision: the tracer follows a successful `bind` of a Unix socket by any process of the tree,
+  and records the path with the device and inode numbers of the socket file, or the abstract name.
+  A later destination is the command's own, and allowed under every mode, when its abstract name is recorded,
+  or when its path is recorded and still has those numbers.
+  The request's list of resolver sockets, which only `kizz execute` fills, is checked before everything else.
 
 ### Engine and reporting
 
@@ -2466,10 +2545,13 @@ Phase 26 builds default-deny, and phase 27 the allow-lists.
 * A denied run stores no record and leaves an older record of its key as it was, so the next build runs the step again.
 * The warning for network or socket connections now concerns Unix sockets only.
   It is given under `network = False` and under a list; only `network = True` suppresses it.
+  Since the decision of 2026-12-18 this warning is removed; a refused Unix socket is reported, not warned about.
 * The [observation report](#observation-report-fields) gains protocol and denial fields, as live data only.
   `kizz execute` asks for `AllowAll` and has no network option; since 2026-12-16 its commands get a DNS endpoint too.
 * Since 2026-12-16 the names looked up, connection names and soft refusals are reported,
   as [DNS interception](#dns-interception) says.
+* Since the decision of 2026-12-18, the engine gives every traced command its step's `sockets` policy,
+  and `kizz execute` asks for `AllowAll` with the four resolver sockets refused.
 
 ### Nothing about the policy is stored
 
@@ -2533,6 +2615,8 @@ Phase 29 builds it.
   `/run/nscd/socket` or `/var/run/nscd/socket`, each also under the other spelling of `/run`, is refused softly with `ECONNREFUSED`,
   so glibc falls back to `files` and `dns`.
   A non-empty `KIZZ_ALLOW_NSS_RESOLVE` or `KIZZ_ALLOW_NSCD_SOCKETS` turns either off; they are not in the step key.
+  Since the decision of 2026-12-18, the refusal is replaced by `sockets` for builds and `kizz run`, `kizz execute` keeps it always,
+  and the two variables no longer exist.
 * Encrypted DNS (D7): a `connect` or a send to TCP or UDP port 853 is refused softly in every mode, `True` included.
   DoH on port 443 cannot be told apart and is handled like any HTTPS.
 * Reporting (D8): for each command, the names looked up, each with its answered addresses or REFUSED with its reason, and its count;
@@ -2548,6 +2632,7 @@ Phase 29 builds it.
   forwarding under `True`, a bypass to `8.8.8.8:53`, port 853, the resolver sockets and their variables, the reply-source rewrite,
   the peer check, an IPv6 nameserver without `::1`, the report and `kizz why`, an unchanged step key,
   and two parallel builds on one cache.
+  Since the decision of 2026-12-18 the two variables no longer exist, and their tests go with them.
 
 ### Limits of the policy
 
@@ -2561,6 +2646,10 @@ Phase 29 builds it.
 * DoH on port 443 cannot be told apart from other HTTPS, so its names are neither seen nor recorded.
 * A racing thread can still swap the address of an unconnected send to port 53 between kizz's write and the kernel's read,
   as it can for any allowed send.
+* Since the decision of 2026-12-18, `sockets` has the limits of its own: a socket inherited already connected, `socketpair`,
+  and a socket inherited already bound or bound without a name are not covered, and `bind` and `listen` are never refused.
+  The file of an own socket can be replaced between the check and the kernel's lookup,
+  an inode number can be reused after the tree's socket is gone, and an abstract name stays allowed for the rest of the run.
 
 ### Documentation and tests of the policy
 
@@ -2591,6 +2680,7 @@ These are the reasons:
 * the environment changed: which variables were added, removed or changed, with values shown only with `--verbose`,
   because values can be secrets
 * the working directory, `stdin`, capture mode, ignore patterns, `track` patterns, `timestamps` or `machine` changed
+  (since the decision of 2026-12-18 a changed `stdin` shows text as before, bytes as `<N bytes>` and a file as its path)
 * inputs changed: every changed path, first with how the command used it, its [access kinds](#access-kinds-of-a-changed-input),
   then what changed about it (it appeared or disappeared, or its content, size, type, permissions, owner, timestamps,
   extended attributes, directory entries, entry order or link target changed, or, for a path that was not read,
@@ -2650,7 +2740,8 @@ ran because:
   (each old and each new one on its own line, as `old: X` and `new: X`, or `none`),
   the inputs of the warning for consecutive self-inflicted reruns,
   the files of the warning for files changed by something else during a run,
-  the connections of the warning for network or socket connections,
+  the connections of the warning for network or socket connections
+  (since the decision of 2026-12-18 that warning is removed, and the refused Unix sockets are listed instead),
   the paths of a failure block that the task looked for and did not find, and, in `kizz why`,
   untracked `/proc` and `/sys` accesses and connections.
 * Under `--verbose` a list longer than 20 entries shows its first 20 and then one line, `… and N more`;
@@ -2673,6 +2764,8 @@ so the user can decide whether any should be tracked.
 It also lists each step's connections to the network and to Unix sockets, one to a line.
 Since the decision of 2026-12-16, it also lists the names that each step's command looked up, one to a line,
 with their answered addresses or the reason they were refused, and their count.
+Since the decision of 2026-12-18, it also lists the Unix sockets that each step's command was refused,
+and shows the `inline_shell_reason` of a step; `kizz why --inline-shell-reasons [<target>]` lists those reasons.
 It also lists the system calls that a step made and that the tracer does not know, when there are any, one to a line.
 For every command of an interactive task, `kizz why` shows its command line, the reason that the task is interactive,
 so the command is untraced and runs every time, and how it ended, with no observed accesses.
@@ -3315,6 +3408,8 @@ Since the decision of 2026-12-16, a command also has `lookups`, the names that i
 `result`, `answered` or `refused`, and `reason`, `unlisted`, `network_false`, `not_an_allowed_dns_server` or `null`.
 A connection of kind `ip` and a denial also have `hosts`, the names that their address came from, as an array.
 A command also has `refusals`, the soft refusals of its run, each with `kind` and `target`; they are live data, never stored.
+Since the decision of 2026-12-18, a refusal's `kind` is `unix_socket` for a Unix socket that `sockets` does not allow,
+and `resolver_socket` only under `kizz execute`.
 `task_program` has `task`, the task as output names it, and, in a hierarchical report, `observations`.
 `fetches` lists the task's fetches, remote modules included, in the order its program made them, and is the same in both forms.
 A fetch has these fields, in this order:
@@ -3527,6 +3622,8 @@ Phase 25 builds [interactive tasks](#interactive-tasks).
 Phases 26 and 27 build the [network policy of commands](#network-policy-of-commands): phase 26 default-deny,
 and phase 27 the allow-lists and kizz's own DNS lookups.
 Phase 29 builds [DNS interception](#dns-interception), decided on 2026-12-16, and phase 30 the recorded demo.
+Phases 31, 32 and 33 build the decision of 2026-12-18: the Unix socket policy, the kinds of `stdin` with `fs.file()`,
+and the inline-shell check.
 
 ### Phase 0: workspace scaffold
 
@@ -4253,6 +4350,7 @@ In this order:
 13. The engine and the binary: every traced command gets its endpoint, in `kizz build`, `kizz run` and `kizz execute`.
 14. The implicit port 53 allowance for the nameservers of `/etc/resolv.conf` is removed.
 15. The soft refusal of the `nss-resolve` and `nscd` sockets, with `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS`.
+    Since the decision of 2026-12-18 the variables are removed and the refusal stays for `kizz execute` only; see phase 31.
 16. The soft refusal of port 853.
 17. The names looked up in the step record, as optional fields, and in `kizz why`.
 18. The observation report: names looked up, connection names, denial names and soft refusals.
@@ -4271,6 +4369,7 @@ Acceptance:
 * Under `network = True` a query is forwarded to an allowed asked server and refused otherwise.
 * A resolver bypass to `8.8.8.8:53` is redirected, and port 853 is refused softly.
 * The `nss-resolve` and `nscd` sockets are refused softly, and their environment variables turn that off.
+  Since the decision of 2026-12-18 the variables no longer exist; see phase 31.
 * The source of a reply is rewritten to the original server, the peer check accepts a redirect,
   and an IPv6 nameserver without `::1` is refused softly.
 * The report, its JSON fields and `kizz why` show the names looked up.
@@ -4295,6 +4394,66 @@ Acceptance:
 
 * The task is listed, runs untraced, and is selected by neither `fix` nor `ci`.
 * `kizz build fix+ci` passes without running it.
+
+### Phase 31: the Unix socket policy
+
+Depends on phase 29.
+
+This phase builds the Unix socket policy of the decision of 2026-12-18.
+Crate versions stay frozen while phases 31 to 33 are built, and the release as kizz 0.1.1 follows them;
+`SCHEMA_VERSION` stays 31 and the step key's context version does not rise.
+`sockets` is never in the step key and never part of the cache check.
+
+In this order:
+
+1. `kizz-core`: the `SocketsPolicy` type, its patterns, and the parsing of `run(sockets=...)`.
+2. `kizz-trace` and the Linux tracer: the socket access of a request, the soft refusal, and the own-socket rule.
+3. The engine: every traced command runs under its step's socket policy; the socket warning goes.
+4. The refused sockets in the step record, as an optional field, in `kizz why` and in the reports.
+5. The resolver-socket special case and its two environment variables are removed; `kizz execute` keeps the refusal.
+6. The standard library: `stdlib/os/linux.star` with `resolver_sockets()` and `ssh_agent_sockets()`.
+7. The GitHub helpers pass `sockets=` through, and kizz's release tasks allow the SSH agent.
+
+Acceptance:
+
+* Under `False` and a list, a Unix socket that is not allowed is refused softly and reported, and the command goes on.
+* A socket that the command's own tree bound is allowed under every mode.
+* `kizz execute` refuses the resolver sockets and records every other Unix socket.
+* The step key does not change, and the schema version stays 31.
+* `kizz build fix+ci` passes with kizz's own build under the default.
+
+### Phase 32: `stdin` kinds and `fs.file()`
+
+Depends on phase 31.
+
+1. The `file` value type and `fs.file()`.
+2. Every path-taking parameter accepts a `file`.
+3. `kizz-trace` and the Linux tracer: standard input from bytes or from a file.
+4. `run(stdin=...)` accepts text, bytes or a `file`, recorded as an input, with new step-key encodings for bytes and files.
+5. `run_result`: the output as bytes.
+
+Acceptance:
+
+* A `stdin` file is opened, not read into memory, recorded as an input, and a missing one fails its step before it starts.
+* Every existing step key stays, and a record of kizz 0.1.0 still decodes.
+
+### Phase 33: the inline-shell check
+
+Depends on phase 32.
+
+1. `inline_shell_reason`: accepted, stored, shown, and listed by `kizz why --inline-shell-reasons`.
+2. The detection of a shell with an inline script, as a pure function.
+3. The best-practices section on steps instead of inline shell scripts.
+4. Kizz's own build with no inline shell.
+5. The test fixtures and the documentation examples, rewritten or given reasons.
+6. The check is switched on: an inline shell without a reason is an error.
+7. The test matrix across phases 31 to 33, and kizz's own build under the defaults.
+8. The closing documentation pass.
+
+Acceptance:
+
+* An inline shell without a reason of at least 20 characters fails at task evaluation with a link to the section.
+* `kizz build fix+ci` passes with no inline shell in kizz's own build.
 
 ## Testing
 

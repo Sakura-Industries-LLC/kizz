@@ -15,6 +15,7 @@ binfmt
 binprm
 bottommost
 bpaf
+busybox
 cacache
 cacheinfo
 cachyos
@@ -185,6 +186,7 @@ ETXTBSY
 EUCLEAN
 EUNATCH
 EUSERS
+euxc
 eventfd
 EWOULDBLOCK
 EXDEV
@@ -263,6 +265,7 @@ gettid
 getxattr
 getxattrat
 globset
+gnupg
 gocache
 GOFLAGS
 goproxy
@@ -326,6 +329,7 @@ mkdirat
 mkfifo
 mknod
 mknodat
+mksh
 mktree
 MLKEM
 mmap
@@ -415,6 +419,7 @@ QCMD
 quic
 quot
 quotactl
+rcfile
 rcgen
 rchunks
 rdata
@@ -528,6 +533,7 @@ SIGXFSZ
 sjbox
 sockaddr
 socketcall
+socketpair
 socklen
 socktype
 sstables
