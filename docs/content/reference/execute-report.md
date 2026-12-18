@@ -149,8 +149,10 @@ Some calls from a traced command are soft-refused: kizz skips the call with `ECO
 allowing resolvers to fall back to plain DNS or their next server.
 The report lists each soft-refused call once with its target and kind (JSON name first, text label second):
 
-* `resolver_socket`, `resolver socket`: a `connect` to a local resolver Unix socket
+* `resolver_socket`, `resolver socket`: under `kizz execute` only, a `connect` to a local resolver Unix socket
   (`systemd-resolved` or `nscd`) that would otherwise bypass kizz's DNS interception.
+  `kizz execute` always refuses these sockets, and no variable changes that; a build refuses them as `unix_socket` instead,
+  like any Unix socket that its `sockets` does not allow.
 * `unix_socket`, `Unix socket not allowed`: a `connect`, or a send with an address, to a Unix socket, by path or abstract name,
   that the step's [`sockets`](@/reference/starlark.md#sockets) does not allow and that the command's own process tree did not bind.
   Under a pattern list, kizz matches the path that the socket's path reaches,

@@ -360,7 +360,7 @@ By default kizz denies it.
 | --- | --- | --- |
 | `False` | No IPv4 or IPv6 connections; DNS queries receive `REFUSED`. | Every call; the first non-DNS call is denied. |
 | A list of rules | Only the rule destinations (by protocol, address, and port) plus DNS lookups for rule hostnames. | Every call, against the step's live allow-list. |
-| `True` | Any IPv4 or IPv6 traffic, except DNS to unlisted DNS servers, port 853, and resolver service sockets; Unix sockets follow [`sockets`](#sockets). | None; kizz records connections and queried hostnames. |
+| `True` | Any IPv4 or IPv6 traffic, except DNS to unlisted DNS servers and port 853; Unix sockets follow [`sockets`](#sockets). | None; kizz records connections and queried hostnames. |
 
 * With `False`: kizz checks every IPv4 and IPv6 network call
   (`connect`, and `sendto`, `sendmsg`, and `sendmmsg` with a destination address).
@@ -379,10 +379,10 @@ By default kizz denies it.
 * With a list: the command may reach only destinations permitted by its rules
   (see [allow-lists](#allow-lists)); any other call triggers the same denial, kill, stop, and fail-closed behavior as `False`.
 * With `True`: IPv4 and IPv6 traffic is unrestricted and kizz records connections for observation reports and `kizz why`,
-  while still handling port 53, port 853, and resolver sockets as described under [DNS lookups](#dns-lookups).
+  while still handling port 53 and port 853 as described under [DNS lookups](#dns-lookups).
 * Unix sockets are not covered by `network`, which covers IPv4 and IPv6 only, in every mode:
   [`sockets`](#sockets) decides which Unix sockets a command may connect to.
-  Resolver service sockets (`systemd-resolved`, `nscd`) are refused in every mode; see [DNS lookups](#dns-lookups).
+  This includes the sockets of resolver services (`systemd-resolved`, `nscd`); see [DNS lookups](#dns-lookups).
 * Untraced commands: commands with [`untraced = True`](@/reference/starlark.md#untraced)
   and all commands in an [`interactive`](@/reference/starlark.md#interactive) task are never filtered, do not need `network = True`,
   and perform no allow-list DNS resolution.
@@ -535,12 +535,13 @@ Untraced commands are not intercepted.
   (DNS over TLS or QUIC) are soft-refused with `ECONNREFUSED` without killing the command, prompting fallback to plain DNS.
   DNS over HTTPS (port 443) cannot be distinguished from ordinary HTTPS; its queries are not intercepted,
   and allow-list rules rely on kizz's pre-warmed name cache.
-* Resolver services: in every mode, connections to `systemd-resolved` (`/run/systemd/resolve/io.systemd.Resolve`) and `nscd`
-  (`/run/nscd/socket`, `/var/run/nscd/socket`)
-  are soft-refused with `ECONNREFUSED` so glibc falls back to `/etc/hosts` and plain DNS.
-  Set [`KIZZ_ALLOW_NSS_RESOLVE`](@/reference/environment.md#kizz-allow-nss-resolve)
-  or [`KIZZ_ALLOW_NSCD_SOCKETS`](@/reference/environment.md#kizz-allow-nscd-sockets) to permit them
-  (lookups then bypass interception and rely on the pre-warmed name cache).
+* Resolver services: a build has no special case for the sockets of `systemd-resolved` (`/run/systemd/resolve/io.systemd.Resolve`)
+  and `nscd` (`/run/nscd/socket`).
+  Under the default `sockets = False` they are soft-refused with `ECONNREFUSED`, like any Unix socket,
+  so glibc falls back to `/etc/hosts` and plain DNS.
+  Allowing them with [`sockets`](#sockets) lets lookups through them bypass interception
+  (they then rely on the pre-warmed name cache).
+  [`kizz execute`](@/reference/command-line.md#kizz-execute) always refuses them; no variable changes that.
 * IPv6 fallback: port-53 calls to IPv6 nameservers are also soft-refused when `::1` is unavailable,
   allowing the resolver to try its next server.
 * Reporting: soft refusals appear in observation reports and under `--verbose`

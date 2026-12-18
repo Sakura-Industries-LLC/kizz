@@ -1349,6 +1349,9 @@ the [`.kizz.json`](@/reference/kizz-json.md#never-a-dependency) of the current d
   Each location that the lookup checks is an observation of the command's first program in the report.
   Without `PATH` in kizz's environment, a name without `/` is not found.
 * The program gets kizz's whole environment, unchanged, and kizz's current directory.
+* It checks no network call, and it allows and records every Unix socket but the sockets of `systemd-resolved` and `nscd`,
+  which it always refuses softly, with no variable to change that, so that glibc's lookups go through intercepted DNS
+  (see [soft refusals](@/reference/execute-report.md#soft-refusals)).
 * It keeps kizz's standard input, output and error, its process group and its session, so it keeps the terminal.
   Kizz prints no banner, writes nothing to standard output, and writes to standard error only its own errors,
   such as a program that could not start, a tracer that failed, or a report that could not be written.

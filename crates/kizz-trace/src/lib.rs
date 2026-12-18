@@ -856,8 +856,9 @@ pub struct RunRequest {
     /// The absolute paths of the Unix sockets to which the tracer refuses a
     /// `connect` softly ([`RefusalKind::ResolverSocket`]), such as the sockets of
     /// `systemd-resolved` and `nscd`, so that name lookups fall back to the DNS
-    /// calls that the tracer redirects. Empty for none. It is never stored or
-    /// hashed into a step key or the cache check.
+    /// calls that the tracer redirects. Only `kizz execute` fills it; a build and
+    /// `kizz run` leave it empty, and their steps' [`SocketAccess`] decides
+    /// instead. It is never stored or hashed into a step key or the cache check.
     pub refused_sockets: BTreeSet<AbsolutePath>,
     /// Which Unix sockets the command may connect and send to, as
     /// [`SocketAccess`] describes. It is never stored or hashed into a step key
@@ -1984,7 +1985,9 @@ impl SocketAccess {
 pub enum RefusalKind {
     /// A `connect` to a Unix socket of a resolver service, such as
     /// `systemd-resolved` or `nscd`, which would look names up outside the
-    /// redirect of DNS calls ([`RunRequest::refused_sockets`]).
+    /// redirect of DNS calls ([`RunRequest::refused_sockets`]). Only `kizz
+    /// execute` refuses with this kind; a build refuses with
+    /// [`RefusalKind::UnixSocket`].
     ResolverSocket,
     /// A `connect` or send to a Unix socket, by path or abstract name, that the
     /// request's [`SocketAccess`] does not allow and that is not one of the

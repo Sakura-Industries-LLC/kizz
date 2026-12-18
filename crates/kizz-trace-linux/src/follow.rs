@@ -206,8 +206,9 @@
 //! governed by [`NetworkAccess`]; it falls under the request's
 //! [`SocketAccess`] instead (see "Unix sockets" below), except that a
 //! `connect` to one of the request's refused sockets
-//! ([`RunRequest::refused_sockets`]) is refused softly first, in every mode,
-//! and recorded as no connection; `bind` names no destination. A non-native
+//! ([`RunRequest::refused_sockets`], which only `kizz execute` fills) is
+//! refused softly first, in every mode, and recorded as no connection; `bind`
+//! names no destination. A non-native
 //! network call, through the 32-bit `int 0x80` interface or x32, whose
 //! destination the loop does not read, is denied the same way in both modes,
 //! with no protocol and no destination: the denial says that they are unknown
@@ -953,7 +954,8 @@ struct Tree<'a> {
     /// original server, or `None` when the request redirects nothing.
     dns: Option<Arc<dyn DnsRedirect>>,
     /// The absolute paths of the Unix sockets to which the loop refuses a
-    /// `connect` softly, in every mode ([`RefusalKind::ResolverSocket`]).
+    /// `connect` softly, in every mode ([`RefusalKind::ResolverSocket`]); only
+    /// the requests of `kizz execute` hold any.
     refused_sockets: BTreeSet<AbsolutePath>,
     /// Which Unix sockets the tree may connect and send to.
     sockets: SocketAccess,
@@ -2073,7 +2075,8 @@ impl<'a> Tree<'a> {
     /// refused sockets, in every mode, with [`RefusalKind::ResolverSocket`]
     /// (see [`Tree::refuse`]): the call is skipped with `ECONNREFUSED`, nothing
     /// is killed, and no connection is recorded. Return `Err` for a refused
-    /// call. A request with no refused socket makes this check nothing.
+    /// call. A request with no refused socket, as every request of a build and
+    /// of `kizz run` is, makes this check nothing.
     fn check_resolver_socket(
         &mut self,
         pid: pid_t,

@@ -10,9 +10,9 @@
 //! is a server it asked; a client that emulates Go's pure resolver, with a
 //! connected UDP socket and `write` and `read`; DNS over TCP after a truncated
 //! answer over UDP; the alias, SVCB-hint and CNAME cases of a listed name; a
-//! resolver bypass to `8.8.8.8:53`; the variables that leave the resolver sockets
-//! alone; an IPv6 nameserver without `::1`; the step key, which no DNS server,
-//! list or variable changes; and two parallel builds on one cache.
+//! resolver bypass to `8.8.8.8:53`; `kizz execute`'s refusal of the resolver
+//! sockets; an IPv6 nameserver without `::1`; the step key, which no DNS server
+//! or list changes; and two parallel builds on one cache.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
 //! `kizz` a cache in another, with an environment that holds only
@@ -1197,13 +1197,11 @@ fn refused_resolver_sockets(report: &str) -> TestResult<Vec<String>> {
         .collect())
 }
 
-/// D6 through `kizz execute`: a command's `connect` to the socket of
-/// `systemd-resolved` and to that of `nscd` is refused softly, and the report
-/// lists both; with `KIZZ_ALLOW_NSS_RESOLVE` set, only that of `nscd` is
-/// refused; with `KIZZ_ALLOW_NSCD_SOCKETS` set, only that of `systemd-resolved`;
-/// with both, neither. The command ends normally each time.
+/// Q1 through `kizz execute`: a command's `connect` to the socket of
+/// `systemd-resolved` and to that of `nscd` is refused softly, always, and the
+/// report lists both as `resolver_socket` refusals. The command ends normally.
 #[test]
-fn each_variable_leaves_its_resolver_socket_alone() -> TestResult {
+fn kizz_execute_refuses_both_resolver_sockets() -> TestResult {
     let (port, _) = upstream()?;
     let cache = tempfile::tempdir()?;
     let project = Project::new(port, cache.path())?;
@@ -1211,41 +1209,31 @@ fn each_variable_leaves_its_resolver_socket_alone() -> TestResult {
     let helper = helper
         .to_str()
         .ok_or("the test executable's path is not UTF-8")?;
-    let resolve = "/run/systemd/resolve/io.systemd.Resolve";
-    let nscd = "/run/nscd/socket";
-    for (variables, refused) in [
-        (&[][..], &[nscd, resolve][..]),
-        (&[("KIZZ_ALLOW_NSS_RESOLVE", "1")][..], &[nscd][..]),
-        (&[("KIZZ_ALLOW_NSCD_SOCKETS", "1")][..], &[resolve][..]),
-        (
-            &[
-                ("KIZZ_ALLOW_NSS_RESOLVE", "1"),
-                ("KIZZ_ALLOW_NSCD_SOCKETS", "1"),
-            ][..],
-            &[][..],
-        ),
-    ] {
-        let mut variables = variables.to_vec();
-        variables.push((HELPER_VARIABLE, "sockets"));
-        let run = project.kizz(
-            &[
-                "execute",
-                "--json",
-                "--output=report.json",
-                "--",
-                helper,
-                "helper_process",
-                "--exact",
-                "--test-threads=1",
-            ],
-            &variables,
-        )?;
-        assert_eq!(run.status, Some(0), "{variables:?}: {run:?}");
-        let report = fs::read_to_string(project.root.join("report.json"))?;
-        let mut found = refused_resolver_sockets(&report)?;
-        found.sort_unstable();
-        assert_eq!(found, refused, "{variables:?}: {report}");
-    }
+    let run = project.kizz(
+        &[
+            "execute",
+            "--json",
+            "--output=report.json",
+            "--",
+            helper,
+            "helper_process",
+            "--exact",
+            "--test-threads=1",
+        ],
+        &[(HELPER_VARIABLE, "sockets")],
+    )?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let report = fs::read_to_string(project.root.join("report.json"))?;
+    let mut found = refused_resolver_sockets(&report)?;
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "/run/nscd/socket",
+            "/run/systemd/resolve/io.systemd.Resolve"
+        ],
+        "{report}"
+    );
     Ok(())
 }
 
@@ -1304,9 +1292,8 @@ fn an_ipv6_nameserver_without_ipv6_loopback_moves_to_the_next_server() -> TestRe
 /// D8 and I1: DNS is in neither the step key nor the cache check. A step whose
 /// list names `svc.kizz.test`, when `listed.txt` exists, looks it up and runs;
 /// then the same build is a cache hit, which asks the upstream server nothing,
-/// with another `resolv.conf` nameserver, with `KIZZ_DNS_SERVERS`, with a list
-/// that no longer names the name, and with each of `KIZZ_ALLOW_NSS_RESOLVE` and
-/// `KIZZ_ALLOW_NSCD_SOCKETS`.
+/// with another `resolv.conf` nameserver, with `KIZZ_DNS_SERVERS`, and with a
+/// list that no longer names the name.
 #[test]
 fn no_dns_server_list_or_variable_changes_the_step_key() -> TestResult {
     let (port, queries) = upstream()?;
@@ -1338,21 +1325,13 @@ fn no_dns_server_list_or_variable_changes_the_step_key() -> TestResult {
     let other = project.root.join("other-resolv.conf");
     fs::write(&other, "nameserver 127.0.0.9\n")?;
     let other = format!("1:{}", other.display());
-    let cases: [(&str, Vec<(&str, &str)>); 5] = [
+    let cases: [(&str, Vec<(&str, &str)>); 3] = [
         ("another nameserver", vec![(
             "KIZZ_TEST_RESOLV_CONF",
             other.as_str(),
         )]),
         ("KIZZ_DNS_SERVERS", vec![("KIZZ_DNS_SERVERS", "127.0.0.9")]),
         ("another list", Vec::new()),
-        ("KIZZ_ALLOW_NSS_RESOLVE", vec![(
-            "KIZZ_ALLOW_NSS_RESOLVE",
-            "1",
-        )]),
-        ("KIZZ_ALLOW_NSCD_SOCKETS", vec![(
-            "KIZZ_ALLOW_NSCD_SOCKETS",
-            "1",
-        )]),
     ];
     for (case, variables) in cases {
         if case == "another list" {

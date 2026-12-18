@@ -201,10 +201,7 @@ use thiserror::Error;
 use crate::{
     cells,
     check::{Checked, check_with_ignores},
-    dns::{
-        CommandDecider, CommandRedirect, DnsServers, LookupOutcome, command_decider_redirect,
-        resolver_sockets,
-    },
+    dns::{CommandDecider, CommandRedirect, DnsServers, LookupOutcome, command_decider_redirect},
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
@@ -485,10 +482,6 @@ pub struct Engine<'a> {
     /// of the extra DNS servers, which every command may ask: none unless
     /// [`Engine::with_dns_endpoints`] gives them, so that no DNS is intercepted.
     dns: Option<(&'a dyn EndpointFactory, Vec<IpAddr>)>,
-    /// The Unix sockets of resolver services to which the tracer refuses each
-    /// traced command's `connect` softly: those of [`resolver_sockets`] with
-    /// neither allowed, unless [`Engine::with_refused_sockets`] gives others.
-    refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// The resolvers of an engine that was given none.
@@ -656,7 +649,6 @@ impl<'a> Engine<'a> {
             system_nameservers: &NO_NAMESERVERS,
             nameservers: OnceLock::new(),
             dns: None,
-            refused_sockets: resolver_sockets(false, false),
         }
     }
 
@@ -716,19 +708,6 @@ impl<'a> Engine<'a> {
         extra_servers: Vec<IpAddr>,
     ) -> Self {
         self.dns = Some((endpoints, extra_servers));
-        self
-    }
-
-    /// The engine, whose traced commands have their `connect` to the Unix
-    /// sockets `sockets` refused softly, in every mode, instead of those of
-    /// [`resolver_sockets`] with neither allowed. The set is never stored or
-    /// hashed into a step key or the cache check.
-    #[must_use]
-    pub fn with_refused_sockets(
-        mut self,
-        sockets: BTreeSet<AbsolutePath>,
-    ) -> Self {
-        self.refused_sockets = sockets;
         self
     }
 
@@ -2964,9 +2943,6 @@ impl TaskSteps<'_> {
             request.dns = redirect
                 .clone()
                 .map(|redirect| -> Arc<dyn DnsRedirect> { redirect });
-            request
-                .refused_sockets
-                .clone_from(&self.engine.refused_sockets);
             request.sockets = step.sockets.access();
         }
         let started = Instant::now();

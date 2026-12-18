@@ -98,7 +98,9 @@ pub struct ExecuteRequest {
     /// The caller's working directory, which is the program's.
     pub cwd: AbsolutePath,
     /// The Unix sockets of resolver services to which the tracer refuses the
-    /// command's `connect` softly ([`crate::resolver_sockets`]); never stored.
+    /// command's `connect` softly: `kizz execute` always fills it with
+    /// [`crate::resolver_sockets`], and no variable changes it. Only `kizz
+    /// execute` refuses these sockets; never stored.
     pub refused_sockets: BTreeSet<AbsolutePath>,
 }
 

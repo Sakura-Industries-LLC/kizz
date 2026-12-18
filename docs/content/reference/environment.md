@@ -19,8 +19,6 @@ This page covers the variables that kizz itself reads, not those that a task giv
 * `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
   together with whether standard output is a terminal.
 * `KIZZ_DNS_SERVERS` adds DNS servers for kizz's own name lookups in `kizz build` and `kizz run`.
-* `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` let traced commands reach the sockets of `systemd-resolved` and `nscd`,
-  which kizz refuses by default.
 * `KIZZ_CACHE_TIMINGS` makes `kizz build` and `kizz run` print how long their clone of the cache and its merge took.
 * The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
 * `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`, `KIZZ_TEST_FAULT`,
@@ -368,33 +366,6 @@ DNS server settings are not part of step keys, so changing them does not invalid
 ```sh
 KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
 ```
-
-## `KIZZ_ALLOW_NSS_RESOLVE`
-
-Set to any non-empty value to allow traced commands
-(`kizz build`, `kizz run`, and `kizz execute`)
-to connect to the `systemd-resolved` Unix socket
-(`/run/systemd/resolve/io.systemd.Resolve` and `/var/run/systemd/resolve/io.systemd.Resolve`).
-Unset by default (an empty value counts as unset).
-
-By default, kizz soft-refuses connections to that socket with `ECONNREFUSED` across all `network` modes without stopping the command
-or recording a connection.
-This causes glibc's `nss-resolve` module to fall back to `/etc/hosts` and plain DNS on port 53,
-where kizz intercepts and enforces queries against the step's `network` rules.
-When this variable is set, `systemd-resolved` lookups bypass DNS interception and rely only on the addresses kizz pre-resolved
-for the step's allow-list before the command started.
-Not part of any step key, so changing it does not invalidate cached steps.
-
-## `KIZZ_ALLOW_NSCD_SOCKETS`
-
-Set to any non-empty value to allow traced commands to connect to the `nscd` Unix sockets
-(`/run/nscd/socket` and `/var/run/nscd/socket`).
-Unset by default (an empty value counts as unset).
-
-Works identically to [`KIZZ_ALLOW_NSS_RESOLVE`](@/reference/environment.md#kizz-allow-nss-resolve):
-by default kizz soft-refuses `nscd` socket connections with `ECONNREFUSED` so glibc falls back to `/etc/hosts`
-and plain DNS on port 53.
-Setting this variable lets `nscd` lookups bypass DNS interception and is not part of any step key.
 
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 

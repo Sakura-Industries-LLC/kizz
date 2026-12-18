@@ -48,7 +48,7 @@
       Calls that would bypass port-53 interception:
       #v(4pt)
       • Port 853 (DNS over TLS / QUIC) \
-      • `systemd-resolved` and `nscd` Unix sockets
+      • Unix sockets that `sockets` does not allow, such as those of `systemd-resolved` and `nscd` (which `execute` always refuses)
       #v(4pt)
       Returns `ECONNREFUSED` without killing the command, so glibc falls back to plain DNS on port 53.
     ],

@@ -2981,39 +2981,55 @@ fn a_socket_that_the_command_bound_itself_is_allowed() -> TestResult {
     Ok(())
 }
 
-/// `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` are in no step key: a
-/// build with both set after a build without them is a cache hit, and so is a
-/// build without them after one with them.
+/// A build has no special case for the resolver sockets: with `sockets` unset, a
+/// `connect` to `resolve.sock`, which stands in for the socket of
+/// `systemd-resolved`, is refused softly as any Unix socket is, with the kind
+/// `Unix socket not allowed`, under `network` `False`, a list and `True`; and
+/// `sockets = [that path]` lets it connect.
 #[test]
-fn the_resolver_socket_variables_keep_the_step_key() -> TestResult {
-    let project = Project::new()?;
-    project.kizz_md("", &[("Fine", "run(\"true\")")])?;
-    let build = |allowed: bool| -> TestResult<Run> {
-        let mut command = project.command("", &["build", "ci"]);
-        if allowed {
-            command
-                .env("KIZZ_ALLOW_NSS_RESOLVE", "1")
-                .env("KIZZ_ALLOW_NSCD_SOCKETS", "1");
-        }
-        let output = command.output()?;
-        Ok(Run {
-            status: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    };
-    let cached = text(&[
-        "ok: 1 task unchanged",
-        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-    ]);
-    let first = build(false)?;
-    assert_eq!(first.status, Some(0), "{first:?}");
-    let with = build(true)?;
-    assert_eq!(with.status, Some(0), "{with:?}");
-    assert_eq!(untimed(&with), cached, "{with:?}");
-    let without = build(false)?;
-    assert_eq!(without.status, Some(0), "{without:?}");
-    assert_eq!(untimed(&without), cached, "{without:?}");
+fn a_resolver_socket_is_refused_in_a_build_like_any_other() -> TestResult {
+    for network in ["False", "[\"TCP:127.0.0.1:9\"]", "True"] {
+        let project = Project::new()?;
+        let listeners = unix_client(&project, &["resolve.sock"])?;
+        let [listener] = listeners.as_slice() else {
+            return Err("expected one listener".into());
+        };
+        project.kizz_md("", &[(
+            "Connect",
+            &format!("run(\"./client\", \"resolve.sock\", expect = [1], network = {network})"),
+        )])?;
+        let refused = project.run("", &["--verbose", "build", "ci"])?;
+        assert_eq!(refused.status, Some(0), "{network}: {refused:?}");
+        let shown = untimed(&refused);
+        assert!(
+            shown.contains(&refused_line(&project, "resolve.sock")),
+            "{network}: {refused:?}"
+        );
+        assert!(!shown.contains("resolver socket"), "{network}: {refused:?}");
+        assert!(
+            !accepted(listener)?,
+            "{network}: the listener accepted a connection"
+        );
+
+        let path = project.root.join("resolve.sock").display().to_string();
+        project.kizz_md("", &[(
+            "Connect",
+            &format!(
+                "run(\"./client\", \"resolve.sock\", \"resolve.sock\", expect = [0], network = \
+                 {network}, sockets = [\"{path}\"])"
+            ),
+        )])?;
+        let allowed = project.run("", &["--verbose", "build", "ci"])?;
+        assert_eq!(allowed.status, Some(0), "{network}: {allowed:?}");
+        assert!(
+            !untimed(&allowed).contains("refused softly"),
+            "{network}: {allowed:?}"
+        );
+        assert!(
+            accepted(listener)?,
+            "{network}: the listener accepted nothing"
+        );
+    }
     Ok(())
 }
 

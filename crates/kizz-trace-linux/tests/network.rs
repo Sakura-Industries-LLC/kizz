@@ -2189,12 +2189,13 @@ fn a_unix_socket_connect_is_recorded_and_not_denied() {
     accepted.read_to_end(&mut nothing).unwrap();
 }
 
-/// A `connect` to a Unix socket whose path is in the request's refused sockets
-/// gets `ECONNREFUSED` under `False`, a list and `True`, and the command goes
-/// on and exits normally: the listener accepts nothing, and the result has the
-/// soft refusal, no connection and no denial.
+/// A `connect` to a Unix socket whose path is in the request's refused sockets,
+/// which only the request of `kizz execute` fills, gets `ECONNREFUSED` under
+/// `False`, a list and `True`, and the command goes on and exits normally: the
+/// listener accepts nothing, and the result has the soft refusal of the kind
+/// `ResolverSocket`, no connection and no denial.
 #[test]
-fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
+fn a_connect_to_a_refused_socket_of_the_request_is_refused_softly() {
     for (mode, network) in every_mode() {
         let workspace = Workspace::new().unwrap();
         fs::write(workspace.path("data.txt"), b"data").unwrap();
@@ -2232,9 +2233,10 @@ fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
 
 /// The same `connect` to a Unix socket whose path is not in the request's
 /// refused sockets reaches the listener and is recorded, in every mode, with
-/// no soft refusal and no denial.
+/// no soft refusal and no denial, as `kizz execute` allows and records every
+/// socket but the resolver sockets.
 #[test]
-fn a_connect_to_another_socket_is_not_refused_in_any_mode() {
+fn a_connect_to_a_socket_that_the_request_does_not_refuse_connects() {
     for (mode, network) in every_mode() {
         let workspace = Workspace::new().unwrap();
         fs::write(workspace.path("data.txt"), b"data").unwrap();

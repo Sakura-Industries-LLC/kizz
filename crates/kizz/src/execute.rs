@@ -128,12 +128,7 @@ pub(crate) fn run(
             return ExitCode::from(USAGE_ERROR);
         },
     };
-    let request = ExecuteRequest {
-        args: program,
-        env: std::env::vars_os().collect(),
-        cwd,
-        refused_sockets: crate::environment::refused_sockets_from_environment(),
-    };
+    let request = request(program, std::env::vars_os().collect(), cwd);
     let executed = traced(request, resolvers);
     if let Some(message) = failure(&executed.outcome) {
         ui::print_error(&message);
@@ -170,6 +165,23 @@ fn working_directory() -> Result<AbsolutePath, String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
     AbsolutePath::new(cwd).map_err(|error| format!("cannot use the current directory: {error}"))
+}
+
+/// The request of `kizz execute` for `program`, with the environment `env` and
+/// the working directory `cwd`. It always refuses the four sockets of
+/// `systemd-resolved` and `nscd` ([`kizz_core::resolver_sockets`]); no variable
+/// of the environment changes that.
+fn request(
+    program: Vec<OsString>,
+    env: std::collections::BTreeMap<OsString, OsString>,
+    cwd: AbsolutePath,
+) -> ExecuteRequest {
+    ExecuteRequest {
+        args: program,
+        env,
+        cwd,
+        refused_sockets: kizz_core::resolver_sockets(),
+    }
 }
 
 /// The absolute path of `output`, relative to `cwd` when it is relative, once it is
@@ -391,7 +403,7 @@ mod tests {
         process::Command,
     };
 
-    use super::{checked_output, replace};
+    use super::{checked_output, replace, request};
 
     /// The names in `dir`, sorted.
     fn names(dir: &Path) -> Vec<OsString> {
@@ -558,5 +570,29 @@ mod tests {
         assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing.txt"));
         assert!(!dir.path().join("missing.txt").exists());
         assert_eq!(names(dir.path()), vec![OsString::from("report.txt")]);
+    }
+
+    /// The request that the command line builds refuses exactly the four
+    /// resolver sockets, whatever the environment that it passes on holds.
+    #[test]
+    fn the_request_refuses_exactly_the_four_resolver_sockets() {
+        let cwd = kizz_trace::AbsolutePath::new(std::env::temp_dir()).unwrap();
+        let env = [(OsString::from("KIZZ_ALLOW_ANY"), OsString::from("1"))]
+            .into_iter()
+            .collect();
+        let request = request(vec![OsString::from("true")], env, cwd);
+        let mut paths: Vec<String> = request
+            .refused_sockets
+            .iter()
+            .map(|path| path.as_path().display().to_string())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [
+            "/run/nscd/socket",
+            "/run/systemd/resolve/io.systemd.Resolve",
+            "/var/run/nscd/socket",
+            "/var/run/systemd/resolve/io.systemd.Resolve",
+        ]);
+        assert_eq!(request.refused_sockets, kizz_core::resolver_sockets());
     }
 }
