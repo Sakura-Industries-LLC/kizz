@@ -74,18 +74,18 @@ impl Project {
     }
 
     /// Write the `kizz.md` of the directory `dir` with one task of target `ci` for
-    /// each name and command of `tasks`, each command run with `sh -c`.
+    /// each name and arguments of `tasks`: the arguments are the Starlark text of the
+    /// task's one `run()` call.
     fn kizz_md(
         &self,
         dir: &str,
         tasks: &[(&str, &str)],
     ) -> TestResult {
         let mut content = String::new();
-        for &(name, command) in tasks {
+        for &(name, arguments) in tasks {
             write!(
                 content,
-                "# {name}\n\n```starlark {name} tags=[ci] runnable\nenv.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \
-                 {command:?})\n```\n\n"
+                "# {name}\n\n```starlark {name} tags=[ci] runnable\nenv.inherit(\"PATH\")\nrun({arguments})\n```\n\n"
             )?;
         }
         self.write(&format!("{dir}/kizz.md"), &content)
@@ -173,12 +173,21 @@ fn succeeded(
     )
 }
 
+/// The Starlark arguments of a `run()` call of `sh -c` with `script`, the writer
+/// a test needs, with its reason.
+fn shell(script: &str) -> String {
+    format!(
+        "\"sh\", \"-c\", {script:?}, inline_shell_reason = \"never-a-dependency test: the shell script is the step \
+         under test or the simplest stand-in for one\""
+    )
+}
+
 /// The tasks that list the directory where kizz runs, probe its `.kizz.json`, and
 /// read it.
 const TOUCHING: [(&str, &str); 3] = [
-    ("list", "ls -a"),
-    ("probe", "test -e .kizz.json; true"),
-    ("read", "cat .kizz.json 2>/dev/null; true"),
+    ("list", r#""ls", "-a""#),
+    ("probe", r#""test", "-e", ".kizz.json", expect = [0, 1]"#),
+    ("read", r#""cat", ".kizz.json", expect = [0, 1]"#),
 ];
 
 /// A step that lists the directory where kizz runs, one that probes its
@@ -214,10 +223,11 @@ fn touching_the_run_directory_file_stays_cached() -> TestResult {
 #[test]
 fn the_build_after_the_file_is_created_runs_nothing() -> TestResult {
     let project = Project::new()?;
+    let generate = shell("echo made > out.txt");
     project.kizz_md("", &[
-        ("test", "cat out.txt"),
-        ("generate", "echo made > out.txt"),
-        ("list", "ls -a"),
+        ("test", r#""cat", "out.txt""#),
+        ("generate", &generate),
+        ("list", r#""ls", "-a""#),
     ])?;
     project.build("")?;
     assert!(project.root.join(".kizz.json").exists());
@@ -247,9 +257,10 @@ fn last_pass_that_ran(stdout: &str) -> TestResult<u64> {
 #[test]
 fn a_write_of_the_file_makes_no_last_writer_and_no_edge() -> TestResult {
     let project = Project::new()?;
+    let write = shell("echo '{\"$format\": 1}' > .kizz.json");
     project.kizz_md("", &[
-        ("read", "cat .kizz.json 2>/dev/null; true"),
-        ("write", "echo '{\"$format\": 1}' > .kizz.json"),
+        ("read", r#""cat", ".kizz.json", expect = [0, 1]"#),
+        ("write", &write),
     ])?;
     let first = project.run("", &["build", "--json", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
@@ -282,13 +293,16 @@ fn a_write_of_the_file_makes_no_last_writer_and_no_edge() -> TestResult {
 fn a_subdirectory_file_is_an_ordinary_file() -> TestResult {
     let project = Project::new()?;
     project.write("sub/keep", "")?;
-    project.kizz_md("", &[("read", "cat sub/.kizz.json 2>/dev/null; true")])?;
+    project.kizz_md("", &[(
+        "read",
+        r#""cat", "sub/.kizz.json", expect = [0, 1]"#,
+    )])?;
     project.write("sub/.kizz.json", "one")?;
     assert_eq!(project.build("")?, succeeded(1, 1));
     project.write("sub/.kizz.json", "two")?;
     assert_eq!(project.build("")?, succeeded(1, 1));
 
-    project.kizz_md("", &[("list", "ls -a sub")])?;
+    project.kizz_md("", &[("list", r#""ls", "-a", "sub""#)])?;
     assert_eq!(project.build("")?, succeeded(1, 1));
     project.remove("sub/.kizz.json")?;
     assert_eq!(project.build("")?, succeeded(1, 1));
@@ -304,8 +318,8 @@ fn a_subdirectory_file_is_an_ordinary_file() -> TestResult {
 fn the_run_directory_decides_which_file_is_ignored() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("sub", &[
-        ("list", "ls -a"),
-        ("parent", "cat ../.kizz.json 2>/dev/null; true"),
+        ("list", r#""ls", "-a""#),
+        ("parent", r#""cat", "../.kizz.json", expect = [0, 1]"#),
     ])?;
     assert_eq!(project.build("sub")?, succeeded(2, 2));
     project.write("sub/.kizz.json", "{\"$format\": 1}")?;

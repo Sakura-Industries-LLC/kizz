@@ -58,7 +58,8 @@ const KIZZ_MD: &str = concat!(
     "env.inherit(\"PATH\")\n",
     "print(\"from the program\")\n",
     "print(\"debugging\", debug = True)\n",
-    "run(\"sh\", \"-c\", \"echo streamed; echo also >&2\", stream = True)\n",
+    "run(\"sh\", \"-c\", \"echo streamed; echo also >&2\", stream = True, inline_shell_reason = \
+     \"closed output test: the shell script is the step under test or the simplest stand-in for one\")\n",
     "```\n",
 );
 

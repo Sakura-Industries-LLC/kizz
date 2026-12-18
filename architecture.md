@@ -573,9 +573,9 @@ Each failure is one block:
 
 ```text
 ━━ FAIL lint  kizz.md:180  pass 2  step 2 ━━
-command: sh -c exit 3
+command: cargo clippy --all-targets
 cwd: .
-exit: 3 (expect accepts 0)
+exit: 101 (expect accepts 0)
 looked for and did not find:
   `target/x`
   `Cargo.toml.orig`

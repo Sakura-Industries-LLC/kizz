@@ -465,7 +465,8 @@ fn a_step_connects_through_the_helpers_block_rules() -> TestResult {
             &format!(
                 "meta = github_meta(\"build/meta.json\", url = \"{}\")\nrun(\"bash\", \"-c\", \
                  \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = github_rules(meta, \
-                 [\"{key}\"], port = {port}), expect = [0])",
+                 [\"{key}\"], port = {port}), expect = [0], inline_shell_reason = \"stdlib test: the \
+                 shell script is the step under test or the simplest stand-in for one\")",
                 server.url()
             ),
         )])?;
@@ -627,7 +628,8 @@ fn changed_ranges_rerun_no_cached_command() -> TestResult {
         &format!(
             "meta = github_meta(\"build/meta.json\", url = \"{}\", ttl = 0)\nrun(\"sh\", \"-c\", \
              \"echo ran >> {runs_text}\", network = github_rules(meta, [\"git\"], port = 22), \
-             expect = [0])",
+             expect = [0], inline_shell_reason = \"stdlib test: the shell script is the step under \
+             test or the simplest stand-in for one\")",
             server.url()
         ),
     )])?;

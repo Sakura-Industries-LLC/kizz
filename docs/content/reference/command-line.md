@@ -584,9 +584,9 @@ Each task failing then has one block:
 
 ```text
 ━━ FAIL lint  kizz.md:180  pass 2  step 2 ━━
-command: sh -c exit 3
+command: cargo clippy --all-targets
 cwd: .
-exit: 3 (expect accepts 0)
+exit: 101 (expect accepts 0)
 looked for and did not find:
   `target/x`
   `Cargo.toml.orig`
@@ -594,7 +594,7 @@ print: lint: starting
 output:
   … last 40 of 212 lines; full output: kizz why kizz.md:180
   <the last 40 lines>
-error: run(): command `sh -c exit 3`: exit code 3, which `expect` does not accept
+error: run(): command `cargo clippy --all-targets`: exit code 101, which `expect` does not accept
   <where the error is, and the Starlark stack>
 ```
 
@@ -626,8 +626,8 @@ and where the `run()` call is:
 
 ```text
 ━━ FAIL download  kizz.md:3  step 1 ━━
-command: bash -c exec 3<>/dev/tcp/127.0.0.1/9
-error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/bash (process 845362): not allowed
+command: curl http://127.0.0.1:9/
+error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 845362): not allowed
   the step's network rules: network=False
    --> kizz.md:5:1
   <the Starlark stack>
@@ -1698,7 +1698,8 @@ With this task:
 
 ```starlark name=talk interactive=true
 env.inherit("PATH")
-run("sh", "-c", 'printf "name? "; read n; echo "hello, $n"', interactive = True, expect = [0])
+run("sh", "-c", 'printf "name? "; read n; echo "hello, $n"', interactive = True, expect = [0],
+    inline_shell_reason = "an example prompt, which no installed program provides")
 ```
 ````
 
@@ -1762,10 +1763,10 @@ prints the failure with the denial and the step's network rules at once, and the
 the summary line is `run failed`, and kizz exits with 1:
 
 ```text
-run `bash -c exec 3<>/dev/tcp/127.0.0.1/9` (step 1): never run: there is no record for this step
+run `curl http://127.0.0.1:9/` (step 1): never run: there is no record for this step
 error: kizz.md:3 (Download) failed:
   <the Starlark stack>
-  error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/bash (process 845401): not allowed
+  error: run(): network call denied: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 845401): not allowed
   the step's network rules: network=False
    --> kizz.md:5:1
 error: the run stopped at a denied network call: it started nothing new, and the denied run was not recorded

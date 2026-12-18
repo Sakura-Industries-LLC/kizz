@@ -477,8 +477,7 @@ fn the_build_output_has_no_tagged_lines() -> TestResult {
             block(
                 "Make",
                 &format!(
-                    "fetch(\"{url}\", \"build/\")\nrun(\"sh\", \"-c\", \"cat build/input.txt > \
-                     made.txt\")"
+                    "fetch(\"{url}\", \"build/\")\nrun(\"cp\", \"build/input.txt\", \"made.txt\")"
                 )
             )
         ),

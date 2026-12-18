@@ -827,21 +827,21 @@ The exit codes that are acceptable, so that any other exit fails the task.
 
 ```text
 ━━ FAIL Expect  kizz.md:33  step 1 ━━
-command: sh -c echo oops; exit 2
+command: grep oops log.txt
 cwd: .
-exit: 2 (expect accepts 0 or 1)
+exit: 0 (expect accepts 1)
 stdout:
   oops
 stderr: none
-error: run(): command `sh -c echo oops; exit 2`: exit code 2, which `expect` does not accept
+error: run(): command `grep oops log.txt`: exit code 0, which `expect` does not accept
     --> kizz.md:35:1
      |
-  35 | run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
-     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  35 | run("grep", "oops", "log.txt", expect = [1])
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
      |
   Traceback (most recent call last):
     * kizz.md:35, in <module>
-        run("sh", "-c", "echo oops; exit 2", expect = [0, 1])
+        run("grep", "oops", "log.txt", expect = [1])
 ```
 
   A command killed by a signal shows `signal:` and the signal's name in place of `exit:`.

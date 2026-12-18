@@ -286,7 +286,7 @@ fn one_task(
 
 /// A task that creates `started` and then blocks reading `fifo` until the test
 /// writes it.
-const HOLD: &str = "run(\"sh\", \"-c\", \": > started; cat fifo\")";
+const HOLD: &str = "run(\"sh\", \"-c\", \": > started; cat fifo\", inline_shell_reason = \"clones test: the shell script is the step under test or the simplest stand-in for one\")";
 
 /// A task whose one command prints `quick`.
 const QUICK: &str = "run(\"echo\", \"quick\")";
@@ -377,7 +377,7 @@ fn a_second_build_of_the_same_project_sees_the_records_of_the_cache() -> TestRes
 /// A task whose first command prints `first` and whose second creates `started`
 /// and then waits for `go`, at most 30 seconds.
 const FIRST_THEN_WAIT: &str = "run(\"echo\", \"first\")\nrun(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 300 ]; do \
-     sleep 0.1; i=$((i + 1)); done\")";
+     sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"clones test: the shell script is the step under test or the simplest stand-in for one\")";
 
 /// A build interrupted with Ctrl-C exits with status 130, and the step that
 /// finished before the interrupt is cached in the next build.
@@ -759,7 +759,7 @@ fn a_denied_build_beside_a_running_allowed_build_on_one_cache() -> TestResult {
         "hold",
         &format!(
             "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{allowed_port}; : > started; \
-             cat fifo\", network = {rules}, expect = [0])"
+             cat fifo\", network = {rules}, expect = [0], inline_shell_reason = \"clones test: the shell script is the step under test or the simplest stand-in for one\")"
         ),
     ))?;
     make_fifo(&holder.root.join("fifo"))?;
@@ -769,10 +769,13 @@ fn a_denied_build_beside_a_running_allowed_build_on_one_cache() -> TestResult {
             "connect",
             &format!(
                 "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{refused_port}\", network = \
-                 {rules}, expect = [0])"
+                 {rules}, expect = [0], inline_shell_reason = \"clones test: the shell script is the step under test or the simplest stand-in for one\")"
             )
         ),
-        one_task("marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")")
+        one_task(
+            "marker",
+            "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \"clones test: the shell script is the step under test or the simplest stand-in for one\")"
+        )
     ))?;
 
     let held = network_build(&holder, &cache)?.spawn()?;
@@ -854,7 +857,7 @@ fn lookup_command(
         write!(bytes, "\\\\x{byte:02x}").unwrap_or_default();
     }
     format!(
-        "run(\"bash\", \"-c\", \"printf '{bytes}' > /dev/udp/127.0.0.1/53; {then}\", expect = [0])"
+        "run(\"bash\", \"-c\", \"printf '{bytes}' > /dev/udp/127.0.0.1/53; {then}\", expect = [0], inline_shell_reason = \"clones test: the shell script is the step under test or the simplest stand-in for one\")"
     )
 }
 

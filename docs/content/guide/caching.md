@@ -238,7 +238,7 @@ Its dependencies are still recorded, and if it rewrites files with the same cont
 
 ```text
 Upload  kizz.md:5  always  OK  0.4s
-  step 1  sh -c echo uploading  OK  0.4s
+  step 1  echo uploading  OK  0.4s
 ```
 
 ### timestamps

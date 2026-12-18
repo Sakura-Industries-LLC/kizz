@@ -88,12 +88,12 @@ const TALK: &str = r#"# Talk
 
 ```starlark talk interactive
 env.inherit("PATH")
-r = run("sh", "-c", 'test -t 0 -a -t 1 -a -t 2 || exit 7; printf "%s? " name; read n; echo "hello, $n"', interactive=True)
+r = run("sh", "-c", 'test -t 0 -a -t 1 -a -t 2 || exit 7; printf "%s? " name; read n; echo "hello, $n"', interactive=True, inline_shell_reason="interactive test: the shell script is the step under test or the simplest stand-in for one")
 if r.rc != 0:
     fail("the interactive command saw no terminal: " + str(r.rc))
 if r.stdout != "" or r.stderr != "":
     fail("the interactive command's output was captured")
-run("sh", "-c", "echo line >> log.txt")
+run("sh", "-c", "echo line >> log.txt", inline_shell_reason="interactive test: the shell script is the step under test or the simplest stand-in for one")
 run("cat", "data.txt")
 ```
 "#;
@@ -472,7 +472,7 @@ fn an_interactive_command_talks_on_the_terminal_and_runs_every_time() -> TestRes
 #[test]
 fn ctrl_c_goes_to_the_interactive_command_and_the_run_goes_on() -> TestResult {
     let project = Project::talk(
-        r#"run("sh", "-c", 'trap "echo cau""ght" INT; echo "rea""dy"; while :; do read line && break; done; echo "go""t $line"', interactive=True)
+        r#"run("sh", "-c", 'trap "echo cau""ght" INT; echo "rea""dy"; while :; do read line && break; done; echo "go""t $line"', interactive=True, inline_shell_reason="interactive test: the shell script is the step under test or the simplest stand-in for one")
 run("touch", "after")"#,
     )?;
     let mut session = Session::start(project.command(&["run", "talk"]), Input::Terminal)?;
@@ -496,7 +496,7 @@ run("touch", "after")"#,
 #[test]
 fn ctrl_c_that_kills_the_interactive_command_fails_its_expect() -> TestResult {
     let project = Project::talk(
-        r#"run("sh", "-c", 'echo "rea""dy"; read line', interactive=True, expect=[0])
+        r#"run("sh", "-c", 'echo "rea""dy"; read line', interactive=True, expect=[0], inline_shell_reason="interactive test: the shell script is the step under test or the simplest stand-in for one")
 run("touch", "after")"#,
     )?;
     let mut session = Session::start(project.command(&["run", "talk"]), Input::Terminal)?;
@@ -518,7 +518,7 @@ run("touch", "after")"#,
 #[test]
 fn sigterm_is_forwarded_once_and_ends_the_run() -> TestResult {
     let project = Project::talk(
-        r#"run("sh", "-c", 'trap "echo te""rm; exit 3" TERM; echo "rea""dy"; while :; do sleep 0.1; done', interactive=True)
+        r#"run("sh", "-c", 'trap "echo te""rm; exit 3" TERM; echo "rea""dy"; while :; do sleep 0.1; done', interactive=True, inline_shell_reason="interactive test: the shell script is the step under test or the simplest stand-in for one")
 run("touch", "after")"#,
     )?;
     let mut session = Session::start(project.command(&["run", "talk"]), Input::Terminal)?;
@@ -538,7 +538,7 @@ run("touch", "after")"#,
 #[test]
 fn ctrl_c_during_an_unmarked_command_interrupts_the_run() -> TestResult {
     let project = Project::talk(
-        r#"run("sh", "-c", 'echo "rea""dy"; sleep 30')
+        r#"run("sh", "-c", 'echo "rea""dy"; sleep 30', inline_shell_reason="interactive test: the shell script is the step under test or the simplest stand-in for one")
 run("touch", "after", interactive=True)"#,
     )?;
     let mut session = Session::start(project.command(&["run", "talk"]), Input::Terminal)?;

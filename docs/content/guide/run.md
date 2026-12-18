@@ -72,7 +72,8 @@ Asks for your name interactively.
 
 ```starlark talk interactive
 env.inherit("PATH")
-run("sh", "-c", 'printf "name? "; read n; echo "hello, $n"', interactive=True, expect=[0])
+run("sh", "-c", 'printf "name? "; read n; echo "hello, $n"', interactive=True, expect=[0],
+    inline_shell_reason="an example prompt, which no installed program provides")
 ```
 ````
 

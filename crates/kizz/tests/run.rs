@@ -62,7 +62,7 @@ const GREET: &str = "# Greet
 ```starlark greet runnable
 env.inherit(\"PATH\")
 run(\"echo\", \"args:\", *task.args)
-run(\"sh\", \"-c\", \"echo to-error >&2\")
+run(\"sh\", \"-c\", \"echo to-error >&2\", inline_shell_reason = \"run test: the shell script is the step under test or the simplest stand-in for one\")
 ```
 ";
 
@@ -557,7 +557,7 @@ fn an_interrupted_run_exits_with_130_and_leaves_no_lock_file() -> TestResult {
         "kizz.md",
         "Wait",
         "wait runnable",
-        "run(\"sh\", \"-c\", \"echo started; sleep 30\")",
+        "run(\"sh\", \"-c\", \"echo started; sleep 30\", inline_shell_reason = \"run test: the shell script is the step under test or the simplest stand-in for one\")",
     )?;
     let (child, before, lines) = project.start(&["run", "wait"])?;
     assert_eq!(before, [run_line(
@@ -968,8 +968,8 @@ fn run_output_of_a_denied_command_holds_the_denial() -> TestResult {
         "Connect",
         "connect runnable",
         &format!(
-            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", expect = [0])\nrun(\"sh\", \
-             \"-c\", \"echo made > marker.txt\")"
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", expect = [0], inline_shell_reason = \"run test: the shell script is the step under test or the simplest stand-in for one\")\nrun(\"sh\", \
+             \"-c\", \"echo made > marker.txt\", inline_shell_reason = \"run test: the shell script is the step under test or the simplest stand-in for one\")"
         ),
     )?;
     for (flags, name) in [
@@ -1101,7 +1101,7 @@ fn reports_show_the_protocol_of_a_checked_connection_only() -> TestResult {
             "kizz.md",
             "Connect",
             "connect runnable",
-            &format!("run(\"bash\", \"-c\", \"{script}\", network = [\"TCP:127.0.0.1:{port}\"])"),
+            &format!("run(\"bash\", \"-c\", \"{script}\", network = [\"TCP:127.0.0.1:{port}\"], inline_shell_reason = \"run test: the shell script is the step under test or the simplest stand-in for one\")"),
         )?;
         Ok(project)
     };
@@ -1258,7 +1258,7 @@ fn a_report_that_cannot_be_written_makes_a_successful_run_exit_with_2() -> TestR
         "kizz.md",
         "Fail",
         "fail runnable",
-        "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0], inline_shell_reason = \"run test: the shell script is the step under test or the simplest stand-in for one\")",
     )?;
     fs::create_dir(project.root.join("out"))?;
     let failed = project.run("", &["run", "--output=out/report.txt", "fail"])?;
@@ -1380,7 +1380,8 @@ fn untraced_commands_run_once_per_build_and_never_reuse_an_earlier_build() -> Te
         "untraced tags=[ci] runnable",
         r#"
 result = run("sh", "-c", "printf x >> counter; cat; printf error >&2; exit 7",
-    stdin = "input", untraced = True, expect = [7])
+    stdin = "input", untraced = True, expect = [7],
+    inline_shell_reason = "run test: the shell script is the step under test or the simplest stand-in for one")
 if result.stdout != "input" or result.stderr != "error" or result.rc != 7:
     fail("untraced result lost its streams or status")
 "#,
