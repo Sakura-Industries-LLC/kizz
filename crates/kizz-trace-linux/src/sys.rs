@@ -800,6 +800,38 @@ pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
     socket_option(socket, libc::SO_PROTOCOL)
 }
 
+/// The bytes of the local address of the socket `socket`, as `getsockname`
+/// gives them, as long as the kernel says they are: for a Unix socket, the path
+/// or abstract name that it is bound to.
+///
+/// # Errors
+///
+/// The error of `getsockname`, such as `ENOTSOCK` for a descriptor that is not
+/// a socket.
+pub(crate) fn local_name(socket: &OwnedFd) -> io::Result<Vec<u8>> {
+    // SAFETY: `sockaddr_storage` is plain data, for which zeros are valid.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let capacity = mem::size_of_val(&storage);
+    let mut length = libc::socklen_t::try_from(capacity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: `storage` is writable memory of `length` bytes, and `length` is
+    // writable too.
+    check(unsafe {
+        libc::getsockname(
+            socket.as_raw_fd(),
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut length,
+        )
+    })?;
+    let length = usize::try_from(length)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .min(capacity);
+    // SAFETY: `storage` is `capacity` initialized bytes, and `length` is at most
+    // that.
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const storage).cast::<u8>(), length) };
+    Ok(bytes.to_vec())
+}
+
 /// The `int` value of the option `option` at the level `SOL_SOCKET` of the
 /// socket `socket`, such as its protocol with `SO_PROTOCOL` or its family with
 /// `SO_DOMAIN`.
@@ -1752,6 +1784,34 @@ mod tests {
         assert_eq!(
             peer_address(&never).unwrap_err().raw_os_error(),
             Some(libc::ENOTCONN)
+        );
+    }
+
+    /// `local_name` gives the `struct sockaddr_un` of a bound Unix socket, with
+    /// its path, as the kernel holds it; the family alone for an unbound Unix
+    /// socket; and fails with `ENOTSOCK` for a descriptor that is not a socket,
+    /// which the tracer then cannot confirm and does not record.
+    #[test]
+    fn the_local_name_of_a_socket_is_read_and_a_file_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let bound = OwnedFd::from(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
+        let name = local_name(&bound).unwrap();
+        let mut expected = u16::try_from(libc::AF_UNIX).unwrap().to_ne_bytes().to_vec();
+        expected.extend(path.as_os_str().as_bytes());
+        expected.push(0);
+        assert_eq!(name, expected);
+
+        let unbound = OwnedFd::from(std::os::unix::net::UnixDatagram::unbound().unwrap());
+        assert_eq!(
+            local_name(&unbound).unwrap(),
+            u16::try_from(libc::AF_UNIX).unwrap().to_ne_bytes()
+        );
+
+        let file = OwnedFd::from(fs::File::create(dir.path().join("file")).unwrap());
+        assert_eq!(
+            local_name(&file).unwrap_err().raw_os_error(),
+            Some(libc::ENOTSOCK)
         );
     }
 }

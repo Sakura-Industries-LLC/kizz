@@ -4185,6 +4185,7 @@ fn text_and_json_carry_the_same_lookups_and_refusals() -> TestResult {
                     .map(|refusal| {
                         let kind = match string(member(refusal, "kind")?)? {
                             "resolver_socket" => "resolver socket",
+                            "unix_socket" => "Unix socket not allowed",
                             "encrypted_dns" => "encrypted DNS",
                             "no_endpoint" => "no DNS endpoint",
                             "memory_not_written" => "memory not written",

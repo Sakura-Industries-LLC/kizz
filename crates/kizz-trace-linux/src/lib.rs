@@ -64,12 +64,21 @@
 //! and destination. The check fails closed: such a call whose destination cannot
 //! be read in full, and a tracked or non-native call whose registers cannot be
 //! read, are denied too, with the reason that the destination could not be read.
-//! A Unix socket is otherwise only recorded, in every mode. With a DNS redirect
+//! A Unix socket is not governed by it. With a DNS redirect
 //! ([`kizz_trace::RunRequest::dns`]), in every mode, a call to port 53 is
 //! redirected to the command's DNS endpoint instead of being checked, and a call
 //! to port 853 and a `connect` to a refused Unix socket are refused softly with
-//! `ECONNREFUSED`, as the module `follow` describes. The untraced runner checks
-//! nothing.
+//! `ECONNREFUSED`, as the module `follow` describes.
+//!
+//! The request's [`kizz_trace::SocketAccess`] governs the Unix socket calls, in
+//! every network mode: a `connect`, `sendto`, `sendmsg` or `sendmmsg` to a Unix
+//! socket, by path or abstract name, that it does not allow, and that is not one
+//! that a process of the tree bound itself (as the kernel confirms at the exit
+//! of the `bind`, and for an abstract name in the same network namespace), is
+//! refused softly with `ECONNREFUSED`, with no denial and no kill, unless the
+//! refusal cannot be applied, which denies the call and kills the tree. With
+//! `AllowAll` the tracer only records them. The module `follow` states the
+//! limits. The untraced runner checks nothing.
 //!
 //! At the exit of a successful call that opens a regular file for reading or runs
 //! one, the tracer also notes the file's metadata as its first read, unless the
@@ -478,15 +487,7 @@ fn trace(
             move || watch(live, cancel, escalation, &done, patience),
         )
         .map_err(|error| not_started(&error))?;
-        let followed = follow::follow(
-            pid,
-            live,
-            escalation,
-            request.tree.then_some(request),
-            &request.network,
-            request.dns.clone(),
-            request.refused_sockets.clone(),
-        );
+        let followed = follow::follow(pid, live, escalation, request);
         drop(done_sender);
         // The watchdog only signals processes and wakes this thread; a live set
         // that it could not lock is the run's error.

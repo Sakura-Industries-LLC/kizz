@@ -191,7 +191,7 @@ use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
     EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
-    RunRequest, RunResult, SoftRefusal, Termination, TraceError, Tracer,
+    RunRequest, RunResult, SocketAccess, SoftRefusal, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
@@ -1813,6 +1813,7 @@ fn run_request(
         network,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     }
 }
 

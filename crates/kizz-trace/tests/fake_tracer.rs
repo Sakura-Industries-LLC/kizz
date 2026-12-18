@@ -25,7 +25,7 @@ use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, Cancellation, CaptureMode, CapturedOutput,
     Connection, Disk, EchoSink, ExtendedAttributes, FileSystem, FirstReads, Kernel, MachineState,
     Memory, NetworkAccess, OutputStream, ProcessTree, ResourceLimit, RunRequest, RunResult,
-    Termination, TraceError, Tracer,
+    SocketAccess, Termination, TraceError, Tracer,
 };
 
 /// The signal number the fake reports for a cancelled request.
@@ -285,6 +285,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

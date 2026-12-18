@@ -650,6 +650,7 @@ pub fn looked_up_hosts(
 const fn refusal_kind_name(kind: RefusalKind) -> &'static str {
     match kind {
         RefusalKind::ResolverSocket => "resolver_socket",
+        RefusalKind::UnixSocket => "unix_socket",
         RefusalKind::EncryptedDns => "encrypted_dns",
         RefusalKind::NoEndpoint => "no_endpoint",
         RefusalKind::MemoryNotWritten => "memory_not_written",

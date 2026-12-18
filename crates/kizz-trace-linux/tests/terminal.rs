@@ -38,7 +38,7 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, CapturedOutput, NetworkAccess, RunRequest, RunResult,
-    Signal, StdioEcho, Termination, TraceError, Tracer,
+    Signal, SocketAccess, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 use libc::c_int;
@@ -81,6 +81,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

@@ -636,7 +636,7 @@ mod tests {
         ffi::OsString,
     };
 
-    use kizz_trace::{AbsolutePath, AccessKind, CaptureMode, NetworkAccess};
+    use kizz_trace::{AbsolutePath, AccessKind, CaptureMode, NetworkAccess, SocketAccess};
 
     use super::*;
 
@@ -655,6 +655,7 @@ mod tests {
             network: NetworkAccess::AllowAll,
             dns: None,
             refused_sockets: BTreeSet::new(),
+            sockets: SocketAccess::AllowAll,
         }
     }
 

@@ -42,8 +42,8 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AccessKind, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    IncompleteReason, NetworkAccess, OutputStream, RunRequest, RunResult, Termination, TraceError,
-    Tracer,
+    IncompleteReason, NetworkAccess, OutputStream, RunRequest, RunResult, SocketAccess,
+    Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::{CANCEL_GRACE_PERIOD, LinuxTracer};
 
@@ -128,6 +128,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

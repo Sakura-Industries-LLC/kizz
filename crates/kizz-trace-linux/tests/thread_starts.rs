@@ -39,7 +39,7 @@ use kizz_threads::{
 };
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, OutputStream, RunRequest,
-    RunResult, TraceError, Tracer,
+    RunResult, SocketAccess, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -95,6 +95,7 @@ fn request(capture: CaptureMode) -> Outcome<RunRequest> {
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

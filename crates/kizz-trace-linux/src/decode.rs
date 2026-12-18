@@ -858,6 +858,16 @@ pub(crate) struct Call {
     /// thread's memory, with its bytes as the call gave them, in the same order:
     /// see [`Call::destination_bytes`].
     destination_bytes: Vec<DestinationBytes>,
+    /// The Unix socket, by path or abstract name, that a `bind` names: see
+    /// [`Call::bound`]. `None` for every other call, and for a `bind` of
+    /// another family or with no name.
+    bound: Option<Connection>,
+    /// The name that a `bind` of a Unix socket gave, as the kernel reads it, for
+    /// [`Call::bound_as`]. `None` whenever [`Call::bound`] has nothing.
+    bound_name: Option<SocketName>,
+    /// The socket descriptor that a `bind` of a Unix socket binds, its first
+    /// argument: see [`Call::bound_socket`].
+    bound_socket: c_int,
 }
 
 /// A socket address that a call names as an IPv4 or IPv6 destination: where it
@@ -1144,6 +1154,43 @@ impl Call {
             .filter(|connection| matches!(connection, Connection::Ip(..)) || !not_found)
             .cloned()
             .collect()
+    }
+
+    /// The Unix socket, by its normalized absolute path or its abstract name,
+    /// that the call bound, now that it returned `result`: only for a `bind`
+    /// that returned 0. A `bind` that failed, or whose result was never seen,
+    /// a `bind` with no name, for which the kernel picks an abstract name, and
+    /// every other call give `None`.
+    pub(crate) fn bound(
+        &self,
+        result: Option<i64>,
+    ) -> Option<&Connection> {
+        if result != Some(0) {
+            return None;
+        }
+        self.bound.as_ref()
+    }
+
+    /// The socket descriptor that a `bind` with a Unix socket name binds, as the
+    /// calling thread numbers it; meaningful only when [`Call::bound`] gives a
+    /// socket.
+    pub(crate) const fn bound_socket(&self) -> c_int {
+        self.bound_socket
+    }
+
+    /// Whether the socket address `kernel`, which `getsockname` gave for the
+    /// socket of a `bind` at its exit, names the Unix socket that the call named
+    /// at its entry: the same path bytes or the same abstract name. A name that
+    /// another thread wrote over the call's address after the loop read it, an
+    /// unnamed socket, another family and every call that bound nothing give
+    /// `false`.
+    pub(crate) fn bound_as(
+        &self,
+        kernel: &[u8],
+    ) -> bool {
+        self.bound_name
+            .as_ref()
+            .is_some_and(|entry| socket_name(kernel).as_ref() == Some(entry))
     }
 
     /// The `x86_64` name of the call, such as `connect`.
@@ -2313,9 +2360,11 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
             self.call.unspecified_family = true;
             return;
         }
-        let connection = match socket_name(bytes) {
+        let name = socket_name(bytes);
+        let connection = match &name {
             None => return,
             Some(SocketName::Ip(destination)) => {
+                let destination = *destination;
                 if connects {
                     self.call.destination_bytes.push(DestinationBytes {
                         destination,
@@ -2325,9 +2374,9 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
                 }
                 Connection::Ip(destination, None)
             },
-            Some(SocketName::Abstract(name)) => Connection::UnixAbstract(name),
+            Some(SocketName::Abstract(name)) => Connection::UnixAbstract(name.clone()),
             Some(SocketName::Path(path)) => {
-                let Some(resolved) = self.socket_path(&path, kinds) else {
+                let Some(resolved) = self.socket_path(path, kinds, connects) else {
                     return;
                 };
                 Connection::UnixPath(resolved)
@@ -2335,6 +2384,10 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
         };
         if connects {
             self.call.connections.push(connection);
+        } else if self.call.name == "bind" && !matches!(connection, Connection::Ip(..)) {
+            self.call.bound = Some(connection);
+            self.call.bound_name = name;
+            self.call.bound_socket = int(self.argument(0));
         }
     }
 
@@ -2353,18 +2406,27 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
     /// Record the Unix socket path `path` with `kinds`, resolved against the working
     /// directory when it is relative, as the kernel resolves it, and return it; or
     /// `None` when the working directory names no path, or cannot be read, which is
-    /// a problem.
+    /// a problem, and for a destination (`connects`) also an unread one, so that the
+    /// call is not let through without a judgement.
     fn socket_path(
         &mut self,
         path: &[u8],
         kinds: AccessKinds,
+        connects: bool,
     ) -> Option<AbsolutePath> {
         let resolved = if path.starts_with(b"/") {
             AbsolutePath::new(OsStr::from_bytes(path)).ok()
         } else {
             match self.base(libc::AT_FDCWD) {
-                Ok(base) => base.map(|base| base.join(OsStr::from_bytes(path))),
+                Ok(Some(base)) => Some(base.join(OsStr::from_bytes(path))),
+                Ok(None) => {
+                    let problem =
+                        "the working directory of a relative Unix socket path names no path";
+                    self.unread_destination(connects, problem);
+                    None
+                },
                 Err(problem) => {
+                    self.unread_destination(connects, &problem);
                     self.problem(problem);
                     None
                 },
@@ -2763,6 +2825,9 @@ pub(crate) fn enter(
             unread_destination: None,
             unspecified_family: false,
             destination_bytes: Vec::new(),
+            bound: None,
+            bound_name: None,
+            bound_socket: -1,
         },
         open_flags: None,
     };
@@ -6081,6 +6146,95 @@ mod tests {
                 connected("bind", &[3, address, length], Some(0)),
                 (expect(&[]), Vec::new(), None),
                 "{address:#x}"
+            );
+        }
+    }
+
+    /// A `bind` that returns 0 tells the Unix socket that it bound, by its
+    /// resolved path or its abstract name; a failed `bind`, one whose result was
+    /// never seen, one of another family, and every other call tell none.
+    #[test]
+    fn a_successful_bind_tells_the_unix_socket_it_bound() {
+        let thread = socket_thread();
+        let path = decode(&thread, "bind", &[3, SOCK_UNIX, 7]);
+        assert_eq!(
+            path.bound(Some(0)),
+            Some(&Connection::UnixPath(
+                AbsolutePath::new("/work/sock").unwrap()
+            ))
+        );
+        assert_eq!(path.bound(failed(libc::EADDRINUSE)), None);
+        assert_eq!(path.bound(None), None);
+        let named = decode(&thread, "bind", &[3, SOCK_ABSTRACT, 6]);
+        assert!(matches!(
+            named.bound(Some(0)),
+            Some(Connection::UnixAbstract(_))
+        ));
+        assert_eq!(
+            decode(&thread, "bind", &[3, SOCK_V4, 16]).bound(Some(0)),
+            None
+        );
+        assert_eq!(
+            decode(&thread, "connect", &[3, SOCK_UNIX, 7]).bound(Some(0)),
+            None
+        );
+    }
+
+    /// A `bind` of a Unix socket keeps its socket descriptor and is bound as
+    /// the name that the kernel gives back only when that name is the one it
+    /// gave: the same path bytes or abstract name. Another name, an unnamed
+    /// socket, another family, and a call that bound nothing are not.
+    #[test]
+    fn a_bind_is_bound_as_only_the_name_it_gave() {
+        let thread = socket_thread();
+        let path = decode(&thread, "bind", &[5, SOCK_UNIX, 7]);
+        assert_eq!(path.bound_socket(), 5);
+        assert!(path.bound_as(&sockaddr_un(b"sock\0", 0)));
+        assert!(path.bound_as(&sockaddr_un(b"sock", 0)));
+        assert!(!path.bound_as(&sockaddr_un(b"other\0", 0)));
+        assert!(!path.bound_as(&sockaddr_un(b"/work/sock\0", 0)));
+        assert!(!path.bound_as(&sockaddr_un(b"\0sock", 0)));
+        assert!(!path.bound_as(&family(libc::AF_UNIX)));
+        assert!(!path.bound_as(&[]));
+        assert!(!path.bound_as(&sockaddr_in([127, 0, 0, 1], 80, 16)));
+        let named = decode(&thread, "bind", &[3, SOCK_ABSTRACT, 6]);
+        assert!(named.bound_as(&sockaddr_un(b"\0k\0x", 0)));
+        assert!(!named.bound_as(&sockaddr_un(b"\0k", 0)));
+        assert!(!named.bound_as(&sockaddr_un(b"k\0x", 0)));
+        let connect = decode(&thread, "connect", &[3, SOCK_UNIX, 7]);
+        assert!(!connect.bound_as(&sockaddr_un(b"sock\0", 0)));
+        let ip = decode(&thread, "bind", &[3, SOCK_V4, 16]);
+        assert!(!ip.bound_as(&sockaddr_in([127, 0, 0, 1], 80, 16)));
+    }
+
+    /// A relative Unix socket path that a call connects or sends to, whose
+    /// working directory cannot be read or names no path, is an unread
+    /// destination, so that the network check decides the call instead of
+    /// letting it run without a judgement; an absolute path is read without the working
+    /// directory, and a `bind` names no destination.
+    #[test]
+    fn a_relative_unix_path_without_a_working_directory_is_unread() {
+        let mut unreadable = socket_thread();
+        unreadable.links.remove(&libc::AT_FDCWD);
+        let mut pathless = socket_thread();
+        if let Some(link) = pathless.links.get_mut(&libc::AT_FDCWD) {
+            link.0 = "net:[4026531840]";
+        }
+        for fake in [&unreadable, &pathless] {
+            let call = decode(fake, "connect", &[3, SOCK_UNIX, 7]);
+            assert!(call.unread_destination().is_some(), "{call:?}");
+            assert!(call.connections(None).is_empty(), "{call:?}");
+            let sent = decode(fake, "sendto", &[3, REL, 1, 0, SOCK_UNIX, 7]);
+            assert!(sent.unread_destination().is_some(), "{sent:?}");
+            assert!(
+                decode(fake, "connect", &[3, SOCK_ABSOLUTE, 9])
+                    .unread_destination()
+                    .is_none()
+            );
+            assert!(
+                decode(fake, "bind", &[3, SOCK_UNIX, 7])
+                    .unread_destination()
+                    .is_none()
             );
         }
     }

@@ -478,7 +478,7 @@ pub(crate) fn failed_start(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use kizz_trace::{AccessKind, AccessKinds, CaptureMode, NetworkAccess, Outcome};
+    use kizz_trace::{AccessKind, AccessKinds, CaptureMode, NetworkAccess, Outcome, SocketAccess};
 
     use super::*;
 
@@ -844,6 +844,7 @@ mod tests {
             network: NetworkAccess::AllowAll,
             dns: None,
             refused_sockets: BTreeSet::new(),
+            sockets: SocketAccess::AllowAll,
         };
         let mut processes = Processes::new(100, request.program.clone(), request.args.clone());
         let attempt = processes.current(100).unwrap();

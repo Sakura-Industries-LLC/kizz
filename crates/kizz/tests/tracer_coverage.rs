@@ -161,7 +161,8 @@ use kizz_store::{
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Cancellation, CaptureMode, CapturedOutput, IncompleteReason,
-    NetworkAccess, ProcessTree, Program, RunRequest, RunResult, StdioEcho, Termination, Tracer,
+    NetworkAccess, ProcessTree, Program, RunRequest, RunResult, SocketAccess, StdioEcho,
+    Termination, Tracer,
 };
 use kizz_trace_linux::{LinuxTracer, TRACKED_SYSTEM_CALLS, UNTRACEABLE_SYSTEM_CALLS};
 use libc::c_long;
@@ -3073,6 +3074,7 @@ fn coverage_request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

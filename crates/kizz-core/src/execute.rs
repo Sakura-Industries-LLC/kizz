@@ -60,8 +60,8 @@ use kizz_resolve::{EndpointFactory, MonotonicClock};
 use kizz_store::LookupsRecord;
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, Connection, DnsRedirect, NetworkAccess, Observations,
-    Process, ProcessTree, Program, RunRequest, RunResult, SoftRefusal, StdioEcho, Termination,
-    Tracer,
+    Process, ProcessTree, Program, RunRequest, RunResult, SocketAccess, SoftRefusal, StdioEcho,
+    Termination, Tracer,
 };
 
 use crate::{
@@ -228,6 +228,7 @@ pub fn execute(
                     .clone()
                     .map(|redirect| -> Arc<dyn DnsRedirect> { redirect }),
                 refused_sockets,
+                sockets: SocketAccess::AllowAll,
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {
                 Ok(result) => {
