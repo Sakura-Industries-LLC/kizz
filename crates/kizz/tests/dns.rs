@@ -11,7 +11,8 @@
 //! connected UDP socket and `write` and `read`; DNS over TCP after a truncated
 //! answer over UDP; the alias, SVCB-hint and CNAME cases of a listed name; a
 //! resolver bypass to `8.8.8.8:53`; `kizz execute`'s refusal of the resolver
-//! sockets; an IPv6 nameserver without `::1`; the step key, which no DNS server
+//! sockets; glibc's fallback to DNS when the `nscd` socket is refused; an IPv6
+//! nameserver without `::1`; the step key, which no DNS server
 //! or list changes; and two parallel builds on one cache.
 //!
 //! Each test writes a project into one temporary directory and gives every run of
@@ -39,7 +40,10 @@ use std::{
     io::{self, Read as _, Write as _},
     mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::{fd::AsRawFd as _, unix::net::UnixStream},
+    os::{
+        fd::AsRawFd as _,
+        unix::net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     ptr,
@@ -86,6 +90,18 @@ const OUTPUT_FILE: &str = "found.txt";
 /// The variable that names another file than [`OUTPUT_FILE`] for a helper to
 /// write, so that two steps of one project write files of their own.
 const OUTPUT_VARIABLE: &str = "KIZZ_DNS_TEST_OUTPUT";
+
+/// The variable that names a Unix socket to which the `sockets` helper also
+/// connects.
+const UNIX_VARIABLE: &str = "KIZZ_DNS_TEST_UNIX";
+
+/// The variable that names a directory that the `getaddrinfo` helper binds over
+/// `/var` in its mount namespace, so that glibc's `nscd` client finds the
+/// test's stand-in socket at `/var/run/nscd/socket`.
+const VAR_VARIABLE: &str = "KIZZ_DNS_TEST_VAR";
+
+/// The path at which glibc's `nscd` client connects.
+const NSCD_SOCKET: &str = "/var/run/nscd/socket";
 
 /// The exit status of the `getaddrinfo` helper when the lookup fails.
 const LOOKUP_FAILED: i32 = 3;
@@ -771,13 +787,18 @@ fn helper_tcp() -> TestResult {
 }
 
 /// The `sockets` helper: connect to the sockets of `systemd-resolved` and of
-/// `nscd`, whatever the result, as glibc's `nss-resolve` and `nscd` client do.
+/// `nscd`, whatever the result, as glibc's `nss-resolve` and `nscd` client do,
+/// and then to the Unix socket of [`UNIX_VARIABLE`] when it is set.
 fn helper_sockets() -> TestResult {
     let mut lines = Vec::new();
+    let other = std::env::var(UNIX_VARIABLE).ok();
     for path in [
         "/run/systemd/resolve/io.systemd.Resolve",
         "/run/nscd/socket",
-    ] {
+    ]
+    .into_iter()
+    .chain(other.as_deref())
+    {
         let errno = UnixStream::connect(path)
             .err()
             .and_then(|error| error.raw_os_error())
@@ -880,6 +901,9 @@ fn resolve_in_own_namespace() -> TestResult<i32> {
     }
     bind_over(&cwd.join("resolv.conf"), "/etc/resolv.conf")?;
     bind_over(&cwd.join("nsswitch.conf"), "/etc/nsswitch.conf")?;
+    if let Ok(var) = std::env::var(VAR_VARIABLE) {
+        bind_over(Path::new(&var), "/var")?;
+    }
     // SAFETY: `addrinfo` is plain data, for which all zeros is a valid value.
     let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
     hints.ai_family = libc::AF_INET;
@@ -1199,41 +1223,131 @@ fn refused_resolver_sockets(report: &str) -> TestResult<Vec<String>> {
 
 /// Q1 through `kizz execute`: a command's `connect` to the socket of
 /// `systemd-resolved` and to that of `nscd` is refused softly, always, and the
-/// report lists both as `resolver_socket` refusals. The command ends normally.
+/// report lists both as `resolver_socket` refusals; its `connect` to a socket that
+/// the test bound in the project connects. The command ends normally. The
+/// removed variables `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` change
+/// nothing.
 #[test]
 fn kizz_execute_refuses_both_resolver_sockets() -> TestResult {
     let (port, _) = upstream()?;
-    let cache = tempfile::tempdir()?;
-    let project = Project::new(port, cache.path())?;
     let helper = std::env::current_exe()?;
     let helper = helper
         .to_str()
         .ok_or("the test executable's path is not UTF-8")?;
-    let run = project.kizz(
+    for removed in [
+        &[][..],
         &[
-            "execute",
-            "--json",
-            "--output=report.json",
-            "--",
-            helper,
-            "helper_process",
-            "--exact",
-            "--test-threads=1",
-        ],
-        &[(HELPER_VARIABLE, "sockets")],
-    )?;
-    assert_eq!(run.status, Some(0), "{run:?}");
-    let report = fs::read_to_string(project.root.join("report.json"))?;
-    let mut found = refused_resolver_sockets(&report)?;
-    found.sort_unstable();
-    assert_eq!(
-        found,
-        [
-            "/run/nscd/socket",
-            "/run/systemd/resolve/io.systemd.Resolve"
-        ],
-        "{report}"
-    );
+            ("KIZZ_ALLOW_NSS_RESOLVE", "1"),
+            ("KIZZ_ALLOW_NSCD_SOCKETS", "1"),
+        ][..],
+    ] {
+        let cache = tempfile::tempdir()?;
+        let project = Project::new(port, cache.path())?;
+        let other = project.root.join("other.sock");
+        let listener = UnixListener::bind(&other)?;
+        listener.set_nonblocking(true)?;
+        let other = other.to_str().ok_or("the project's path is not UTF-8")?;
+        let mut variables = vec![(HELPER_VARIABLE, "sockets"), (UNIX_VARIABLE, other)];
+        variables.extend_from_slice(removed);
+        let run = project.kizz(
+            &[
+                "execute",
+                "--json",
+                "--output=report.json",
+                "--",
+                helper,
+                "helper_process",
+                "--exact",
+                "--test-threads=1",
+            ],
+            &variables,
+        )?;
+        assert_eq!(run.status, Some(0), "{removed:?}: {run:?}");
+        let report = fs::read_to_string(project.root.join("report.json"))?;
+        let mut found = refused_resolver_sockets(&report)?;
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "/run/nscd/socket",
+                "/run/systemd/resolve/io.systemd.Resolve"
+            ],
+            "{removed:?}: {report}"
+        );
+        assert!(
+            project.found()?.contains(&format!("{other}: errno 0")),
+            "{removed:?}: {run:?}"
+        );
+        assert!(
+            listener.accept().is_ok(),
+            "{removed:?}: the listener accepted nothing"
+        );
+    }
+    Ok(())
+}
+
+/// S1's resolver fallback with glibc's `nscd` client, in the `getaddrinfo`
+/// helper's own mount namespace, where a directory of the project is bound over
+/// `/var` so that `/var/run/nscd/socket` is a stand-in socket that the test bound
+/// and that accepts and closes each connection. With `sockets` unset, the
+/// `connect` is refused softly, `kizz why` lists it, and glibc falls back to DNS,
+/// which kizz intercepts: the listed name resolves and the helper connects. With
+/// `sockets = ["/var/run/nscd/socket"]`, as `resolver_sockets()` allows it, the
+/// stand-in is reached, so a real `nscd` would answer outside kizz's
+/// interception; the stand-in answers nothing, and glibc again falls back to DNS.
+#[test]
+fn glibc_falls_back_to_dns_when_the_nscd_socket_is_refused() -> TestResult {
+    let (port, _) = upstream()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let target = listener.local_addr()?.port().to_string();
+    for (sockets, allowed) in [("False", false), ("[\"/var/run/nscd/socket\"]", true)] {
+        let cache = tempfile::tempdir()?;
+        let project = Project::new(port, cache.path())?;
+        let var = project.root.join("var");
+        fs::create_dir_all(var.join("run/nscd"))?;
+        let stand_in = UnixListener::bind(var.join("run/nscd/socket"))?;
+        let reached = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reached);
+        std::thread::spawn(move || {
+            for stream in stand_in.incoming() {
+                drop(stream);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let var = var.to_str().ok_or("the project's path is not UTF-8")?;
+        let step = helper_step(
+            "getaddrinfo",
+            &[
+                (NAME_VARIABLE, "svc.kizz.test"),
+                (CONNECT_VARIABLE, &target),
+                (VAR_VARIABLE, var),
+            ],
+            &format!("[\"TCP:svc.kizz.test:{target}\"]"),
+            "[0]",
+        )?
+        .replace(", expect = ", &format!(", sockets = {sockets}, expect = "));
+        project.kizz_md(&[("Nscd", &step)])?;
+        let run = project.build()?;
+        if skipped_uninspectable(&run)? || skipped_no_namespace(&project)? {
+            return Ok(());
+        }
+        assert_eq!(run.status, Some(0), "{sockets}: {run:?}");
+        assert_eq!(project.found()?, ["found: 127.0.0.1"], "{sockets}: {run:?}");
+        assert!(accepted(&listener)?, "{sockets}: no connection: {run:?}");
+        assert_eq!(
+            reached.load(Ordering::SeqCst) > 0,
+            allowed,
+            "{sockets}: {run:?}"
+        );
+        let why = project.kizz(&["why", "kizz.md:3"], &[])?;
+        assert_eq!(why.status, Some(0), "{sockets}: {why:?}");
+        assert_eq!(
+            why.stdout.contains("sockets refused")
+                && why.stdout.contains(&format!("Unix socket `{NSCD_SOCKET}`")),
+            !allowed,
+            "{sockets}: {why:?}"
+        );
+    }
     Ok(())
 }
 

@@ -669,6 +669,29 @@ fn the_inline_shell_url_names_a_heading_of_the_recommended_usage() -> TestResult
     Ok(())
 }
 
+/// The example of the inline-shell error in `docs/content/reference/starlark.md`
+/// is the message that the constants of `kizz_core::shell` give for `sh -c`.
+#[test]
+fn the_reference_shows_the_inline_shell_error_as_kizz_gives_it() -> TestResult {
+    let reference = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/reference/starlark.md"),
+    )?;
+    let argv = ["sh", "-c", "true"].map(str::to_owned);
+    let shell = kizz_core::shell::inline_shell(&argv, &kizz_core::step::StepStdin::None)
+        .ok_or("`sh -c` is not an inline shell")?;
+    let expected = format!(
+        "error: run(): this call runs {shell} and gives no inline_shell_reason. {} {}. {}",
+        kizz_core::shell::INLINE_SHELL_ADVICE,
+        kizz_core::shell::INLINE_SHELL_URL,
+        kizz_core::shell::INLINE_SHELL_REASON_ADVICE,
+    );
+    assert!(
+        reference.lines().any(|line| line.trim() == expected),
+        "no line {expected:?} in starlark.md"
+    );
+    Ok(())
+}
+
 /// Invalid `run()` calls fail the task: no program, an unknown capture mode, an
 /// unknown parameter, a `timestamps` value that is not a boolean, an unknown
 /// `machine` part, and a step the executor cannot run.
