@@ -773,13 +773,83 @@ fn read_replaces_invalid_utf8_and_list_defaults_to_the_task_directory() -> TestR
     Ok(())
 }
 
+/// `fs.executable` is true for a regular file with an execute bit, also through a
+/// symbolic link, and false, without failing, for a file without one, a
+/// directory, a missing path and a dangling link; a relative path resolves
+/// against the task directory and a `file` gives what its path gives. Each path
+/// is recorded as a probe, so the program, which runs in every pass, sees a
+/// removed execute bit or a file replaced by a directory the next time.
+#[cfg(unix)]
+#[test]
+fn executable_tells_executable_regular_files() -> TestResult {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let fixture = Fixture::new()?;
+    fixture.write("bin/tool", "#!/bin/sh\n")?;
+    fixture.write("bin/plain", "data\n")?;
+    fs::set_permissions(
+        fixture.project().join("bin/tool"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    fs::set_permissions(
+        fixture.project().join("bin/plain"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+    fs::create_dir(fixture.project().join("bin/dir"))?;
+    symlink("tool", fixture.project().join("bin/link"))?;
+    symlink("gone", fixture.project().join("bin/dangling"))?;
+    let absolute = fixture.project().join("bin/tool");
+    let program = format!(
+        "print(fs.executable(\"bin/tool\"), fs.executable(\"bin/plain\"), \
+         fs.executable(\"bin/dir\"), fs.executable(\"bin/missing\"), \
+         fs.executable(\"bin/dangling\"), fs.executable(\"bin/link\"))\n\
+         print(fs.executable(fs.file(\"bin/tool\")), fs.executable(fs.file(\"bin/plain\")), \
+         fs.executable(\"{}\"))\n",
+        absolute.display()
+    );
+    let ran = fixture.run(&program, &Env::new())?;
+    ran.run.result.clone()?;
+    assert_eq!(ran.printed, [
+        "True False False False False True",
+        "True False True"
+    ]);
+    let probe = AccessKind::Probe.name().to_owned();
+    assert_eq!(ran.accesses(fixture.root()), [
+        ("project/bin/dangling".to_owned(), probe.clone()),
+        ("project/bin/dir".to_owned(), probe.clone()),
+        ("project/bin/link".to_owned(), probe.clone()),
+        ("project/bin/missing".to_owned(), probe.clone()),
+        ("project/bin/plain".to_owned(), probe.clone()),
+        ("project/bin/tool".to_owned(), probe.clone()),
+    ]);
+
+    let check = "print(fs.executable(\"bin/tool\"))\n";
+    fs::set_permissions(
+        fixture.project().join("bin/tool"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+    let ran = fixture.run(check, &Env::new())?;
+    ran.run.result.clone()?;
+    assert_eq!(ran.printed, ["False"]);
+    fs::remove_file(fixture.project().join("bin/tool"))?;
+    fs::create_dir(fixture.project().join("bin/tool"))?;
+    let ran = fixture.run(check, &Env::new())?;
+    ran.run.result.clone()?;
+    assert_eq!(ran.printed, ["False"]);
+    assert_eq!(ran.accesses(fixture.root()), [(
+        "project/bin/tool".to_owned(),
+        probe
+    )]);
+    Ok(())
+}
+
 /// Each path-taking parameter of the `fs` and `env` functions takes a `file` as it
 /// takes the equal path string: the same printed result, the same recorded
 /// accesses, the same environment and the same files written.
 #[test]
 fn path_parameters_accept_a_file() -> TestResult {
     // The program, with `{p}` for the path, and the files that the run writes.
-    let cases: [(&str, &str, &[&str]); 11] = [
+    let cases: [(&str, &str, &[&str]); 13] = [
         ("fs.read", "print(fs.read({p}))\n", &[]),
         ("fs.write", "fs.write({p}, \"new\")\n", &["data/a.txt"]),
         ("fs.read_json", "print(fs.read_json({p}))\n", &[]),
@@ -787,6 +857,7 @@ fn path_parameters_accept_a_file() -> TestResult {
             "data/a.txt",
         ]),
         ("fs.exists", "print(fs.exists({p}))\n", &[]),
+        ("fs.executable", "print(fs.executable({p}))\n", &[]),
         ("fs.list", "print(fs.list({p}))\n", &[]),
         ("fs.file", "print(repr(fs.file({p})))\n", &[]),
         (
@@ -796,6 +867,7 @@ fn path_parameters_accept_a_file() -> TestResult {
         ),
         ("env.read", "print(env.read({p}))\nrun(\"tool\")\n", &[]),
         ("fs.exists missing", "print(fs.exists({m}))\n", &[]),
+        ("fs.executable missing", "print(fs.executable({m}))\n", &[]),
         (
             "env.load_file missing",
             "print(env.load_file({m}, required = False))\n",
@@ -864,6 +936,10 @@ fn path_parameters_refuse_other_types() -> TestResult {
         (
             "fs.exists(1)\n",
             "fs.exists(): path must be a string or a file, not int",
+        ),
+        (
+            "fs.executable(1)\n",
+            "fs.executable(): path must be a string or a file, not int",
         ),
         (
             "fs.list(1)\n",

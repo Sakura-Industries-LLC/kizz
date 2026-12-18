@@ -3013,6 +3013,16 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
         with_files(eval, "fs.exists()", |files| Ok(files.exists(path)))
     }
 
+    /// Whether `path`, following symbolic links, is a regular file that may be
+    /// executed.
+    fn executable<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<bool> {
+        let path = path_value("fs.executable()", "path", path)?;
+        with_files(eval, "fs.executable()", |files| Ok(files.executable(path)))
+    }
+
     /// The names of the entries of the directory at `path`, sorted.
     fn list<'v>(
         #[starlark(require = pos)] path: Option<Value<'v>>,

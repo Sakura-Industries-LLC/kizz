@@ -392,6 +392,20 @@ fn is_missing(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
+/// Whether the mode of `metadata` has an execute bit for its owner, group or
+/// others, as `command -v` asks.
+#[cfg(unix)]
+fn has_execute_bit(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Every regular file may be executed where modes have no execute bit.
+#[cfg(not(unix))]
+const fn has_execute_bit(_metadata: &fs::Metadata) -> bool {
+    true
+}
+
 /// A file that a task program changed, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedFile {
@@ -1081,6 +1095,20 @@ impl<'a> Files<'a> {
         let found = fs::metadata(&path);
         self.record(path, AccessKind::Probe, found.as_ref().err());
         found.is_ok()
+    }
+
+    /// Whether `path`, following symbolic links, is a regular file that may be
+    /// executed: one with an execute bit on Unix, any regular file elsewhere; the
+    /// path is recorded as probed. A missing path, a directory and a dangling link
+    /// are not.
+    pub fn executable(
+        &mut self,
+        path: &str,
+    ) -> bool {
+        let path = self.resolve(path);
+        let found = fs::metadata(&path);
+        self.record(path, AccessKind::Probe, found.as_ref().err());
+        found.is_ok_and(|metadata| metadata.is_file() && has_execute_bit(&metadata))
     }
 
     /// The names of the entries of the directory at `path`, sorted, with bytes

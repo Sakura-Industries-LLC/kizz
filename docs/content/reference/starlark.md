@@ -1285,6 +1285,25 @@ This writes:
 * Tracks: a probe of the path, so the path appearing or disappearing is recorded for the task.
 * Side effects: none.
 
+### `fs.executable()`
+
+`fs.executable(path)` returns whether a path, following symbolic links, is a regular file that kizz may execute.
+
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally.
+* Returns: a bool; `True` for a regular file with an execute bit for its owner, its group or others.
+  A file without an execute bit, a directory, a missing path,
+  a dangling symbolic link and a path that cannot be checked give `False`, and none of them fails the call.
+* Tracks: a probe of the path, as [`fs.exists()`](@/reference/starlark.md#fs-exists) does.
+  The program runs again in every pass, so a changed execute bit or file type is seen in the next pass.
+* Side effects: none.
+
+```starlark
+for dir in env.get("PATH", "").split(":"):
+    if dir and fs.executable(dir + "/cargo"):
+        print(dir + "/cargo")
+        break
+```
+
 ### `fs.list()`
 
 `fs.list(path = ".")` returns the names of the entries of a directory, sorted.
@@ -1349,8 +1368,8 @@ A `file` names a file by its path, so that a parameter can tell a path from text
 * A `file` stands for its path, exactly as the path string would, where a parameter takes one:
   the `path` of [`fs.read()`](@/reference/starlark.md#fs-read), [`fs.write()`](@/reference/starlark.md#fs-write),
   [`fs.read_json()`](@/reference/starlark.md#fs-read-json), [`fs.write_json()`](@/reference/starlark.md#fs-write-json),
-  [`fs.exists()`](@/reference/starlark.md#fs-exists), [`fs.list()`](@/reference/starlark.md#fs-list),
-  [`fs.file()`](@/reference/starlark.md#fs-file),
+  [`fs.exists()`](@/reference/starlark.md#fs-exists), [`fs.executable()`](@/reference/starlark.md#fs-executable),
+  [`fs.list()`](@/reference/starlark.md#fs-list), [`fs.file()`](@/reference/starlark.md#fs-file),
   [`env.load_file()`](@/reference/starlark.md#env-load-file) and [`env.read()`](@/reference/starlark.md#env-read);
   the `to` of [`fetch()`](#to); and the [`cwd`](#cwd) of `run()`.
   Any other value there fails the task with a message that names the function and says "a string or a file".
