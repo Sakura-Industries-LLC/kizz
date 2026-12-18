@@ -882,7 +882,16 @@ Prints the help of `kizz why` and exits with 0.
   such as `140.82.112.3:443 (github.com)`.
   A Unix socket path that kizz resolved to another path for a [`sockets`](@/reference/starlark.md#sockets) pattern list shows both,
   such as `Unix socket /tmp/link.sock (resolved to /run/s.sock)`.
-* Intercepted DNS queries for the step, listed after its connections: `names looked up: none`,
+* The Unix sockets that the step's [`sockets`](@/reference/starlark.md#sockets) policy refused,
+  listed after its connections under `sockets refused:` when there are any, one line per socket in the form of the connections,
+  sorted, each with the hint `add it to sockets = [...] if the command needs it`.
+  For a socket that kizz resolved to another path, the hint names the resolved path, the one that a pattern must match,
+  such as ``add `/run/s.sock` to sockets = [...] if the command needs it`` for a link resolved to `/run/s.sock`.
+  The step record keeps them, so a cached step shows those of the run that the cache replays.
+  Up to 1024 distinct sockets are recorded per command; the rest are counted on a trailing line
+  (for example, `+3 more sockets refused past the first 1024`).
+  Refused sockets are diagnostic only and never affect step keys or cache checks.
+* Intercepted DNS queries for the step, listed after its connections and refused sockets: `names looked up: none`,
   or one line per hostname showing its returned addresses, `no address`, or `refused` with the reason
   (`unlisted`, `network=False`, or `not an allowed DNS server`),
   plus `(N lookups)` when queried more than once—for example, `example.com: refused, unlisted (3 lookups)`.

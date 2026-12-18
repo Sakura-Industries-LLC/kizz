@@ -727,7 +727,8 @@ pub struct ReportCommand {
     /// for a command under the cap and for a cached command.
     pub lookups_omitted: u64,
     /// The calls of its programs that the tracer refused softly, sorted, each
-    /// once; none for a cached command. Live data, never stored.
+    /// once; none for a cached command. Live data: the step record keeps only
+    /// the Unix sockets that its `sockets` policy refused, which `kizz why` lists.
     pub refusals: BTreeSet<SoftRefusal>,
 }
 

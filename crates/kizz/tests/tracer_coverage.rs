@@ -4740,6 +4740,7 @@ fn incomplete_step(
         cumulative_run_time: 0,
         total_hits: 0,
         lookups: None,
+        refused_sockets: None,
     }
 }
 

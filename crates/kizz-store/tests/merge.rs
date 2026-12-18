@@ -174,6 +174,7 @@ fn step(
         cumulative_run_time: n,
         total_hits: n,
         lookups: None,
+        refused_sockets: None,
     }
 }
 

@@ -1975,8 +1975,9 @@ impl SocketAccess {
 /// `ECONNREFUSED`, so that the command moves on, as a resolver moves to its next
 /// server or to plain DNS, and neither denied the call nor stopped the command.
 ///
-/// A kind is live data, for the report: never stored, and never hashed into a
-/// step key or the cache check.
+/// A kind is live data, for the report: never hashed into a step key or the
+/// cache check, and never stored, except that the engine keeps the targets of
+/// [`RefusalKind::UnixSocket`] in the step record.
 ///
 /// Kinds sort in the order below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2021,7 +2022,9 @@ impl fmt::Display for RefusalKind {
 ///
 /// Refusals sort by kind, then by target, so a set of them is sorted and
 /// without repeats. They are live data, for the report and the verbose output:
-/// never stored, and never hashed into a step key or the cache check.
+/// never hashed into a step key or the cache check, and never stored, except
+/// that the engine keeps the targets of [`RefusalKind::UnixSocket`] refusals in
+/// the step record, which `kizz why` lists.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SoftRefusal {
     /// Why the call was refused.

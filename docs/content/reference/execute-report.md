@@ -162,7 +162,9 @@ The report lists each soft-refused call once with its target and kind (JSON name
 * `memory_not_written`, `memory not written`:
   a port-53 call whose destination address could not be safely rewritten in the tracee's memory.
 
-Soft refusals are live data from the run: cached commands have none and kizz never persists them.
+Soft refusals are live data from the run: cached commands have none.
+Kizz persists only the sockets of `unix_socket` refusals, in the step's record,
+where [`kizz why`](@/reference/command-line.md#kizz-why) lists them; the other kinds are never persisted.
 
 ## Text
 

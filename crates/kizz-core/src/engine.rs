@@ -185,15 +185,16 @@ use kizz_store::{
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, LookupAddress,
     LookupRefusal, LookupsRecord, MAX_COUNTER, MAX_MILLIS, MachineChange, MachinePart,
     MachineStateRecord, MemoryRecord, NameLookup as StoredLookup, NotCachedReason, Observation,
-    PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, Stamp,
-    StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId,
-    TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
+    PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RefusedSocketsRecord,
+    RestorableOutput, RunReason, Stamp, StepExit, StepKey, StepPosition, StepRecord,
+    StepSpecRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, WrittenBy,
+    machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
     EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
-    RunRequest, RunResult, SocketAccess, SoftRefusal, Termination, TraceError, Tracer,
+    RefusalKind, RunRequest, RunResult, SocketAccess, SoftRefusal, Termination, TraceError, Tracer,
 };
 use thiserror::Error;
 
@@ -1517,6 +1518,9 @@ struct Finished {
     /// The names that the command looked up through its intercepted DNS, or
     /// `None` when it looked nothing up or did not run.
     lookups: Option<LookupsRecord>,
+    /// The Unix sockets that the command was refused softly under its step's
+    /// `sockets` policy, or `None` when it was refused none or did not run.
+    refused_sockets: Option<RefusedSocketsRecord>,
     /// The machine state that the command started with, queried right before the
     /// lookup of its program.
     machine: MachineStateRecord,
@@ -1609,6 +1613,19 @@ fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Con
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The Unix sockets of the soft refusals `refusals` of kind
+/// [`RefusalKind::UnixSocket`], as a record keeps them: each as a connection is
+/// stored, sorted, without repeats and capped ([`RefusedSocketsRecord::of`]);
+/// `None` when there is none. The other kinds stay live data only.
+fn stored_refused_sockets(refusals: &BTreeSet<SoftRefusal>) -> Option<RefusedSocketsRecord> {
+    RefusedSocketsRecord::of(
+        refusals
+            .iter()
+            .filter(|refusal| refusal.kind == RefusalKind::UnixSocket)
+            .map(|refusal| stored_connection(&refusal.target)),
+    )
 }
 
 /// The names that `decider` recorded for its command, as a record keeps them:
@@ -2961,6 +2978,7 @@ impl TaskSteps<'_> {
         let refusals = result
             .as_ref()
             .map_or_default(|result| result.refusals.clone());
+        let refused_sockets = stored_refused_sockets(&refusals);
         self.note_lookups(pending.position, lookups.clone(), refusals);
         self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
@@ -3005,6 +3023,7 @@ impl TaskSteps<'_> {
                     unknown_system_calls: result.unknown_system_calls.into_iter().collect(),
                     connections: stored_connections(&result.connections),
                     lookups,
+                    refused_sockets,
                     machine,
                 };
                 self.finish_run(step, pending, finished, why, Ok(outcome.clone()))?;
@@ -3032,6 +3051,7 @@ impl TaskSteps<'_> {
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
                     lookups: None,
+                    refused_sockets: None,
                     machine,
                 })?;
                 Err(StepError::new(message))
@@ -3054,6 +3074,7 @@ impl TaskSteps<'_> {
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
                     lookups: None,
+                    refused_sockets: None,
                     machine,
                 };
                 let why = NotCachedReason::StartFailed { message };
@@ -3393,6 +3414,7 @@ impl TaskSteps<'_> {
             cumulative_run_time: 0,
             total_hits: 0,
             lookups: finished.lookups,
+            refused_sockets: finished.refused_sockets,
         }
     }
 
@@ -3523,6 +3545,7 @@ impl TaskSteps<'_> {
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
             lookups: None,
+            refused_sockets: None,
             machine,
         });
         Attempt::Ran(stored.and(Err(StepError::new(message))))

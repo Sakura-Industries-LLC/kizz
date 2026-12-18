@@ -614,6 +614,9 @@ By default kizz refuses them softly.
   The decision comes before the call, so a `connect` to a path where nothing listens, or nothing exists, is refused the same way.
   A refused call is recorded as no connection and shows under `--verbose` and in observation reports
   as a [soft refusal](@/reference/execute-report.md#soft-refusals), with the kind `unix_socket`.
+  Unlike the other kinds of soft refusal, which are live data only, the refused sockets are kept in the step record,
+  and [`kizz why`](@/reference/command-line.md#kizz-why) lists them, also for a cached step,
+  each with the path that a pattern must match.
   It gives no warning, and neither does an allowed connection.
 * Patterns: a path pattern is a glob over the socket path that the kernel will reach:
   kizz resolves the path that the command gave within the command's root, a relative one from its working directory,

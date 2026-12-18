@@ -2685,6 +2685,45 @@ fn a_unix_socket_that_sockets_does_not_allow_is_refused_softly() -> TestResult {
     Ok(())
 }
 
+/// The Unix sockets that a command was refused are kept in its step record:
+/// after a build whose `client` was refused `b.sock` and `a.sock`, `kizz why`
+/// lists both, sorted, each with the hint to add it to `sockets`, and still
+/// does after a second build that hits the cache. The task's other step, which
+/// was refused nothing, shows no such section.
+#[test]
+fn kizz_why_lists_the_sockets_that_a_command_was_refused() -> TestResult {
+    let project = Project::new()?;
+    let _listeners = unix_client(&project, &["a.sock", "b.sock"])?;
+    project.kizz_md("", &[(
+        "Connect",
+        "run(\"./client\", \"b.sock\", \"a.sock\", expect = [1])\nrun(\"./client\", expect = [0])",
+    )])?;
+    let refused = "    sockets refused:\n      Unix socket `a.sock`: add it to sockets = [...] if \
+                   the command needs it\n      Unix socket `b.sock`: add it to sockets = [...] \
+                   if the command needs it\n    names looked up";
+    for build in 0..2 {
+        let built = project.run("", &["build", "ci"])?;
+        assert_eq!(built.status, Some(0), "build {build}: {built:?}");
+        let records = project.step_records()?;
+        assert_eq!(records.len(), 2, "build {build}: {records:?}");
+        let why = project.run("", &["why", "kizz.md:3"])?;
+        assert_eq!(why.status, Some(0), "build {build}: {why:?}");
+        assert!(why.stdout.contains(refused), "build {build}: {why:?}");
+        assert_eq!(
+            why.stdout.matches("sockets refused").count(),
+            1,
+            "build {build}: {why:?}"
+        );
+        if build == 1 {
+            assert!(
+                why.stdout.contains("    cached; ") && why.stdout.contains("cached: no recorded"),
+                "{why:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A step whose `sockets` allows the listener's socket, by its exact path, by a
 /// glob, or with `True`, connects: the listener accepts, no line names a warning
 /// or a refusal, the result is cached, and `kizz why` shows the connection. A step
@@ -2829,6 +2868,15 @@ fn a_link_is_matched_by_the_socket_that_it_reaches() -> TestResult {
             || why.stdout.contains(
                 "      Unix socket `link.sock` (resolved to `s.sock`)\n      Unix socket `s.sock`\n"
             ),
+        "{why:?}"
+    );
+    // The refused link is kept in the second step's record, and the hint of `kizz
+    // why` names the resolved path, which a pattern must match.
+    assert!(
+        why.stdout.contains(&format!(
+            "    sockets refused:\n      Unix socket `bad.sock` (resolved to `outside.sock`): add \
+             `{root}/outside.sock` to sockets = [...] if the command needs it\n"
+        )),
         "{why:?}"
     );
 

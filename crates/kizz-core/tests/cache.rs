@@ -45,7 +45,8 @@ use kizz_core::{
 use kizz_store::{
     AccessBits, Attribute, Attributes, Change, Connection as StoredConnection, ContentHash,
     Difference, DirEntry, EntryKind, FileMeta, Listing, NotCachedReason, Observation, Owner,
-    PathState, PathType, RunReason, StepExit, StepKey, StepRecord, Store, Times,
+    PathState, PathType, RefusedSocketsRecord, RunReason, StepExit, StepKey, StepRecord, Store,
+    Times,
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, AllowEntry, AllowList, AllowedProtocol, Cancellation,
@@ -2535,6 +2536,45 @@ fn sockets_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
     for step in [&listed, &denied] {
         let hit = fixture.build(&tracer, &[step])?;
         assert!(hit.cached(0)?);
+    }
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
+}
+
+/// The refused sockets of a record are never compared by the cache check: a
+/// stored record whose only change is its list of refused sockets, added,
+/// replaced or removed, is still a cache hit, and the step runs nothing.
+#[test]
+fn the_refused_sockets_of_a_record_leave_the_step_cached() -> TestResult {
+    let fixture = Fixture::new()?;
+    let input = fixture.write_old("input.txt", "content")?;
+    let tracer = FakeTracer::reading(vec![input]);
+    let step = fixture.step(&["tool"])?;
+    let first = fixture.build(&tracer, &[&step])?;
+    assert!(!first.cached(0)?);
+    let key = step_key(PROGRAM, &step, 0)?;
+    let socket = |path: &str| {
+        StoredConnection::UnixPath {
+            path: PathBuf::from(path),
+            resolved: None,
+        }
+    };
+    for refused in [
+        RefusedSocketsRecord::of([socket("/run/a.sock")]),
+        RefusedSocketsRecord::of([socket("/run/b.sock"), socket("/run/c.sock")]),
+        None,
+    ] {
+        let mut record = fixture.record(&step)?.ok_or("no record")?;
+        record.refused_sockets.clone_from(&refused);
+        let store = fixture.store()?;
+        let mut txn = store.write()?;
+        txn.put(&key, &record)?;
+        txn.commit()?;
+        store.close()?;
+        let hit = fixture.build(&tracer, &[&step])?;
+        assert!(hit.cached(0)?, "{refused:?}");
+        let kept = fixture.record(&step)?.ok_or("no record")?;
+        assert_eq!(kept.refused_sockets, refused);
     }
     assert_eq!(tracer.runs(), 1);
     Ok(())

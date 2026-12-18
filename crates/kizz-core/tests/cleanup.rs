@@ -120,6 +120,7 @@ fn step(
         cumulative_run_time: 1,
         total_hits: 0,
         lookups: None,
+        refused_sockets: None,
     }
 }
 

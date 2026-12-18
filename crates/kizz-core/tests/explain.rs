@@ -29,6 +29,11 @@
 //!   `127.0.0.1:80` or `[::1]:80`;
 //! * `unix:PATH` reports a connection to the Unix socket `PATH`;
 //! * `abstract:NAME` reports a connection to the abstract Unix socket `NAME`;
+//! * `refused:PATH` reports a soft refusal of the Unix socket `PATH` that the step's
+//!   `sockets` did not allow, and `refused:PATH=RESOLVED` one whose path the tracer
+//!   resolved to the absolute path `RESOLVED`;
+//! * `refused-abstract:NAME` reports such a refusal of the abstract Unix socket `NAME`;
+//! * `resolver:PATH` reports a soft refusal of the resolver socket `PATH`;
 //!
 //! and any other argument does nothing. Relative paths are relative to the step's
 //! working directory. As the Linux tracer does, the fake notes the metadata of each
@@ -68,8 +73,8 @@ use kizz_store::{
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CaptureMode, CapturedOutput,
-    Connection, EchoSink, FirstReads, OutputStream, ProcessTree, RunRequest, RunResult,
-    Termination, TraceError, Tracer,
+    Connection, EchoSink, FirstReads, OutputStream, ProcessTree, RefusalKind, RunRequest,
+    RunResult, SoftRefusal, Termination, TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -100,6 +105,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
     let mut termination = Termination::Exited(0);
     let mut unknown = BTreeSet::new();
     let mut connections = BTreeSet::new();
+    let mut refusals = BTreeSet::new();
     // `before` is the state of the path before a write, read before the write.
     let mut record =
         |path: PathBuf, kind: AccessKind, before: Option<BeforeWrite>| -> Result<(), TraceError> {
@@ -170,6 +176,9 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
             "abstract" => {
                 connections.insert(Connection::UnixAbstract(rest.as_bytes().to_vec()));
             },
+            "refused" | "refused-abstract" | "resolver" => {
+                refusals.insert(soft_refusal(op, &path, rest, text)?);
+            },
             _ => {},
         }
     }
@@ -185,7 +194,46 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
         unknown_system_calls: unknown,
         connections,
         denial: None,
-        refusals: BTreeSet::new(),
+        refusals,
+    })
+}
+
+/// The soft refusal that the argument `op:rest` reports, `rest` being `path`,
+/// relative to the working directory, and `=text` when it has one: `refused`
+/// of the Unix socket `path` with the resolved path `text` when given,
+/// `refused-abstract` of the abstract socket `rest`, and `resolver` of the
+/// resolver socket `path`.
+fn soft_refusal(
+    op: &str,
+    path: &Path,
+    rest: &str,
+    text: &str,
+) -> Result<SoftRefusal, TraceError> {
+    let absolute = |path: &Path| AbsolutePath::new(path).map_err(|error| tracer_failure(&error));
+    Ok(match op {
+        "refused" => {
+            SoftRefusal {
+                kind: RefusalKind::UnixSocket,
+                target: Connection::UnixPath(
+                    absolute(path)?,
+                    (!text.is_empty())
+                        .then(|| absolute(Path::new(text)))
+                        .transpose()?,
+                ),
+            }
+        },
+        "refused-abstract" => {
+            SoftRefusal {
+                kind: RefusalKind::UnixSocket,
+                target: Connection::UnixAbstract(rest.as_bytes().to_vec()),
+            }
+        },
+        _ => {
+            SoftRefusal {
+                kind: RefusalKind::ResolverSocket,
+                target: Connection::UnixPath(absolute(path)?, None),
+            }
+        },
     })
 }
 
@@ -1992,6 +2040,83 @@ fn connections_are_listed_by_why() -> TestResult {
     assert_eq!(
         fixture.why(false)?,
         why_for_connections(
+            &format!("cached; 1 hit, last restored at TIME; {}", ran(1)),
+            "    cached: no recorded input changed"
+        )
+    );
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
+}
+
+/// The report of `kizz why` for a project whose one task, `kizz.md:3 (Build)`,
+/// ran its command that was refused Unix sockets once, with the metadata line
+/// `metadata` and the lines `reasons`.
+fn why_for_refused_sockets(
+    metadata: &str,
+    reasons: &str,
+) -> String {
+    let hint = "add it to sockets = [...] if the command needs it";
+    format!(
+        "The most recent build ran 1 task under `.`.
+
+kizz.md:3 (Build) [ci]
+  step 1: `tool refused:run/b.sock refused:run/a.sock refused:link.sock=/run/other.sock \
+         refused-abstract:bus refused:run/a.sock resolver:/run/nscd/socket`
+    exit: 0
+    {metadata}
+{reasons}
+    untracked /proc and /sys accesses: none
+    connections: none
+    sockets refused:
+      Unix socket `link.sock` (resolved to `/run/other.sock`): add `/run/other.sock` to \
+         sockets = [...] if the command needs it
+      Unix socket `run/a.sock`: {hint}
+      Unix socket `run/b.sock`: {hint}
+      abstract Unix socket @bus: {hint}
+    names looked up: none
+    ignored accesses: 0
+    stdout: 0 lines, stderr: 0 lines
+"
+    )
+}
+
+/// The Unix sockets that a run was refused under its `sockets` policy are kept
+/// in its record: `kizz why` lists them after the connections, sorted and once
+/// each, a path relative to the base with the resolved path when there is one,
+/// each with the hint that names the path that a pattern must match, after the
+/// run and after a later cache hit alike. A refused resolver socket is live
+/// data only and is not listed. A step with no refusal shows no such section,
+/// as [`connections_are_listed_by_why`] and every other report here show.
+#[test]
+fn refused_sockets_are_listed_by_why() -> TestResult {
+    let fixture = Fixture::new()?;
+    let tracer = FakeTracer::default();
+    let task = fixture.task(0, 3, "Build")?;
+    let step = fixture.step(&[
+        "tool",
+        "refused:run/b.sock",
+        "refused:run/a.sock",
+        "refused:link.sock=/run/other.sock",
+        "refused-abstract:bus",
+        "refused:run/a.sock",
+        "resolver:/run/nscd/socket",
+    ])?;
+    let built = fixture.build(&tracer, &[(&task, &[&step])])?;
+    let reason = "never run: there is no record for this step";
+    assert_eq!(
+        fixture.full(built.verdict(0, 0)?, false),
+        lines(&["ran because:", &format!("  {reason}")])
+    );
+    assert_eq!(
+        fixture.why(false)?,
+        why_for_refused_sockets(&ran(1), &format!("    ran because:\n      {reason}"))
+    );
+
+    let built = fixture.build(&tracer, &[(&task, &[&step])])?;
+    assert_eq!(built.verdict(0, 0)?, &Verdict::Cached);
+    assert_eq!(
+        fixture.why(false)?,
+        why_for_refused_sockets(
             &format!("cached; 1 hit, last restored at TIME; {}", ran(1)),
             "    cached: no recorded input changed"
         )

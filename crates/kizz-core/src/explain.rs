@@ -163,7 +163,8 @@ pub struct StepDecision {
     /// Live output only: `--verbose` prints them under the step's line.
     pub lookups: Option<LookupsRecord>,
     /// The calls of the command that the tracer refused softly in its run of this
-    /// decision; empty for a step from the cache. Live data, never stored.
+    /// decision; empty for a step from the cache. Live data: the step record
+    /// keeps only the Unix sockets that its `sockets` policy refused.
     pub refusals: BTreeSet<SoftRefusal>,
 }
 

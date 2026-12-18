@@ -1332,6 +1332,46 @@ pub fn connections_text(
     }
 }
 
+/// The most distinct Unix sockets that a step record keeps of those that its
+/// command was refused ([`RefusedSocketsRecord`]); the record counts the rest.
+pub const MAX_REFUSED_SOCKETS: usize = 1024;
+
+/// The Unix sockets that a traced command was refused softly, because its
+/// step's `sockets` policy did not allow them, as its step record keeps them. A
+/// record of what the command did, like its connections: never part of the
+/// step key and never read by the cache check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
+pub struct RefusedSocketsRecord {
+    /// Each distinct socket, up to [`MAX_REFUSED_SOCKETS`], sorted as
+    /// connections sort: a socket path as the command gave it, with the path
+    /// that the tracer resolved it to when the two differ, or an abstract name.
+    #[n(0)]
+    pub sockets: Vec<Connection>,
+    /// The distinct sockets past [`MAX_REFUSED_SOCKETS`] that the record does
+    /// not keep; 0 for a command that stayed under the cap.
+    #[n(1)]
+    pub omitted: u64,
+}
+
+impl RefusedSocketsRecord {
+    /// The record of the refused sockets `sockets`: sorted and without repeats,
+    /// the first [`MAX_REFUSED_SOCKETS`] kept and the rest counted, or `None`
+    /// when there is none.
+    #[must_use]
+    pub fn of(sockets: impl IntoIterator<Item = Connection>) -> Option<Self> {
+        let distinct: BTreeSet<Connection> = sockets.into_iter().collect();
+        if distinct.is_empty() {
+            return None;
+        }
+        let omitted =
+            u64::try_from(distinct.len().saturating_sub(MAX_REFUSED_SOCKETS)).unwrap_or(u64::MAX);
+        Some(Self {
+            sockets: distinct.into_iter().take(MAX_REFUSED_SOCKETS).collect(),
+            omitted,
+        })
+    }
+}
+
 /// The names that a traced command looked up through its intercepted DNS ("DNS
 /// interception" in `architecture.md`), as its step record keeps them. They are
 /// a record of what the command did, like its connections: never part of the
@@ -1738,6 +1778,12 @@ pub struct StepRecord {
     /// nothing up, ran untraced, or was recorded before the field existed.
     #[n(23)]
     pub lookups: Option<LookupsRecord>,
+    /// The Unix sockets that the command was refused softly under its step's
+    /// `sockets` policy, with the count of those past the cap, or `None` for a
+    /// command that was refused none, ran untraced, or was recorded before the
+    /// field existed. Never compared by the cache check.
+    #[n(24)]
+    pub refused_sockets: Option<RefusedSocketsRecord>,
 }
 
 /// The milliseconds that a run of `duration_nanos` counts: the duration rounded up
@@ -2028,6 +2074,7 @@ mod tests {
             cumulative_run_time: 14,
             total_hits: 15,
             lookups: Some(lookups()),
+            refused_sockets: None,
         }
     }
 
@@ -2149,8 +2196,174 @@ mod tests {
         let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
         assert_eq!(decoded, StepRecord {
             lookups: None,
+            refused_sockets: None,
             ..written
         });
+    }
+
+    /// A copy of the step record as kizz at `a88c468` wrote it, with the names
+    /// looked up and without the refused sockets, for the test that such a
+    /// record still decodes.
+    #[derive(Encode)]
+    struct StepRecordAtA88c468 {
+        #[n(0)]
+        spec: StepSpecRecord,
+        #[n(1)]
+        program: Option<ProgramPath>,
+        #[n(2)]
+        observations: Vec<Observation>,
+        #[n(3)]
+        ignored: u64,
+        #[n(4)]
+        exit: StepExit,
+        #[n(5)]
+        output: RecordedOutput,
+        #[n(6)]
+        duration_nanos: u64,
+        #[n(7)]
+        run_started: u64,
+        #[n(8)]
+        reason: RunReason,
+        #[n(9)]
+        recorded_at_nanos: u64,
+        #[n(10)]
+        failure: Option<String>,
+        #[n(11)]
+        not_cached: Option<NotCachedReason>,
+        #[n(12)]
+        owners: BTreeSet<TaskId>,
+        #[n(13)]
+        unknown_system_calls: Vec<u32>,
+        #[n(14)]
+        connections: Vec<Connection>,
+        #[n(15)]
+        machine: MachineStateRecord,
+        #[n(16)]
+        rewritten: Vec<ChangedRead>,
+        #[n(17)]
+        outputs: Option<Vec<RestorableOutput>>,
+        #[n(18)]
+        run_finished: Stamp,
+        #[n(19)]
+        last_hit: Option<Stamp>,
+        #[n(20)]
+        total_runs: u64,
+        #[n(21)]
+        cumulative_run_time: u64,
+        #[n(22)]
+        total_hits: u64,
+        #[n(23)]
+        lookups: Option<LookupsRecord>,
+    }
+
+    /// A record written before the refused sockets existed, as kizz at
+    /// `a88c468` wrote it, decodes, with `None` for them and every other field
+    /// as written; the schema version is still 31.
+    #[test]
+    fn a_record_without_the_refused_sockets_decodes() {
+        assert_eq!(crate::SCHEMA_VERSION, 31);
+        let written = record();
+        let earlier = StepRecordAtA88c468 {
+            spec: written.spec.clone(),
+            program: written.program.clone(),
+            observations: written.observations.clone(),
+            ignored: written.ignored,
+            exit: written.exit,
+            output: written.output.clone(),
+            duration_nanos: written.duration_nanos,
+            run_started: written.run_started,
+            reason: written.reason.clone(),
+            recorded_at_nanos: written.recorded_at_nanos,
+            failure: written.failure.clone(),
+            not_cached: written.not_cached.clone(),
+            owners: written.owners.clone(),
+            unknown_system_calls: written.unknown_system_calls.clone(),
+            connections: written.connections.clone(),
+            machine: written.machine.clone(),
+            rewritten: written.rewritten.clone(),
+            outputs: written.outputs.clone(),
+            run_finished: written.run_finished,
+            last_hit: written.last_hit,
+            total_runs: written.total_runs,
+            cumulative_run_time: written.cumulative_run_time,
+            total_hits: written.total_hits,
+            lookups: written.lookups.clone(),
+        };
+        let bytes = minicbor::to_vec(&earlier).unwrap();
+        let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
+        assert_eq!(decoded, StepRecord {
+            refused_sockets: None,
+            ..written
+        });
+    }
+
+    /// The refused sockets of a command: a path as given, a path with the path
+    /// that it was resolved to, and an abstract name with a zero byte.
+    fn refused_sockets(omitted: u64) -> RefusedSocketsRecord {
+        RefusedSocketsRecord {
+            sockets: vec![
+                Connection::UnixPath {
+                    path: PathBuf::from("/run/docker.sock"),
+                    resolved: None,
+                },
+                Connection::UnixPath {
+                    path: PathBuf::from("/tmp/link.sock"),
+                    resolved: Some(PathBuf::from("/run/other.sock")),
+                },
+                Connection::UnixAbstract {
+                    name: b"bus\0x".to_vec(),
+                },
+            ],
+            omitted,
+        }
+    }
+
+    /// The refused sockets round-trip, with the resolved path and the overflow
+    /// counter, and so does a record without them.
+    #[test]
+    fn the_refused_sockets_round_trip_with_the_overflow_counter() {
+        for omitted in [0, 3, u64::MAX] {
+            let mut record = record();
+            record.refused_sockets = Some(refused_sockets(omitted));
+            let bytes = minicbor::to_vec(&record).unwrap();
+            assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+        }
+        let without = record();
+        assert_eq!(without.refused_sockets, None);
+        let bytes = minicbor::to_vec(&without).unwrap();
+        assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), without);
+    }
+
+    /// The record of refused sockets is sorted and without repeats, `None` for
+    /// none, and past [`MAX_REFUSED_SOCKETS`] distinct sockets keeps the first
+    /// of them and counts the rest.
+    #[test]
+    fn the_refused_sockets_are_sorted_and_capped() {
+        let socket = |index: usize| {
+            Connection::UnixPath {
+                path: PathBuf::from(format!("/s/{index:05}.sock")),
+                resolved: None,
+            }
+        };
+        assert_eq!(RefusedSocketsRecord::of([]), None);
+        assert_eq!(
+            RefusedSocketsRecord::of([socket(2), socket(1), socket(2)]),
+            Some(RefusedSocketsRecord {
+                sockets: vec![socket(1), socket(2)],
+                omitted: 0,
+            })
+        );
+        let exactly = RefusedSocketsRecord::of((0..MAX_REFUSED_SOCKETS).map(socket)).unwrap();
+        assert_eq!(exactly.sockets.len(), MAX_REFUSED_SOCKETS);
+        assert_eq!(exactly.omitted, 0);
+        let past = MAX_REFUSED_SOCKETS.saturating_add(5);
+        let capped =
+            RefusedSocketsRecord::of((0..past).rev().map(socket).chain([socket(0)])).unwrap();
+        assert_eq!(
+            capped.sockets,
+            (0..MAX_REFUSED_SOCKETS).map(socket).collect::<Vec<_>>()
+        );
+        assert_eq!(capped.omitted, 5);
     }
 
     /// The names looked up round-trip, with the overflow counter, whether the

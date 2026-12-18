@@ -8,6 +8,7 @@
 //! its last restore, its runs and hits and its cumulative and average run time),
 //! each step's untracked `/proc` and `/sys` accesses, its connections to the
 //! network and to Unix sockets, each with the names that answered its address,
+//! the Unix sockets that its command was refused under its `sockets` policy,
 //! the names that its command looked up through its intercepted DNS, the system calls it
 //! made that the tracer does not know, the recorded machine state of the parts it names,
 //! or of every part with `--verbose`, and how many accesses it ignored; and each task's
@@ -29,9 +30,10 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, BuildId, Connection, LookupsRecord, MachinePart, MachineStateRecord, NameLookup,
-    PathState, RecordedOutput, StepExit, StepKey, StepPosition, StepRecord, Store, StoreError,
-    TaskId, TaskLabel, TaskRecord, Verdict, path_prefix, time_text,
+    AccessBits, BuildId, Connection, LookupsRecord, MAX_REFUSED_SOCKETS, MachinePart,
+    MachineStateRecord, NameLookup, PathState, RecordedOutput, RefusedSocketsRecord, StepExit,
+    StepKey, StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Verdict,
+    path_prefix, time_text,
 };
 
 use crate::{
@@ -156,6 +158,10 @@ pub struct WhyStep {
     /// The connections that the step's command made to IPv4 or IPv6 addresses or to
     /// Unix sockets, sorted, as its record lists them.
     pub connections: Vec<Connection>,
+    /// The Unix sockets that the step's command was refused softly under its
+    /// `sockets` policy, as its record keeps them, or `None` when it was refused
+    /// none, the record predates them, or the step record is gone.
+    pub refused_sockets: Option<RefusedSocketsRecord>,
     /// The names that the step's command looked up through its intercepted DNS,
     /// as its record keeps them, or `None` when it looked nothing up, the record
     /// predates them, or the step record is gone.
@@ -568,6 +574,7 @@ fn step(
             ignored: 0,
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
+            refused_sockets: None,
             lookups: None,
             machine_names: Vec::new(),
             machine: MachineStateRecord::default(),
@@ -596,6 +603,7 @@ fn step(
         ignored: record.ignored,
         unknown_system_calls: record.unknown_system_calls,
         connections: record.connections,
+        refused_sockets: record.refused_sockets,
         lookups: record.lookups,
         machine_names: record.spec.machine,
         machine: record.machine,
@@ -609,8 +617,9 @@ impl Render {
     /// The report of `kizz why` as text: each task with its targets, and each step
     /// with its command, how it ended, its metadata on one line, its full reasons,
     /// its untracked `/proc` and `/sys` accesses, on a line of their own its
-    /// connections, or that it made none, the names that its command looked
-    /// up, or that it looked none up, and the system calls it made that the
+    /// connections, or that it made none, the Unix sockets that its command was
+    /// refused, when there are any, each with how to allow it, the names that its command
+    /// looked up, or that it looked none up, and the system calls it made that the
     /// tracer does not know, when there are
     /// any, the recorded machine state of each part it names, or with `--verbose` of
     /// every part, one line for each, how many accesses it ignored, and its stored
@@ -677,6 +686,7 @@ impl Render {
                     self.untracked(&step.untracked)
                         .into_iter()
                         .chain(self.connections(&step.connections, step.lookups.as_ref()))
+                        .chain(self.refused_sockets(step.refused_sockets.as_ref()))
                         .chain(looked_up_lines(step.lookups.as_ref()))
                         .map(|line| format!("    {line}")),
                 );
@@ -772,6 +782,63 @@ impl Render {
                 .collect(),
         };
         detail_lines(&detail, None)
+    }
+
+    /// The Unix sockets that a step's command was refused, when there are any:
+    /// the reason line `sockets refused` and each socket on its own line in the
+    /// form of the connections, with the hint `add it to sockets = [...] if the
+    /// command needs it`, which names the resolved path, the one that a pattern
+    /// must match, when the tracer resolved the socket to another path; then,
+    /// past [`MAX_REFUSED_SOCKETS`], a line with the count of the rest. Nothing
+    /// for a step that was refused none.
+    fn refused_sockets(
+        &self,
+        refused: Option<&RefusedSocketsRecord>,
+    ) -> Vec<String> {
+        let Some(refused) =
+            refused.filter(|refused| !refused.sockets.is_empty() || refused.omitted != 0)
+        else {
+            return Vec::new();
+        };
+        let mut entries: Vec<Entry> = refused
+            .sockets
+            .iter()
+            .map(|socket| {
+                let text = socket.text(|path| format!("`{}`", self.path(path)));
+                let what = match socket {
+                    Connection::UnixPath {
+                        resolved: Some(resolved),
+                        ..
+                    } => format!("`{}`", resolved.display()),
+                    Connection::UnixPath { resolved: None, .. }
+                    | Connection::UnixAbstract { .. }
+                    | Connection::Ipv4 { .. }
+                    | Connection::Ipv6 { .. } => "it".to_owned(),
+                };
+                Entry::noted(
+                    text,
+                    format!("add {what} to sockets = [...] if the command needs it"),
+                )
+            })
+            .collect();
+        if refused.omitted != 0 {
+            let sockets = if refused.omitted == 1 {
+                "socket"
+            } else {
+                "sockets"
+            };
+            entries.push(Entry::plain(format!(
+                "+{} more {sockets} refused past the first {MAX_REFUSED_SOCKETS}",
+                refused.omitted
+            )));
+        }
+        detail_lines(
+            &Detail {
+                reason: "sockets refused".to_owned(),
+                entries,
+            },
+            None,
+        )
     }
 
     /// The untracked `/proc` and `/sys` accesses of a step: `none`, or the reason
