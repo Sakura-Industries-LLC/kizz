@@ -561,12 +561,12 @@ fn every_command_of_an_interactive_task_is_untraced_and_runs_every_time() -> Tes
             return Err(format!("unexpected requests {seen:?}").into());
         };
         assert!(!before.request.terminal);
-        assert_eq!(before.request.stdin.as_deref(), Some(b"text".as_slice()));
+        assert_eq!(before.request.stdin.bytes(), Some(b"text".as_slice()));
         assert!(typed.request.terminal);
-        assert_eq!(typed.request.stdin, None);
+        assert_eq!(typed.request.stdin, kizz_trace::Stdin::Null);
         assert!(!typed.request.echo);
         assert!(!after.request.terminal);
-        assert_eq!(after.request.stdin, None);
+        assert_eq!(after.request.stdin, kizz_trace::Stdin::Null);
         assert!(after.request.echo);
     }
     let mut records: Vec<StepRecord> = fixture

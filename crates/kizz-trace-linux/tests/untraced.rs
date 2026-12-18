@@ -35,7 +35,7 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, CapturedOutput, EchoSink, NetworkAccess, OutputStream,
-    RunRequest, Signal, SocketAccess, Termination, TraceError, Tracer,
+    RunRequest, Signal, SocketAccess, Stdin, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -94,7 +94,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]),
         cwd: AbsolutePath::new("/")?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: true,
@@ -258,7 +258,7 @@ fn check_escaped_streams(cancel_drain: bool) -> Outcome {
     let directory = tempfile::tempdir()?;
     let ready = directory.path().join("ready");
     let mut request = helper("escape-streams", &ready)?;
-    request.stdin = Some(vec![b'x'; 2_000_000]);
+    request.stdin = Stdin::Bytes(vec![b'x'; 2_000_000]);
     let cancel = Cancellation::new();
     thread::scope(|scope| {
         let (send, receive) = mpsc::channel();
@@ -421,7 +421,7 @@ fn keep_terminal(ready: &Path) -> Outcome {
         .ok_or("invalid stat path")?])?;
     request.terminal = true;
     request.echo = true;
-    request.stdin = Some(b"never read\n".to_vec());
+    request.stdin = Stdin::Bytes(b"never read\n".to_vec());
     request.tree = false;
     let result = LinuxTracer::new().run_untraced(&request, &NoEcho, &Cancellation::new())?;
     let empty = result.output == CapturedOutput::empty(CaptureMode::Split);

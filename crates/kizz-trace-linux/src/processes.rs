@@ -478,7 +478,9 @@ pub(crate) fn failed_start(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use kizz_trace::{AccessKind, AccessKinds, CaptureMode, NetworkAccess, Outcome, SocketAccess};
+    use kizz_trace::{
+        AccessKind, AccessKinds, CaptureMode, NetworkAccess, Outcome, SocketAccess, Stdin,
+    };
 
     use super::*;
 
@@ -836,7 +838,7 @@ mod tests {
             args: args(&["missing", "-v"]),
             env: BTreeMap::new(),
             cwd: path("/"),
-            stdin: None,
+            stdin: Stdin::Null,
             capture: CaptureMode::Split,
             echo: false,
             tree: true,

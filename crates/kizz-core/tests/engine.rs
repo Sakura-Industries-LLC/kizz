@@ -1431,7 +1431,7 @@ fn a_step_record_read_back_holds_every_field() -> TestResult {
     };
     let after = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let request = tracer.requests().pop().ok_or("no request")?;
-    assert_eq!(request.stdin.as_deref(), Some(&b"feed"[..]));
+    assert_eq!(request.stdin.bytes(), Some(&b"feed"[..]));
     // A build echoes nothing live, whatever `stream` says.
     assert!(!request.echo);
 

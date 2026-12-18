@@ -437,9 +437,10 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Accesses, AllowMatch, BeforeWrite, CallKind, Connection, DenialReason,
-    DnsRedirect, FirstReads, IncompleteReason, LiveAllowList, NetworkAccess, NetworkDenial,
-    ProcessTree, Protocol, RefusalKind, RunRequest, SocketAccess, SoftRefusal, Termination,
+    AbsolutePath, AccessKind, Accesses, AllowMatch, BeforeWrite, CallKind, Connection,
+    DenialReason, DnsRedirect, FileMetadata, FirstReads, IncompleteReason, LiveAllowList,
+    NetworkAccess, NetworkDenial, ProcessTree, Protocol, RefusalKind, RunRequest, SocketAccess,
+    SoftRefusal, Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -3375,7 +3376,9 @@ fn network_namespace(pid: pid_t) -> io::Result<(u64, u64)> {
 /// tree; check the tree's IPv4 and IPv6 network calls as the request's
 /// `network` says, and its Unix socket calls as its `sockets` says, and with
 /// its `dns`, redirect its `connect`, `sendto`, `sendmsg` and `sendmmsg` calls
-/// to port 53 to the DNS endpoints that it gives.
+/// to port 53 to the DNS endpoints that it gives. `stdin_file`, the path of the
+/// request's `stdin` file with its metadata when the tracer opened it, is
+/// recorded as read, with that first-read state, before anything the tree does.
 ///
 /// `root` must be a resumed tracee, and the only child, of the calling thread.
 /// Until `escalation` is set, the loop follows the tree in full, also during the
@@ -3393,6 +3396,7 @@ pub(crate) fn follow(
     live: &LiveProcesses,
     escalation: &Escalation,
     request: &RunRequest,
+    stdin_file: Option<(AbsolutePath, FileMetadata)>,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
     followed.network.clone_from(&request.network);
@@ -3401,6 +3405,11 @@ pub(crate) fn follow(
         .refused_sockets
         .clone_from(&request.refused_sockets);
     followed.sockets.clone_from(&request.sockets);
+    if let Some((path, metadata)) = stdin_file {
+        let outcome = &mut followed.outcome;
+        outcome.first_reads.note(&path, metadata, &outcome.accesses);
+        outcome.accesses.record(path, AccessKind::Read);
+    }
     if request.tree {
         followed.keep_processes(request);
     }
@@ -3468,6 +3477,7 @@ mod tests {
 
     use kizz_trace::{
         AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, RunRequest, SocketAccess,
+        Stdin,
     };
     use libc::c_long;
 
@@ -3669,7 +3679,7 @@ mod tests {
             args: args.iter().map(OsString::from).collect(),
             env: BTreeMap::from([(OsString::from(HELPER_VARIABLE), OsString::from(mode))]),
             cwd: AbsolutePath::new("/").unwrap(),
-            stdin: None,
+            stdin: Stdin::Null,
             capture: CaptureMode::Split,
             echo: false,
             tree: false,
@@ -3798,7 +3808,7 @@ mod tests {
     /// whose write end the test holds as [`Traced::gate`].
     fn trace_gated_helper(mode: &str) -> Traced {
         let mut request = helper(mode);
-        request.stdin = Some(Vec::new());
+        request.stdin = Stdin::Bytes(Vec::new());
         trace(&request)
     }
 
@@ -3806,7 +3816,7 @@ mod tests {
     fn trace(request: &RunRequest) -> Traced {
         let program = Program::prepare(request).unwrap();
         let filter = filter::program().unwrap();
-        let (child_stdio, tracer_stdio) = capture::pipes(request).unwrap();
+        let (child_stdio, tracer_stdio) = capture::pipes(request, None).unwrap();
         let (report, report_write) = sys::pipe().unwrap();
         let started = spawn::start(
             request,
@@ -4946,7 +4956,7 @@ mod tests {
         thread::spawn(move || {
             let program = Program::prepare(&request).unwrap();
             let filter = filter::program().unwrap();
-            let (child_stdio, tracer_stdio) = capture::pipes(&request).unwrap();
+            let (child_stdio, tracer_stdio) = capture::pipes(&request, None).unwrap();
             let (report, report_write) = sys::pipe().unwrap();
             let live = LiveProcesses::default();
             let cancel = Cancellation::new();
@@ -4955,6 +4965,7 @@ mod tests {
                 program: &program,
                 filter: &filter,
                 stdio: child_stdio,
+                stdin_file: None,
                 report: report_write,
             };
             let (release, released) = mpsc::channel::<()>();

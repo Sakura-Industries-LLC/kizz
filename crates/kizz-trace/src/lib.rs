@@ -802,6 +802,40 @@ pub enum CaptureMode {
     Merged,
 }
 
+/// What a command reads on its standard input.
+///
+/// A request that keeps the terminal ([`RunRequest::terminal`]) ignores it: its
+/// command reads the standard input of the process that runs the tracer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum Stdin {
+    /// `/dev/null`: the command reads end of file at once.
+    #[default]
+    Null,
+    /// The bytes that a thread of the tracer writes through a pipe, so a program
+    /// that writes before it reads never blocks the tracer.
+    Bytes(Vec<u8>),
+    /// The regular file at the path, which the tracer opens read-only before the
+    /// command starts and makes its descriptor 0; nothing of it is read into the
+    /// tracer's memory. A path that cannot be opened, or that names no regular
+    /// file, fails the start with [`TraceError::StartFailed`], whose message names
+    /// the path and the reason, and no process runs. A traced run lists the file
+    /// among its [`RunResult::accesses`] as a read, and in its
+    /// [`RunResult::first_reads`] with its metadata at the open, whether or not
+    /// the command reads it, like a file that the command opened itself.
+    File(AbsolutePath),
+}
+
+impl Stdin {
+    /// The bytes of [`Stdin::Bytes`], or `None` for the other kinds.
+    #[must_use]
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Null | Self::File(_) => None,
+        }
+    }
+}
+
 /// One command for a [`Tracer`] to run.
 ///
 /// The request is exact: the tracer adds nothing to it and looks nothing up.
@@ -816,11 +850,11 @@ pub struct RunRequest {
     pub env: BTreeMap<OsString, OsString>,
     /// The absolute working directory of the process.
     pub cwd: AbsolutePath,
-    /// The content written to standard input, or `None` to connect `/dev/null`;
-    /// a request that keeps the terminal ([`RunRequest::terminal`]) connects
-    /// neither, and its command reads the standard input of the process that runs
+    /// What the command reads on its standard input, as [`Stdin`] describes; a
+    /// request that keeps the terminal ([`RunRequest::terminal`]) connects
+    /// nothing, and its command reads the standard input of the process that runs
     /// the tracer.
-    pub stdin: Option<Vec<u8>>,
+    pub stdin: Stdin,
     /// How standard output and standard error are captured.
     pub capture: CaptureMode,
     /// Whether output is also echoed live, through the [`EchoSink`] given to
@@ -2900,13 +2934,24 @@ mod tests {
         Connection, DenialReason, DnsRedirect, EchoSink, ExtendedAttributes, FileMetadata,
         FirstReads, IncompleteReason, LiveAllowList, MachineState, NetworkAccess, NetworkDenial,
         NotAbsoluteError, Observations, Outcome, Process, ProcessTree, Program, Protocol,
-        RefusalKind, RunRequest, RunResult, Signal, SocketAccess, SocketPolicy, SoftRefusal,
+        RefusalKind, RunRequest, RunResult, Signal, SocketAccess, SocketPolicy, SoftRefusal, Stdin,
         Termination, TraceError, Tracer, same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
     fn path(text: &str) -> AbsolutePath {
         AbsolutePath::new(text).unwrap()
+    }
+
+    /// A request reads `/dev/null` unless it says otherwise, and only
+    /// [`Stdin::Bytes`] has bytes for the tracer to feed.
+    #[test]
+    fn stdin_is_null_by_default_and_only_bytes_have_bytes() {
+        assert_eq!(Stdin::default(), Stdin::Null);
+        assert_eq!(Stdin::Null.bytes(), None);
+        assert_eq!(Stdin::Bytes(b"in".to_vec()).bytes(), Some(b"in".as_slice()));
+        assert_eq!(Stdin::Bytes(Vec::new()).bytes(), Some(b"".as_slice()));
+        assert_eq!(Stdin::File(path("/in")).bytes(), None);
     }
 
     /// Combining kinds is a set union that ignores order and repetition.
@@ -3379,7 +3424,7 @@ mod tests {
             args: vec![OsString::from("tool"), OsString::from("--flag")],
             env: BTreeMap::new(),
             cwd: path("/work"),
-            stdin: None,
+            stdin: Stdin::Null,
             capture: CaptureMode::Split,
             echo: false,
             tree: true,

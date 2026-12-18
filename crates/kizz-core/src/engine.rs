@@ -194,7 +194,8 @@ use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
     EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
-    RefusalKind, RunRequest, RunResult, SocketAccess, SoftRefusal, Termination, TraceError, Tracer,
+    RefusalKind, RunRequest, RunResult, SocketAccess, SoftRefusal, Stdin, Termination, TraceError,
+    Tracer,
 };
 use thiserror::Error;
 
@@ -1776,10 +1777,9 @@ fn run_request(
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect(),
         cwd: step.cwd.clone(),
-        stdin: if step.interactive {
-            None
-        } else {
-            step.stdin.as_ref().map(|text| text.as_bytes().to_vec())
+        stdin: match &step.stdin {
+            Some(text) if !step.interactive => Stdin::Bytes(text.as_bytes().to_vec()),
+            _ => Stdin::Null,
         },
         capture: step.capture,
         echo: live_output.echoes() && !step.interactive,

@@ -1136,6 +1136,15 @@ pub(crate) fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
+/// Clear `O_NONBLOCK` on the open file of `fd`.
+pub(crate) fn set_blocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: `fd` is an open descriptor, and `F_GETFL` only reads its flags.
+    let flags = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) })?;
+    // SAFETY: `fd` is an open descriptor, and `F_SETFL` only changes its flags.
+    check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) })?;
+    Ok(())
+}
+
 /// How many times a read of extended attributes is tried when they grow between
 /// the call that sizes the buffer and the call that fills it.
 const ATTRIBUTE_ATTEMPTS: usize = 8;

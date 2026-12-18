@@ -42,7 +42,7 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AccessKind, Cancellation, CaptureMode, CapturedOutput, EchoSink,
-    IncompleteReason, NetworkAccess, OutputStream, RunRequest, RunResult, SocketAccess,
+    IncompleteReason, NetworkAccess, OutputStream, RunRequest, RunResult, SocketAccess, Stdin,
     Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::{CANCEL_GRACE_PERIOD, LinuxTracer};
@@ -120,7 +120,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
         cwd: AbsolutePath::new("/")?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: false,
@@ -500,7 +500,7 @@ fn split_capture_keeps_standard_output_and_standard_error_apart() {
 fn untraced_capture_preserves_input_merged_output_and_live_echo() -> Outcome<()> {
     let mut request = shell("cat; printf error >&2; exit 7", &[])?;
     let input = "input".repeat(200_000);
-    request.stdin = Some(input.as_bytes().to_vec());
+    request.stdin = Stdin::Bytes(input.as_bytes().to_vec());
     request.capture = CaptureMode::Merged;
     request.echo = true;
     let echo = Recorder::default();
@@ -809,7 +809,7 @@ fn a_stopped_child_of_the_calling_thread_is_left_alone() {
 fn stdin_content_reaches_the_program() {
     let mut request = shell("cat", &[]).unwrap();
     let content: Vec<u8> = (0..=250_u8).cycle().take(1_000_000).collect();
-    request.stdin = Some(content.clone());
+    request.stdin = Stdin::Bytes(content.clone());
     let result = run(&request).unwrap();
     assert_eq!(result.termination, Termination::Exited(0));
     match result.output {
@@ -824,7 +824,7 @@ fn stdin_content_reaches_the_program() {
 #[test]
 fn a_program_that_ignores_its_stdin_content_still_finishes() {
     let mut request = shell("exit 0", &[]).unwrap();
-    request.stdin = Some(vec![b'x'; 1_000_000]);
+    request.stdin = Stdin::Bytes(vec![b'x'; 1_000_000]);
     let result = run(&request).unwrap();
     assert_eq!(result.termination, Termination::Exited(0));
 }

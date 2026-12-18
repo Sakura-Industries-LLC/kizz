@@ -39,7 +39,7 @@ use kizz_threads::{
 };
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, OutputStream, RunRequest,
-    RunResult, SocketAccess, TraceError, Tracer,
+    RunResult, SocketAccess, Stdin, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -87,7 +87,7 @@ fn request(capture: CaptureMode) -> Outcome<RunRequest> {
             .collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]),
         cwd: AbsolutePath::new("/")?,
-        stdin: Some(b"input\n".to_vec()),
+        stdin: Stdin::Bytes(b"input\n".to_vec()),
         capture,
         echo: false,
         tree: false,

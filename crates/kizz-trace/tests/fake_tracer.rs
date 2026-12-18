@@ -25,7 +25,7 @@ use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, Cancellation, CaptureMode, CapturedOutput,
     Connection, Disk, EchoSink, ExtendedAttributes, FileSystem, FirstReads, Kernel, MachineState,
     Memory, NetworkAccess, OutputStream, ProcessTree, ResourceLimit, RunRequest, RunResult,
-    SocketAccess, Termination, TraceError, Tracer,
+    SocketAccess, Stdin, Termination, TraceError, Tracer,
 };
 
 /// The signal number the fake reports for a cancelled request.
@@ -277,7 +277,7 @@ fn request(
         args: vec![OsString::from("tool"), OsString::from("--flag")],
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from("/bin"))]),
         cwd: path("/work")?,
-        stdin: Some(b"input".to_vec()),
+        stdin: Stdin::Bytes(b"input".to_vec()),
         capture,
         echo,
         tree: false,

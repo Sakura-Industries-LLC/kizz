@@ -296,7 +296,7 @@ fn the_program_runs_with_the_caller_s_environment_and_directory() -> TestResult 
     assert_eq!(sent.env, given.env);
     assert_eq!(sent.cwd, root);
     assert!(sent.terminal && sent.tree && !sent.echo);
-    assert_eq!(sent.stdin, None);
+    assert_eq!(sent.stdin, kizz_trace::Stdin::Null);
     let command = executed.report.commands.first().ok_or("no command")?;
     assert_eq!(command.program, Some(root.join("bin/tool")));
     assert_eq!(command.argv, given.args);

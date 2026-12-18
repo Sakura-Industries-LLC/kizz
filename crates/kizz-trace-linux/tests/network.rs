@@ -71,7 +71,7 @@ use kizz_trace::{
     AbsolutePath, AllowEntry, AllowList, AllowedProtocol, Cancellation, CaptureMode,
     CapturedOutput, Connection, DenialReason, DnsRedirect, LiveAllowList, NetworkAccess,
     NetworkDenial, Protocol, RefusalKind, RunRequest, RunResult, SocketAccess, SocketPolicy,
-    SoftRefusal, StdioEcho, Termination, TraceError, Tracer,
+    SoftRefusal, Stdin, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -148,7 +148,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
         cwd: AbsolutePath::new(cwd)?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: false,

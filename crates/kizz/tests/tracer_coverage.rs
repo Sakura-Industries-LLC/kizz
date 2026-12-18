@@ -3066,7 +3066,7 @@ fn coverage_request(
         args,
         env: BTreeMap::new(),
         cwd: AbsolutePath::new(copy)?,
-        stdin: None,
+        stdin: kizz_trace::Stdin::Null,
         capture: CaptureMode::Merged,
         echo: false,
         tree: true,

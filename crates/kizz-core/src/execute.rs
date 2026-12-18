@@ -60,8 +60,8 @@ use kizz_resolve::{EndpointFactory, MonotonicClock};
 use kizz_store::LookupsRecord;
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, Connection, DnsRedirect, NetworkAccess, Observations,
-    Process, ProcessTree, Program, RunRequest, RunResult, SocketAccess, SoftRefusal, StdioEcho,
-    Termination, Tracer,
+    Process, ProcessTree, Program, RunRequest, RunResult, SocketAccess, SoftRefusal, Stdin,
+    StdioEcho, Termination, Tracer,
 };
 
 use crate::{
@@ -220,7 +220,7 @@ pub fn execute(
                 args: args.clone(),
                 env,
                 cwd: cwd.clone(),
-                stdin: None,
+                stdin: Stdin::Null,
                 capture: CaptureMode::Split,
                 echo: false,
                 tree: true,
