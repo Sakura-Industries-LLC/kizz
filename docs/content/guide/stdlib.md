@@ -19,6 +19,7 @@ For the full list of modules, constants, and function signatures
 * `stdlib/service/` — helpers for external services, such as [GitHub](@/stdlib/service-github.md).
 * `stdlib/language/` — helpers for languages and toolchains,
   such as [Rust](@/stdlib/language-rust.md) and [Python](@/stdlib/language-python.md).
+* `stdlib/os/` — helpers for operating systems, such as [Linux](@/stdlib/os-linux.md).
 
 ## Loading a script
 
@@ -103,6 +104,20 @@ cargo_clippy("--workspace", "--all-targets", lints=["-D", "warnings"], network=C
 
 [`stdlib/language/python.star`](@/stdlib/language-python.md) provides `PYTHON_IGNORES` for `__pycache__` noise,
 `uv_run()` for isolated script execution, and `pyproject_version()` for reading `[project].version`.
+
+### Unix socket patterns
+
+[`stdlib/os/linux.star`](@/stdlib/os-linux.md) returns ready-made [`sockets`](@/reference/starlark.md#sockets) patterns:
+`ssh_agent_sockets()` for an SSH agent, and `resolver_sockets()` for the sockets of `systemd-resolved` and `nscd`.
+Allowing the resolver sockets lets lookups bypass kizz's DNS interception (see [DNS lookups](@/reference/starlark.md#dns-lookups)).
+For example, to push over SSH with the caller's agent:
+
+```starlark
+load("github://Sakura-Industries-LLC/kizz//stdlib/os/linux.star?ref=<tag>", "ssh_agent_sockets")
+
+env.inherit("PATH", "HOME", "SSH_AUTH_SOCK")
+run("git", "push", "origin", "main", network=True, sockets=ssh_agent_sockets(), expect=[0])
+```
 
 ## License
 

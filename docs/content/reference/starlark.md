@@ -541,6 +541,7 @@ Untraced commands are not intercepted.
   so glibc falls back to `/etc/hosts` and plain DNS.
   Allowing them with [`sockets`](#sockets) lets lookups through them bypass interception
   (they then rely on the pre-warmed name cache).
+  [`resolver_sockets()`](@/stdlib/os-linux.md#resolver-sockets) of the standard library returns their patterns.
   [`kizz execute`](@/reference/command-line.md#kizz-execute) always refuses them; no variable changes that.
 * IPv6 fallback: port-53 calls to IPv6 nameservers are also soft-refused when `::1` is unavailable,
   allowing the resolver to try its next server.
@@ -674,6 +675,10 @@ By default kizz refuses them softly.
 ```starlark
 run("git", "push", "origin", "main", network=["TCP:140.82.112.0/20:22"], sockets=["/run/user/*/ssh-agent.socket"], expect=[0])
 ```
+
+The standard library's [`stdlib/os/linux.star`](@/stdlib/os-linux.md) returns ready-made patterns:
+[`ssh_agent_sockets()`](@/stdlib/os-linux.md#ssh-agent-sockets) for an SSH agent
+and [`resolver_sockets()`](@/stdlib/os-linux.md#resolver-sockets) for the name resolver services.
 
 ### `ignore`
 

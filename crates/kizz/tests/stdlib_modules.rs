@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! End-to-end tests of the repository's `stdlib/language/rust.star`,
-//! `stdlib/language/python.star` and the release helpers of
-//! `stdlib/service/github.star`: the built `kizz` loads each by its absolute path
-//! in a temporary project.
+//! `stdlib/language/python.star`, the release helpers of
+//! `stdlib/service/github.star` and the socket patterns of
+//! `stdlib/os/linux.star`: the built `kizz` loads each by its absolute path in
+//! a temporary project.
 //!
 //! Every run of `kizz` gets a cache and a home in temporary directories and an
 //! explicit environment. No test reaches the network: every run names a
@@ -15,7 +16,8 @@
 //! `CARGO_HOME`, and the release helpers push to a bare repository in a
 //! temporary directory, by path. Git, in the tests and in the tasks, reads no
 //! system or global configuration. Stand-in programs in a temporary directory
-//! print the commands that the Cargo and uv helpers build.
+//! print the commands that the Cargo and uv helpers build. The socket tests
+//! connect only to Unix sockets in the project's temporary directory.
 
 #![allow(
     clippy::disallowed_macros,
@@ -26,8 +28,8 @@
 use std::{
     error::Error,
     fmt::Write as _,
-    fs,
-    os::unix::fs::PermissionsExt as _,
+    fs, io,
+    os::unix::{fs::PermissionsExt as _, net::UnixListener},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -225,6 +227,15 @@ impl Project {
     /// Run `kizz --verbose build ci` in the project, with the test resolver
     /// configuration, which names an unused local port.
     fn build(&self) -> TestResult<Run> {
+        self.build_with(&[])
+    }
+
+    /// Run [`Project::build`] with the variables `extra` added to the explicit
+    /// environment.
+    fn build_with(
+        &self,
+        extra: &[(&str, &str)],
+    ) -> TestResult<Run> {
         let resolv_conf = format!(
             "{UNUSED_PORT}:{}",
             self.home.path().join("resolv.conf").display()
@@ -234,6 +245,7 @@ impl Project {
             .args(["--verbose", "build", "ci"])
             .env_clear()
             .envs(self.environment()?)
+            .envs(extra.iter().copied())
             .env("KIZZ_TEST_RESOLV_CONF", resolv_conf)
             .current_dir(&self.root)
             .stdin(Stdio::null())
@@ -684,5 +696,169 @@ fn github_unrelease_refuses_differing_tags() -> TestResult {
         "{run:?}"
     );
     assert_eq!(repository.tags()?, (Some(second), Some(first)));
+    Ok(())
+}
+
+/// The C source of `client`. It connects a stream socket to the Unix socket at
+/// each argument's path, in order, and exits with 0 when every connection
+/// succeeded, 1 when the first that failed was refused with `ECONNREFUSED`, and
+/// 3 on any other failure.
+const UNIX_CLIENT: &str = "#include <errno.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+int main(int argc, char **argv) {
+    int failed = 0;
+    for (int i = 1; i < argc; i++) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un address;
+        memset(&address, 0, sizeof address);
+        address.sun_family = AF_UNIX;
+        strncpy(address.sun_path, argv[i], sizeof address.sun_path - 1);
+        if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0 && failed == 0) {
+            failed = errno;
+        }
+    }
+    return failed == 0 ? 0 : failed == ECONNREFUSED ? 1 : 3;
+}
+";
+
+/// Build the program `client` of [`UNIX_CLIENT`] in the project with `cc`,
+/// outside kizz.
+fn unix_client(project: &Project) -> TestResult {
+    project.write("client.c", UNIX_CLIENT)?;
+    let status = Command::new("cc")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(&project.root)
+        .args(["-o", "client", "client.c"])
+        .status()?;
+    if !status.success() {
+        return Err(format!("cc failed: {status}").into());
+    }
+    Ok(())
+}
+
+/// A listener at `path` that accepts without blocking.
+fn listener(path: &Path) -> TestResult<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Whether `listener` has a connection waiting, which this accepts.
+fn accepted(listener: &UnixListener) -> TestResult<bool> {
+    match listener.accept() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The globs that `ssh_agent_sockets` returns after the caller's agent socket.
+const SSH_AGENT_GLOBS: [&str; 3] = [
+    "/run/user/*/ssh-agent.socket",
+    "/tmp/ssh-*/agent.*",
+    "/run/user/*/gnupg/S.gpg-agent.ssh",
+];
+
+/// `resolver_sockets` returns the sockets of `systemd-resolved` and `nscd`
+/// under `/run` and `/var/run`, and a `run()` accepts them as `sockets`
+/// patterns.
+#[test]
+fn resolver_sockets_returns_the_four_paths_as_patterns() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md(
+        &[("os/linux.star", &["resolver_sockets"])],
+        &format!(
+            "run(\"true\", sockets = resolver_sockets(), expect = [0])\nprint(\"{MARK}\" + \
+             json.encode(resolver_sockets()))"
+        ),
+    )?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        run.value()?,
+        serde_json::json!([
+            "/run/systemd/resolve/io.systemd.Resolve",
+            "/var/run/systemd/resolve/io.systemd.Resolve",
+            "/run/nscd/socket",
+            "/var/run/nscd/socket",
+        ]),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// `ssh_agent_sockets` with `SSH_AUTH_SOCK` unset returns the three globs.
+#[test]
+fn ssh_agent_sockets_without_an_agent_returns_the_globs() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md(
+        &[("os/linux.star", &["ssh_agent_sockets"])],
+        &format!(
+            "run(\"true\", sockets = ssh_agent_sockets(), expect = [0])\nprint(\"{MARK}\" + \
+             json.encode(ssh_agent_sockets()))"
+        ),
+    )?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.value()?, serde_json::json!(SSH_AGENT_GLOBS), "{run:?}");
+    Ok(())
+}
+
+/// `ssh_agent_sockets` leaves out a relative `SSH_AUTH_SOCK`, which is not a
+/// valid `sockets` pattern: it returns the three globs, and a `run()` with them
+/// succeeds.
+#[test]
+fn ssh_agent_sockets_leaves_out_a_relative_agent_path() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md(
+        &[("os/linux.star", &["ssh_agent_sockets"])],
+        &format!(
+            "run(\"true\", sockets = ssh_agent_sockets(), expect = [0])\nprint(\"{MARK}\" + \
+             json.encode(ssh_agent_sockets()))"
+        ),
+    )?;
+    let run = project.build_with(&[("SSH_AUTH_SOCK", "agent.sock")])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.value()?, serde_json::json!(SSH_AGENT_GLOBS), "{run:?}");
+    Ok(())
+}
+
+/// `ssh_agent_sockets` puts the value of `SSH_AUTH_SOCK` first, with its glob
+/// characters escaped: a step with the list connects to a listener at exactly
+/// that path, and is refused at a sibling path that the unescaped value would
+/// match as a glob.
+#[test]
+fn ssh_agent_sockets_escapes_the_agent_path() -> TestResult {
+    let project = Project::new()?;
+    unix_client(&project)?;
+    let agent = project.root.join("a*b[c]?{d}.sock");
+    let sibling = project.root.join("a-bc-d.sock");
+    let agent_listener = listener(&agent)?;
+    let sibling_listener = listener(&sibling)?;
+    let agent_text = agent.to_str().ok_or("not UTF-8")?;
+    let sibling_text = sibling.to_str().ok_or("not UTF-8")?;
+    project.kizz_md(
+        &[("os/linux.star", &["ssh_agent_sockets"])],
+        &format!(
+            "run(\"./client\", \"{agent_text}\", sockets = ssh_agent_sockets(), expect = \
+             [0])\nrun(\"./client\", \"{sibling_text}\", sockets = ssh_agent_sockets(), expect = \
+             [1])\nprint(\"{MARK}\" + json.encode(ssh_agent_sockets()))"
+        ),
+    )?;
+    let run = project.build_with(&[("SSH_AUTH_SOCK", agent_text)])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let root = project.root.to_str().ok_or("not UTF-8")?;
+    let mut expected = vec![format!(r"{root}/a\*b\[c\]\?\{{d\}}.sock")];
+    expected.extend(SSH_AGENT_GLOBS.iter().map(|glob| (*glob).to_owned()));
+    assert_eq!(run.value()?, serde_json::json!(expected), "{run:?}");
+    assert!(accepted(&agent_listener)?, "the agent accepted nothing");
+    assert!(
+        !accepted(&sibling_listener)?,
+        "the sibling accepted a connection"
+    );
     Ok(())
 }
