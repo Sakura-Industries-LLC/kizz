@@ -118,7 +118,8 @@ fn owned_text(lines: &[String]) -> String {
 /// The `error:` lines of a failure block for the Starlark error `message` of the
 /// call `source`, a whole statement on line `line` of `kizz.md`: the message, then
 /// where it is, then the Starlark stack, as Starlark shows them, indented by two
-/// spaces.
+/// spaces. The stack shows a source longer than 80 characters as its first 77
+/// and `...`.
 fn starlark_error(
     message: &str,
     line: usize,
@@ -127,6 +128,11 @@ fn starlark_error(
     let width = line.to_string().len();
     let margin = " ".repeat(width.saturating_add(1));
     let carets = "^".repeat(source.chars().count());
+    let frame = if source.chars().count() > 80 {
+        format!("{}...", source.chars().take(77).collect::<String>())
+    } else {
+        source.to_owned()
+    };
     vec![
         format!("error: {message}"),
         format!("  {}--> kizz.md:{line}:1", " ".repeat(width)),
@@ -136,7 +142,7 @@ fn starlark_error(
         format!("  {margin}|"),
         "  Traceback (most recent call last):".to_owned(),
         format!("    * kizz.md:{line}, in <module>"),
-        format!("        {source}"),
+        format!("        {frame}"),
     ]
 }
 
@@ -443,7 +449,7 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
 
     let first = project.run("", &["build", "ci"])?;
@@ -496,7 +502,7 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
 
     let first = project.run("", &["build", "--explain", "ci"])?;
@@ -545,7 +551,7 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
     let fresh = Project::new()?;
     fresh.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let plain = fresh.run("", &["build", "ci"])?;
     assert_eq!(plain.status, Some(0), "{plain:?}");
@@ -576,7 +582,7 @@ run(\"cat\", \"in.txt\")
 
 ```starlark deploy runnable
 env.inherit(\"PATH\")
-run(\"sh\", \"-c\", \"echo deployed > deployed.txt\")
+run(\"sh\", \"-c\", \"echo deployed > deployed.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")
 ```
 ";
 
@@ -725,7 +731,7 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
     let project = Project::new()?;
     project.kizz_md("sub", &[(
         "Sub",
-        "run(\"sh\", \"-c\", \"echo sub > sub.txt\")",
+        "run(\"sh\", \"-c\", \"echo sub > sub.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     project.kizz_md("", &[("Top", "run(\"cat\", \"sub/sub.txt\")")])?;
 
@@ -767,7 +773,7 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Wait",
-        "run(\"sh\", \"-c\", \": > started; sleep 30\", stream = True)",
+        "run(\"sh\", \"-c\", \": > started; sleep 30\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let (child, lines) = project.start_build()?;
     let pid = libc::pid_t::try_from(child.id())?;
@@ -831,7 +837,7 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Trap",
-        &format!("run(\"sh\", \"-c\", \"{HANDLES_INTERRUPTS}\")"),
+        &format!("run(\"sh\", \"-c\", \"{HANDLES_INTERRUPTS}\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let mut command = project.command("", &["build", "ci"]);
     if matches!(interrupt, Interrupt::Group) {
@@ -922,7 +928,7 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Check", "run(\"cat\", \"gen.txt\", expect = [0])"),
-        ("Gen", "run(\"sh\", \"-c\", \"echo gen > gen.txt\")"),
+        ("Gen", "run(\"sh\", \"-c\", \"echo gen > gen.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
 
     let run = project.run("", &["build", "ci"])?;
@@ -1147,7 +1153,7 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
         "",
         "```starlark Make tags=[ci]",
         "env.inherit(\"PATH\")",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         "```",
     ];
     project.write("kizz.md", &format!("{BARE}\n{}", text(&make)))?;
@@ -1245,7 +1251,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
         };
         project.kizz_md("", &[(
             "Copy",
-            &format!("run(\"sh\", \"-c\", \"cat in.txt > out.txt\"{option})"),
+            &format!("run(\"sh\", \"-c\", \"cat in.txt > out.txt\"{option}, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         )])?;
         let first = project.run("", &["build", "--no-save-preload", "ci"])?;
         assert_eq!(first.status, Some(0), "{first:?}");
@@ -1788,11 +1794,11 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     project.kizz_md("", &[
         (
             "Ping",
-            "run(\"sh\", \"-c\", \"cat b.txt; date +%s%N > a.txt\")",
+            "run(\"sh\", \"-c\", \"cat b.txt; date +%s%N > a.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         (
             "Pong",
-            "run(\"sh\", \"-c\", \"cat a.txt; date +%s%N > b.txt\")",
+            "run(\"sh\", \"-c\", \"cat a.txt; date +%s%N > b.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let run = project.run("", &["build", "ci"])?;
@@ -1874,7 +1880,7 @@ fn oscillation(project: &Project) -> TestResult {
     project.kizz_md("", &[
         (
             "Reader",
-            "run(\"sh\", \"-c\", \"cat m.txt 2>/dev/null; true\")",
+            "run(\"sh\", \"-c\", \"cat m.txt 2>/dev/null; true\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         (
             "Osc",
@@ -1956,7 +1962,7 @@ fn a_command_that_reads_dev_fd_paths_is_cached_on_the_next_build() -> TestResult
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Descriptors",
-        "run(\"sh\", \"-c\", \"cat /dev/stdin; exec 3</dev/null; cat /dev/fd/3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"cat /dev/stdin; exec 3</dev/null; cat /dev/fd/3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let command = "sh -c cat /dev/stdin; exec 3</dev/null; cat /dev/fd/3";
 
@@ -2110,7 +2116,7 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
 /// The `kizz.md` body of a task that reads `input` and rewrites it with `new`, a
 /// command that changes its input once and then leaves it as it is.
 const REWRITE_INPUT: &str = "run(\"sh\", \"-c\", \"cat input > output; printf 'new\\\\n' > \
-                             input\")";
+                             input\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
 
 /// The command of [`REWRITE_INPUT`] as a step line shows it.
 const REWRITE_COMMAND: &str = "sh -c cat input > output; printf 'new\\n' > input";
@@ -2187,7 +2193,7 @@ fn a_command_that_rewrites_a_file_it_read_settles_in_two_passes() -> TestResult 
 )]
 fn a_step_that_rewrites_files_it_read_lists_them_and_runs_again() -> TestResult {
     let body = "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new > a.txt; echo new > \
-                b.txt\")";
+                b.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
     let command = "sh -c cat a.txt b.txt > output; echo new > a.txt; echo new > b.txt";
     let start = || -> TestResult<Project> {
         let project = Project::new()?;
@@ -2330,7 +2336,7 @@ fn a_rewrite_with_the_same_bytes_an_open_for_writing_or_a_new_time_takes_one_pas
     let script = "cat a b c > /dev/null; printf 'same\\\\n' > a; : >> b; touch -t 200001010000 c";
     project.kizz_md("", &[(
         "Same",
-        &format!("run(\"sh\", \"-c\", \"{script}\")"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let command = "sh -c cat a b c > /dev/null; printf 'same\\n' > a; : >> b; touch -t \
                    200001010000 c";
@@ -2440,7 +2446,7 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
     let script = "cat input > copy; : > started; cat fifo";
     project.kizz_md("", &[(
         "Wait",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, lines) = project.start_build()?;
     // The command has read `input`: edit it, then let the command finish.
@@ -2502,7 +2508,7 @@ fn a_file_changed_between_the_read_and_the_commands_own_write_is_a_loud_warning(
     let script = "cat input > copy; : > started; cat fifo; echo mine > input";
     project.kizz_md("", &[(
         "Wait",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, lines) = project.start_build()?;
     project.write("input", "edited while the command ran\n")?;
@@ -3050,9 +3056,9 @@ fn a_command_that_connects_with_network_unset_stops_the_build() -> TestResult {
     project.kizz_md("", &[
         (
             "Connect",
-            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0])"),
+            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let address = format!("127.0.0.1:{port}");
 
@@ -3147,9 +3153,9 @@ fn a_command_that_connects_with_network_true_builds_without_a_warning() -> TestR
     project.kizz_md("", &[
         (
             "Connect",
-            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0], network = True)"),
+            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0], network = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
@@ -3180,7 +3186,7 @@ fn kizz_run_of_a_denied_task_fails() -> TestResult {
         "kizz.md",
         &format!(
             "# Connect\n\n```starlark Connect runnable\nenv.inherit(\"PATH\")\nrun(\"bash\", \
-             \"-c\", \"{script}\", expect = [0])\n```\n"
+             \"-c\", \"{script}\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")\n```\n"
         ),
     )?;
     let run = project.run("", &["run", "Connect"])?;
@@ -3253,7 +3259,7 @@ fn the_changed_outside_warning_lists_each_file_on_its_own_line() -> TestResult {
     let script = "cat one two > copy; : > started; cat fifo";
     project.kizz_md("", &[(
         "Wait",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, lines) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
     project.write("one", "edited while the command ran\n")?;
@@ -3302,7 +3308,7 @@ fn expected_network_activity_is_recorded_without_a_warning() -> TestResult {
     project.kizz_md("", &[(
         "Connect",
         &format!(
-            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = True, expect = [0])"
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = True, expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"
         ),
     )])?;
 
@@ -3496,7 +3502,7 @@ fn only_the_unchecked_exits_that_stand_warn() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         ("Ignore", "run(\"false\")"),
     ])?;
 
@@ -3589,7 +3595,7 @@ fn self_inflicted_builds_in(
     let mut tasks = vec![
         (
             "Stamp",
-            "run(\"sh\", \"-c\", \"echo x >> shared.txt\", always = True)",
+            "run(\"sh\", \"-c\", \"echo x >> shared.txt\", always = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         ("Check", "run(\"cat\", \"shared.txt\")"),
     ];
@@ -3793,7 +3799,7 @@ fn fail_unchecked_prints_the_captured_output() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Noisy",
-        "run(\"sh\", \"-c\", \"echo printed; echo complained >&2; exit 3\")",
+        "run(\"sh\", \"-c\", \"echo printed; echo complained >&2; exit 3\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let run = project.run("", &["build", "--fail-unchecked", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -3843,12 +3849,12 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
     project.kizz_md("", &[
         (
             "One",
-            "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0])",
+            "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         ("Fine", "run(\"true\")"),
         (
             "Two",
-            "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0])",
+            "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let run = project.run("", &["build", "ci"])?;
@@ -3871,7 +3877,7 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c echo one; exit 3`: exit code 3, which `expect` does not accept",
         5,
-        "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.extend(lines(&[
         "━━ FAIL Two  kizz.md:17  step 1 ━━",
@@ -3886,7 +3892,7 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
         "run(): command `sh -c echo two >&2; exit 4`: exit code 4, which `expect` does not \
          accept",
         19,
-        "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 3 tasks, 2 failed, 3 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
@@ -3910,7 +3916,7 @@ fn numbers(
 #[test]
 fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     let source = "run(\"seq\", \"212\", capture = \"merged\", expect = [0, 1])\nrun(\"sh\", \"-c\", \
-                  \"seq 212; exit 3\", capture = \"merged\", expect = [0])";
+                  \"seq 212; exit 3\", capture = \"merged\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
     let (project, run) = failing_build(source)?;
     let mut expected = lines(&[
         &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
@@ -3927,7 +3933,7 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c seq 212; exit 3`: exit code 3, which `expect` does not accept",
         6,
-        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0])",
+        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
@@ -3942,7 +3948,9 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
         .collect();
     assert_eq!(shown, (1..=212).collect::<Vec<usize>>(), "{why:?}");
 
-    let (_, forty) = failing_build("run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])")?;
+    let (_, forty) = failing_build(
+        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
+    )?;
     let mut expected = lines(&[
         &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
         &bare_step(1, "sh -c seq 40; exit 3", "FAIL"),
@@ -3957,7 +3965,7 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c seq 40; exit 3`: exit code 3, which `expect` does not accept",
         5,
-        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
     assert_eq!(untimed(&forty), owned_text(&expected));
@@ -3973,9 +3981,9 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     project.kizz_md("", &[
         (
             "Sub",
-            "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0])",
+            "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
-        ("Kill", "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0])"),
+        ("Kill", "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -3994,7 +4002,7 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c exit 5`: exit code 5, which `expect` does not accept",
         5,
-        "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0])",
+        "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.extend(lines(&[
         "━━ FAIL Kill  kizz.md:10  step 1 ━━",
@@ -4007,7 +4015,7 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c kill -9 $$`: killed by signal 9, which `expect` does not accept",
         12,
-        "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0])",
+        "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 2 tasks, 2 failed, 2 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
@@ -4098,8 +4106,7 @@ fn a_block_lists_up_to_five_missing_paths() -> TestResult {
 /// the output.
 #[test]
 fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
-    let (_, run) =
-        failing_build("print(\"starting\")\nrun(\"sh\", \"-c\", \"exit 2\", expect = [0])")?;
+    let (_, run) = failing_build("print(\"starting\")\nrun(\"false\", expect = [0])")?;
     let block: Vec<String> = untimed(&run)
         .lines()
         .skip_while(|line| !line.starts_with("━━ "))
@@ -4108,9 +4115,9 @@ fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
         .collect();
     assert_eq!(block, [
         "━━ FAIL Show  kizz.md:3  step 1 ━━",
-        "command: sh -c exit 2",
+        "command: false",
         "cwd: .",
-        "exit: 2 (expect accepts 0)",
+        "exit: 1 (expect accepts 0)",
         "print: Show: starting",
         "stdout: none",
     ]);
@@ -4123,11 +4130,11 @@ fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
 fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
-        ("Bad", "run(\"sh\", \"-c\", \"exit 3\", expect = [0])"),
+        ("Bad", "run(\"false\", expect = [0])"),
         (
             "Hold",
             "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
-             sleep 0.1; i=$((i + 1)); done\")",
+             sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let (child, mut output) = project.start_build()?;
@@ -4139,7 +4146,7 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
     }
     assert_eq!(before, [
         task("Bad", "kizz.md:3", 1, NEW, "FAIL"),
-        bare_step(1, "sh -c exit 3", "FAIL"),
+        bare_step(1, "false", "FAIL"),
     ]);
     project.write("go", "")?;
     let rest: Vec<String> = output.collect::<Result<_, _>>()?;
@@ -4168,7 +4175,7 @@ fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
         (
             "Hold",
             "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
-             sleep 0.1; i=$((i + 1)); done\")",
+             sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let (child, mut output) = project.start_build()?;
@@ -4261,7 +4268,7 @@ fn checked_exits_warn_about_nothing() -> TestResult {
 /// The body of the task `Show` of the tests of streaming: a `print()` line and a
 /// command with `stream = True` that writes to both streams.
 const SHOW_STREAMED: &str = "print(\"hello\")\nrun(\"sh\", \"-c\", \"echo out; echo err >&2\", stream \
-                             = True)";
+                             = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
 
 /// The command of [`SHOW_STREAMED`], as its lines show it.
 const SHOWN_COMMAND: &str = "sh -c echo out; echo err >&2";
@@ -4308,6 +4315,7 @@ fn verbose_shows_started_steps_their_output_and_the_print_lines() -> TestResult 
         text(&[
             &format!("Show  step 1  {SHOWN_COMMAND}  started"),
             &bare_step(1, SHOWN_COMMAND, "OK"),
+            "Show: inline shell reason: build test: the shell script is the step under test or the simplest stand-in for one",
             "Show: out",
             "Show: err",
             "Show: hello",
@@ -4360,7 +4368,7 @@ fn two_pass_tasks(debug: Option<&str>) -> [(&'static str, String); 2] {
         ),
         (
             "Make",
-            "run(\"sh\", \"-c\", \"echo made > out.txt\")".to_owned(),
+            "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")".to_owned(),
         ),
     ]
 }
@@ -4450,8 +4458,7 @@ fn a_block_holds_plain_print_lines_and_not_debug_lines() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Show",
-        "print(\"plain\")\nprint(\"dbg\", debug = True)\nrun(\"sh\", \"-c\", \"exit 2\", expect \
-         = [0])",
+        "print(\"plain\")\nprint(\"dbg\", debug = True)\nrun(\"false\", expect = [0])",
     )])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -4480,7 +4487,7 @@ fn a_debug_line_arrives_before_the_command_ends() -> TestResult {
     project.kizz_md("", &[(
         "Hold",
         "print(\"early\", debug = True)\nrun(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] \
-         && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\")",
+         && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let mut child = project
         .command("", &["build", "ci"])
@@ -4509,7 +4516,7 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
                   i=$((i + 1)); done";
     project.kizz_md("", &[(
         "Hold",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, mut output) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
     let command = cut(&format!("sh -c {script}"));
@@ -4525,6 +4532,7 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
         .collect();
     assert_eq!(shown, [
         bare_step(1, &command, "OK").as_str(),
+        "Hold: inline shell reason: build test: the shell script is the step under test or the simplest stand-in for one",
         "Hold: out",
         task("Hold", "kizz.md:3", 1, NEW, "OK").as_str(),
         "  ran because:",
@@ -4542,10 +4550,13 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
 const RECORD_TASKS: [(&str, &str); 5] = [
     ("Stable", "run(\"true\")"),
     ("Use", "run(\"cat\", \"out.txt\", expect = [0])"),
-    ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+    (
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
+    ),
     (
         "Bad",
-        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ),
     ("Ignore", "run(\"false\")"),
 ];
@@ -4627,7 +4638,7 @@ fn expected_records() -> Vec<Value> {
     let error = starlark_error(
         &format!("run(): command `{bad}`: exit code 3, which `expect` does not accept"),
         26,
-        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     );
     vec![
         json!({"type": "build", "format": "kizz-build", "version": 1, "targets": "ci"}),
@@ -4694,7 +4705,7 @@ fn expected_text() -> String {
     expected.extend(starlark_error(
         "run(): command `sh -c echo bad; exit 3`: exit code 3, which `expect` does not accept",
         26,
-        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push(unchecked_kind(1, "kizz.md:31"));
     expected.push(
@@ -4798,7 +4809,7 @@ fn the_records_of_a_successful_build_hold_their_fields() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     for (ran, cached) in [(2, 0), (0, 2)] {
         let run = project.run("", &["build", "--json", "ci"])?;
@@ -4830,7 +4841,7 @@ fn a_failure_record_holds_the_last_40_lines() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Show",
-        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0])",
+        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let run = project.run("", &["build", "--json", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -4851,7 +4862,7 @@ fn a_failure_record_holds_the_last_40_lines() -> TestResult {
 #[test]
 fn output_usage_errors_exit_with_2_also_while_the_cache_is_locked() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("", &[("Mark", "run(\"sh\", \"-c\", \": > ran\")")])?;
+    project.kizz_md("", &[("Mark", "run(\"touch\", \"ran\")")])?;
     let cases = [
         (
             &["build", "--output=missing/report.jsonl", "ci"][..],
@@ -4907,7 +4918,7 @@ fn a_records_file_that_cannot_be_written_makes_a_successful_build_exit_with_2() 
     for (body, status) in [
         ("run(\"rmdir\", \"out\")", 2),
         (
-            "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0])",
+            "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
             1,
         ),
     ] {
@@ -4935,7 +4946,7 @@ fn an_interrupted_build_writes_its_records() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Wait",
-        "run(\"sh\", \"-c\", \": > started; sleep 30\")",
+        "run(\"sh\", \"-c\", \": > started; sleep 30\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let (child, lines) =
         project.start(project.command("", &["build", "--output=report.jsonl", "ci"]))?;
@@ -4967,10 +4978,7 @@ fn an_interrupted_build_writes_its_records() -> TestResult {
 #[test]
 fn json_writes_no_banner_and_no_escape() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("", &[(
-        "Fail",
-        "run(\"sh\", \"-c\", \"exit 3\", expect = [0])",
-    )])?;
+    project.kizz_md("", &[("Fail", "run(\"false\", expect = [0])")])?;
     let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
         .args(["--color", "always", "build", "--json", "ci"])
         .env_clear()
@@ -5383,7 +5391,7 @@ fn the_status_counts_changed_inputs_by_kind() -> TestResult {
     // status.
     project.kizz_md("", &[(
         "Mix",
-        "run(\"sh\", \"-c\", \"cat a.txt b.txt && test -e c.txt\")\nrun(\"cat\", \"a.txt\")",
+        "run(\"sh\", \"-c\", \"cat a.txt b.txt && test -e c.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")\nrun(\"cat\", \"a.txt\")",
     )])?;
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
@@ -5435,7 +5443,7 @@ fn a_path_that_appeared_is_a_missing_input() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Look",
-        "run(\"sh\", \"-c\", \"test -e later.txt || true\")",
+        "run(\"test\", \"-e\", \"later.txt\", expect = [0, 1])",
     )])?;
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
@@ -5715,8 +5723,11 @@ fn a_changed_extended_attribute_is_an_xattr_input() -> TestResult {
 fn a_file_its_command_writes_and_reads_lists_write() -> TestResult {
     let project = Project::new()?;
     project.write("state.txt", "x")?;
-    let step =
-        |text: &str| format!("run(\"sh\", \"-c\", \"echo {text} >> state.txt; cat state.txt\")");
+    let step = |text: &str| {
+        format!(
+            "run(\"sh\", \"-c\", \"echo {text} >> state.txt; cat state.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"
+        )
+    };
     for text in ["a", "bb"] {
         project.kizz_md("", &[("State", &step(text))])?;
         let built = project.run("", &["build", "ci"])?;
@@ -5759,7 +5770,7 @@ fn a_capped_list_of_inputs_keeps_its_labels_aligned() -> TestResult {
     project.kizz_md("", &[(
         "Many",
         &format!(
-            "run(\"sh\", \"-c\", \"cat {} >/dev/null; test -e p.txt\")",
+            "run(\"sh\", \"-c\", \"cat {} >/dev/null; test -e p.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
             names.join(" ")
         ),
     )])?;
