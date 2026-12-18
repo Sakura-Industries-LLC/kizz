@@ -600,9 +600,9 @@ impl Live<'_> {
 }
 
 impl StepEvents for Live<'_> {
-    /// Print the step's line and, with `--explain`, its reasons; a command marked
-    /// interactive then has its signals, as `kizz execute` handles them, until it
-    /// ends.
+    /// Print the step's line, with `--verbose` its `inline_shell_reason` when it
+    /// gave one, and, with `--explain`, its reasons; a command marked interactive
+    /// then has its signals, as `kizz execute` handles them, until it ends.
     fn step_started(
         &self,
         decision: &StepDecision,
@@ -615,6 +615,11 @@ impl StepEvents for Live<'_> {
                 "{named}: {}",
                 self.render.one_line(&decision.verdict)
             ));
+        }
+        if self.render.verbose
+            && let Some(reason) = &decision.inline_shell_reason
+        {
+            ui::print_detail(&format!("inline shell reason: {reason}"));
         }
         self.details(decision);
         if decision.interactive {
@@ -770,6 +775,7 @@ mod tests {
             denied: false,
             lookups: None,
             refusals: std::collections::BTreeSet::new(),
+            inline_shell_reason: None,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

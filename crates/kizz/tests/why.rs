@@ -324,6 +324,7 @@ impl Fixture {
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         })
     }
 
@@ -1085,5 +1086,95 @@ fn why_by_task_name_and_subdir_disambiguation() -> TestResult {
     let one = fixture.why(&[], &["subdir1/dup"])?;
     assert_eq!(one.status, Some(0), "{one:?}");
     assert!(one.stdout.contains("tool lines:1 a"), "{one:?}");
+    Ok(())
+}
+
+/// The fixture's step with the arguments `args` after `tool` and the
+/// `inline_shell_reason` `reason`.
+fn reasoned_step(
+    fixture: &Fixture,
+    arguments: &[&str],
+    reason: Option<&str>,
+) -> TestResult<StepSpec> {
+    Ok(StepSpec {
+        inline_shell_reason: reason.map(str::to_owned),
+        ..command_step(fixture, arguments, CaptureMode::Split)?
+    })
+}
+
+/// `kizz why` shows the `inline_shell_reason` of a step under its command, and
+/// `kizz why --inline-shell-reasons` lists exactly the steps with reasons, with
+/// file, line, task name, step number, command and reason, sorted by file and
+/// line; with a target it lists that task only, and with no reason anywhere it
+/// says so and exits with status 0.
+#[test]
+fn why_shows_and_lists_the_inline_shell_reasons() -> TestResult {
+    let fixture = Fixture::new()?;
+    let build_reason = "the build step needs a shell pipeline";
+    let lint_reason = "the lint step needs a shell loop here";
+    let build = [
+        reasoned_step(&fixture, &["lines:1"], None)?,
+        reasoned_step(&fixture, &["lines:2"], Some(build_reason))?,
+    ];
+    let lint = [reasoned_step(&fixture, &["lines:3"], Some(lint_reason))?];
+    let test = [reasoned_step(&fixture, &["lines:4"], None)?];
+    fixture.build_tasks(&[
+        ("Build", &build[..]),
+        ("Lint", &lint[..]),
+        ("Test", &test[..]),
+    ])?;
+
+    let shown = fixture.why(&[], &["kizz.md:3"])?;
+    assert_eq!(shown.status, Some(0), "{shown:?}");
+    assert!(
+        shown.stdout.contains(&format!(
+            "  step 2: `tool lines:2`\n    inline shell reason: {build_reason}\n    exit: 0\n"
+        )),
+        "{shown:?}"
+    );
+    assert_eq!(
+        shown.stdout.matches("inline shell reason").count(),
+        1,
+        "{shown:?}"
+    );
+
+    let listed = fixture.why(&[], &["--inline-shell-reasons"])?;
+    assert_eq!(listed.status, Some(0), "{listed:?}");
+    assert_eq!(
+        listed.stdout,
+        format!(
+            "In the most recent build under `.`, 2 steps gave an inline shell reason.\n\nkizz.md:3 \
+             (Build), task `Build`, step 2: `tool lines:2`\n  reason: {build_reason}\nkizz.md:10 \
+             (Lint), task `Lint`, step 1: `tool lines:3`\n  reason: {lint_reason}\n"
+        )
+    );
+    assert_eq!(listed.stderr, "", "{listed:?}");
+
+    let one = fixture.why(&[], &["--inline-shell-reasons", "lint"])?;
+    assert_eq!(one.status, Some(0), "{one:?}");
+    assert_eq!(
+        one.stdout,
+        format!(
+            "In the most recent build under `kizz.md:10`, 1 step gave an inline shell \
+             reason.\n\nkizz.md:10 (Lint), task `Lint`, step 1: `tool lines:3`\n  reason: \
+             {lint_reason}\n"
+        )
+    );
+
+    let none = fixture.why(&[], &["--inline-shell-reasons", "kizz.md:17"])?;
+    assert_eq!(none.status, Some(0), "{none:?}");
+    assert_eq!(
+        none.stdout,
+        "No step of the most recent build under `kizz.md:17` gave an inline shell reason.\n"
+    );
+
+    let empty = Fixture::new()?;
+    empty.build(&[])?;
+    let nothing = empty.why(&[], &["--inline-shell-reasons"])?;
+    assert_eq!(nothing.status, Some(0), "{nothing:?}");
+    assert_eq!(
+        nothing.stdout,
+        "No step of the most recent build under `.` gave an inline shell reason.\n"
+    );
     Ok(())
 }

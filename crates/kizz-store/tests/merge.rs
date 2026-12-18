@@ -149,6 +149,7 @@ fn step(
             machine: Vec::new(),
             stdin_bytes: None,
             stdin_file: None,
+            inline_shell_reason: None,
         },
         program: Some(ProgramPath(PathBuf::from("/bin/tool"))),
         observations: Vec::new(),

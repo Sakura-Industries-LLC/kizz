@@ -2678,6 +2678,7 @@ impl TaskSteps<'_> {
             denied: false,
             lookups: None,
             refusals: BTreeSet::new(),
+            inline_shell_reason: step.inline_shell_reason.clone(),
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2745,6 +2746,7 @@ impl TaskSteps<'_> {
             denied: false,
             lookups: None,
             refusals: BTreeSet::new(),
+            inline_shell_reason: step.inline_shell_reason.clone(),
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -3387,6 +3389,7 @@ impl TaskSteps<'_> {
                 StepStdin::File(path) => Some(path.as_path().to_path_buf()),
                 StepStdin::None | StepStdin::Text(_) | StepStdin::Bytes(_) => None,
             },
+            inline_shell_reason: step.inline_shell_reason.clone(),
         }
     }
 

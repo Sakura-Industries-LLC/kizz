@@ -804,6 +804,7 @@ fn the_engine_refuses_an_interactive_step_outside_an_interactive_task() -> TestR
         timestamps: false,
         machine: Vec::new(),
         expect: None,
+        inline_shell_reason: None,
     };
     let error = steps
         .execute(&step)

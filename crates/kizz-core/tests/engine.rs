@@ -318,6 +318,7 @@ impl Fixture {
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         }
     }
 }

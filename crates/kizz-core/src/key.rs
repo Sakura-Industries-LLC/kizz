@@ -245,6 +245,7 @@ mod tests {
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         }
     }
 
@@ -325,6 +326,22 @@ mod tests {
         ] {
             let mut step = spec();
             step.network = network;
+            assert_eq!(step_key(program, &step, 0).unwrap(), key);
+        }
+    }
+
+    /// Two steps that differ only in `inline_shell_reason` have the same key, and
+    /// a step with a reason has the key of the step without one.
+    #[test]
+    fn the_inline_shell_reason_is_not_in_the_key() {
+        let program = ProgramHash::from_bytes([8; 32]);
+        let key = step_key(program, &spec(), 0).unwrap();
+        for reason in [
+            "the first reason, long enough",
+            "another reason, long enough",
+        ] {
+            let mut step = spec();
+            step.inline_shell_reason = Some(reason.to_owned());
             assert_eq!(step_key(program, &step, 0).unwrap(), key);
         }
     }

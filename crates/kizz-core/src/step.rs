@@ -68,6 +68,10 @@ pub struct StepSpec {
     /// The acceptable exit codes, or `None` when the exit status never fails the
     /// task.
     pub expect: Option<Vec<i32>>,
+    /// The reason that `run(inline_shell_reason=...)` gave for running a shell
+    /// with an inline script, trimmed, or `None`. It is stored with the step and
+    /// shown by `kizz why`, and it is never part of the step key.
+    pub inline_shell_reason: Option<String>,
 }
 
 impl StepSpec {

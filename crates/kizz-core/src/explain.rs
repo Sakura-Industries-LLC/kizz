@@ -167,6 +167,9 @@ pub struct StepDecision {
     /// decision; empty for a step from the cache. Live data: the step record
     /// keeps only the Unix sockets that its `sockets` policy refused.
     pub refusals: BTreeSet<SoftRefusal>,
+    /// The reason that the step's `run(inline_shell_reason=...)` gave, or `None`;
+    /// `--verbose` prints it under the step's line when the step runs.
+    pub inline_shell_reason: Option<String>,
 }
 
 /// A file that a run rewrote itself after it first read it, with the access kinds
@@ -772,6 +775,7 @@ mod tests {
             occurrence: 0,
             stdin_bytes: None,
             stdin_file: None,
+            inline_shell_reason: None,
         }
     }
 

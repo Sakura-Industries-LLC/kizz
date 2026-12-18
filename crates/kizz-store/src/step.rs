@@ -262,6 +262,11 @@ pub struct StepSpecRecord {
     /// existed.
     #[cbor(n(17), with = "path_option")]
     pub stdin_file: Option<PathBuf>,
+    /// The reason that `run(inline_shell_reason=...)` gave for running a shell
+    /// with an inline script, trimmed; `None` when none was given and in a record
+    /// written before the field existed. It is never part of the step key.
+    #[n(18)]
+    pub inline_shell_reason: Option<String>,
 }
 
 /// The combined kinds of access a step made to one path, one bit per kind.
@@ -2008,6 +2013,7 @@ mod tests {
             machine: vec!["kernel".to_owned(), "memory".to_owned()],
             stdin_bytes: None,
             stdin_file: None,
+            inline_shell_reason: None,
         }
     }
 
@@ -2383,6 +2389,7 @@ mod tests {
         let decoded = minicbor::decode::<StepSpecRecord>(&bytes).unwrap();
         assert_eq!(decoded.stdin_bytes, None);
         assert_eq!(decoded.stdin_file, None);
+        assert_eq!(decoded.inline_shell_reason, None);
         assert_eq!(decoded, written);
         assert_eq!(minicbor::to_vec(&decoded).unwrap(), bytes);
     }
@@ -2407,6 +2414,10 @@ mod tests {
             },
             StepSpecRecord {
                 stdin_file: Some(PathBuf::from("/w/in\u{e9}.txt")),
+                ..base.clone()
+            },
+            StepSpecRecord {
+                inline_shell_reason: Some("a reason of at least twenty".to_owned()),
                 ..base.clone()
             },
         ] {

@@ -669,6 +669,25 @@ fn sockets_policy(value: Option<Value<'_>>) -> Result<SocketsPolicy, RunError> {
     Ok(SocketsPolicy::Patterns(patterns))
 }
 
+/// The fewest characters, Unicode scalar values after trimming white space, that
+/// `run(inline_shell_reason=...)` accepts.
+const MIN_INLINE_SHELL_REASON: usize = 20;
+
+/// The reason that `run()`'s `inline_shell_reason` argument gives, trimmed.
+///
+/// # Errors
+///
+/// Returns [`RunError::InlineShellReasonTooShort`] for a reason shorter than
+/// [`MIN_INLINE_SHELL_REASON`] characters after trimming.
+fn inline_shell_reason_text(reason: &str) -> Result<String, RunError> {
+    let trimmed = reason.trim();
+    let length = trimmed.chars().count();
+    if length < MIN_INLINE_SHELL_REASON {
+        return Err(RunError::InlineShellReasonTooShort(length));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Errors that `run()`, the `env` and `fs` functions, and module loading raise
 /// inside Starlark.
 #[derive(Debug, thiserror::Error)]
@@ -759,6 +778,14 @@ enum RunError {
          the terminal"
     )]
     InteractiveStdin,
+    /// `inline_shell_reason` was shorter than [`MIN_INLINE_SHELL_REASON`]
+    /// characters after trimming.
+    #[error(
+        "run(): inline_shell_reason must be at least {min} characters long after trimming white \
+         space, and it has {0}",
+        min = MIN_INLINE_SHELL_REASON
+    )]
+    InlineShellReasonTooShort(usize),
     /// The executor could not run the step.
     #[error("run(): {0}")]
     Step(#[from] StepError),
@@ -2187,6 +2214,9 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// command of a task marked `interactive=true` is untraced and never cached.
     /// `stdin` is text, bytes, or a `file` that kizz opens as the command's
     /// standard input and records as an input that the command read.
+    /// `inline_shell_reason` says why a shell runs an inline script; it is at
+    /// least 20 characters after trimming, stored with the step, and not part of
+    /// the step key.
     #[expect(
         clippy::too_many_arguments,
         reason = "run() takes every parameter that \"Running commands\" lists, as Starlark \
@@ -2214,6 +2244,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         machine: UnpackListOrTuple<String>,
         #[starlark(require = named, default = NoneOr::None)] expect: NoneOr<UnpackListOrTuple<i32>>,
+        #[starlark(require = named, default = NoneOr::None)] inline_shell_reason: NoneOr<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let Some(state) = eval
@@ -2266,6 +2297,11 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         machine.dedup();
         let network = network_policy(network).map_err(starlark::Error::new_other)?;
         let sockets = sockets_policy(sockets).map_err(starlark::Error::new_other)?;
+        let inline_shell_reason = inline_shell_reason
+            .into_option()
+            .map(inline_shell_reason_text)
+            .transpose()
+            .map_err(starlark::Error::new_other)?;
         let mut step_env = cells::cloned(&state.env);
         if let NoneOr::Other(entries) = env {
             for (name, value) in entries.entries {
@@ -2298,6 +2334,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             timestamps,
             machine,
             expect: expect.into_option().map(|codes| codes.items),
+            inline_shell_reason,
         };
         let position = state.started.get();
         state.started.set(position.saturating_add(1));
@@ -4746,6 +4783,7 @@ mod names_tests {
             "timestamps",
             "machine",
             "expect",
+            "inline_shell_reason",
         ]);
         assert_eq!(names.result_attributes, [
             "rc",

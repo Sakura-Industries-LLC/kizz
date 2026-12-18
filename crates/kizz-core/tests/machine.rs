@@ -301,6 +301,7 @@ impl Fixture {
             timestamps: false,
             machine: machine.iter().map(|&name| name.to_owned()).collect(),
             expect: None,
+            inline_shell_reason: None,
         })
     }
 

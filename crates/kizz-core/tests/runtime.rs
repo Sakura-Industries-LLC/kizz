@@ -387,6 +387,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             timestamps: false,
             machine: vec![],
             expect: None,
+            inline_shell_reason: None,
         },
         StepSpec {
             argv: vec!["prog".to_owned(), "a b".to_owned(), "c".to_owned()],
@@ -405,6 +406,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             timestamps: true,
             machine: vec!["kernel".to_owned(), "memory".to_owned()],
             expect: Some(vec![0, 2]),
+            inline_shell_reason: None,
         },
         StepSpec {
             argv: vec!["prog".to_owned()],
@@ -423,6 +425,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             timestamps: false,
             machine: vec![],
             expect: None,
+            inline_shell_reason: None,
         },
     ]);
     Ok(())
@@ -476,6 +479,79 @@ fn a_stdin_of_another_type_fails_with_the_accepted_kinds() -> TestResult {
             executor.steps().iter().all(|step| step.argv[0] != "cat"),
             "{source}"
         );
+    }
+    Ok(())
+}
+
+/// An `inline_shell_reason` of 20 characters after trimming is accepted and
+/// reaches the step trimmed; no reason, or `None`, gives none.
+#[test]
+fn an_inline_shell_reason_of_twenty_characters_reaches_the_step_trimmed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"  twenty characters!!!\\n\")\n\
+         run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} \
+         fifteen more c\")\nrun(\"true\")\nrun(\"true\", inline_shell_reason = None)\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let given: Vec<Option<String>> = executor
+        .steps()
+        .into_iter()
+        .map(|step| step.inline_shell_reason)
+        .collect();
+    assert_eq!(given, [
+        Some("twenty characters!!!".to_owned()),
+        Some("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} fifteen more c".to_owned()),
+        None,
+        None,
+    ]);
+    Ok(())
+}
+
+/// An `inline_shell_reason` of 19 characters, an empty string or a string of
+/// white space fails with the minimum and the length named, and an int fails with
+/// the type named; the step does not run.
+#[test]
+fn a_short_or_mistyped_inline_shell_reason_fails() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \" nineteen characters \")\n",
+            &[
+                "run(): inline_shell_reason must be at least 20 characters long after trimming \
+                 white space, and it has 19",
+            ][..],
+        ),
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"\")\n",
+            &[
+                "run(): inline_shell_reason must be at least 20 characters long after trimming \
+               white space, and it has 0",
+            ],
+        ),
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"    \\t\\n          \")\n",
+            &[
+                "run(): inline_shell_reason must be at least 20 characters long after trimming \
+               white space, and it has 0",
+            ],
+        ),
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = 1)\n",
+            &[
+                "Type of parameter `inline_shell_reason` doesn't match",
+                "actual `int",
+            ],
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        for part in expected {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+        assert!(executor.steps().is_empty(), "{source}");
     }
     Ok(())
 }

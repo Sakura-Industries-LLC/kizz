@@ -97,13 +97,7 @@ impl Cli {
 
         match self.command {
             command @ Command::Build { .. } => build(command, self.verbose, resolvers),
-            Command::Why { target, cached } => {
-                crate::why::run(
-                    target.as_deref().map(std::path::Path::new),
-                    cached,
-                    self.verbose,
-                )
-            },
+            command @ Command::Why { .. } => why(command, self.verbose),
             Command::List { raw, tags } => crate::list::run(&tags, raw),
             Command::Cache(CacheCommand::Clean) => crate::cache::clean(),
             Command::Cache(CacheCommand::Optimize) => crate::cache::optimize(),
@@ -283,6 +277,27 @@ fn dns_servers(
 fn emit_completions(shell: complete::Shell) -> ExitCode {
     ui::print_text(shell.script());
     ExitCode::SUCCESS
+}
+
+/// Run `kizz why` from a [`Command::Why`].
+fn why(
+    command: Command,
+    verbose: bool,
+) -> ExitCode {
+    let Command::Why {
+        target,
+        cached,
+        inline_shell_reasons,
+    } = command
+    else {
+        return ExitCode::from(USAGE_ERROR);
+    };
+    crate::why::run(
+        target.as_deref().map(std::path::Path::new),
+        cached,
+        inline_shell_reasons,
+        verbose,
+    )
 }
 
 /// Run `kizz build` from a [`Command::Build`].
@@ -604,6 +619,10 @@ pub enum Command {
         /// Filter to fully cached tasks (`true`) or tasks that ran (`false`).
         #[bpaf(long, argument("true|false"))]
         cached: Option<bool>,
+
+        /// List the steps that gave an `inline_shell_reason`, with their reasons.
+        #[bpaf(long)]
+        inline_shell_reasons: bool,
 
         /// Task name (`<name>` or `<subdir>/<name>`), directory, or `kizz.md:<line>`.
         #[bpaf(external(why_target))]

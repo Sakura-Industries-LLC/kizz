@@ -110,7 +110,8 @@ Prints more detail; it is off by default.
 * `kizz build` also prints the line of each fully cached task, with status `unchanged`, in place of counting them,
   and the line of each cached step of a task that ran, with status `cached`.
   For each step that runs, it prints `task  step N  command  started` when the step starts; when the step ends, its step line,
-  the detail of its status, the names its command looked up and the calls that kizz refused softly,
+  the detail of its status, the step's [`inline_shell_reason`](@/reference/starlark.md#inline-shell-reason) when it gave one,
+  as `inline shell reason: <text>`, the names its command looked up and the calls that kizz refused softly,
   then its captured output in one piece, each line prefixed with `task: `.
   Each name looked up has one line, `looked up <name>: <addresses>`, `no address`, or `refused, <reason>`,
   followed by `(N lookups)` when it was looked up more than once, as [`kizz why`](#kizz-why) shows it.
@@ -129,6 +130,8 @@ Prints more detail; it is off by default.
   Without `--verbose`, a reason names each variable that changed but not its value, because values can be secrets.
 * `kizz why` also shows the recorded machine state of every part, not only of the parts that each step names,
   and the whole stored output of every step, not only its number of lines.
+* `kizz run` also prints `inline shell reason: <text>` under the line of each step that runs
+  and gave an [`inline_shell_reason`](@/reference/starlark.md#inline-shell-reason).
 
 The other commands print the same with or without it.
 
@@ -833,7 +836,7 @@ Prints the reasons that the most recent build recorded for each command of the t
 its output, and what each of those tasks fetched.
 
 ```text
-kizz why [--cached=<true|false>] [<path> | <kizz.md>:<line>]
+kizz why [--cached=<true|false>] [--inline-shell-reasons] [<path> | <kizz.md>:<line>]
 ```
 
 It runs no task, and it reads the cache under the cache lock, so it waits only while another command holds that lock,
@@ -848,6 +851,33 @@ Each matching task includes all its steps.
 Omit the option to see every task, including tasks with no commands, such as a task that only fetches.
 The option selects by commands only: a task's fetches are shown with it, and do not count as commands.
 It filters a task selected by `<kizz.md>:<line>` the same way.
+
+### `--inline-shell-reasons`
+
+Lists, in place of the report, every step of the selected tasks whose `run()` gave an
+[`inline_shell_reason`](@/reference/starlark.md#inline-shell-reason), so that the reasons can be reviewed.
+It selects the tasks as the report does: those of the most recent build under the path, or the task that `TARGET` names,
+and `--cached` still filters them.
+
+* The first line counts the steps: `In the most recent build under`, the path, and the number of steps that gave a reason.
+* Each step then has one line with its task, as `kizz.md:<line> (<heading>)`, the task's name, the step number and the command,
+  followed by the indented line `reason:` with the reason, as the step record keeps it.
+  The steps are sorted by `kizz.md` path, then by the line of their task, then by step number.
+* When no step gave a reason, it prints `No step of the most recent build under`, the path, and `gave an inline shell reason.`,
+  and exits with 0.
+
+It lists only the tasks that a build or `kizz run` has run, because a reason is known only once its `run()` call ran.
+
+```sh
+kizz --no-banner why --inline-shell-reasons
+```
+
+```text
+In the most recent build under `.`, 1 step gave an inline shell reason.
+
+kizz.md:12 (Archive), task `archive`, step 1: `sh -c tar -c notes | gzip -n > tmp/notes.tar.gz`
+  reason: tar and gzip are chained through a pipe to keep the archive reproducible
+```
 
 ### `TARGET`
 
@@ -868,8 +898,9 @@ Prints the help of `kizz why` and exits with 0.
 
 * `The most recent build ran`, the number of matching tasks under the path, and the path, with `:<line>` for a selected task.
 * Each task with its targets, marked `(failed)` when it failed, or `no commands ran` when it ran none.
-* For each step: its command, then how it ended, `exit:` with its exit code, `signal:` with the signal that killed it,
-  such as `signal: SIGKILL`, or `exit: none` with why it never started.
+* For each step: its command, then, when its `run()` gave an [`inline_shell_reason`](@/reference/starlark.md#inline-shell-reason),
+  the line `inline shell reason:` with the reason, then how it ended, `exit:` with its exit code,
+  `signal:` with the signal that killed it, such as `signal: SIGKILL`, or `exit: none` with why it never started.
   The ending and the output come from the stored record, so a cached step shows those of the run that the cache replays.
 * The step metadata, on one line after the ending: when the step was hit, `cached;`, the number of hits and, as `last restored at`,
   the time of the last hit; then how many times the step ran, when its last run ended and how long it took,

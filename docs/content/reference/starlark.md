@@ -78,6 +78,7 @@ result = run(
     timestamps=False,
     machine=[],
     expect=None,
+    inline_shell_reason=None,
 )
 ```
 
@@ -848,6 +849,27 @@ error: run(): command `sh -c echo oops; exit 2`: exit code 2, which `expect` doe
   unless the program checks its result, as [Checking a result](@/reference/starlark.md#checking-a-result) describes.
 * Step key: not part of it, because it changes what the program does with the result, not what the command does.
 * Tracks: nothing; the step record notes the value.
+* Side effects: none of its own.
+
+### `inline_shell_reason`
+
+Why the step runs a shell with an inline script, such as `run("sh", "-c", "...")`, instead of plain commands.
+
+* Type and default: `None`, the default, or a string of at least 20 characters after trimming white space.
+  A shorter string, an empty one or one of only white space fails the task with a message that gives the minimum and the length;
+  a value of another type fails it with the type named.
+* What it does: records the reason with the step, trimmed.
+  It is required for a shell with an inline script; give it only when the step cannot be expressed as plain commands,
+  chained through files or `stdin`, or when doing so is worse.
+  [`kizz why`](@/reference/command-line.md#kizz-why) shows it under the step's command,
+  `kizz build --verbose` and `kizz run --verbose` print it under the step's line when the step runs,
+  and [`kizz why --inline-shell-reasons`](@/reference/command-line.md#inline-shell-reasons) lists every step that gave one,
+  for review.
+* Step key: not part of it, so changing only the reason does not run the step again by itself.
+  A reason written as a literal in the task program still changes the task program's hash,
+  so its step runs again and its record holds the new reason.
+  A reason computed from a value outside the program, such as an environment variable, can be stale in a cached record.
+* Tracks: nothing; the step record keeps the reason.
 * Side effects: none of its own.
 
 ### Program lookup

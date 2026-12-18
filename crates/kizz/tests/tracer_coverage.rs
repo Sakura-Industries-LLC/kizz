@@ -4716,6 +4716,7 @@ fn incomplete_step(
             machine: Vec::new(),
             stdin_bytes: None,
             stdin_file: None,
+            inline_shell_reason: None,
         },
         program: None,
         observations: Vec::new(),

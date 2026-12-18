@@ -2400,6 +2400,7 @@ mod tests {
                         denied: false,
                         lookups: None,
                         refusals: std::collections::BTreeSet::new(),
+                        inline_shell_reason: None,
                     }
                 })
                 .collect(),

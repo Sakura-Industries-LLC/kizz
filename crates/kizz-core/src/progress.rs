@@ -235,9 +235,10 @@ pub fn verbose_detail(
 }
 
 /// The lines that `--verbose` prints, after the step line of the step `decision`
-/// that ran, for what its command did through DNS, without the task's prefix:
-/// `looked up NAME: NOTE` for each name that it looked up, the name escaped as
-/// [`command_text`] escapes it and the note as `kizz why` writes it
+/// that ran: first `inline shell reason: TEXT` when its `run()` gave an
+/// `inline_shell_reason`; then, for what its command did through DNS, without the
+/// task's prefix: `looked up NAME: NOTE` for each name that it looked up, the name
+/// escaped as [`command_text`] escapes it and the note as `kizz why` writes it
 /// ([`lookup_note`]); then, when the command looked up more names than its record
 /// keeps, the line of the lookups past the cap as `kizz why` writes it
 /// ([`omitted_text`]); then `refused softly: TARGET: KIND` for each call that the
@@ -248,7 +249,11 @@ pub fn lookup_lines(decision: &StepDecision) -> Vec<String> {
     if !step_ran(decision) {
         return Vec::new();
     }
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = decision
+        .inline_shell_reason
+        .iter()
+        .map(|reason| format!("inline shell reason: {reason}"))
+        .collect();
     if let Some(lookups) = &decision.lookups {
         lines.extend(lookups.names.iter().map(|looked_up| {
             format!(

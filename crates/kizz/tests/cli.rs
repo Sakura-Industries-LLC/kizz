@@ -334,6 +334,21 @@ fn help_lists_the_dns_server_option() {
     }
 }
 
+/// `kizz why --help` documents `--inline-shell-reasons`, and the completion of
+/// `kizz why --inline` offers it.
+#[test]
+fn why_help_and_completion_know_the_inline_shell_reasons_option() {
+    let help = kizz(&["why", "--help"]).unwrap();
+    assert_eq!(help.status, Some(0), "{help:?}");
+    assert!(help.stdout.contains("--inline-shell-reasons"), "{help:?}");
+    assert!(help.stdout.contains("inline_shell_reason"), "{help:?}");
+    let completion = kizz(&["--bpaf-complete-rev=1", "why", "--inline"]).unwrap();
+    assert!(
+        completion.stdout.contains("--inline-shell-reasons"),
+        "{completion:?}"
+    );
+}
+
 /// `kizz cache optimize` parses with no argument and runs: on an empty cache it says
 /// that there is nothing to optimize, creates no database, and exits with status 0.
 /// Its help starts with its summary.
