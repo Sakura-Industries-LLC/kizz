@@ -84,6 +84,10 @@ const TARGET_VARIABLE: &str = "KIZZ_TRACE_TEST_TARGET";
 const SECOND_TARGET_VARIABLE: &str = "KIZZ_TRACE_TEST_SECOND_TARGET";
 /// The variable that names the file to which a helper writes its process ID.
 const PID_FILE_VARIABLE: &str = "KIZZ_TRACE_TEST_PID_FILE";
+/// The variable that gives a refused-send helper the datagram it sends in place
+/// of `kizz`: a payload unique to that run, so that a receiver on a port that
+/// the host shares can tell the helper's datagram from those of other senders.
+const PAYLOAD_VARIABLE: &str = "KIZZ_TRACE_TEST_PAYLOAD";
 /// The search path of the shell commands in these tests.
 const SEARCH_PATH: &str = "/usr/bin:/bin";
 /// The variable that, set to `1` in the environment of the test process, makes
@@ -94,6 +98,10 @@ const SEARCH_PATH: &str = "/usr/bin:/bin";
 const SKIP_VARIABLE: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 /// How long a test waits for a datagram or a connection that must not arrive.
 const QUIET: Duration = Duration::from_millis(200);
+
+/// The longest that [`received_nothing_carrying`] drains a receiver.
+const DRAIN_LIMIT: Duration = Duration::from_millis(800);
+
 /// The x32 bit of a system call number.
 const X32_SYSCALL_BIT: libc::c_long = 0x4000_0000;
 
@@ -254,6 +262,43 @@ fn receiver() -> Outcome<UdpSocket> {
     Ok(receiver)
 }
 
+/// Whether `receiver` got no datagram that carries `payload` before it was quiet
+/// for [`QUIET`], or before [`DRAIN_LIMIT`] passed since the call started,
+/// whichever comes first. Every datagram that arrives is drained, and only one
+/// equal to `payload`, unique to one helper run, counts: other processes of the
+/// host may send to a receiver on a well-known port of the loopback, and the
+/// overall bound keeps a steady stranger from holding the check open. A leaked
+/// datagram is caught all the same, because the loopback queues it before the
+/// helper's call returns. The receiver's read timeout is [`QUIET`] again after.
+fn received_nothing_carrying(
+    receiver: &UdpSocket,
+    payload: &[u8],
+) -> bool {
+    let started = std::time::Instant::now();
+    // One byte more than `payload`, so a longer datagram cannot match by truncation.
+    let mut datagram = vec![0_u8; payload.len().saturating_add(1)];
+    let nothing = loop {
+        let left = DRAIN_LIMIT.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break true;
+        }
+        if receiver.set_read_timeout(Some(left.min(QUIET))).is_err() {
+            break false;
+        }
+        match receiver.recv(&mut datagram) {
+            Ok(length) if datagram.get(..length) == Some(payload) => break false,
+            Ok(_) => {},
+            Err(error) => {
+                break matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                );
+            },
+        }
+    };
+    receiver.set_read_timeout(Some(QUIET)).is_ok() && nothing
+}
+
 /// Whether `receiver` got no datagram within [`QUIET`].
 fn received_nothing(receiver: &UdpSocket) -> bool {
     let mut datagram = [0_u8; 16];
@@ -261,6 +306,13 @@ fn received_nothing(receiver: &UdpSocket) -> bool {
         receiver.recv(&mut datagram),
         Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
     )
+}
+
+/// The datagram that a refused-send helper sends: the payload of
+/// [`PAYLOAD_VARIABLE`] when it is set, or else `kizz`.
+fn refused_payload() -> Vec<u8> {
+    std::env::var_os(PAYLOAD_VARIABLE)
+        .map_or_else(|| b"kizz".to_vec(), OsString::into_encoded_bytes)
 }
 
 /// Whether `listener` has no connection waiting to be accepted.
@@ -736,13 +788,13 @@ fn helper_udp_sendto() -> Outcome<()> {
     Ok(())
 }
 
-/// Send the datagram `kizz` with `sendto` from a UDP socket on the loopback
-/// address of the target's family to the target, which must fail with
-/// `ECONNREFUSED`, and go on.
+/// Send the datagram of [`refused_payload`] with `sendto` from a UDP socket on
+/// the loopback address of the target's family to the target, which must fail
+/// with `ECONNREFUSED`, and go on.
 fn helper_udp_sendto_refused() -> Outcome<()> {
     let target = target()?;
     let socket = UdpSocket::bind(loopback_like(target))?;
-    match socket.send_to(b"kizz", target) {
+    match socket.send_to(&refused_payload(), target) {
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
             println!("went on after the refusal");
             Ok(())
@@ -4280,9 +4332,16 @@ fn every_mode_allowing(destination: SocketAddr) -> [(&'static str, NetworkAccess
 /// TCP listener and a UDP receiver of the test on 127.0.0.1, or of
 /// `192.0.2.1` when the test cannot bind that port, fail with `ECONNREFUSED`
 /// under `network=False`, under a list that allows that address and port, and
-/// under `network=True`: the helper goes on and ends normally, the listener and
-/// the receiver get nothing, nothing is denied, no connection is recorded, and
+/// under `network=True`: the helper goes on and ends normally, the receiver gets
+/// nothing from the helper, nothing is denied, no connection is recorded, and
 /// the result holds the soft refusal of encrypted DNS.
+///
+/// Port 853 of the loopback is shared by every process of the host, so the
+/// checks count only what the helper sent. Each UDP helper run sends a payload
+/// unique to it, and the receiver fails only on that payload. A TCP `connect`
+/// that reached the listener would succeed, and the helper exits non-zero when
+/// its `connect` is not refused with `ECONNREFUSED`; the listener, which cannot
+/// tell the helper's connection from those of other processes, is not checked.
 #[test]
 fn a_call_to_port_853_is_refused_softly_in_every_mode() {
     let test = "a_call_to_port_853_is_refused_softly_in_every_mode";
@@ -4312,6 +4371,7 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
             ("udp_sendmmsg_refused", Protocol::Udp),
         ] {
             let case = format!("{mode} under {name}");
+            let payload = format!("kizz-{}-{mode}-{name}", std::process::id());
             let mut request = helper(
                 mode,
                 &workspace.root,
@@ -4319,6 +4379,9 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
                 network.clone(),
             )
             .unwrap();
+            request
+                .env
+                .insert(OsString::from(PAYLOAD_VARIABLE), OsString::from(&payload));
             request.dns = Some(Arc::new(TestRedirect {
                 tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
                 udp: SocketAddr::from(([127, 0, 0, 1], 9)),
@@ -4339,9 +4402,11 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
                 }]),
                 "{case}"
             );
-            if let Some((listener, receiver)) = &local {
-                assert!(accepted_nothing(listener).unwrap(), "{case}");
-                assert!(received_nothing(receiver), "{case}");
+            if let Some((_listener, receiver)) = &local {
+                assert!(
+                    received_nothing_carrying(receiver, payload.as_bytes()),
+                    "{case}"
+                );
             }
         }
     }
@@ -4352,6 +4417,10 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
 /// can bind that port, allowed and recorded under a list that allows it and
 /// under `network=True`, with no soft refusal. When it cannot, the `connect` to
 /// `192.0.2.1:854` is denied under an empty list too.
+///
+/// Port 854 of the loopback is shared by every process of the host, so the
+/// listener is not checked for connections, which it cannot attribute to the
+/// helper: the recorded denial shows that the denied `connect` did not run.
 #[test]
 fn a_connect_to_port_854_is_treated_as_before() {
     let test = "a_connect_to_port_854_is_treated_as_before";
@@ -4398,8 +4467,6 @@ fn a_connect_to_port_854_is_treated_as_before() {
     let result = run(&request).unwrap();
     assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
     assert!(result.refusals.is_empty(), "{result:?}");
-    assert!(accepted_nothing(&listener).unwrap());
-    listener.set_nonblocking(false).unwrap();
     for network in [
         allow(AllowedProtocol::Tcp, destination),
         NetworkAccess::AllowAll,
@@ -4455,7 +4522,25 @@ unsafe fn send_kizz(
     name: *const u8,
     length: libc::socklen_t,
 ) -> Outcome<()> {
-    let mut bytes = *b"kizz";
+    // SAFETY: the caller promises the address.
+    unsafe { send_payload(socket, call, b"kizz", name, length) }
+}
+
+/// Send the datagram `bytes` on `socket` with `call` to the socket address of
+/// `length` bytes at `name`.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes, which live until the call
+/// returns.
+unsafe fn send_payload(
+    socket: &UdpSocket,
+    call: SendCall,
+    bytes: &[u8],
+    name: *const u8,
+    length: libc::socklen_t,
+) -> Outcome<()> {
+    let mut bytes = bytes.to_vec();
     let mut payload = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
@@ -4531,15 +4616,24 @@ fn helper_dns_send(call: SendCall) -> Outcome<()> {
     receive_ok(&socket)
 }
 
-/// Send the datagram `kizz` with `call` from an unconnected UDP socket on the
-/// loopback address of the target's family to the target, which must fail with
-/// `ECONNREFUSED`, and go on.
+/// Send the datagram of [`refused_payload`] with `call` from an unconnected UDP
+/// socket on the loopback address of the target's family to the target, which
+/// must fail with `ECONNREFUSED`, and go on.
 fn helper_udp_send_refused(call: SendCall) -> Outcome<()> {
     let target = target()?;
     let socket = UdpSocket::bind(loopback_like(target))?;
     let (name, length) = sockaddr_of(target)?;
+    let payload = refused_payload();
     // SAFETY: `name` holds `length` bytes and lives until the call returns.
-    let sent = unsafe { send_kizz(&socket, call, (&raw const name).cast::<u8>(), length) };
+    let sent = unsafe {
+        send_payload(
+            &socket,
+            call,
+            &payload,
+            (&raw const name).cast::<u8>(),
+            length,
+        )
+    };
     match sent {
         Err(error)
             if error
