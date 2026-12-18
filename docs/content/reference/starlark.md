@@ -141,7 +141,8 @@ Each is a string, or a list or tuple whose elements are strings, lists or tuples
   There is no default: a call whose arguments hold no string at all, such as `run()`, `run([])` or `run([], ())`,
   fails the task with `run() needs a program: run("program", "argument", ...)`.
 * What it does: kizz runs the program directly, without a shell, with these arguments.
-  Use `run("sh", "-c", "...")` for shell features such as pipes.
+  For what a shell would do, such as pipes, chain steps instead,
+  as [Prefer steps to inline shell scripts](@/guide/recommended-usage.md#prefer-steps-to-inline-shell-scripts) describes.
   The program is looked up as [Program lookup](@/reference/starlark.md#program-lookup) describes.
 * Step key: part of it, word by word, as the expanded strings, so a changed argument gives another step key.
   Forms that expand to the same strings are the same step:
@@ -860,7 +861,8 @@ Why the step runs a shell with an inline script, such as `run("sh", "-c", "...")
   a value of another type fails it with the type named.
 * What it does: records the reason with the step, trimmed.
   It is required for a shell with an inline script; give it only when the step cannot be expressed as plain commands,
-  chained through files or `stdin`, or when doing so is worse.
+  chained through files or `stdin`, or when doing so is worse
+  ([Prefer steps to inline shell scripts](@/guide/recommended-usage.md#prefer-steps-to-inline-shell-scripts)).
   [`kizz why`](@/reference/command-line.md#kizz-why) shows it under the step's command,
   `kizz build --verbose` and `kizz run --verbose` print it under the step's line when the step runs,
   and [`kizz why --inline-shell-reasons`](@/reference/command-line.md#inline-shell-reasons) lists every step that gave one,
