@@ -262,41 +262,66 @@ fn receiver() -> Outcome<UdpSocket> {
     Ok(receiver)
 }
 
-/// Whether `receiver` got no datagram that carries `payload` before it was quiet
-/// for [`QUIET`], or before [`DRAIN_LIMIT`] passed since the call started,
-/// whichever comes first. Every datagram that arrives is drained, and only one
-/// equal to `payload`, unique to one helper run, counts: other processes of the
-/// host may send to a receiver on a well-known port of the loopback, and the
-/// overall bound keeps a steady stranger from holding the check open. A leaked
-/// datagram is caught all the same, because the loopback queues it before the
-/// helper's call returns. The receiver's read timeout is [`QUIET`] again after.
+/// Checks that `receiver` got no datagram that carries `payload` before it was
+/// quiet for [`QUIET`], or before [`DRAIN_LIMIT`] passed since the call
+/// started, whichever comes first. Every datagram that arrives is drained, and
+/// only one equal to `payload`, unique to one helper run, counts: other
+/// processes of the host may send to a receiver on a well-known port of the
+/// loopback, and the overall bound keeps a steady stranger from holding the
+/// check open. A leaked datagram is caught all the same, because the loopback
+/// queues it before the helper's call returns. A `recv` interrupted by a signal
+/// (`EINTR`) goes on draining under the same deadline: with a read timeout set,
+/// Linux never restarts `recv` after a signal handler runs, whatever
+/// `SA_RESTART` says, and the test process has such handlers. The receiver's
+/// read timeout is [`QUIET`] again after.
+///
+/// # Errors
+///
+/// A description of what the receiver saw instead: a datagram equal to
+/// `payload`, with its length, or the error of `set_read_timeout` or `recv`,
+/// with its kind and raw OS error.
 fn received_nothing_carrying(
     receiver: &UdpSocket,
     payload: &[u8],
-) -> bool {
+) -> Result<(), String> {
     let started = std::time::Instant::now();
     // One byte more than `payload`, so a longer datagram cannot match by truncation.
     let mut datagram = vec![0_u8; payload.len().saturating_add(1)];
-    let nothing = loop {
+    let described = |call: &str, error: &io::Error| {
+        format!(
+            "{call} failed: {error} (kind {:?}, OS error {:?})",
+            error.kind(),
+            error.raw_os_error()
+        )
+    };
+    let seen = loop {
         let left = DRAIN_LIMIT.saturating_sub(started.elapsed());
         if left.is_zero() {
-            break true;
+            break Ok(());
         }
-        if receiver.set_read_timeout(Some(left.min(QUIET))).is_err() {
-            break false;
+        if let Err(error) = receiver.set_read_timeout(Some(left.min(QUIET))) {
+            break Err(described("set_read_timeout", &error));
         }
         match receiver.recv(&mut datagram) {
-            Ok(length) if datagram.get(..length) == Some(payload) => break false,
+            Ok(length) if datagram.get(..length) == Some(payload) => {
+                break Err(format!(
+                    "received a datagram of {length} bytes equal to the payload"
+                ));
+            },
             Ok(_) => {},
             Err(error) => {
-                break matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                );
+                match error.kind() {
+                    io::ErrorKind::Interrupted => {},
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => break Ok(()),
+                    _ => break Err(described("recv", &error)),
+                }
             },
         }
     };
-    receiver.set_read_timeout(Some(QUIET)).is_ok() && nothing
+    let restored = receiver
+        .set_read_timeout(Some(QUIET))
+        .map_err(|error| described("restoring the read timeout", &error));
+    seen.and(restored)
 }
 
 /// Whether `receiver` got no datagram within [`QUIET`].
@@ -4403,8 +4428,9 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
                 "{case}"
             );
             if let Some((_listener, receiver)) = &local {
-                assert!(
+                assert_eq!(
                     received_nothing_carrying(receiver, payload.as_bytes()),
+                    Ok(()),
                     "{case}"
                 );
             }
