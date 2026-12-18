@@ -342,7 +342,10 @@ fn captured_output_reaches_the_next_step() -> TestResult {
     let steps = executor.steps();
     assert_eq!(steps.len(), 4);
     assert_eq!(steps[1].argv, ["echo", "v1.2.3"]);
-    assert_eq!(steps[2].stdin.as_deref(), Some("v1.2.3"));
+    assert_eq!(
+        steps[2].stdin,
+        kizz_core::StepStdin::Text("v1.2.3".to_owned())
+    );
     assert_eq!(
         steps[3].env,
         BTreeMap::from([("VERSION".to_owned(), "v1.2.3".to_owned())])
@@ -369,7 +372,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
     assert_eq!(executor.steps(), [
         StepSpec {
             argv: vec!["prog".to_owned()],
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: BTreeMap::new(),
             cwd: dir.clone(),
             capture: CaptureMode::Split,
@@ -387,7 +390,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
         },
         StepSpec {
             argv: vec!["prog".to_owned(), "a b".to_owned(), "c".to_owned()],
-            stdin: Some("input".to_owned()),
+            stdin: kizz_core::StepStdin::Text("input".to_owned()),
             env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
             cwd: dir.join("sub/dir"),
             capture: CaptureMode::Merged,
@@ -405,7 +408,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
         },
         StepSpec {
             argv: vec!["prog".to_owned()],
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: BTreeMap::new(),
             cwd: AbsolutePath::new("/elsewhere")?,
             capture: CaptureMode::Split,
@@ -422,6 +425,58 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             expect: None,
         },
     ]);
+    Ok(())
+}
+
+/// `stdin` takes text, bytes, which pass unchanged, and a `file`, which resolves
+/// against the task directory, not against `cwd`, and need not exist here.
+#[test]
+fn stdin_takes_text_bytes_or_a_file() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"cat\", stdin = \"text\")\nrun(\"cat\", stdin = b\"\\xff\\x00a\")\nrun(\"cat\", \
+         stdin = fs.file(\"in.txt\"), cwd = \"sub\")\nrun(\"cat\", stdin = \
+         fs.file(\"/abs/in.txt\"))\nrun(\"cat\", stdin = None)\n",
+    )?;
+    let dir = AbsolutePath::new(fixture.path())?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let given: Vec<kizz_core::StepStdin> = executor
+        .steps()
+        .into_iter()
+        .map(|step| step.stdin)
+        .collect();
+    assert_eq!(given, [
+        kizz_core::StepStdin::Text("text".to_owned()),
+        kizz_core::StepStdin::Bytes(vec![0xFF, 0, b'a']),
+        kizz_core::StepStdin::File(dir.join("in.txt")),
+        kizz_core::StepStdin::File(AbsolutePath::new("/abs/in.txt")?),
+        kizz_core::StepStdin::None,
+    ]);
+    Ok(())
+}
+
+/// A `stdin` that is no string, bytes or `file`, such as an int, a list or a
+/// `run()` result, fails the task with the accepted kinds named, and the step
+/// does not run.
+#[test]
+fn a_stdin_of_another_type_fails_with_the_accepted_kinds() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, kind) in [
+        ("run(\"cat\", stdin = 1)\n", "int"),
+        ("run(\"cat\", stdin = [\"a\"])\n", "list"),
+        ("r = run(\"echo\")\nrun(\"cat\", stdin = r)\n", "run_result"),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        let expected = format!("run(): stdin must be a string, bytes or a file, not {kind}");
+        assert!(message.contains(&expected), "{expected:?} in {message}");
+        assert!(
+            executor.steps().iter().all(|step| step.argv[0] != "cat"),
+            "{source}"
+        );
+    }
     Ok(())
 }
 

@@ -13,8 +13,9 @@
 //! For each step it:
 //!
 //! 1. derives the step key, counting identical commands earlier in the run;
-//! 2. compiles the step's ignore and `track` patterns, and checks that a bare program
-//!    name has a `PATH` in the step's environment;
+//! 2. compiles the step's ignore and `track` patterns, checks that a bare program name
+//!    has a `PATH` in the step's environment, and checks that a `stdin` file is a regular
+//!    file that kizz can read;
 //! 3. returns the tracer failure that the build keeps for the step key, if any;
 //! 4. decides whether the step runs, with the cache check;
 //! 5. on a cache hit, returns the recorded exit status and raw output, with `cached` set,
@@ -116,10 +117,10 @@
 //! tracer to run its command: after the lookup and the query of the machine state.
 //! A `run()` that fails before that point has no decision, so it is neither a
 //! command that ran nor a cached one, and it does no work for its pass. A bare
-//! program name without `PATH` in the step's environment and a malformed pattern
-//! fail the task without a record; kizz checks both from the step's own values
-//! before the cache check, so every pass fails such a call the same way, and kizz
-//! never attempts it. The other failures before that point are failures of kizz's
+//! program name without `PATH` in the step's environment, a malformed pattern and a
+//! `stdin` file that is missing, no regular file or unreadable fail the task
+//! without a record; kizz checks them before the cache check, so kizz never
+//! attempts such a call. The other failures before that point are failures of kizz's
 //! own state: the store's reads of the cache check and of the explanation, and the
 //! locks of the build's shared state. They leave nothing in the build's memories,
 //! neither an `always` result nor a compared machine state, so a later pass
@@ -222,7 +223,7 @@ use crate::{
     report::{CommandInput, CommandOutcome, Execution, denial_text, looked_up_hosts},
     runtime::ProgramHash,
     states::FileStates,
-    step::{StepError, StepExecutor, StepOutcome, StepSpec},
+    step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin},
 };
 
 /// Follows the steps of a task run as they start, end or come from the cache, for
@@ -1750,6 +1751,32 @@ fn kept_output(
     }
 }
 
+/// Check that the `stdin` file of `step`, if it has one, is a regular file that
+/// kizz can read, before the cache check and before its command starts. An
+/// interactive step, whose `stdin` the runtime refuses, is not checked.
+///
+/// # Errors
+///
+/// `stdin file <path>: <reason>` when the file is missing, is no regular file, or
+/// cannot be opened for reading.
+fn check_stdin_file(step: &StepSpec) -> Result<(), StepError> {
+    let StepStdin::File(path) = &step.stdin else {
+        return Ok(());
+    };
+    if step.interactive {
+        return Ok(());
+    }
+    let failed = |reason: &dyn std::fmt::Display| {
+        StepError::new(format_args!("stdin file {path}: {reason}"))
+    };
+    let metadata = std::fs::metadata(path.as_path()).map_err(|error| failed(&error))?;
+    if !metadata.is_file() {
+        return Err(failed(&"not a regular file"));
+    }
+    std::fs::File::open(path.as_path()).map_err(|error| failed(&error))?;
+    Ok(())
+}
+
 /// The request that runs `step` with the found program `program`: its exact
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
@@ -1777,9 +1804,15 @@ fn run_request(
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect(),
         cwd: step.cwd.clone(),
-        stdin: match &step.stdin {
-            Some(text) if !step.interactive => Stdin::Bytes(text.as_bytes().to_vec()),
-            _ => Stdin::Null,
+        stdin: if step.interactive {
+            Stdin::Null
+        } else {
+            match &step.stdin {
+                StepStdin::None => Stdin::Null,
+                StepStdin::Text(text) => Stdin::Bytes(text.as_bytes().to_vec()),
+                StepStdin::Bytes(bytes) => Stdin::Bytes(bytes.clone()),
+                StepStdin::File(path) => Stdin::File(path.clone()),
+            }
         },
         capture: step.capture,
         echo: live_output.echoes() && !step.interactive,
@@ -3331,7 +3364,10 @@ impl TaskSteps<'_> {
             cwd: step.cwd.as_path().to_path_buf(),
             argv: step.argv.clone(),
             env: step.env.clone(),
-            stdin: step.stdin.clone(),
+            stdin: match &step.stdin {
+                StepStdin::Text(text) => Some(text.clone()),
+                StepStdin::None | StepStdin::Bytes(_) | StepStdin::File(_) => None,
+            },
             capture: capture(step.capture),
             stream: step.stream,
             always: step.always,
@@ -3343,6 +3379,14 @@ impl TaskSteps<'_> {
             expect: step.expect.clone(),
             occurrence,
             machine: step.machine.clone(),
+            stdin_bytes: match &step.stdin {
+                StepStdin::Bytes(bytes) => Some(bytes.clone()),
+                StepStdin::None | StepStdin::Text(_) | StepStdin::File(_) => None,
+            },
+            stdin_file: match &step.stdin {
+                StepStdin::File(path) => Some(path.as_path().to_path_buf()),
+                StepStdin::None | StepStdin::Text(_) | StepStdin::Bytes(_) => None,
+            },
         }
     }
 
@@ -3572,6 +3616,7 @@ impl StepExecutor for TaskSteps<'_> {
             self.keep_no_path(key, step, &error);
             return Err(StepError::new(error));
         }
+        check_stdin_file(step)?;
         if let Some(failure) = self.engine.tracer_failure(key)? {
             return Err(failure);
         }

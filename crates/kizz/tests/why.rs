@@ -309,7 +309,7 @@ impl Fixture {
         );
         Ok(StepSpec {
             argv: STEP.iter().map(|&arg| arg.to_owned()).collect(),
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: variables,
             cwd: AbsolutePath::new(&self.root)?,
             capture: CaptureMode::Split,

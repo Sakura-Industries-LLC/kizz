@@ -92,8 +92,9 @@ Each call goes through these stages:
 1. Kizz builds the step's specification from the arguments and the task environment.
 2. It derives the *step key*, a BLAKE3 hash of the task program's hash and of the values that each entry below marks
    as part of the step key, plus the *occurrence number*: how many identical commands came earlier in the same run of the task.
-3. It checks the step's `ignore` and `track` patterns, and that a bare program name has a `PATH` in the step's environment.
-   Either failure fails the task before kizz starts anything, in every pass, and the call counts as no command that ran.
+3. It checks the step's `ignore` and `track` patterns, that a bare program name has a `PATH` in the step's environment,
+   and that a [`stdin`](@/reference/starlark.md#stdin) file is a regular file that kizz can read.
+   Any of these failures fails the task before kizz starts anything, in every pass, and the call counts as no command that ran.
    A step whose command met a tracer failure earlier in the same build fails again with that error, without a new run.
 4. It checks the cache.
    A step whose record holds a cached result, and whose recorded paths and named machine state are unchanged, is a cache hit:
@@ -186,15 +187,35 @@ A call whose arguments fail to expand starts no command and stores no record.
 
 ### `stdin`
 
-The text for the command's standard input.
+The command's standard input: text, bytes, or a file.
 
-* Type and default: a string, or `None`, the default.
+* Type and default: a string, bytes, a [`file`](#the-file-type), or `None`, the default.
+  Any other value fails the task with an error that names the accepted kinds and the value's type,
+  such as `run(): stdin must be a string, bytes or a file, not int`.
 * What it does: with a string, the command reads that text, encoded as UTF-8, from its standard input.
+  With bytes, such as `b"\x00\xff"`, it reads them unchanged.
+  With a `file`, such as `stdin=fs.file("tmp/list.txt")`, kizz opens the file read-only and makes it the command's standard input,
+  without reading it into memory.
+  The path is resolved against the task directory, like every `fs` path, not against [`cwd`](@/reference/starlark.md#cwd).
   With `None`, its standard input is `/dev/null`,
   or the terminal for a command marked [`interactive = True`](@/reference/starlark.md#interactive).
-  An empty string and `None` are different values.
-* Step key: part of it, so different text gives another step key.
-* Tracks: the text, through the step key.
+  An empty string and `None` are different values, and so are a string and the bytes of its text.
+* Errors: a `stdin` file that is missing, is not a regular file, or cannot be read fails the task before the cache check,
+  and the command does not start: `run(): stdin file <path>: <reason>`,
+  such as `run(): stdin file /work/tmp/list.txt: No such file or directory (os error 2)`.
+  The call counts as no command that ran, and kizz stores no record.
+* Step key: text and bytes are part of it by their content, so different text or bytes give another step key.
+  A file is part of it by its kind and its absolute path only, not by its content,
+  so a file with the same path keeps the step key when its content changes.
+  Text, bytes and a file never share a step key, even with the same characters.
+* Tracks: text and bytes, through the step key.
+  A file is an input of the step, recorded as a file that the command read, with its state before the command started,
+  so the cache check compares it, and the step runs again when its content changes.
+  [`ignore`](@/reference/starlark.md#ignore) patterns apply to it as to any path the command read.
+  An [`untraced`](@/reference/starlark.md#untraced) command gets the file the same way, and kizz records nothing.
+  The step record holds the text, the bytes or the file's path, and explanations name what changed:
+  a file by its path and bytes by their count, such as `` `stdin` changed from text to the file `tmp/list.txt` ``;
+  text is shown only with `--verbose`.
 * Side effects: none of its own.
 
 ### `env`
@@ -253,7 +274,7 @@ Whether the command's output is also shown as it comes, under `kizz run`.
   its standard error on kizz's standard error, and its standard output or merged stream on kizz's standard output.
   `kizz run` replays the output of a cache hit.
   The output is captured either way, and the program receives it.
-  The command's standard input stays `/dev/null` or its `stdin` text;
+  The command's standard input stays `/dev/null` or its `stdin` text, bytes or file;
   [`interactive`](@/reference/starlark.md#interactive) is what gives a command the terminal instead.
 * Step key: not part of it, because it changes what kizz shows, not what the command does,
   so a `stream` argument that you add or remove keeps the step's cache entry, as long as the program hash does not change.
@@ -1284,6 +1305,7 @@ A `file` names a file by its path, so that a parameter can tell a path from text
   [`env.load_file()`](@/reference/starlark.md#env-load-file) and [`env.read()`](@/reference/starlark.md#env-read);
   the `to` of [`fetch()`](#to); and the [`cwd`](#cwd) of `run()`.
   Any other value there fails the task with a message that names the function and says "a string or a file".
+  The [`stdin`](#stdin) of `run()` also takes a `file`, where it means the file's content, not the path as text.
 * These take no `file`, because they are not paths: the pattern of `fs.glob()`, the patterns of `ignore` and `track`,
   the module names of `load()`, URLs, and the arguments of a command, which stay strings, lists and tuples.
 * A `file` exists only while its task runs, and is never stored.

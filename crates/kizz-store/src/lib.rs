@@ -66,7 +66,7 @@ pub use content::{
 };
 pub use explanation::{
     BuildId, ChangedInput, EnvChange, Explanation, ModuleChange, ModuleChangeKind, Reason,
-    SelfInflicted, TaskLabel, Verdict, Writer,
+    SelfInflicted, StdinSource, TaskLabel, Verdict, Writer,
 };
 pub use fetched::{
     ContentHashes, DestinationRecord, FileContent, RelativePath, Sha256Hash, SourceContent,

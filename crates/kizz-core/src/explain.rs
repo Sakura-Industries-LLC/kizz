@@ -43,8 +43,9 @@ use std::{
 use kizz_store::{
     AccessBits, BuildId, Change, ChangedInput, ChangedRead, ContentHash, Difference, EnvChange,
     FetchExplanation, LastWriter, LookupsRecord, ModuleChange, ModuleChangeKind, ModuleHash,
-    ModuleName, Observation, PathKey, PositionKey, Reason, SelfInflicted, StepKey, StepPosition,
-    StepSpecRecord, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, Writer, WrittenBy,
+    ModuleName, Observation, PathKey, PositionKey, Reason, SelfInflicted, StdinSource, StepKey,
+    StepPosition, StepSpecRecord, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, Writer,
+    WrittenBy,
 };
 use kizz_trace::{AbsolutePath, SoftRefusal};
 
@@ -323,6 +324,19 @@ pub struct InputContext<'a> {
     pub baseline: Option<&'a Baseline>,
 }
 
+/// The `stdin` of `spec` when it is bytes or a file, as an explanation names it,
+/// or `None` for text and `/dev/null`.
+fn stdin_source(spec: &StepSpecRecord) -> Option<StdinSource> {
+    if let Some(path) = &spec.stdin_file {
+        return Some(StdinSource::File { path: path.clone() });
+    }
+    spec.stdin_bytes.as_ref().map(|bytes| {
+        StdinSource::Bytes {
+            len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        }
+    })
+}
+
 /// The reasons that compare `old`, the specification the task used last time at
 /// the same position, with `new`, in the order of the spec's list.
 ///
@@ -356,10 +370,15 @@ pub fn spec_reasons(
             new: new.cwd.clone(),
         });
     }
-    if old.stdin != new.stdin {
+    if old.stdin != new.stdin
+        || old.stdin_bytes != new.stdin_bytes
+        || old.stdin_file != new.stdin_file
+    {
         reasons.push(Reason::StdinChanged {
             old: old.stdin.clone(),
             new: new.stdin.clone(),
+            old_source: stdin_source(old),
+            new_source: stdin_source(new),
         });
     }
     if old.capture != new.capture {
@@ -751,6 +770,8 @@ mod tests {
             machine: Vec::new(),
             expect: None,
             occurrence: 0,
+            stdin_bytes: None,
+            stdin_file: None,
         }
     }
 
@@ -819,6 +840,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one expected reason for each value of a specification, in order"
+    )]
     fn every_changed_value_gives_its_reason_in_order() {
         let mut new = spec();
         new.program_hash = ContentHash([9; 32]);
@@ -897,6 +922,8 @@ mod tests {
             Reason::StdinChanged {
                 old: None,
                 new: Some("in".to_owned()),
+                old_source: None,
+                new_source: None,
             },
             Reason::CaptureChanged {
                 old: Capture::Split,
@@ -919,6 +946,44 @@ mod tests {
                 new: vec!["kernel".to_owned()],
             },
         ]);
+    }
+
+    /// A change of the `stdin` kind is a `stdin` change that names each side: text
+    /// to a file names the file's path, and bytes name their length; the same file
+    /// or the same bytes are no change.
+    #[test]
+    fn a_changed_stdin_kind_names_its_sources() {
+        let mut text = spec();
+        text.stdin = Some("in".to_owned());
+        let mut file = spec();
+        file.stdin_file = Some(PathBuf::from("/w/in.txt"));
+        assert_eq!(spec_reasons(&text, &file, None, None), vec![
+            Reason::StdinChanged {
+                old: Some("in".to_owned()),
+                new: None,
+                old_source: None,
+                new_source: Some(StdinSource::File {
+                    path: PathBuf::from("/w/in.txt"),
+                }),
+            }
+        ]);
+        let mut bytes = spec();
+        bytes.stdin_bytes = Some(vec![0xFF, 0]);
+        assert_eq!(spec_reasons(&file, &bytes, None, None), vec![
+            Reason::StdinChanged {
+                old: None,
+                new: None,
+                old_source: Some(StdinSource::File {
+                    path: PathBuf::from("/w/in.txt"),
+                }),
+                new_source: Some(StdinSource::Bytes { len: 2 }),
+            }
+        ]);
+        assert_eq!(spec_reasons(&file, &file, None, None), Vec::<Reason>::new());
+        assert_eq!(
+            spec_reasons(&bytes, &bytes, None, None),
+            Vec::<Reason>::new()
+        );
     }
 
     #[test]

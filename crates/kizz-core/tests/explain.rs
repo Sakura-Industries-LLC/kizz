@@ -64,8 +64,8 @@ use std::{
 
 use kizz_core::{
     Engine, NetworkPolicy, PrintSink, ProgramHash, ProgramParts, Render, RepeatedWarning,
-    SocketsPolicy, StepDecision, StepExecutor as _, StepSpec, TaskIdentity, TaskInfo, TaskProgram,
-    TaskSteps, WorkerPool, observe, parse_tasks, why,
+    SocketsPolicy, StepDecision, StepExecutor as _, StepSpec, StepStdin, TaskIdentity, TaskInfo,
+    TaskProgram, TaskSteps, WorkerPool, observe, parse_tasks, why,
 };
 use kizz_store::{
     AccessBits, Explanation, Owner, PathState, Reason, SelfInflicted, Stamp, StepPosition,
@@ -392,7 +392,7 @@ impl Fixture {
     ) -> TestResult<StepSpec> {
         Ok(StepSpec {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            stdin: None,
+            stdin: StepStdin::None,
             env: [("PATH".to_owned(), self.bin())].into(),
             cwd: AbsolutePath::new(self.project.path())?,
             capture: CaptureMode::Split,
@@ -658,7 +658,7 @@ fn directory_stdin_capture_ignore_and_track_changes_give_their_reasons() -> Test
     let before = fixture.step(&["tool"])?;
     let mut after = fixture.step(&["tool"])?;
     after.cwd = AbsolutePath::new(fixture.path("sub"))?;
-    after.stdin = Some("hello\n".to_owned());
+    after.stdin = StepStdin::Text("hello\n".to_owned());
     after.capture = CaptureMode::Merged;
     after.ignore = vec!["*.o".to_owned()];
     after.track = vec!["/proc/cpuinfo".to_owned()];
@@ -683,6 +683,46 @@ fn directory_stdin_capture_ignore_and_track_changes_give_their_reasons() -> Test
     assert_eq!(
         fixture.full(verdict, true).get(2).map(String::as_str),
         Some("  `stdin` changed from /dev/null to \"hello\\n\"")
+    );
+    Ok(())
+}
+
+/// A change of the `stdin` kind names each side, without `--verbose` too: a
+/// file by its path, bytes by their count, and text as `text`, whose content
+/// only `--verbose` shows.
+#[test]
+fn a_changed_stdin_kind_names_the_file_and_the_count_of_bytes() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("in.txt", "one")?;
+    let tracer = FakeTracer::default();
+    let task = fixture.task(0, 3, "Build")?;
+    let mut text = fixture.step(&["tool"])?;
+    text.stdin = StepStdin::Text("hello\n".to_owned());
+    let mut file = fixture.step(&["tool"])?;
+    file.stdin = StepStdin::File(AbsolutePath::new(fixture.path("in.txt"))?);
+    let mut bytes = fixture.step(&["tool"])?;
+    bytes.stdin = StepStdin::Bytes(vec![0xFF, 0, 1]);
+    fixture.build(&tracer, &[(&task, &[&text])])?;
+    let built = fixture.build(&tracer, &[(&task, &[&file])])?;
+    let verdict = built.verdict(0, 0)?;
+    assert_eq!(
+        fixture.full(verdict, false),
+        lines(&[
+            "ran because:",
+            "  `stdin` changed from text to the file `in.txt`"
+        ])
+    );
+    assert_eq!(
+        fixture.full(verdict, true).get(1).map(String::as_str),
+        Some("  `stdin` changed from \"hello\\n\" to the file `in.txt`")
+    );
+    let built = fixture.build(&tracer, &[(&task, &[&bytes])])?;
+    assert_eq!(
+        fixture.full(built.verdict(0, 0)?, false),
+        lines(&[
+            "ran because:",
+            "  `stdin` changed from the file `in.txt` to <3 bytes>"
+        ])
     );
     Ok(())
 }

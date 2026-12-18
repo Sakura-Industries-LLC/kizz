@@ -212,7 +212,7 @@ pub struct StepSpecRecord {
     /// The exact environment passed to the process, sorted by name.
     #[n(3)]
     pub env: BTreeMap<String, String>,
-    /// The text for standard input, or `None` for `/dev/null`.
+    /// The text for standard input, or `None` for `/dev/null`, bytes or a file.
     #[n(4)]
     pub stdin: Option<String>,
     /// How the output was captured.
@@ -253,6 +253,15 @@ pub struct StepSpecRecord {
     /// its output was captured, and it is never a cache hit.
     #[n(15)]
     pub interactive: bool,
+    /// The bytes for standard input, when `stdin` was bytes; `None` otherwise and
+    /// in a record written before the field existed.
+    #[cbor(n(16), with = "minicbor::bytes")]
+    pub stdin_bytes: Option<Vec<u8>>,
+    /// The absolute path of the file that was the standard input, when `stdin`
+    /// was a `file`; `None` otherwise and in a record written before the field
+    /// existed.
+    #[cbor(n(17), with = "path_option")]
+    pub stdin_file: Option<PathBuf>,
 }
 
 /// The combined kinds of access a step made to one path, one bit per kind.
@@ -1974,33 +1983,40 @@ mod tests {
         }
     }
 
+    /// The specification of [`record`], with `stdin` text.
+    fn spec() -> StepSpecRecord {
+        StepSpecRecord {
+            program_hash: ContentHash([9; 32]),
+            cwd: PathBuf::from("/work"),
+            argv: vec!["cc".to_owned(), "-c".to_owned()],
+            env: [
+                ("B".to_owned(), "2".to_owned()),
+                ("A".to_owned(), "1".to_owned()),
+            ]
+            .into(),
+            stdin: Some("in".to_owned()),
+            capture: Capture::Merged,
+            stream: true,
+            always: false,
+            untraced: false,
+            interactive: false,
+            ignore: vec!["re:x".to_owned()],
+            track: vec!["/proc/cpuinfo".to_owned()],
+            timestamps: true,
+            expect: Some(vec![0, 1]),
+            occurrence: 2,
+            machine: vec!["kernel".to_owned(), "memory".to_owned()],
+            stdin_bytes: None,
+            stdin_file: None,
+        }
+    }
+
     /// A step record with one observation of each state, two of them with recorded
     /// extended attributes.
     fn record() -> StepRecord {
         let states = states();
         StepRecord {
-            spec: StepSpecRecord {
-                program_hash: ContentHash([9; 32]),
-                cwd: PathBuf::from("/work"),
-                argv: vec!["cc".to_owned(), "-c".to_owned()],
-                env: [
-                    ("B".to_owned(), "2".to_owned()),
-                    ("A".to_owned(), "1".to_owned()),
-                ]
-                .into(),
-                stdin: Some("in".to_owned()),
-                capture: Capture::Merged,
-                stream: true,
-                always: false,
-                untraced: false,
-                interactive: false,
-                ignore: vec!["re:x".to_owned()],
-                track: vec!["/proc/cpuinfo".to_owned()],
-                timestamps: true,
-                expect: Some(vec![0, 1]),
-                occurrence: 2,
-                machine: vec!["kernel".to_owned(), "memory".to_owned()],
-            },
+            spec: spec(),
             program: Some(ProgramPath(PathBuf::from("/usr/bin/cc"))),
             observations: states
                 .into_iter()
@@ -2295,6 +2311,108 @@ mod tests {
             refused_sockets: None,
             ..written
         });
+    }
+
+    /// A copy of the step specification as kizz at `a88c468` wrote it, without
+    /// the `stdin` bytes and file, for the test that such a record still decodes.
+    #[derive(Encode)]
+    #[allow(
+        clippy::struct_excessive_bools,
+        reason = "a copy of the record's fields"
+    )]
+    struct StepSpecRecordAtA88c468 {
+        #[n(0)]
+        program_hash: ContentHash,
+        #[cbor(n(1), with = "path_bytes")]
+        cwd: PathBuf,
+        #[n(2)]
+        argv: Vec<String>,
+        #[n(3)]
+        env: BTreeMap<String, String>,
+        #[n(4)]
+        stdin: Option<String>,
+        #[n(5)]
+        capture: Capture,
+        #[n(6)]
+        stream: bool,
+        #[n(7)]
+        always: bool,
+        #[n(8)]
+        ignore: Vec<String>,
+        #[n(9)]
+        track: Vec<String>,
+        #[n(10)]
+        expect: Option<Vec<i32>>,
+        #[n(11)]
+        occurrence: u32,
+        #[n(12)]
+        timestamps: bool,
+        #[n(13)]
+        machine: Vec<String>,
+        #[n(14)]
+        untraced: bool,
+        #[n(15)]
+        interactive: bool,
+    }
+
+    /// A specification written before the `stdin` bytes and file existed, as kizz
+    /// at `a88c468` wrote it, decodes with both `None` and every other field as
+    /// written, and encodes to the same bytes again.
+    #[test]
+    fn a_specification_without_the_stdin_kinds_decodes() {
+        let written = record().spec;
+        let earlier = StepSpecRecordAtA88c468 {
+            program_hash: written.program_hash,
+            cwd: written.cwd.clone(),
+            argv: written.argv.clone(),
+            env: written.env.clone(),
+            stdin: written.stdin.clone(),
+            capture: written.capture,
+            stream: written.stream,
+            always: written.always,
+            ignore: written.ignore.clone(),
+            track: written.track.clone(),
+            expect: written.expect.clone(),
+            occurrence: written.occurrence,
+            timestamps: written.timestamps,
+            machine: written.machine.clone(),
+            untraced: written.untraced,
+            interactive: written.interactive,
+        };
+        let bytes = minicbor::to_vec(&earlier).unwrap();
+        let decoded = minicbor::decode::<StepSpecRecord>(&bytes).unwrap();
+        assert_eq!(decoded.stdin_bytes, None);
+        assert_eq!(decoded.stdin_file, None);
+        assert_eq!(decoded, written);
+        assert_eq!(minicbor::to_vec(&decoded).unwrap(), bytes);
+    }
+
+    /// A specification with each kind of `stdin` round-trips: none, text, bytes
+    /// that are not UTF-8, and a file.
+    #[test]
+    fn specifications_with_each_stdin_kind_round_trip() {
+        let base = StepSpecRecord {
+            stdin: None,
+            ..record().spec
+        };
+        for spec in [
+            base.clone(),
+            StepSpecRecord {
+                stdin: Some("text".to_owned()),
+                ..base.clone()
+            },
+            StepSpecRecord {
+                stdin_bytes: Some(vec![0, 0xFF, b'a']),
+                ..base.clone()
+            },
+            StepSpecRecord {
+                stdin_file: Some(PathBuf::from("/w/in\u{e9}.txt")),
+                ..base.clone()
+            },
+        ] {
+            let bytes = minicbor::to_vec(&spec).unwrap();
+            assert_eq!(minicbor::decode::<StepSpecRecord>(&bytes).unwrap(), spec);
+        }
     }
 
     /// The refused sockets of a command: a path as given, a path with the path

@@ -242,7 +242,7 @@ impl Fixture {
     ) -> TestResult<StepSpec> {
         Ok(StepSpec {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: [(
                 "PATH".to_owned(),
                 self.path("bin").to_string_lossy().into_owned(),

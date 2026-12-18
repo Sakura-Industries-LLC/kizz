@@ -74,6 +74,8 @@ fn step_record(n: u8) -> StepRecord {
             } else {
                 Vec::new()
             },
+            stdin_bytes: None,
+            stdin_file: None,
         },
         program: Some(ProgramPath(PathBuf::from("/bin/tool"))),
         observations: vec![

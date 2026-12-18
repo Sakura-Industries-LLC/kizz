@@ -278,7 +278,7 @@ impl Fixture {
     ) -> TestResult<StepSpec> {
         Ok(StepSpec {
             argv: vec!["tool".to_owned(), argument.to_owned()],
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: [(
                 "PATH".to_owned(),
                 self.project

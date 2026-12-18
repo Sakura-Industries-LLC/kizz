@@ -200,7 +200,7 @@ pub use runtime::{
 };
 pub use sockets::{SocketPattern, SocketPatternError, SocketPatternProblem, SocketsPolicy};
 pub use states::FileStates;
-pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};
+pub use step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin};
 pub use targets::{
     Selected, TARGET_NAME_RULE, TargetExpr, TargetExprError, canonical_name, is_valid_target,
     names_equal,

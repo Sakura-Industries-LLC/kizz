@@ -5120,6 +5120,153 @@ fn a_read_input_names_its_kind_in_every_explanation() -> TestResult {
     Ok(())
 }
 
+/// `run("cat", stdin = fs.file("in.txt"))` runs once, hits the cache in the next
+/// build, and runs again after the file's content changes, with `in.txt` as the
+/// changed `read` input in `--verbose` and `kizz why`; the file reaches `cat`.
+#[test]
+fn a_stdin_file_is_an_input_that_the_cache_check_compares() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "aaa")?;
+    project.kizz_md("", &[(
+        "Feed",
+        "r = run(\"cat\", stdin = fs.file(\"in.txt\"), expect = [0])\nfs.write(\"out.txt\", \
+         r.stdout)",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert!(
+        untimed(&first).contains("build succeeded: 1 task, 0 failed, 1 ran, 0 cached"),
+        "{first:?}"
+    );
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "aaa");
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("build succeeded: 1 task, 0 failed, 0 ran, 1 cached"),
+        "{second:?}"
+    );
+
+    let entry = format!("      read  `in.txt`: content changed (hash differs); {OUTSIDE}");
+    project.write("in.txt", "bbb")?;
+    let third = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(third.status, Some(0), "{third:?}");
+    assert!(
+        untimed(&third).contains(&format!("    1 input changed:\n{entry}\n")),
+        "{third:?}"
+    );
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "bbb");
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains(&format!("      1 input changed:\n  {entry}\n")),
+        "{why:?}"
+    );
+    Ok(())
+}
+
+/// A `stdin` file that the step's `ignore` patterns match is no input: a change of
+/// its content is no reason to run, and the step stays cached.
+#[test]
+fn an_ignored_stdin_file_is_no_reason_to_run() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "aaa")?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"cat\", stdin = fs.file(\"in.txt\"), ignore = [\"in.txt\"], expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("in.txt", "bbb, longer")?;
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("build succeeded: 1 task, 0 failed, 0 ran, 1 cached"),
+        "{second:?}"
+    );
+    Ok(())
+}
+
+/// A `stdin` file that does not exist fails the task with `run(): stdin file`, its
+/// absolute path, the reason and the source line, before the command starts: no
+/// step line shows, and nothing is stored.
+#[test]
+fn a_missing_stdin_file_fails_the_task_before_the_command_starts() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"tee\", \"out.txt\", stdin = fs.file(\"missing.txt\"))",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let message = format!(
+        "run(): stdin file {}: No such file or directory (os error 2)",
+        project.root.join("missing.txt").display()
+    );
+    let mut expected = lines(&[
+        &task("Feed", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Feed  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        &message,
+        5,
+        "run(\"tee\", \"out.txt\", stdin = fs.file(\"missing.txt\"))",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert!(!project.root.join("out.txt").exists());
+    assert_eq!(project.step_records()?.len(), 0);
+    Ok(())
+}
+
+/// Bytes that are not UTF-8 reach the command unchanged: `tee` writes them to a
+/// file byte for byte.
+#[test]
+fn stdin_bytes_reach_the_command_unchanged() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"tee\", \"out.bin\", stdin = b\"\\xff\\x00a\\xc3\", expect = [0])",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(fs::read(project.root.join("out.bin"))?, b"\xff\x00a\xc3");
+    Ok(())
+}
+
+/// A step whose `stdin` changes from text to a file at the same position runs
+/// again, explained as "`stdin` changed" with the file's path.
+#[test]
+fn a_stdin_that_changes_from_text_to_a_file_names_the_file() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "file\n")?;
+    project.write("kind.txt", "text")?;
+    // The task program reads the kind from a file, so that changing the file
+    // changes `stdin` and not the program.
+    project.kizz_md("", &[(
+        "Feed",
+        "kind = fs.read(\"kind.txt\")\nrun(\"cat\", stdin = fs.file(\"in.txt\") if kind == \
+         \"file\" else \"text\\n\", expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("kind.txt", "file")?;
+    let second = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("      `stdin` changed from text to the file `in.txt`\n"),
+        "{second:?}"
+    );
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains("`stdin` changed from text to the file `in.txt`"),
+        "{why:?}"
+    );
+    Ok(())
+}
+
 /// A program whose content changed, with the same size, is an `exec` input: the
 /// program changed. The program is a copy of `/bin/sh` whose last byte, in its
 /// section headers, which running it never reads, is changed.

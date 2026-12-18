@@ -789,7 +789,7 @@ fn the_engine_refuses_an_interactive_step_outside_an_interactive_task() -> TestR
     let steps = engine.task(ProgramHash::from_bytes([7; 32]), dir.clone());
     let step = StepSpec {
         argv: vec!["tool".to_owned()],
-        stdin: None,
+        stdin: kizz_core::StepStdin::None,
         env: fixture.caller(),
         cwd: dir,
         capture: CaptureMode::Split,

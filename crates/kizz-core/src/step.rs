@@ -26,8 +26,8 @@ pub struct StepSpec {
     /// The argument vector: the program, then its arguments, each string exactly as
     /// written, after `run()` expanded the lists and tuples among its arguments.
     pub argv: Vec<String>,
-    /// The text for standard input, or `None` to connect `/dev/null`.
-    pub stdin: Option<String>,
+    /// The standard input: `/dev/null`, text, bytes, or a file.
+    pub stdin: StepStdin,
     /// The exact environment of the command: the task environment with the
     /// per-run `env` applied.
     pub env: BTreeMap<String, String>,
@@ -76,6 +76,22 @@ impl StepSpec {
     pub fn command(&self) -> String {
         self.argv.join(" ")
     }
+}
+
+/// The standard input of a step, as `run(stdin=...)` gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StepStdin {
+    /// No `stdin`: the command reads `/dev/null`.
+    #[default]
+    None,
+    /// A string, passed as its UTF-8 bytes.
+    Text(String),
+    /// Bytes, passed unchanged.
+    Bytes(Vec<u8>),
+    /// A `file`, resolved against the task directory, which kizz opens as the
+    /// command's standard input without reading it, and records as an input that
+    /// the command read.
+    File(AbsolutePath),
 }
 
 /// The outcome of one step.

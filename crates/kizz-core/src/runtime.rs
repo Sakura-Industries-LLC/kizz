@@ -100,6 +100,7 @@ use starlark::{
     syntax::{AstModule, Dialect},
     values::{
         AllocValue, Heap, StarlarkValue, UnpackValue, Value, ValueIdentity, ValueLike,
+        bytes::StarlarkBytes,
         dict::{Dict, DictRef, UnpackDictEntries},
         list::ListRef,
         list_or_tuple::UnpackListOrTuple,
@@ -121,7 +122,7 @@ use crate::{
     mirror::{self, TreeMatch},
     network::{NetworkPolicy, NetworkRule, RuleError},
     sockets::{SocketPattern, SocketPatternError, SocketsPolicy},
-    step::{StepError, StepExecutor, StepOutcome, StepSpec},
+    step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin},
     tasks::Task,
 };
 
@@ -840,6 +841,9 @@ enum RunError {
     /// because a `file` exists only while its program runs.
     #[error("a file value exists only while its program runs, so it cannot be stored")]
     FileNotStored,
+    /// `stdin` was given a value that is no string, bytes or `file`.
+    #[error("run(): stdin must be a string, bytes or a file, not {0}")]
+    StdinType(String),
 }
 
 /// The state of the task whose program is being evaluated, reached by `run()`
@@ -1943,6 +1947,27 @@ fn path_value<'v>(
     }))
 }
 
+/// The `stdin` that `value` gives to `run()`: a string as text, bytes unchanged,
+/// or a `file` resolved against the task directory `dir`. Any other value is an
+/// error that names the accepted kinds.
+fn step_stdin(
+    value: Value<'_>,
+    dir: &AbsolutePath,
+) -> starlark::Result<StepStdin> {
+    if let Some(text) = value.unpack_str() {
+        return Ok(StepStdin::Text(text.to_owned()));
+    }
+    if let Some(bytes) = value.downcast_ref::<StarlarkBytes>() {
+        return Ok(StepStdin::Bytes(bytes.as_bytes().to_vec()));
+    }
+    if let Some(file) = value.downcast_ref::<FileValue>() {
+        return Ok(StepStdin::File(dir.join(&file.path)));
+    }
+    Err(starlark::Error::new_other(RunError::StdinType(
+        value.get_type().to_owned(),
+    )))
+}
+
 /// Check that `name` and `value` can be a variable of an environment: a name that
 /// is not empty and holds no `=`, and neither holding a NUL character.
 fn check_variable(
@@ -2160,6 +2185,8 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// With `interactive = True`, allowed only in a task marked `interactive=true`,
     /// the command gets the terminal, and nothing of its output is captured. Every
     /// command of a task marked `interactive=true` is untraced and never cached.
+    /// `stdin` is text, bytes, or a `file` that kizz opens as the command's
+    /// standard input and records as an input that the command read.
     #[expect(
         clippy::too_many_arguments,
         reason = "run() takes every parameter that \"Running commands\" lists, as Starlark \
@@ -2167,7 +2194,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     )]
     fn run<'v>(
         #[starlark(args)] argv: UnpackTuple<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] stdin: NoneOr<&str>,
+        #[starlark(require = named, default = NoneOr::None)] stdin: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] env: NoneOr<
             UnpackDictEntries<&str, NoneOr<&str>>,
         >,
@@ -2210,6 +2237,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             NoneOr::None => None,
             NoneOr::Other(cwd) => Some(path_value("run()", "cwd", cwd)?),
         };
+        let stdin = match stdin {
+            NoneOr::None => StepStdin::None,
+            NoneOr::Other(value) => step_stdin(value, &state.task.dir)?,
+        };
         if argv.is_empty() {
             return Err(starlark::Error::new_other(RunError::NoProgram));
         }
@@ -2250,7 +2281,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         }
         let step = StepSpec {
             argv,
-            stdin: stdin.into_option().map(str::to_owned),
+            stdin,
             env: step_env,
             cwd: cwd.map_or_else(|| state.task.dir.clone(), |cwd| state.task.dir.join(cwd)),
             capture,

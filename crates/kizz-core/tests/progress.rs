@@ -217,6 +217,8 @@ fn options() -> Vec<(Reason, &'static str)> {
             Reason::StdinChanged {
                 old: None,
                 new: Some("x".to_owned()),
+                old_source: None,
+                new_source: None,
             },
             "stdin",
         ),

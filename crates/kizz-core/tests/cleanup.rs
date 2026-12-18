@@ -93,6 +93,8 @@ fn step(
             expect: None,
             occurrence: 0,
             machine: Vec::new(),
+            stdin_bytes: None,
+            stdin_file: None,
         },
         program: None,
         observations,
