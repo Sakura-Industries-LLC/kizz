@@ -34,8 +34,8 @@ kizz execute --compact --json --output=deps.json -- cargo build
   The report comes from the tracer that builds use, with the kinds of access that builds record,
   and it needs no change to any existing build configuration.
   A build's record of the same command can differ, because a build gives the command its task's environment,
-  looks its program up in the task's `PATH`, gives it its `stdin` text or `/dev/null` and pipes as its standard streams,
-  and leaves out the paths that the step's `ignore` patterns match.
+  looks its program up in the task's `PATH`, gives it its `stdin` text, bytes or file, or `/dev/null`,
+  and pipes as its standard streams, and leaves out the paths that the step's `ignore` patterns match.
   You can keep using `kizz execute` alone, or adopt `kizz.md` step by step.
 
 ## Running a command

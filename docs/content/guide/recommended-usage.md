@@ -65,7 +65,7 @@ Pass `network` only to commands that actually need network access,
 and prefer a tight [allow-list](@/reference/starlark.md#allow-lists) over `network=True`.
 
 <!-- rumdl-disable-next-line MD057 -->
-![Diagram showing kizz intercepting port-53 DNS calls to a per-command loopback endpoint, soft-refusing port 853 and resolver sockets, and enforcing the live allow-list on all other IPv4 and IPv6 traffic](../../diagrams/dns-interception.png)
+![Diagram showing kizz intercepting port-53 DNS calls to a per-command loopback endpoint, soft-refusing port 853 and Unix sockets that sockets does not allow, and enforcing the live allow-list on all other IPv4 and IPv6 traffic](../../diagrams/dns-interception.png)
 
 Keep reusable lists in shared modules, as kizz's own build does:
 [`stdlib/language/rust.star`](@/stdlib/language-rust.md) defines `CRATES_IO`,
@@ -87,11 +87,12 @@ def github(ssh=False, https=False):
 # a task in kizz.md
 load("build/common.star", "github")
 load("stdlib/language/rust.star", "CRATES_IO", "crate_version")
+load("stdlib/os/linux.star", "ssh_agent_sockets")
 load("stdlib/service/github.star", "github_release")
 
-env.inherit("PATH", "HOME")
+env.inherit("PATH", "HOME", "SSH_AUTH_SOCK")
 run("cargo", "fetch", "--locked", network=CRATES_IO, expect=[0])
-github_release(crate_version("kizz"), network=github(ssh=True))
+github_release(crate_version("kizz"), network=github(ssh=True), sockets=ssh_agent_sockets())
 ```
 
 * Use hostnames (such as `index.crates.io` or `github.com`):

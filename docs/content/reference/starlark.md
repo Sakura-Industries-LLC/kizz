@@ -125,7 +125,7 @@ and the [caching controls](@/guide/caching.md) list every option that changes it
 
 A step's record holds every parameter as the call gave it, with the positional arguments as their expanded strings,
 the program that ran, the exit status, the raw captured output, the paths with their states, the machine state,
-the network connections and the unknown system calls.
+the network connections, the refused Unix sockets and the unknown system calls.
 Explanations use it to say what changed, and `kizz why` shows it.
 
 ### `argv`
@@ -538,7 +538,7 @@ The cache is a lookup table and grants nothing: it saves lookups, and steps that
 #### DNS lookups
 
 <!-- rumdl-disable-next-line MD057 -->
-![Diagram showing kizz intercepting port-53 DNS calls to a per-command loopback endpoint, soft-refusing port 853 and resolver sockets, and enforcing the live allow-list on all other IPv4 and IPv6 traffic](../../diagrams/dns-interception.png)
+![Diagram showing kizz intercepting port-53 DNS calls to a per-command loopback endpoint, soft-refusing port 853 and Unix sockets that sockets does not allow, and enforcing the live allow-list on all other IPv4 and IPv6 traffic](../../diagrams/dns-interception.png)
 
 Kizz intercepts every plain-DNS query from a traced command in every `network` mode.
 When a command starts, kizz binds a per-command loopback DNS endpoint on `127.0.0.1` and `[::1]` (UDP and TCP).
@@ -562,7 +562,7 @@ Untraced commands are not intercepted.
   DNS over HTTPS (port 443) cannot be distinguished from ordinary HTTPS; its queries are not intercepted,
   and allow-list rules rely on kizz's pre-warmed name cache.
 * Resolver services: a build has no special case for the sockets of `systemd-resolved` (`/run/systemd/resolve/io.systemd.Resolve`)
-  and `nscd` (`/run/nscd/socket`).
+  and `nscd` (`/run/nscd/socket`; glibc's `nscd` client connects to `/var/run/nscd/socket`), in either spelling.
   Under the default `sockets = False` they are soft-refused with `ECONNREFUSED`, like any Unix socket,
   so glibc falls back to `/etc/hosts` and plain DNS.
   Allowing them with [`sockets`](#sockets) lets lookups through them bypass interception
@@ -572,7 +572,9 @@ Untraced commands are not intercepted.
 * IPv6 fallback: port-53 calls to IPv6 nameservers are also soft-refused when `::1` is unavailable,
   allowing the resolver to try its next server.
 * Reporting: soft refusals appear in observation reports and under `--verbose`
-  (see [soft refusals](@/reference/execute-report.md#soft-refusals)) and are never persisted.
+  (see [soft refusals](@/reference/execute-report.md#soft-refusals)).
+  The DNS soft refusals are never persisted; a refused Unix socket, such as a resolver socket,
+  is kept in the step record and listed by [`kizz why`](@/reference/command-line.md#kizz-why), as [`sockets`](#sockets) describes.
   Each queried hostname is recorded once with its query count and either its returned addresses or `REFUSED` reason
   (up to 1024 distinct names per command; see [names looked up](@/reference/execute-report.md#names-looked-up)).
   Connections and denials annotate IPs with matching hostnames, such as `connect to TCP 140.82.112.3:443 (github.com)`.

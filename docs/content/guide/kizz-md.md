@@ -90,11 +90,13 @@ The program runs from top to bottom on every build—cached `run()` calls simply
   Traced commands are denied IPv4 and IPv6 network access by default.
   Grant `network` only to commands that need it, and prefer an explicit allow-list
   (such as `network=["index.crates.io", "static.crates.io"]`) over `network=True`.
+  Their connections to Unix sockets are refused softly by default; [`sockets`](@/reference/starlark.md#sockets) allows them.
   See [Allow the network only where it is needed](@/guide/recommended-usage.md#allow-the-network-only-where-it-is-needed)
   for examples from kizz's own build.
 * `env` — starts empty.
   Use `env.inherit("PATH", "HOME")`, `env.set(...)`, or `env.load_file(".env", required=False)`.
-* `fs` — read/write text and JSON (`fs.read`, `fs.write`, `fs.read_json`, `fs.write_json`, `fs.exists`, `fs.list`, `fs.glob`).
+* `fs` — read/write text and JSON, and name files
+  (`fs.read`, `fs.write`, `fs.read_json`, `fs.write_json`, `fs.exists`, `fs.executable`, `fs.list`, `fs.glob`, `fs.file`).
   Writes skip unchanged files to preserve timestamps.
 * `fetch(url, to, ...)` — fetch, mirror, or vendor remote files and trees.
 * `load("path/to/lib.star", "sym")` — share Starlark helpers across tasks (local or remote URL).

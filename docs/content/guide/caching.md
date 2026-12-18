@@ -53,12 +53,13 @@ The record also holds the command's exit status, its captured output, and the st
 Each step's record is stored under a *step key*, a hash of everything that is known before the command runs:
 
 * the task program's hash, covering the block and every module it loads;
-* the absolute working directory, the arguments, the environment and the `stdin` text;
+* the absolute working directory, the arguments, the environment and the `stdin` text or bytes, or for a `stdin` file its path,
+  whose content the cache check compares instead;
 * the capture mode, the `ignore` and `track` patterns, whether `timestamps` is set, and the `machine` names;
 * the occurrence number, which counts identical commands earlier in the same task run.
 
 A change to any of these produces a new key with no existing record, so the step runs.
-`always`, `stream`, `expect`, and `network` are not part of the key:
+`always`, `stream`, `expect`, `network`, `sockets` and `inline_shell_reason` are not part of the key:
 they control how kizz runs or checks a step rather than what the command does.
 Because `network` is not in the key, changing allow-lists, resolved DNS addresses, or DNS servers
 ([`--dns-server`](@/reference/command-line.md#dns-server) and `KIZZ_DNS_SERVERS`)
