@@ -5234,6 +5234,36 @@ fn stdin_bytes_reach_the_command_unchanged() -> TestResult {
     Ok(())
 }
 
+/// The binary output of one command chains into the `stdin` of the next: `cat`
+/// writes a fixture that is not UTF-8, and `tee` gets `stdout_bytes`, or
+/// `output_bytes` with `capture = "merged"`, and writes the same bytes; a second
+/// build takes both steps from the cache, and their files still match.
+#[test]
+fn binary_output_chains_into_stdin() -> TestResult {
+    let fixture: &[u8] = b"\xff\xfe\x00kizz\xc3\n\x80";
+    let project = Project::new()?;
+    fs::write(project.root.join("in.bin"), fixture)?;
+    project.kizz_md("", &[(
+        "Chain",
+        "a = run(\"cat\", \"in.bin\", expect = [0])\nrun(\"tee\", \"out.bin\", stdin = \
+         a.stdout_bytes, expect = [0])\nm = run(\"cat\", \"in.bin\", capture = \"merged\", \
+         expect = [0])\nrun(\"tee\", \"merged.bin\", stdin = m.output_bytes, expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(fs::read(project.root.join("out.bin"))?, fixture);
+    assert_eq!(fs::read(project.root.join("merged.bin"))?, fixture);
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("build succeeded: 1 task, 0 failed, 0 ran, 1 cached"),
+        "{second:?}"
+    );
+    assert_eq!(fs::read(project.root.join("out.bin"))?, fixture);
+    assert_eq!(fs::read(project.root.join("merged.bin"))?, fixture);
+    Ok(())
+}
+
 /// A step whose `stdin` changes from text to a file at the same position runs
 /// again, explained as "`stdin` changed" with the file's path.
 #[test]

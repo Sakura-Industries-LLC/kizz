@@ -790,6 +790,87 @@ fn result_attributes_follow_the_capture_mode() -> TestResult {
     Ok(())
 }
 
+/// The raw captured output is `stdout_bytes` and `stderr_bytes` with `split` and
+/// `output_bytes` with `merged`, of the type `bytes`, unchanged where it is not
+/// UTF-8, from a run and from the cache alike; `dir()`, `hasattr` and `getattr`
+/// know them, a name of the other mode is an error, and `str()`, equality and
+/// `json.encode` stay as they were without them.
+#[test]
+fn bytes_attributes_hold_the_raw_output() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::scripted(|step| {
+        let mut outcome = outcome(
+            Termination::Exited(0),
+            step.capture,
+            b"ok \xff\xfe\n",
+            b"\x00\xc3",
+        );
+        outcome.cached = step.argv.first().is_some_and(|program| program == "cached");
+        Ok(outcome)
+    });
+    let task = fixture.block(
+        "for program in [\"cached\", \"fresh\"]:\n    s = run(program)\n    print(dir(s), \
+         hasattr(s, \"stdout_bytes\"), hasattr(s, \"stderr_bytes\"), hasattr(s, \
+         \"output_bytes\"))\n    print(type(s.stdout_bytes), s.stdout_bytes == b\"ok \\xff\\xfe\\n\", \
+         getattr(s, \"stderr_bytes\") == b\"\\x00\\xc3\", s.cached)\n    print(str(s))\n    \
+         print(json.encode(s))\n    m = run(program, capture = \"merged\")\n    print(dir(m), \
+         hasattr(m, \"stdout_bytes\"), hasattr(m, \"output_bytes\"))\n    \
+         print(type(m.output_bytes), m.output_bytes == b\"ok \\xff\\xfe\\n\\x00\\xc3\")\n    \
+         print(json.encode(m))\nprint(run(\"fresh\") == run(\"fresh\"))\n",
+    )?;
+    let (result, printed) = run(task, &executor)?;
+    result?;
+    let ok = format!(
+        "ok {}\\n",
+        char::REPLACEMENT_CHARACTER.to_string().repeat(2)
+    );
+    let err = format!("\\u0000{}", char::REPLACEMENT_CHARACTER);
+    let err_debug = format!("\\0{}", char::REPLACEMENT_CHARACTER);
+    let mut expected = Vec::new();
+    for cached in [true, false] {
+        let flag = if cached { "True" } else { "False" };
+        let json = if cached { "true" } else { "false" };
+        expected.extend([
+            "build-it: [\"cached\", \"rc\", \"signal\", \"stderr\", \"stderr_bytes\", \"stdout\", \
+             \"stdout_bytes\"] True True False"
+                .to_owned(),
+            format!("build-it: bytes True True {flag}"),
+            format!(
+                "build-it: run_result(rc=0, signal=None, stdout=\"{ok}\", stderr=\"{err_debug}\", \
+                 cached={flag})"
+            ),
+            format!(
+                "build-it: {{\"rc\":0,\"signal\":null,\"stdout\":\"{ok}\",\"stderr\":\"{err}\",\
+                 \"cached\":{json}}}"
+            ),
+            "build-it: [\"cached\", \"output\", \"output_bytes\", \"rc\", \"signal\"] False True"
+                .to_owned(),
+            "build-it: bytes True".to_owned(),
+            format!(
+                "build-it: {{\"rc\":0,\"signal\":null,\"output\":\"{ok}{err}\",\"cached\":{json}}}"
+            ),
+        ]);
+    }
+    expected.push("build-it: True".to_owned());
+    assert_eq!(printed, expected);
+
+    for (source, name) in [
+        ("s = run(\"fresh\")\nx = s.output_bytes\n", "output_bytes"),
+        (
+            "m = run(\"fresh\", capture = \"merged\")\nx = m.stdout_bytes\n",
+            "stdout_bytes",
+        ),
+        (
+            "m = run(\"fresh\", capture = \"merged\")\nx = m.stderr_bytes\n",
+            "stderr_bytes",
+        ),
+    ] {
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(name), "{name} in {message}");
+    }
+    Ok(())
+}
+
 /// Top-level `if` and `for` work, `json.encode` and `json.decode` are available,
 /// and `print` output is prefixed with the task's heading when it has no name, or
 /// with its location when it has neither, one line at a time.
@@ -1188,8 +1269,8 @@ fn ignored_non_zero_exits_and_signals_are_unchecked() -> TestResult {
 }
 
 /// Reading `rc`, `signal`, `getattr(result, "rc")` or `getattr(result, "signal")`
-/// checks a result; reading only `stdout`, `stderr`, `output` or `cached`, asking
-/// `hasattr`, listing `dir()`, or printing the result does not.
+/// checks a result; reading only `stdout`, `stderr`, `output` or `cached`, or
+/// their bytes, asking `hasattr`, listing `dir()`, or printing the result does not.
 #[test]
 fn reading_rc_or_signal_checks_and_reading_output_does_not() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1199,21 +1280,28 @@ fn reading_rc_or_signal_checks_and_reading_output_does_not() -> TestResult {
          getattr(c, \"rc\"), getattr(d, \"signal\")]\nprint(read)\ne = run(\"fails\", \
          \"stdout\")\nprint(e.stdout.strip(), e.stderr.strip(), e.cached, hasattr(e, \"rc\"), \
          hasattr(e, \"signal\"), dir(e))\nprint(str(e).startswith(\"run_result(\"))\nf = \
-         run(\"fails\", \"merged\", capture = \"merged\")\nprint(f.output.strip())\n",
+         run(\"fails\", \"merged\", capture = \"merged\")\nprint(f.output.strip())\ng = \
+         run(\"fails\", \"bytes\")\nprint(len(g.stdout_bytes), len(getattr(g, \
+         \"stderr_bytes\")))\nh = run(\"fails\", \"merged-bytes\", capture = \
+         \"merged\")\nprint(len(h.output_bytes))\n",
     )?;
     let (run, printed) = run_whole(task, &exits())?;
     run.result.clone()?;
     assert_eq!(printed, [
         "build-it: [3, 9, 3, 9]",
         "build-it: out err False True True [\"cached\", \"rc\", \"signal\", \"stderr\", \
-         \"stdout\"]",
+         \"stderr_bytes\", \"stdout\", \"stdout_bytes\"]",
         "build-it: True",
         "build-it: out",
         "build-it: err",
+        "build-it: 4 4",
+        "build-it: 8",
     ]);
     assert_eq!(unchecked(&run), [
         (4, "fails stdout".to_owned(), Termination::Exited(3)),
         (5, "fails merged".to_owned(), Termination::Exited(3)),
+        (6, "fails bytes".to_owned(), Termination::Exited(3)),
+        (7, "fails merged-bytes".to_owned(), Termination::Exited(3)),
     ]);
     Ok(())
 }

@@ -2401,16 +2401,37 @@ enum ResultOutput {
     },
 }
 
+/// The captured output of a `run()` result as the raw bytes, in the shape of its
+/// capture mode, for the attributes `stdout_bytes` and `stderr_bytes` or
+/// `output_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Allocative)]
+enum ResultBytes {
+    /// With `capture = "split"`: standard output and standard error apart.
+    Split {
+        /// Standard output.
+        stdout: Vec<u8>,
+        /// Standard error.
+        stderr: Vec<u8>,
+    },
+    /// With `capture = "merged"`: both streams in the order they were written.
+    Merged {
+        /// Both streams.
+        output: Vec<u8>,
+    },
+}
+
 /// The value `run()` returns, of the Starlark type `run_result`: the attributes
 /// `rc`, `signal`, `stdout` and `stderr` or `output` for the capture mode, and
 /// `cached`, with the values a struct of them had, so `dir()`, `hasattr` and
-/// `getattr` work as for that struct.
+/// `getattr` work as for that struct, and besides them the raw captured bytes as
+/// `stdout_bytes` and `stderr_bytes` or `output_bytes`, which `str()`, equality
+/// and the JSON encoding leave out.
 ///
 /// The value notes when the program checks it: reads `rc` or `signal`, as an
 /// attribute or with `getattr`, or encodes the value with `json.encode` or
 /// `fs.write_json`, also inside an encoded list or dict ("Exit codes and
-/// failure"); `hasattr`, `dir()`, printing the value, and reading the output or
-/// `cached` do not.
+/// failure"); `hasattr`, `dir()`, printing the value, and reading the output,
+/// as text or as bytes, or `cached` do not.
 #[derive(Debug, ProvidesStaticType, Allocative)]
 struct RunResult {
     /// The exit code, or `None` when a signal killed the command.
@@ -2419,6 +2440,8 @@ struct RunResult {
     signal: Option<i32>,
     /// The captured output.
     output: ResultOutput,
+    /// The captured output as the raw bytes.
+    bytes: ResultBytes,
     /// Whether the result came from the cache.
     cached: bool,
     /// Set once the program reads `rc` or `signal` or encodes the value; shared with
@@ -2446,6 +2469,19 @@ impl RunResult {
                     }
                 },
             },
+            bytes: match &outcome.output {
+                CapturedOutput::Split { stdout, stderr } => {
+                    ResultBytes::Split {
+                        stdout: stdout.clone(),
+                        stderr: stderr.clone(),
+                    }
+                },
+                CapturedOutput::Merged { output } => {
+                    ResultBytes::Merged {
+                        output: output.clone(),
+                    }
+                },
+            },
             cached: outcome.cached,
             checked: Arc::new(AtomicBool::new(false)),
         }
@@ -2461,36 +2497,64 @@ impl RunResult {
         }
     }
 
+    /// The names of the attributes of the raw output for the capture mode:
+    /// [`SPLIT_RESULT_BYTES_ATTRIBUTES`] or [`MERGED_RESULT_BYTES_ATTRIBUTES`].
+    /// They follow [`Self::attributes`] in `dir()` and are not in the JSON encoding.
+    const fn bytes_attributes(&self) -> &'static [&'static str] {
+        match self.output {
+            ResultOutput::Split { .. } => SPLIT_RESULT_BYTES_ATTRIBUTES,
+            ResultOutput::Merged { .. } => MERGED_RESULT_BYTES_ATTRIBUTES,
+        }
+    }
+
+    /// Whether the result has the attribute `name` in its capture mode.
+    fn has(
+        &self,
+        name: &str,
+    ) -> bool {
+        self.attributes().contains(&name) || self.bytes_attributes().contains(&name)
+    }
+
     /// The value of the attribute `name`, or `None` for a name that
-    /// [`Self::attributes`] lacks: the constants decide which attributes a result
-    /// has, for `get_attr` and for the JSON encoding alike. Reading `rc` or `signal`
-    /// checks the result.
+    /// [`Self::attributes`] and [`Self::bytes_attributes`] lack: the constants
+    /// decide which attributes a result has, for `get_attr` and for the JSON
+    /// encoding alike. Reading `rc` or `signal` checks the result.
     fn attribute(
         &self,
         name: &str,
     ) -> Option<AttributeValue<'_>> {
-        if !self.attributes().contains(&name) {
+        if !self.has(name) {
             return None;
         }
-        match (name, &self.output) {
-            ("rc", _) => {
+        match (name, &self.output, &self.bytes) {
+            ("rc", ..) => {
                 self.checked.store(true, Ordering::Relaxed);
                 Some(AttributeValue::Int(self.rc))
             },
-            ("signal", _) => {
+            ("signal", ..) => {
                 self.checked.store(true, Ordering::Relaxed);
                 Some(AttributeValue::Int(self.signal))
             },
-            ("stdout", ResultOutput::Split { stdout, .. }) => Some(AttributeValue::Text(stdout)),
-            ("stderr", ResultOutput::Split { stderr, .. }) => Some(AttributeValue::Text(stderr)),
-            ("output", ResultOutput::Merged { output }) => Some(AttributeValue::Text(output)),
-            ("cached", _) => Some(AttributeValue::Bool(self.cached)),
+            ("stdout", ResultOutput::Split { stdout, .. }, _) => Some(AttributeValue::Text(stdout)),
+            ("stderr", ResultOutput::Split { stderr, .. }, _) => Some(AttributeValue::Text(stderr)),
+            ("output", ResultOutput::Merged { output }, _) => Some(AttributeValue::Text(output)),
+            ("stdout_bytes", _, ResultBytes::Split { stdout, .. }) => {
+                Some(AttributeValue::Bytes(stdout))
+            },
+            ("stderr_bytes", _, ResultBytes::Split { stderr, .. }) => {
+                Some(AttributeValue::Bytes(stderr))
+            },
+            ("output_bytes", _, ResultBytes::Merged { output }) => {
+                Some(AttributeValue::Bytes(output))
+            },
+            ("cached", ..) => Some(AttributeValue::Bool(self.cached)),
             _ => None,
         }
     }
 
     /// Whether `other` has the same exit status, output and `cached`, whether or
-    /// not either was checked.
+    /// not either was checked. The text of the output decides; the raw bytes are
+    /// not compared.
     fn same_values(
         &self,
         other: &Self,
@@ -2544,6 +2608,8 @@ enum AttributeValue<'a> {
     Int(Option<i32>),
     /// A string, such as `stdout`.
     Text(&'a str),
+    /// Bytes, such as `stdout_bytes`.
+    Bytes(&'a [u8]),
     /// A boolean, such as `cached`.
     Bool(bool),
 }
@@ -2568,7 +2634,7 @@ impl serde::Serialize for RunResult {
                 Some(AttributeValue::Int(value)) => map.serialize_entry(name, &value)?,
                 Some(AttributeValue::Text(value)) => map.serialize_entry(name, value)?,
                 Some(AttributeValue::Bool(value)) => map.serialize_entry(name, &value)?,
-                None => {
+                Some(AttributeValue::Bytes(_)) | None => {
                     return Err(S::Error::custom(format!(
                         "the run() result has no value for its attribute {name}"
                     )));
@@ -2612,6 +2678,7 @@ impl<'v> StarlarkValue<'v> for RunResult {
                     value.map_or_else(Value::new_none, |value| heap.alloc(value))
                 },
                 AttributeValue::Text(value) => heap.alloc(value),
+                AttributeValue::Bytes(value) => heap.alloc(value),
                 AttributeValue::Bool(value) => Value::new_bool(value),
             }
         })
@@ -2622,12 +2689,13 @@ impl<'v> StarlarkValue<'v> for RunResult {
         attribute: &str,
         _heap: Heap<'v>,
     ) -> bool {
-        self.attributes().contains(&attribute)
+        self.has(attribute)
     }
 
     fn dir_attr(&self) -> Vec<String> {
         self.attributes()
             .iter()
+            .chain(self.bytes_attributes())
             .map(|&name| name.to_owned())
             .collect()
     }
@@ -3028,6 +3096,16 @@ pub const SPLIT_RESULT_ATTRIBUTES: &[&str] = &["rc", "signal", "stdout", "stderr
 /// struct that `run()` returned before had them.
 pub const MERGED_RESULT_ATTRIBUTES: &[&str] = &["rc", "signal", "output", "cached"];
 
+/// The attributes of a `run()` result with `capture = "split"` that hold the raw
+/// captured bytes; they follow [`SPLIT_RESULT_ATTRIBUTES`] in `dir()` and are not
+/// in the JSON encoding.
+pub const SPLIT_RESULT_BYTES_ATTRIBUTES: &[&str] = &["stdout_bytes", "stderr_bytes"];
+
+/// The attributes of a `run()` result with `capture = "merged"` that hold the raw
+/// captured bytes; they follow [`MERGED_RESULT_ATTRIBUTES`] in `dir()` and are not
+/// in the JSON encoding.
+pub const MERGED_RESULT_BYTES_ATTRIBUTES: &[&str] = &["output_bytes"];
+
 /// What a name that task programs use is, which decides how documentation writes
 /// it: a function with `()`, such as `run()`, and a module or a value without, such
 /// as `env` or `task.args`.
@@ -3156,6 +3234,8 @@ pub fn program_names() -> ProgramNames {
     for attribute in SPLIT_RESULT_ATTRIBUTES
         .iter()
         .chain(MERGED_RESULT_ATTRIBUTES)
+        .chain(SPLIT_RESULT_BYTES_ATTRIBUTES)
+        .chain(MERGED_RESULT_BYTES_ATTRIBUTES)
     {
         if !names
             .result_attributes
@@ -4518,8 +4598,9 @@ mod names_tests {
     use starlark::values::{Heap, StarlarkValue as _};
 
     use super::{
-        MERGED_RESULT_ATTRIBUTES, PrintSink, ProgramName, ProgramNames, RunResult,
-        SPLIT_RESULT_ATTRIBUTES, TaskInfo, TaskProgram, program_names,
+        MERGED_RESULT_ATTRIBUTES, MERGED_RESULT_BYTES_ATTRIBUTES, PrintSink, ProgramName,
+        ProgramNames, RunResult, SPLIT_RESULT_ATTRIBUTES, SPLIT_RESULT_BYTES_ATTRIBUTES, TaskInfo,
+        TaskProgram, program_names,
     };
     use crate::step::{StepError, StepExecutor, StepOutcome, StepSpec};
 
@@ -4630,8 +4711,8 @@ mod names_tests {
             members_of(&names, "fs"),
             members_of(&names, "json"),
             members_of(&names, "task"),
-            sorted(SPLIT_RESULT_ATTRIBUTES),
-            sorted(MERGED_RESULT_ATTRIBUTES),
+            sorted(&[SPLIT_RESULT_ATTRIBUTES, SPLIT_RESULT_BYTES_ATTRIBUTES].concat()),
+            sorted(&[MERGED_RESULT_ATTRIBUTES, MERGED_RESULT_BYTES_ATTRIBUTES].concat()),
         ]);
         let globals: Vec<String> = names.globals.iter().map(ProgramName::written).collect();
         assert_eq!(globals, [
@@ -4667,7 +4748,15 @@ mod names_tests {
             "expect",
         ]);
         assert_eq!(names.result_attributes, [
-            "rc", "signal", "stdout", "stderr", "cached", "output"
+            "rc",
+            "signal",
+            "stdout",
+            "stderr",
+            "cached",
+            "output",
+            "stdout_bytes",
+            "stderr_bytes",
+            "output_bytes",
         ]);
         assert_eq!(names.fetch_parameters, [
             "url",
@@ -4725,8 +4814,10 @@ mod names_tests {
 
     /// The attribute constants decide which attributes a `run()` result has: in
     /// each capture mode, `get_attr` and `has_attr` answer every name of the mode's
-    /// constant and no other, the other mode's names and unknown names included, and
-    /// the JSON encoding writes exactly the constant's names, in its order.
+    /// constants, the text ones and the bytes ones, and no other, the other mode's
+    /// names and unknown names included; `dir()` lists the text names, then the
+    /// bytes names; and the JSON encoding writes exactly the text constant's names,
+    /// in its order.
     #[test]
     fn the_attribute_constants_decide_what_a_result_has() {
         let modes = [
@@ -4736,21 +4827,25 @@ mod names_tests {
                     stderr: b"err".to_vec(),
                 },
                 SPLIT_RESULT_ATTRIBUTES,
+                SPLIT_RESULT_BYTES_ATTRIBUTES,
             ),
             (
                 CapturedOutput::Merged {
                     output: b"both".to_vec(),
                 },
                 MERGED_RESULT_ATTRIBUTES,
+                MERGED_RESULT_BYTES_ATTRIBUTES,
             ),
         ];
         let mut names: Vec<&str> = SPLIT_RESULT_ATTRIBUTES
             .iter()
             .chain(MERGED_RESULT_ATTRIBUTES)
+            .chain(SPLIT_RESULT_BYTES_ATTRIBUTES)
+            .chain(MERGED_RESULT_BYTES_ATTRIBUTES)
             .copied()
             .collect();
-        names.extend(["duration", "checked", "RC", ""]);
-        for (output, attributes) in modes {
+        names.extend(["duration", "checked", "RC", "", "bytes", "stdout_text"]);
+        for (output, attributes, bytes_attributes) in modes {
             let result = RunResult::new(&StepOutcome {
                 termination: Termination::Exited(3),
                 output,
@@ -4758,7 +4853,7 @@ mod names_tests {
             });
             Heap::temp(|heap| {
                 for &name in &names {
-                    let listed = attributes.contains(&name);
+                    let listed = attributes.contains(&name) || bytes_attributes.contains(&name);
                     assert_eq!(
                         result.get_attr(name, heap).is_some(),
                         listed,
@@ -4771,9 +4866,70 @@ mod names_tests {
                     );
                 }
             });
+            assert_eq!(result.dir_attr(), [attributes, bytes_attributes].concat());
             let encoded = serde_json::to_string(&result).unwrap();
             let keys: Keys = serde_json::from_str(&encoded).unwrap();
             assert_eq!(keys.keys, attributes, "{encoded}");
         }
+    }
+
+    /// Reading a bytes attribute gives the raw captured bytes, also when they are
+    /// not UTF-8, and does not check the result, while the text attribute, `str()`
+    /// and equality stay as they were.
+    #[test]
+    fn the_bytes_attributes_hold_the_raw_output_and_check_nothing() {
+        use std::sync::atomic::Ordering;
+
+        use starlark::values::{ValueLike as _, bytes::StarlarkBytes};
+
+        let raw = vec![0xFF, 0x00, b'a', 0xFE];
+        let split = RunResult::new(&StepOutcome {
+            termination: Termination::Exited(1),
+            output: CapturedOutput::Split {
+                stdout: raw.clone(),
+                stderr: vec![0xC3],
+            },
+            cached: false,
+        });
+        let merged = RunResult::new(&StepOutcome {
+            termination: Termination::Exited(1),
+            output: CapturedOutput::Merged {
+                output: raw.clone(),
+            },
+            cached: false,
+        });
+        Heap::temp(|heap| {
+            for (result, name, expected) in [
+                (&split, "stdout_bytes", raw.as_slice()),
+                (&split, "stderr_bytes", &[0xC3][..]),
+                (&merged, "output_bytes", raw.as_slice()),
+            ] {
+                let value = result.get_attr(name, heap).unwrap();
+                assert_eq!(value.get_type(), "bytes", "{name}");
+                assert_eq!(
+                    value.downcast_ref::<StarlarkBytes>().unwrap().as_bytes(),
+                    expected,
+                    "{name}"
+                );
+                assert!(!result.checked.load(Ordering::Relaxed), "{name}");
+            }
+        });
+        let invalid = char::REPLACEMENT_CHARACTER;
+        assert_eq!(
+            split.to_string(),
+            format!(
+                "run_result(rc=1, signal=None, stdout=\"{invalid}\\0a{invalid}\", \
+                 stderr=\"{invalid}\", cached=False)"
+            )
+        );
+        let other = RunResult::new(&StepOutcome {
+            termination: Termination::Exited(1),
+            output: CapturedOutput::Split {
+                stdout: vec![0xFE, 0x00, b'a', 0xFF],
+                stderr: vec![0xC4],
+            },
+            cached: false,
+        });
+        assert!(split.same_values(&other), "the text decides equality");
     }
 }

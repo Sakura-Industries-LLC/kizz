@@ -910,18 +910,28 @@ The cache stays as a crash leaves it, and the next build runs normally.
 
 `run()` returns a value of the Starlark type `run_result`, whose attributes depend on the capture mode: `rc`, `signal`,
 `stdout` and `stderr`, and `cached`, with `"split"`; `rc`, `signal`, `output` and `cached`, with `"merged"`.
+Besides these, the raw captured bytes are `stdout_bytes` and `stderr_bytes` with `"split"`, and `output_bytes` with `"merged"`.
 Reading an attribute that the mode does not have is a Starlark error.
 
-* `dir()` lists the attributes, and `hasattr` and `getattr` work on them.
-* Two results are equal when their exit status, output and `cached` are equal.
-* `print()` and `str()` show every attribute, such as `run_result(rc=0, signal=None, stdout="out\n", stderr="err\n", cached=False)`.
-* `json.encode()` and `fs.write_json()` encode a result as an object of its attributes, in the order above,
+* `dir()` lists the attributes, the bytes ones included, and `hasattr` and `getattr` work on them.
+* Two results are equal when their exit status, output and `cached` are equal; the output's text decides, not its bytes.
+* `print()` and `str()` show every attribute except the bytes ones,
+  such as `run_result(rc=0, signal=None, stdout="out\n", stderr="err\n", cached=False)`.
+* `json.encode()` and `fs.write_json()` encode a result as an object of its attributes, in the order above, without the bytes ones,
   such as `{"rc":0,"signal":null,"stdout":"out\n","stderr":"err\n","cached":false}`.
 * A result exists only while its task runs.
 
 Reading any attribute tracks nothing.
-Reading `rc` or `signal` (directly or via `getattr`) marks the result as checked; reading `stdout`, `stderr`, `output`,
+Reading `rc` or `signal` (directly or via `getattr`) marks the result as checked; reading `stdout`, `stderr`, `output`, their bytes,
 or `cached` has no side effects and does not mark the result as checked.
+
+The bytes attributes chain binary output into the [`stdin`](@/reference/starlark.md#stdin) of another command unchanged,
+where the text attributes would have replaced the bytes that are not UTF-8:
+
+```starlark
+archive = run("tar", "-c", "src", expect=[0])
+run("gzip", "-9", stdin=archive.stdout_bytes, expect=[0])
+```
 
 #### `rc`
 
@@ -944,6 +954,21 @@ The command's standard error (`str`, available with `capture="split"`), decoded 
 
 Merged standard output and standard error in write order (`str`, available with `capture="merged"`), decoded like `stdout`.
 
+#### `stdout_bytes`
+
+The command's standard output as the raw captured bytes
+(`bytes`, available with `capture="split"`), unchanged, also where they are not UTF-8.
+Reading it does not check the result, and the JSON encoding leaves it out.
+
+#### `stderr_bytes`
+
+The command's standard error as the raw captured bytes (`bytes`, available with `capture="split"`), like `stdout_bytes`.
+
+#### `output_bytes`
+
+Merged standard output and standard error in write order as the raw captured bytes
+(`bytes`, available with `capture="merged"`), like `stdout_bytes`.
+
 #### `cached`
 
 `True` if kizz returned a stored result instead of executing the command
@@ -959,7 +984,7 @@ The program checks a result when it:
 * reads `rc` or `signal`, as an attribute or with `getattr`;
 * encodes the result with `json.encode()` or `fs.write_json()`, also inside an encoded list or dict.
 
-`hasattr`, `dir()`, printing the result, and reading `stdout`, `stderr`, `output` or `cached` do not check it.
+`hasattr`, `dir()`, printing the result, and reading `stdout`, `stderr`, `output`, their bytes, or `cached` do not check it.
 A result from the cache counts like any other.
 
 Once a build settles, kizz warns about each unchecked exit in the results that stand, those of each task's latest run.
