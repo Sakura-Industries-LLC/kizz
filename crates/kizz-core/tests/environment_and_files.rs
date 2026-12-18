@@ -772,3 +772,120 @@ fn read_replaces_invalid_utf8_and_list_defaults_to_the_task_directory() -> TestR
     assert_eq!(ran.printed, ["True", "[\"bytes.bin\", \"kizz.md\"]"]);
     Ok(())
 }
+
+/// Each path-taking parameter of the `fs` and `env` functions takes a `file` as it
+/// takes the equal path string: the same printed result, the same recorded
+/// accesses, the same environment and the same files written.
+#[test]
+fn path_parameters_accept_a_file() -> TestResult {
+    // The program, with `{p}` for the path, and the files that the run writes.
+    let cases: [(&str, &str, &[&str]); 11] = [
+        ("fs.read", "print(fs.read({p}))\n", &[]),
+        ("fs.write", "fs.write({p}, \"new\")\n", &["data/a.txt"]),
+        ("fs.read_json", "print(fs.read_json({p}))\n", &[]),
+        ("fs.write_json", "fs.write_json({p}, {\"b\": [1]})\n", &[
+            "data/a.txt",
+        ]),
+        ("fs.exists", "print(fs.exists({p}))\n", &[]),
+        ("fs.list", "print(fs.list({p}))\n", &[]),
+        ("fs.file", "print(repr(fs.file({p})))\n", &[]),
+        (
+            "env.load_file",
+            "print(env.load_file({p}))\nrun(\"tool\")\n",
+            &[],
+        ),
+        ("env.read", "print(env.read({p}))\nrun(\"tool\")\n", &[]),
+        ("fs.exists missing", "print(fs.exists({m}))\n", &[]),
+        (
+            "env.load_file missing",
+            "print(env.load_file({m}, required = False))\n",
+            &[],
+        ),
+    ];
+    for (name, template, written) in cases {
+        let mut outcomes = Vec::new();
+        for (path, missing) in [
+            ("\"data/a.txt\"", "\"none.txt\""),
+            ("fs.file(\"data/a.txt\")", "fs.file(\"none.txt\")"),
+        ] {
+            let fixture = Fixture::new()?;
+            fixture.write("data/a.txt", "{\"a\": 1}\n")?;
+            let path = if name == "fs.list" {
+                path.replace("data/a.txt", "data")
+            } else if name.starts_with("env.") {
+                fixture.write("data/a.txt", "A=1\n")?;
+                path.to_owned()
+            } else {
+                path.to_owned()
+            };
+            let program = template.replace("{p}", &path).replace("{m}", missing);
+            let ran = fixture.run(&program, &Env::new())?;
+            ran.run.result.clone()?;
+            let contents = written
+                .iter()
+                .map(|relative| fixture.read(relative))
+                .collect::<TestResult<Vec<_>>>()?;
+            outcomes.push((
+                ran.printed.clone(),
+                ran.accesses(fixture.root()),
+                ran.executor.envs(),
+                contents,
+            ));
+        }
+        let [text, file] = <[_; 2]>::try_from(outcomes).map_err(|_| "two outcomes")?;
+        assert_eq!(text, file, "{name}");
+    }
+    Ok(())
+}
+
+/// A path-taking parameter given neither a string nor a `file` fails with a message
+/// that names the function and says "a string or a file"; a `file` that names a
+/// missing file fails as its path does; and the pattern of `fs.glob` stays a string.
+#[test]
+fn path_parameters_refuse_other_types() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "fs.read(1)\n",
+            "fs.read(): path must be a string or a file, not int",
+        ),
+        (
+            "fs.write([], \"x\")\n",
+            "fs.write(): path must be a string or a file, not list",
+        ),
+        (
+            "fs.read_json(None)\n",
+            "fs.read_json(): path must be a string or a file, not NoneType",
+        ),
+        (
+            "fs.write_json(1, {})\n",
+            "fs.write_json(): path must be a string or a file, not int",
+        ),
+        (
+            "fs.exists(1)\n",
+            "fs.exists(): path must be a string or a file, not int",
+        ),
+        (
+            "fs.list(1)\n",
+            "fs.list(): path must be a string or a file, not int",
+        ),
+        (
+            "env.load_file(1)\n",
+            "env.load_file(): path must be a string or a file, not int",
+        ),
+        (
+            "env.read(1)\n",
+            "env.read(): path must be a string or a file, not int",
+        ),
+        (
+            "fs.read(fs.file(\"missing.txt\"))\n",
+            "fs.read(): cannot read",
+        ),
+        ("fs.glob(fs.file(\"x\"))\n", "`pattern`"),
+    ] {
+        let ran = fixture.run(source, &Env::new())?;
+        let message = ran.failure()?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+    Ok(())
+}

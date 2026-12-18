@@ -216,7 +216,8 @@ The [`env`](@/reference/starlark.md#env-1) global builds the task environment, w
 
 The command's working directory.
 
-* Type and default: a string, or `None`, the default, which means the task directory, the directory of the task's `kizz.md`.
+* Type and default: a string or a [`file`](#the-file-type), or `None`, the default, which means the task directory,
+  the directory of the task's `kizz.md`.
 * What it does: a relative path is resolved against the task directory, and an absolute path stands for itself.
   A `PATH` entry that is empty or relative, and a program name that holds `/`, are resolved against this directory.
 * Step key: the absolute working directory is part of it, so the same command in another directory has another step key.
@@ -1012,8 +1013,8 @@ or `default` when it is unset.
 `env.load_file(path, defaults = {}, required = True)` reads a dotenv file, fills in `defaults` for the variables it does not set,
 adds the result to the task environment, and returns it.
 
-* Parameters: `path`, a string, given positionally, relative to the task directory unless absolute; `defaults`,
-  a dict from strings to strings, empty by default; `required`, a bool, `True` by default.
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally, relative to the task directory unless absolute;
+  `defaults`, a dict from strings to strings, empty by default; `required`, a bool, `True` by default.
 * Returns: a dict of the variables that it added: the defaults, overridden by the file's variables.
 * A variable of the file replaces a default of the same name, and both replace a variable that the task environment already has.
 * With `required = False`, a missing file means that only the defaults apply.
@@ -1032,7 +1033,7 @@ adds the result to the task environment, and returns it.
 
 `env.read(path)` reads a dotenv file into a dict, without changing the task environment.
 
-* Parameters: `path`, a string, given positionally, relative to the task directory unless absolute.
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally, relative to the task directory unless absolute.
 * Returns: a dict of the file's variables.
 * Tracks: the file, as a read of the task, or as a probe when it is missing.
 * Side effects: none.
@@ -1138,7 +1139,7 @@ Reads and writes files, and inspects the file system.
 
 `fs.read(path)` returns the text of a file.
 
-* Parameters: `path`, a string, given positionally.
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally.
 * Returns: a string, with invalid UTF-8 replaced.
 * Tracks: a read of the file, or a probe when it is missing.
 * Side effects: none.
@@ -1148,7 +1149,7 @@ Reads and writes files, and inspects the file system.
 
 `fs.write(path, text)` writes `text` to a file, creating its parent directories, unless the file already holds exactly `text`.
 
-* Parameters: `path` and `text`, strings, given positionally.
+* Parameters: `path`, a string or a [`file`](#the-file-type), and `text`, a string, given positionally.
 * Returns: `None`.
 * Tracks: a write of the file, whether or not its content changed, and a write of each parent directory that it created.
 * Side effects: creates the missing parent directories, and replaces the file's content when it differs.
@@ -1163,7 +1164,7 @@ Reads and writes files, and inspects the file system.
 
 `fs.read_json(path)` returns the JSON value in a file as a Starlark value.
 
-* Parameters: `path`, a string, given positionally.
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally.
 * Returns: `None`, a bool, an int for an integer that fits in 64 bits, a float for any other number, a string, a list or a dict.
 * Tracks: a read of the file, or a probe when it is missing.
 * Side effects: none.
@@ -1173,7 +1174,8 @@ Reads and writes files, and inspects the file system.
 
 `fs.write_json(path, value, indent = 2)` writes `value` to a file as stable JSON, unless the file already holds exactly that text.
 
-* Parameters: `path`, a string, and `value`, given positionally; `indent`, an int of 0 or more, 2 by default.
+* Parameters: `path`, a string or a [`file`](#the-file-type), and `value`, given positionally; `indent`, an int of 0 or more,
+  2 by default.
 * Returns: `None`.
 * The text is stable: object keys sorted by their UTF-8 bytes, each element and member on its own line,
   indented by `indent` spaces per level, `": "` between a key and its value, `[]` and `{}` for empty arrays and objects,
@@ -1208,7 +1210,7 @@ This writes:
 
 `fs.exists(path)` returns whether a path exists, following symbolic links.
 
-* Parameters: `path`, a string, given positionally.
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally.
 * Returns: a bool; a path that cannot be checked, such as one behind a directory without permission, gives `False`.
 * Tracks: a probe of the path, so the path appearing or disappearing is recorded for the task.
 * Side effects: none.
@@ -1217,7 +1219,7 @@ This writes:
 
 `fs.list(path = ".")` returns the names of the entries of a directory, sorted.
 
-* Parameters: `path`, a string, given positionally, the task directory by default.
+* Parameters: `path`, a string or a [`file`](#the-file-type), given positionally, the task directory by default.
 * Returns: a list of names, without `.` and `..`, hidden names included, with invalid UTF-8 replaced.
 * Tracks: a list of the directory, or a probe when it is missing.
 * Side effects: none.
@@ -1253,11 +1255,11 @@ for manifest in fs.glob("services/*/package.json"):
 
 `fs.file(path)` returns a [`file`](#the-file-type) value for a path.
 
-* Parameters: `path`, a string, given positionally.
-* Returns: a `file` whose `path` is `path`, as written.
+* Parameters: `path`, a string or a `file`, given positionally.
+* Returns: a `file` whose `path` is `path`, as written; given a `file`, an equal `file`.
 * Tracks: nothing: the path is not read or checked, and it need not exist.
 * Side effects: none.
-* Errors: no argument, more than one argument, and a path that is not a string.
+* Errors: no argument, more than one argument, and a path that is neither a string nor a `file`.
 
 ```starlark
 source = fs.file("data/input.txt")
@@ -1274,7 +1276,16 @@ A `file` names a file by its path, so that a parameter can tell a path from text
 * Two `file` values are equal when their paths are, and a `file` can be a dict key.
   A `file` never equals a string.
 * `json.encode()` and `fs.write_json()` write a `file` as its path, a string.
-* A `file` stands for its path where a parameter's entry says that it accepts one.
+* A `file` stands for its path, exactly as the path string would, where a parameter takes one:
+  the `path` of [`fs.read()`](@/reference/starlark.md#fs-read), [`fs.write()`](@/reference/starlark.md#fs-write),
+  [`fs.read_json()`](@/reference/starlark.md#fs-read-json), [`fs.write_json()`](@/reference/starlark.md#fs-write-json),
+  [`fs.exists()`](@/reference/starlark.md#fs-exists), [`fs.list()`](@/reference/starlark.md#fs-list),
+  [`fs.file()`](@/reference/starlark.md#fs-file),
+  [`env.load_file()`](@/reference/starlark.md#env-load-file) and [`env.read()`](@/reference/starlark.md#env-read);
+  the `to` of [`fetch()`](#to); and the [`cwd`](#cwd) of `run()`.
+  Any other value there fails the task with a message that names the function and says "a string or a file".
+* These take no `file`, because they are not paths: the pattern of `fs.glob()`, the patterns of `ignore` and `track`,
+  the module names of `load()`, URLs, and the arguments of a command, which stay strings, lists and tuples.
 * A `file` exists only while its task runs, and is never stored.
 
 ## `task`
@@ -1718,7 +1729,8 @@ remote source to `to`, or mirrors a tree into the directory `to`, and returns a
 [`fetch_result`](@/reference/starlark.md#the-result-fetch-result).
 Kizz fetches the content itself, keeps it in the fetch store of the cache, and writes the destination from there.
 
-* Parameters: `url` and `to`, strings, given positionally or by name; the others by name only.
+* Parameters: `url`, a string, and `to`, a string or a [`file`](#the-file-type), given positionally or by name;
+  the others by name only.
 * Where it works: in a task, and at the top level of a module while it loads,
   where the file belongs to the task that loads the module.
   While a module loads, `env.caller()` fails, so a `fetch()` there cannot take its `ttl` or `headers` from the caller's environment;

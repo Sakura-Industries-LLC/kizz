@@ -826,9 +826,16 @@ enum RunError {
     /// `fs.file()` was not given exactly one argument.
     #[error("fs.file() takes one path, not {0} arguments")]
     FileArguments(usize),
-    /// The argument of `fs.file()` was not a string.
-    #[error("fs.file(): the path must be a string, not {0}")]
-    FilePath(String),
+    /// A path-taking parameter was given neither a string nor a `file`.
+    #[error("{call}: {parameter} must be a string or a file, not {kind}")]
+    PathType {
+        /// The function, such as `fs.read()`.
+        call: &'static str,
+        /// The parameter, such as `path`.
+        parameter: &'static str,
+        /// The Starlark type of the value given.
+        kind: String,
+    },
     /// A `file` value was to be stored as a frozen value, which never happens,
     /// because a `file` exists only while its program runs.
     #[error("a file value exists only while its program runs, so it cannot be stored")]
@@ -1915,6 +1922,27 @@ impl<'v> StarlarkValue<'v> for FileValue {
     }
 }
 
+/// The path that `value` gives to the parameter `parameter` of `call`: a string as
+/// it is, or the path of a `file`, so that a `file` behaves exactly as its path
+/// string does. Any other value is an error that names `call`.
+fn path_value<'v>(
+    call: &'static str,
+    parameter: &'static str,
+    value: Value<'v>,
+) -> starlark::Result<&'v str> {
+    if let Some(path) = value.unpack_str() {
+        return Ok(path);
+    }
+    if let Some(file) = value.downcast_ref::<FileValue>() {
+        return Ok(file.path.as_str());
+    }
+    Err(starlark::Error::new_other(RunError::PathType {
+        call,
+        parameter,
+        kind: value.get_type().to_owned(),
+    }))
+}
+
 /// Check that `name` and `value` can be a variable of an environment: a name that
 /// is not empty and holds no `=`, and neither holding a NUL character.
 fn check_variable(
@@ -2143,7 +2171,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] env: NoneOr<
             UnpackDictEntries<&str, NoneOr<&str>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] cwd: NoneOr<&str>,
+        #[starlark(require = named, default = NoneOr::None)] cwd: NoneOr<Value<'v>>,
         #[starlark(require = named, default = "split")] capture: &str,
         #[starlark(require = named, default = false)] stream: bool,
         #[starlark(require = named, default = false)] interactive: bool,
@@ -2178,6 +2206,10 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             }
         }
         let argv = expand_arguments(&argv.items).map_err(starlark::Error::new_other)?;
+        let cwd = match cwd {
+            NoneOr::None => None,
+            NoneOr::Other(cwd) => Some(path_value("run()", "cwd", cwd)?),
+        };
         if argv.is_empty() {
             return Err(starlark::Error::new_other(RunError::NoProgram));
         }
@@ -2220,9 +2252,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             argv,
             stdin: stdin.into_option().map(str::to_owned),
             env: step_env,
-            cwd: cwd
-                .into_option()
-                .map_or_else(|| state.task.dir.clone(), |cwd| state.task.dir.join(cwd)),
+            cwd: cwd.map_or_else(|| state.task.dir.clone(), |cwd| state.task.dir.join(cwd)),
             capture,
             stream,
             always,
@@ -2297,7 +2327,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     )]
     fn fetch<'v>(
         url: &str,
-        to: &str,
+        to: Value<'v>,
         #[starlark(require = named)] ttl: Option<Value<'v>>,
         #[starlark(require = named, default = "fail")] on_failure: &str,
         #[starlark(require = named, default = NoneOr::None)] sha256: NoneOr<&str>,
@@ -2306,6 +2336,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] vendor: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let to = path_value("fetch()", "to", to)?;
         let started = Instant::now();
         let fetched = fetch_file(eval, url, to, FetchArguments {
             ttl,
@@ -2623,12 +2654,13 @@ fn env_functions(builder: &mut GlobalsBuilder) {
     /// recorded as a dependency of the task; with `required = False`, a missing
     /// file means only the defaults apply.
     fn load_file<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         #[starlark(default = UnpackDictEntries::default())] defaults: UnpackDictEntries<&str, &str>,
         #[starlark(default = true)] required: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let call = "env.load_file()";
+        let path = path_value(call, "path", path)?;
         let vars = with_task(eval, call, |state| {
             let mut vars = BTreeMap::new();
             for (name, value) in defaults.entries {
@@ -2659,9 +2691,10 @@ fn env_functions(builder: &mut GlobalsBuilder) {
     /// Read the dotenv file at `path` into a dict, without changing the task
     /// environment.
     fn read<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let path = path_value("env.read()", "path", path)?;
         let vars = with_files(eval, "env.read()", |files| {
             require_dotenv(files, "env.read()", path)
         })?;
@@ -2754,10 +2787,11 @@ fn env_functions(builder: &mut GlobalsBuilder) {
 fn fs_functions(builder: &mut GlobalsBuilder) {
     /// The text of the file at `path`, with bytes that are not valid UTF-8
     /// replaced.
-    fn read(
-        #[starlark(require = pos)] path: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+    fn read<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<String> {
+        let path = path_value("fs.read()", "path", path)?;
         with_files(eval, "fs.read()", |files| {
             files.read_text(path).map_err(|error| {
                 RunError::File {
@@ -2770,11 +2804,12 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
 
     /// Write `text` to the file at `path`, creating parent directories, unless the
     /// file already holds exactly `text`.
-    fn write(
-        #[starlark(require = pos)] path: &str,
+    fn write<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
         #[starlark(require = pos)] text: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
+        let path = path_value("fs.write()", "path", path)?;
         with_files(eval, "fs.write()", |files| {
             files
                 .write_bytes(path, text.as_bytes())
@@ -2790,9 +2825,10 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
 
     /// The JSON value in the file at `path`, as a Starlark value.
     fn read_json<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let path = path_value("fs.read_json()", "path", path)?;
         let value = with_files(eval, "fs.read_json()", |files| {
             files.read_json(path).map_err(|error| {
                 RunError::File {
@@ -2808,11 +2844,12 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
     /// `indent` spaces per level, and a trailing newline, unless the file already
     /// holds exactly that text.
     fn write_json<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         #[starlark(require = pos)] value: Value<'v>,
         #[starlark(default = 2)] indent: i32,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
+        let path = path_value("fs.write_json()", "path", path)?;
         let indent = usize::try_from(indent)
             .map_err(|_| starlark::Error::new_other(RunError::Indent(indent)))?;
         let json = value
@@ -2832,18 +2869,20 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
     }
 
     /// Whether `path` exists, following symbolic links.
-    fn exists(
-        #[starlark(require = pos)] path: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+    fn exists<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<bool> {
+        let path = path_value("fs.exists()", "path", path)?;
         with_files(eval, "fs.exists()", |files| Ok(files.exists(path)))
     }
 
     /// The names of the entries of the directory at `path`, sorted.
-    fn list(
-        #[starlark(require = pos, default = ".")] path: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+    fn list<'v>(
+        #[starlark(require = pos)] path: Option<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Vec<String>> {
+        let path = path.map_or(Ok("."), |path| path_value("fs.list()", "path", path))?;
         with_files(eval, "fs.list()", |files| {
             files.list(path).map_err(|error| {
                 RunError::File {
@@ -2869,8 +2908,8 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
         })
     }
 
-    /// A `file` value for `path`, relative to the task directory. It records no
-    /// access, and the path need not exist.
+    /// A `file` value for `path`, a string or a `file`, relative to the task
+    /// directory. It records no access, and the path need not exist.
     fn file<'v>(
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -2880,9 +2919,7 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
                 args.items.len(),
             )));
         };
-        let path = path.unpack_str().ok_or_else(|| {
-            starlark::Error::new_other(RunError::FilePath(path.get_type().to_owned()))
-        })?;
+        let path = path_value("fs.file()", "path", *path)?;
         Ok(eval.heap().alloc(FileValue {
             path: path.to_owned(),
         }))

@@ -1310,3 +1310,59 @@ fn fetch_never_writes_the_run_directory_file() -> TestResult {
     assert_eq!(harness.read("sub/.kizz.json")?, "data\n");
     Ok(())
 }
+
+/// `fetch(to=...)` takes a `file` as it takes the equal path string: the same
+/// result, the same file written, the same changes and accesses, and the same
+/// requests. Another type names `fetch()` and says "a string or a file", before
+/// any request.
+#[test]
+fn to_accepts_a_file() -> TestResult {
+    let mut outcomes = Vec::new();
+    for to in [
+        "\"into/a.txt\"",
+        "fs.file(\"into/a.txt\")",
+        "to = fs.file(\"into/a.txt\")",
+    ] {
+        let harness = Harness::new()?;
+        harness.fake.set_file("https://h/a.txt", "a\n")?;
+        let engine = harness.engine();
+        let ran = ran(
+            &engine,
+            &harness,
+            &format!("r = fetch(\"https://h/a.txt\", {to})\nprint(r.changed, r.checked)\n"),
+        )?;
+        let root = harness.project.path();
+        let relative = |path: &AbsolutePath| {
+            path.as_path()
+                .strip_prefix(root)
+                .map_or_else(|_| path.to_string(), |path| path.display().to_string())
+        };
+        let accesses: Vec<_> = ran
+            .accesses
+            .iter()
+            .map(|(path, kinds)| (relative(path), kinds.to_string()))
+            .collect();
+        let changes: Vec<_> = ran.changes.iter().map(relative).collect();
+        outcomes.push((
+            ran.lines,
+            harness.read("into/a.txt")?,
+            changes,
+            accesses,
+            harness.operations()?.len(),
+        ));
+    }
+    let first = outcomes.first().ok_or("no outcome")?;
+    for outcome in &outcomes {
+        assert_eq!(outcome, first);
+    }
+
+    let harness = Harness::new()?;
+    let engine = harness.engine();
+    let message = failure(&engine, &harness, "fetch(\"https://h/a.txt\", 1)\n")?;
+    assert!(
+        message.contains("fetch(): to must be a string or a file, not int"),
+        "{message}"
+    );
+    assert_eq!(harness.operations()?, []);
+    Ok(())
+}

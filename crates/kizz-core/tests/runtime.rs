@@ -1746,8 +1746,8 @@ fn fs_file_is_a_file_value() -> TestResult {
     Ok(())
 }
 
-/// `fs.file()` with no argument, two arguments or a path that is not a string fails
-/// the task with a message that names `fs.file()`.
+/// `fs.file()` with no argument, two arguments or a path that is neither a string
+/// nor a `file` fails the task with a message that names `fs.file()`.
 #[test]
 fn invalid_fs_file_calls_fail_the_task() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1759,7 +1759,7 @@ fn invalid_fs_file_calls_fail_the_task() -> TestResult {
         ),
         (
             "fs.file(1)\n",
-            "fs.file(): the path must be a string, not int",
+            "fs.file(): path must be a string or a file, not int",
         ),
     ] {
         let message = program_message(run(fixture.block(source)?, &FakeExecutor::new())?.0)?;
@@ -1789,5 +1789,44 @@ fn fs_file_works_in_modules_and_records_no_access() -> TestResult {
     run.result?;
     assert_eq!(printed.lines(), ["build-it: missing"]);
     assert!(run.accesses.is_empty(), "{:?}", run.accesses);
+    Ok(())
+}
+
+/// `run(cwd=...)` takes a `file` as it takes the equal path string: the same step
+/// specification and the same step key. Another type names `run()` and says "a
+/// string or a file", and a `file` among the arguments of `run()` stays an error.
+#[test]
+fn run_cwd_accepts_a_file() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut specs = Vec::new();
+    for cwd in ["\"sub/dir\"", "fs.file(\"sub/dir\")"] {
+        let executor = FakeExecutor::new();
+        let source = format!("run(\"tool\", \"one\", cwd = {cwd})\n");
+        let (result, _) = run(fixture.block(&source)?, &executor)?;
+        result?;
+        let [spec] = <[StepSpec; 1]>::try_from(executor.steps())
+            .map_err(|steps| format!("one step, not {steps:?}"))?;
+        specs.push(spec);
+    }
+    let [text, file] = <[StepSpec; 2]>::try_from(specs).map_err(|_| "two specifications")?;
+    assert_eq!(text, file);
+    let program = ProgramHash::from_bytes([1; 32]);
+    assert_eq!(
+        kizz_core::step_key(program, &text, 0)?,
+        kizz_core::step_key(program, &file, 0)?
+    );
+
+    for (source, expected) in [
+        (
+            "run(\"tool\", cwd = 1)\n",
+            "run(): cwd must be a string or a file, not int",
+        ),
+        ("run(\"tool\", fs.file(\"a\"))\n", "file"),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+        assert!(executor.steps().is_empty(), "{source}");
+    }
     Ok(())
 }
