@@ -2215,7 +2215,7 @@ fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
             result.refusals,
             BTreeSet::from([SoftRefusal {
                 kind: RefusalKind::ResolverSocket,
-                target: Connection::UnixPath(path),
+                target: Connection::UnixPath(path, None),
             }]),
             "{mode}"
         );
@@ -2282,7 +2282,7 @@ fn listed(sockets: Vec<Connection>) -> SocketAccess {
 
 /// The Unix socket at `path`, as a connection names it.
 fn unix_path(path: &Path) -> Outcome<Connection> {
-    Ok(Connection::UnixPath(AbsolutePath::new(path)?))
+    Ok(Connection::UnixPath(AbsolutePath::new(path)?, None))
 }
 
 /// A name for an abstract Unix socket of `workspace`, which no other test
@@ -2481,6 +2481,235 @@ fn socketpair_and_an_own_listener_are_not_refused() {
         let script = format!("pair;listen:{0};connect:ok:{0};accept:{0}", own.display());
         let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
         assert_script(mode, &result, &[], &[unix_path(&own).unwrap()]);
+    }
+}
+
+/// A socket policy that allows every Unix socket path under the directory it
+/// holds, by whole components, as the pattern `<dir>/**` does, and no abstract
+/// name. It reads only the path that the tracer gives it, so a path that the
+/// tracer did not resolve would pass it by its `..` components.
+#[derive(Debug)]
+struct Under(PathBuf);
+
+impl SocketPolicy for Under {
+    fn allows(
+        &self,
+        socket: &Connection,
+    ) -> bool {
+        matches!(socket, Connection::UnixPath(path, _) if path.as_path().starts_with(&self.0))
+    }
+}
+
+/// The socket access that allows every Unix socket path under `directory`.
+fn under(directory: &Path) -> SocketAccess {
+    SocketAccess::Allow(Arc::new(Under(directory.to_path_buf())))
+}
+
+/// The Unix socket that the command named at `given`, a path that it gave,
+/// which the tracer resolved to `resolved`, as a connection names it.
+fn resolved_path(
+    given: &Path,
+    resolved: &Path,
+) -> Outcome<Connection> {
+    Ok(Connection::UnixPath(
+        AbsolutePath::new(given)?,
+        Some(AbsolutePath::new(resolved)?),
+    ))
+}
+
+/// A workspace with the directories `allowed`, `other` and `elsewhere`, a
+/// stream listener at `allowed/s.sock` and one at `other/s.sock`, in that
+/// order.
+fn linked_workspace() -> Outcome<(Workspace, UnixListener, UnixListener)> {
+    let workspace = Workspace::new()?;
+    for directory in ["allowed", "other", "elsewhere"] {
+        fs::create_dir(workspace.path(directory))?;
+    }
+    let allowed = UnixListener::bind(workspace.path("allowed/s.sock"))?;
+    let other = UnixListener::bind(workspace.path("other/s.sock"))?;
+    Ok((workspace, allowed, other))
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// `connect` to `<dir>/allowed/../other/s.sock`, which names a listener of the
+/// test outside the allowed directory, is refused softly: the tracer resolves
+/// the `..` before the policy sees the path. The listener accepts nothing, and
+/// the refusal names the path as given and the one that it reached. The same
+/// holds for the relative path `allowed/../other/s.sock`, resolved from the
+/// thread's working directory.
+#[test]
+fn a_dot_dot_escape_from_an_allowed_directory_is_refused() {
+    for (mode, network) in every_mode() {
+        let (workspace, _allowed, other) = linked_workspace().unwrap();
+        let given = workspace.path("allowed/../other/s.sock");
+        let script = format!(
+            "connect:refused:{};connect:refused:allowed/../other/s.sock",
+            given.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        let refused = resolved_path(&given, &workspace.path("other/s.sock")).unwrap();
+        assert_script(mode, &result, &[refused], &[]);
+        assert!(unix_accepted_nothing(&other).unwrap(), "{mode}");
+    }
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// symbolic link in the allowed directory to a socket outside it is refused
+/// softly, whether the link is the final component, `allowed/link.sock`, or a
+/// directory component, `allowed/d/s.sock` with `allowed/d` a link to `other`:
+/// the listener accepts nothing, and each refusal names both paths.
+#[test]
+fn a_link_to_a_socket_that_is_not_allowed_is_refused() {
+    for (mode, network) in every_mode() {
+        let (workspace, _allowed, other) = linked_workspace().unwrap();
+        let target = workspace.path("other/s.sock");
+        let link = workspace.path("allowed/link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let directory = workspace.path("allowed/d");
+        std::os::unix::fs::symlink(workspace.path("other"), &directory).unwrap();
+        let through = workspace.path("allowed/d/s.sock");
+        let script = format!(
+            "connect:refused:{};connect:refused:{}",
+            link.display(),
+            through.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(
+            mode,
+            &result,
+            &[
+                resolved_path(&link, &target).unwrap(),
+                resolved_path(&through, &target).unwrap(),
+            ],
+            &[],
+        );
+        assert!(unix_accepted_nothing(&other).unwrap(), "{mode}");
+    }
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// symbolic link outside the allowed directory to an allowed socket connects,
+/// by an absolute and by a relative path, although neither path matches the
+/// policy: the connection names the path as given and the one that it
+/// reached, and the listener accepts both. A datagram `sendto` through such a
+/// link, with a link of a relative target, is delivered the same way.
+#[test]
+fn a_link_to_an_allowed_socket_is_allowed() {
+    for (mode, network) in every_mode() {
+        let (workspace, allowed, _other) = linked_workspace().unwrap();
+        let target = workspace.path("allowed/s.sock");
+        let link = workspace.path("elsewhere/link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let datagram_path = workspace.path("allowed/d.sock");
+        let datagram = UnixDatagram::bind(&datagram_path).unwrap();
+        let datagram_link = workspace.path("elsewhere/d.sock");
+        std::os::unix::fs::symlink("../allowed/d.sock", &datagram_link).unwrap();
+        let script = format!(
+            "connect:ok:{};connect:ok:elsewhere/link.sock;sendto:ok:{}",
+            link.display(),
+            datagram_link.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(mode, &result, &[], &[
+            resolved_path(&link, &target).unwrap(),
+            resolved_path(&datagram_link, &datagram_path).unwrap(),
+        ]);
+        allowed.set_nonblocking(true).unwrap();
+        for _ in 0..2 {
+            allowed.accept().unwrap();
+        }
+        assert!(!unix_received_nothing(&datagram).unwrap(), "{mode}");
+    }
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// path that the policy would match as given but that cannot be resolved is
+/// refused softly, with `ECONNREFUSED` instead of the kernel's `ENOENT` or
+/// `ELOOP`, and never matched as given: a missing socket, a missing directory
+/// component, and a link that points to itself. Each refusal names only the
+/// path as given.
+#[test]
+fn a_socket_path_that_cannot_be_resolved_is_refused() {
+    for (mode, network) in every_mode() {
+        let (workspace, ..) = linked_workspace().unwrap();
+        let missing = workspace.path("allowed/missing.sock");
+        let missing_directory = workspace.path("allowed/none/s.sock");
+        let looped = workspace.path("allowed/loop.sock");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let script = format!(
+            "connect:refused:{};connect:refused:{};connect:refused:{}",
+            missing.display(),
+            missing_directory.display(),
+            looped.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(
+            mode,
+            &result,
+            &[
+                unix_path(&missing).unwrap(),
+                unix_path(&missing_directory).unwrap(),
+                unix_path(&looped).unwrap(),
+            ],
+            &[],
+        );
+    }
+}
+
+/// Nothing is resolved under `SocketAccess::Deny` or `SocketAccess::AllowAll`,
+/// in every network mode: a link to a socket of the test is refused under
+/// `Deny`, and connects under `AllowAll`, each named only by the path as
+/// given. Under a policy that allows `<dir>/allowed/**`, the tree's own socket
+/// outside it, reached through a link, is not the tree's own, while the path
+/// that it bound is, and an abstract name is judged by its name, unresolved.
+#[test]
+fn no_path_is_resolved_without_a_pattern_list() {
+    for (mode, network) in every_mode() {
+        let (workspace, _allowed, _other) = linked_workspace().unwrap();
+        let link = workspace.path("elsewhere/link.sock");
+        std::os::unix::fs::symlink(workspace.path("other/s.sock"), &link).unwrap();
+        let script = format!("connect:refused:{}", link.display());
+        let result = run_script(&workspace, &script, network.clone(), SocketAccess::Deny).unwrap();
+        assert_script(
+            &format!("{mode}, Deny"),
+            &result,
+            &[unix_path(&link).unwrap()],
+            &[],
+        );
+        let script = format!("connect:ok:{}", link.display());
+        let result =
+            run_script(&workspace, &script, network.clone(), SocketAccess::AllowAll).unwrap();
+        assert_script(&format!("{mode}, AllowAll"), &result, &[], &[unix_path(
+            &link,
+        )
+        .unwrap()]);
+
+        let own = workspace.path("own.sock");
+        let own_link = workspace.path("elsewhere/own.sock");
+        std::os::unix::fs::symlink(&own, &own_link).unwrap();
+        let name = abstract_name(&workspace).unwrap();
+        let named = UnixListener::bind_addr(&unix_address(&format!("@{name}")).unwrap()).unwrap();
+        let script = format!(
+            "listen:{0};connect:ok:{0};accept:{0};connect:refused:{1};connect:refused:@{name}",
+            own.display(),
+            own_link.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(
+            &format!("{mode}, own"),
+            &result,
+            &[
+                resolved_path(&own_link, &own).unwrap(),
+                Connection::UnixAbstract(name.into_bytes()),
+            ],
+            &[unix_path(&own).unwrap()],
+        );
+        assert!(unix_accepted_nothing(&named).unwrap(), "{mode}");
     }
 }
 

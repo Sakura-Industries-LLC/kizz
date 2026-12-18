@@ -72,6 +72,7 @@ result = run(
     always=False,
     untraced=False,
     network=False,
+    sockets=False,
     ignore=[],
     track=[],
     timestamps=False,
@@ -108,6 +109,9 @@ Each call goes through these stages:
    it also denies the command every IPv4 and IPv6 network call that its `network` value does not allow:
    every one under `network = False`, and those outside its rules under a list.
    A denied call kills the command and stops the build, and kizz then stores no record.
+   Unless `untraced = True` or [`sockets = True`](@/reference/starlark.md#sockets) is set, it also refuses softly,
+   with `ECONNREFUSED`, every connection to a Unix socket that its `sockets` value does not allow and
+   that the command did not bind itself; the command goes on.
    In a later pass of the same build, kizz returns the earlier result of an `untraced` or `always` step
    or of a step of a `cache=never` task instead, without running the command; `kizz run` runs its task once, with no later pass.
    It also returns a result that was not cached again, while no path that its run touched has changed.
@@ -356,7 +360,7 @@ By default kizz denies it.
 | --- | --- | --- |
 | `False` | No IPv4 or IPv6 connections; DNS queries receive `REFUSED`. | Every call; the first non-DNS call is denied. |
 | A list of rules | Only the rule destinations (by protocol, address, and port) plus DNS lookups for rule hostnames. | Every call, against the step's live allow-list. |
-| `True` | Any traffic, except DNS to unlisted DNS servers, port 853, and resolver service sockets. | None; kizz records connections and queried hostnames. |
+| `True` | Any IPv4 or IPv6 traffic, except DNS to unlisted DNS servers, port 853, and resolver service sockets; Unix sockets follow [`sockets`](#sockets). | None; kizz records connections and queried hostnames. |
 
 * With `False`: kizz checks every IPv4 and IPv6 network call
   (`connect`, and `sendto`, `sendmsg`, and `sendmmsg` with a destination address).
@@ -374,22 +378,22 @@ By default kizz denies it.
   (see [denials](@/reference/execute-report.md#denials)).
 * With a list: the command may reach only destinations permitted by its rules
   (see [allow-lists](#allow-lists)); any other call triggers the same denial, kill, stop, and fail-closed behavior as `False`.
-* With `True`: traffic is unrestricted and kizz records connections for observation reports and `kizz why`,
+* With `True`: IPv4 and IPv6 traffic is unrestricted and kizz records connections for observation reports and `kizz why`,
   while still handling port 53, port 853, and resolver sockets as described under [DNS lookups](#dns-lookups).
-* Unix sockets are not blocked: under `False` or a list,
-  connecting to a Unix socket succeeds and emits a `network or socket connections` [warning](@/reference/command-line.md#warnings)
-  (suppressed by `True`).
-  Resolver service sockets (`systemd-resolved`, `nscd`) are the sole exception; see [DNS lookups](#dns-lookups).
+* Unix sockets are not covered by `network`, which covers IPv4 and IPv6 only, in every mode:
+  [`sockets`](#sockets) decides which Unix sockets a command may connect to.
+  Resolver service sockets (`systemd-resolved`, `nscd`) are refused in every mode; see [DNS lookups](#dns-lookups).
 * Untraced commands: commands with [`untraced = True`](@/reference/starlark.md#untraced)
   and all commands in an [`interactive`](@/reference/starlark.md#interactive) task are never filtered, do not need `network = True`,
   and perform no allow-list DNS resolution.
 * Step key: `network`, resolved rule addresses, DNS lookups, answers,
   and DNS servers are all excluded from step keys and cache checks—changing them never invalidates cached steps,
   and cache hits perform no DNS lookups.
-* Tracks: socket destinations and queried hostnames
+* Tracks: IPv4 and IPv6 socket destinations and queried hostnames
   (up to 1024 distinct names per command plus an overflow count;
   see [names looked up](@/reference/execute-report.md#names-looked-up)) appear in observation reports and `kizz why`.
   They are diagnostic records, never build dependencies.
+  Unix sockets are covered by [`sockets`](#sockets), not by `network`.
 * Side effects: commands with `True` or a list cache normally; pass `always = True` if a step must fetch fresh data on every build.
   Kizz's own network requests ([`fetch()`](@/reference/starlark.md#fetch), remote `load()`, and allow-list DNS lookups) are never
   restricted by `network`.
@@ -586,6 +590,86 @@ CIDR rules allow every address in the block, so prefer the narrowest blocks a se
 
 For working examples, see `kizz.md` and `build/common.star` in the kizz repository,
 and the [standard library](@/guide/stdlib.md) for reusable network helpers.
+
+### `sockets`
+
+Allow the command's own connections to Unix sockets, such as an SSH agent or a database server's local socket.
+By default kizz refuses them softly.
+
+* Type and default: `False`, `True`, or a list or tuple of pattern strings; `False` by default.
+  Any other value, and a list element that is not a string, is an error of `run()`.
+
+| Value | What the command may do | Checks |
+| --- | --- | --- |
+| `False` | No Unix socket connections, except to its own sockets. | Every call; each other socket is refused softly. |
+| A list of patterns | Only the sockets that a pattern matches, and its own sockets. | Every call, against the patterns. |
+| `True` | Any Unix socket. | None; kizz records connections. |
+
+* What it does: kizz checks every `connect`, and every `sendto`, `sendmsg`, and `sendmmsg` with a destination address,
+  to a Unix socket, by path or abstract name, in every [`network`](#network) mode; `network` covers IPv4 and IPv6 only,
+  so `network = True` allows no Unix socket.
+  Under `False` or a list, a call to a socket that is neither allowed nor the command's own is refused softly:
+  it fails with `ECONNREFUSED`, the command is not killed, the build does not stop, and there is no denial.
+  A `sendmmsg` with one such message is refused whole.
+  The decision comes before the call, so a `connect` to a path where nothing listens, or nothing exists, is refused the same way.
+  A refused call is recorded as no connection and shows under `--verbose` and in observation reports
+  as a [soft refusal](@/reference/execute-report.md#soft-refusals), with the kind `unix_socket`.
+  It gives no warning, and neither does an allowed connection.
+* Patterns: a path pattern is a glob over the socket path that the kernel will reach:
+  kizz resolves the path that the command gave within the command's root, a relative one from its working directory,
+  with every `..` and every symbolic link resolved, the final component included, and matches that path alone.
+  So `sockets=["/tmp/**"]` does not allow `/tmp/../run/docker.sock`, a link under `/tmp` to a socket elsewhere is refused,
+  and a link elsewhere to a socket under `/tmp` is allowed.
+  A pattern must name the resolved spelling: where `/var/run` is a link to `/run`, `["/var/run/x.sock"]` matches nothing,
+  and `["/run/x.sock"]` matches both `/run/x.sock` and `/var/run/x.sock`.
+  A path that cannot be resolved, such as a missing one, a directory that cannot be searched, or a loop of links,
+  is refused softly too, not failed with `ENOENT`.
+  `--verbose`, observation reports and `kizz why` show the path as the command gave it and, when the two differ, the resolved path,
+  such as `unix /tmp/link.sock (resolved to /run/s.sock)`.
+  `*` and `?` stay within one path component, `**` crosses components, `[...]` is a character class,
+  and a backslash escapes the next character.
+  A path pattern must start with `/`; `~` and variables are not expanded.
+  An abstract socket is written `@name`, and the glob after the `@` is matched against the name as kizz prints it,
+  each byte that is not printable ASCII as `\xNN`; in it `*`, `?`, and `[...]` work as usual, `**` is the same as `*`,
+  and a backslash is a literal character.
+  A path pattern matches no abstract name, an abstract pattern matches no path,
+  and a socket path that is not valid UTF-8 matches no pattern, so only `True` allows it.
+  An empty list allows no socket, the same as `False`.
+  An invalid pattern, such as an empty one, a relative one, `@` alone, or a glob with an unclosed `[`,
+  is an error of `run()` with its location, and the message quotes the pattern.
+* The command's own sockets: a socket that a process of the command's own process tree bound is always allowed, under every mode:
+  by its path while the path still names the same socket file
+  (the same device and inode numbers), or by its abstract name in the network namespace where it was bound.
+  A path that another process bound again, with another inode, is not the command's own,
+  and neither is a socket that another step's command, or any process outside the tree, bound.
+  `bind` and `listen` are never refused.
+* Untraced commands: commands with [`untraced = True`](@/reference/starlark.md#untraced)
+  and all commands in an [`interactive`](@/reference/starlark.md#interactive) task are not checked.
+* Step key: `sockets` and its patterns are excluded from step keys and cache checks, and are never stored,
+  so changing them never invalidates cached steps.
+* Tracks: the sockets that the command connected or sent to appear in observation reports and `kizz why`.
+  They are diagnostic records, never build dependencies.
+* Side effects: none of its own; commands with `True` or a list cache normally.
+* Limits:
+    * Sockets inherited already connected, sockets received over a Unix socket, and `socketpair` are not checked.
+    * The resolution comes before the call:
+      a link or a directory swapped between kizz's check and the kernel's own lookup lets the call reach another socket.
+    * A call whose destination kizz cannot read is judged by `network`: under `network = True` it runs unchecked,
+      as does a socket call through the 32-bit `int 0x80` or the x32 interface;
+      under `False` or a list it is denied as [`network`](#network) describes.
+    * As for IPv4 and IPv6 sends, another thread can rewrite a destination between the check and the kernel's copy of it,
+      and kizz does not check the peer of a Unix `connect` afterwards.
+    * The own-socket rule: the socket file can be replaced between the check and the kernel's own lookup;
+      another socket file hard-linked or renamed over the path between the `bind` and kizz's check of it,
+      or a relative `bind` whose working directory another thread changed in between, can be recorded as the command's own;
+      an inode number can be used again after the command's socket is closed and its file removed;
+      an abstract name stays the command's own for the rest of the run, also after its socket is closed;
+      and a `bind` without a name, for which the kernel picks an abstract name, and a socket inherited already bound,
+      are not the command's own.
+
+```starlark
+run("git", "push", "origin", "main", network=["TCP:140.82.112.0/20:22"], sockets=["/run/user/*/ssh-agent.socket"], expect=[0])
+```
 
 ### `ignore`
 

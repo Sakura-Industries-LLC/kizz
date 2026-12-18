@@ -1156,6 +1156,23 @@ impl Call {
             .collect()
     }
 
+    /// Note that the Unix socket path `given`, a destination of the call,
+    /// reaches `resolved`, another path, so that each connection of the call to
+    /// `given` carries it (see [`Connection::UnixPath`]).
+    pub(crate) fn resolved_as(
+        &mut self,
+        given: &AbsolutePath,
+        resolved: &AbsolutePath,
+    ) {
+        for connection in &mut self.connections {
+            if let Connection::UnixPath(path, reached) = connection
+                && path == given
+            {
+                *reached = Some(resolved.clone());
+            }
+        }
+    }
+
     /// The Unix socket, by its normalized absolute path or its abstract name,
     /// that the call bound, now that it returned `result`: only for a `bind`
     /// that returned 0. A `bind` that failed, or whose result was never seen,
@@ -1208,7 +1225,7 @@ impl Call {
         self.connections.iter().filter_map(|connection| {
             match connection {
                 Connection::Ip(destination, _) => Some(*destination),
-                Connection::UnixPath(_) | Connection::UnixAbstract(_) => None,
+                Connection::UnixPath(..) | Connection::UnixAbstract(_) => None,
             }
         })
     }
@@ -2379,7 +2396,7 @@ impl<I: Inspect + ?Sized> Decoder<'_, I> {
                 let Some(resolved) = self.socket_path(path, kinds, connects) else {
                     return;
                 };
-                Connection::UnixPath(resolved)
+                Connection::UnixPath(resolved, None)
             },
         };
         if connects {
@@ -6160,7 +6177,8 @@ mod tests {
         assert_eq!(
             path.bound(Some(0)),
             Some(&Connection::UnixPath(
-                AbsolutePath::new("/work/sock").unwrap()
+                AbsolutePath::new("/work/sock").unwrap(),
+                None
             ))
         );
         assert_eq!(path.bound(failed(libc::EADDRINUSE)), None);

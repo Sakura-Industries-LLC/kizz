@@ -9,12 +9,14 @@
 //! strings maps to [`SocketsPolicy::Patterns`]; an empty list allows no socket, the
 //! same as `False`. Each pattern is one of:
 //!
-//! * a path glob, which starts with `/` and is matched against the normalized absolute
-//!   socket path that kizz records: `*` and `?` stay within one path component, `**`
-//!   crosses components, and `[...]` is a character class. `~` and variables are not
-//!   expanded, and symbolic links are not resolved, so `/run` and `/var/run` are
-//!   different spellings. A backslash escapes the next character. A path that is not
-//!   valid UTF-8 matches no pattern;
+//! * a path glob, which starts with `/` and is matched against the socket path that the
+//!   kernel will reach, which the tracer resolves within the command's root, with every
+//!   `..` and every symbolic link resolved, the final component included: `*` and `?`
+//!   stay within one path component, `**` crosses components, and `[...]` is a character
+//!   class. `~` and variables are not expanded. Where `/var/run` is a link to `/run`, a
+//!   pattern must name `/run`, which then matches both spellings. A path that cannot be
+//!   resolved, such as a missing one, is refused. A backslash escapes the next character.
+//!   A path that is not valid UTF-8 matches no pattern;
 //! * `@name` for an abstract socket, where the glob after the `@` is matched against the
 //!   name in the escaped form that kizz prints, with each byte that is not printable
 //!   ASCII as `\xNN`. In it `*`, `?` and `[...]` work as usual, `**` is the same as `*`,
@@ -23,13 +25,14 @@
 //! A path pattern matches no abstract name and an abstract pattern matches no path.
 //! [`SocketPattern::parse`] reports invalid patterns via [`SocketPatternError`].
 //!
-//! The socket policy is excluded from step keys and is never persisted. Nothing
-//! enforces it yet.
+//! The socket policy is excluded from step keys and is never persisted. The engine
+//! gives each traced command the [`SocketAccess`] of [`SocketsPolicy::access`], which
+//! the tracer enforces; an untraced or interactive command is not checked.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use globset::{GlobBuilder, GlobMatcher};
-use kizz_trace::AbsolutePath;
+use kizz_trace::{AbsolutePath, Connection, SocketAccess, SocketPolicy};
 
 /// The prefix of an abstract socket pattern.
 const ABSTRACT_PREFIX: char = '@';
@@ -94,6 +97,52 @@ impl SocketsPolicy {
                     .iter()
                     .any(|pattern| pattern.matches_abstract(name))
             },
+        }
+    }
+
+    /// The access that the tracer enforces for this policy: [`SocketAccess::Deny`],
+    /// [`SocketAccess::AllowAll`], or [`SocketAccess::Allow`] over the patterns.
+    #[must_use]
+    pub fn access(&self) -> SocketAccess {
+        match self {
+            Self::Deny => SocketAccess::Deny,
+            Self::AllowAll => SocketAccess::AllowAll,
+            Self::Patterns(patterns) => {
+                SocketAccess::Allow(Arc::new(PatternPolicy {
+                    patterns: patterns.clone(),
+                }))
+            },
+        }
+    }
+}
+
+/// The [`SocketPolicy`] of a `sockets` list: a socket is allowed when any of the
+/// patterns matches it.
+#[derive(Debug)]
+struct PatternPolicy {
+    /// The patterns, in the order written.
+    patterns: Vec<SocketPattern>,
+}
+
+impl SocketPolicy for PatternPolicy {
+    fn allows(
+        &self,
+        socket: &Connection,
+    ) -> bool {
+        match socket {
+            // The tracer gives the path that it resolved, which alone decides.
+            Connection::UnixPath(path, resolved) => {
+                let reached = resolved.as_ref().unwrap_or(path);
+                self.patterns
+                    .iter()
+                    .any(|pattern| pattern.matches_path(reached))
+            },
+            Connection::UnixAbstract(name) => {
+                self.patterns
+                    .iter()
+                    .any(|pattern| pattern.matches_abstract(name))
+            },
+            Connection::Ip(..) => false,
         }
     }
 }
@@ -399,5 +448,31 @@ mod tests {
         assert_eq!(pattern("/a//b").as_str(), "/a//b");
         assert_eq!(pattern("/a/*"), pattern("/a/*"));
         assert_ne!(pattern("/a/*"), pattern("/a/?"));
+    }
+
+    #[test]
+    fn the_access_of_a_policy_is_what_the_tracer_enforces() {
+        let socket = Connection::UnixPath(path("/tmp/s.sock"), None);
+        let named = Connection::UnixAbstract(b"kizz".to_vec());
+        assert_eq!(SocketsPolicy::Deny.access(), SocketAccess::Deny);
+        assert_eq!(SocketsPolicy::AllowAll.access(), SocketAccess::AllowAll);
+        let listed =
+            SocketsPolicy::Patterns(vec![pattern("/tmp/*.sock"), pattern("@kizz")]).access();
+        assert!(matches!(listed, SocketAccess::Allow(_)));
+        assert!(listed.allows(&socket));
+        assert!(listed.allows(&named));
+        assert!(!listed.allows(&Connection::UnixPath(path("/run/s.sock"), None)));
+        // A resolved path decides, not the path as given.
+        assert!(listed.allows(&Connection::UnixPath(
+            path("/run/link.sock"),
+            Some(path("/tmp/s.sock"))
+        )));
+        assert!(!listed.allows(&Connection::UnixPath(
+            path("/tmp/link.sock"),
+            Some(path("/run/s.sock"))
+        )));
+        assert!(!listed.allows(&Connection::UnixAbstract(b"other".to_vec())));
+        let empty = SocketsPolicy::Patterns(Vec::new()).access();
+        assert!(!empty.allows(&socket));
     }
 }

@@ -310,7 +310,29 @@
 //! connection; for `sendmmsg`, one such message refuses the whole call. The
 //! decision comes before the call, so a `connect` to a path where nothing
 //! listens, or nothing exists, is refused the same way. An allowed call runs
-//! and its connections are recorded as before. A destination that could not be
+//! and its connections are recorded as before.
+//!
+//! With [`SocketAccess::Allow`], a pattern list, the access judges the path
+//! that the kernel will reach, never the path as the command gave it: before
+//! asking about a destination by path that is not one of the tree's own, the
+//! loop opens the path with `openat2`, `O_PATH` and `RESOLVE_IN_ROOT` on the
+//! thread's root, `/proc/<tid>/root`, so that every `..` and every symbolic
+//! link is resolved, the final component included, an absolute link starts at
+//! that root, never at the loop's own, and `..` never leaves it; then reads the
+//! opened file's path from `/proc/self/fd` and makes it relative to the root
+//! ([`reached_socket`]). A relative destination is absolute already, joined to
+//! the thread's working directory as the call was decoded. A path that cannot
+//! be resolved, such as a missing component, a directory that cannot be
+//! searched, a loop of links or a thread that is gone, is refused softly like
+//! one that the access does not allow, never matched as given. The
+//! destination keeps the path as given, and carries the resolved one when the
+//! two differ ([`Connection::UnixPath`]), in the refusal and in the
+//! connections of a call that runs. No path is resolved with
+//! [`SocketAccess::Deny`], which allows nothing but the tree's own, for an
+//! abstract name, or for `bind`. A link or a directory swapped between the
+//! resolution and the kernel's own lookup lets the call reach another socket.
+//!
+//! A destination that could not be
 //! read is not judged here: [`NetworkAccess`] decides it, as above; a relative
 //! path whose working directory cannot be read, or names no path, counts as
 //! such a destination. `bind`, `listen`, `accept` and `socketpair` are never
@@ -2062,7 +2084,7 @@ impl<'a> Tree<'a> {
             return Ok(());
         }
         let refused = call.connections(None).into_iter().find(|connection| {
-            matches!(connection, Connection::UnixPath(path) if self.refused_sockets.contains(path))
+            matches!(connection, Connection::UnixPath(path, _) if self.refused_sockets.contains(path))
         });
         let Some(target) = refused else {
             return Ok(());
@@ -2083,28 +2105,66 @@ impl<'a> Tree<'a> {
     /// recorded. For `sendmmsg`, one such message refuses the whole call.
     /// Return `Err` for a refused call. With [`SocketAccess::AllowAll`] this
     /// check is nothing and makes no system call.
+    ///
+    /// With [`SocketAccess::Allow`], a destination by path that is not one of
+    /// the tree's own is resolved first to the path that the kernel will reach
+    /// (see [`reached_socket`]), and the policy judges that path alone, never the
+    /// path as given. A path that cannot be resolved, such as a missing one, a
+    /// loop of links or that of a thread that is gone, is refused, and never
+    /// matched as given. The destination keeps the path as given, and carries
+    /// the resolved one when the two differ, in the refusal and, for a call
+    /// that runs, in its connections. No path is resolved with
+    /// [`SocketAccess::Deny`], for an abstract name, or for `bind`.
     fn check_sockets(
         &mut self,
         pid: pid_t,
         registers: libc::user_regs_struct,
-        call: &decode::Call,
+        call: &mut decode::Call,
     ) -> Result<(), Denied> {
         if matches!(self.sockets, SocketAccess::AllowAll)
             || !matches!(call.name(), "connect" | "sendto" | "sendmsg" | "sendmmsg")
         {
             return Ok(());
         }
-        let refused = call.connections(None).into_iter().find(|connection| {
-            !matches!(connection, Connection::Ip(..))
-                && !self.own_socket(pid, connection)
-                && !self.sockets.allows(connection)
-        });
-        let Some(target) = refused else {
-            return Ok(());
-        };
-        let name = call.name();
-        self.refuse(pid, registers, name, RefusalKind::UnixSocket, target);
-        Err(Denied)
+        let listed = matches!(self.sockets, SocketAccess::Allow(_));
+        let mut resolved = Vec::new();
+        let mut refused = None;
+        for connection in call.connections(None) {
+            if matches!(connection, Connection::Ip(..)) || self.own_socket(pid, &connection) {
+                continue;
+            }
+            let (allowed, target) = match connection {
+                Connection::UnixPath(given, _) if listed => {
+                    match reached_socket(pid, &given) {
+                        Ok(reached) => {
+                            let allowed = self
+                                .sockets
+                                .allows(&Connection::UnixPath(reached.clone(), None));
+                            let reached = (reached != given).then_some(reached);
+                            if let Some(reached) = &reached {
+                                resolved.push((given.clone(), reached.clone()));
+                            }
+                            (allowed, Connection::UnixPath(given, reached))
+                        },
+                        Err(_) => (false, Connection::UnixPath(given, None)),
+                    }
+                },
+                other => (self.sockets.allows(&other), other),
+            };
+            if !allowed {
+                refused = Some(target);
+                break;
+            }
+        }
+        if let Some(target) = refused {
+            let name = call.name();
+            self.refuse(pid, registers, name, RefusalKind::UnixSocket, target);
+            return Err(Denied);
+        }
+        for (given, reached) in &resolved {
+            call.resolved_as(given, reached);
+        }
+        Ok(())
     }
 
     /// Whether the Unix socket `socket` is one of the tree's own, as the thread
@@ -2123,7 +2183,7 @@ impl<'a> Tree<'a> {
             Connection::UnixAbstract(name) => {
                 own_abstract(&self.own_names, name, || network_namespace(pid))
             },
-            Connection::UnixPath(path) => {
+            Connection::UnixPath(path, _) => {
                 self.own_paths.get(path).is_some_and(|recorded| {
                     socket_file(pid, path).is_ok_and(|identity| identity == *recorded)
                 })
@@ -2165,7 +2225,7 @@ impl<'a> Tree<'a> {
                     self.own_names.insert((namespace, name));
                 }
             },
-            Connection::UnixPath(path) => {
+            Connection::UnixPath(path, _) => {
                 match socket_file(pid, &path) {
                     Ok(identity) if confirmed => {
                         self.own_paths.insert(path, identity);
@@ -2594,7 +2654,7 @@ impl<'a> Tree<'a> {
             if refusal_fails_closed(self.checks(), kind) {
                 let (protocol, destination) = match &target {
                     Connection::Ip(destination, protocol) => (*protocol, Some(*destination)),
-                    Connection::UnixPath(_) | Connection::UnixAbstract(_) => (None, None),
+                    Connection::UnixPath(..) | Connection::UnixAbstract(_) => (None, None),
                 };
                 let detail = format!("could not refuse the call softly: {error}");
                 let reason = DenialReason::UninspectableSocket { detail };
@@ -3263,6 +3323,32 @@ fn socket_file(
         return Err(io::Error::from_raw_os_error(libc::ENOTSOCK));
     }
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The path that the Unix socket path `path` reaches as the thread `pid` sees
+/// it, which the kernel would connect to: looked up within the thread's root,
+/// `/proc/<pid>/root`, with every `..` and every symbolic link resolved, the
+/// final component included, and an absolute link read against that root, not
+/// against the loop's own (see [`sys::reached_in_root`]). The result is the path
+/// inside the thread's root. A relative path of the call is absolute already,
+/// joined to the thread's working directory as the call was decoded.
+///
+/// # Errors
+///
+/// The error of opening or reading the thread's root, such as `ENOENT` for a
+/// thread that has ended, or of the lookup, such as `ENOENT` for a missing
+/// component, `EACCES` for a directory that cannot be searched or `ELOOP` for
+/// a loop of links.
+fn reached_socket(
+    pid: pid_t,
+    path: &AbsolutePath,
+) -> io::Result<AbsolutePath> {
+    let link = Path::new("/proc").join(pid.to_string()).join("root");
+    let root = OwnedFd::from(fs::File::open(&link)?);
+    let root_path = fs::read_link(&link)?;
+    let reached = sys::reached_in_root(&root, &root_path, path.as_path())?;
+    AbsolutePath::new(reached)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
 }
 
 /// The device and inode numbers of the network namespace of the thread `pid`,

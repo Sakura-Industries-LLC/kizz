@@ -51,7 +51,7 @@ Kizz writes the lines of its commands to standard output, and its errors, warnin
 the failures and warnings of a build are reported on standard output, once, when it ends.
 A line that a task program prints with [`print(..., debug=True)`](@/reference/starlark.md#debug) goes to standard error at once.
 An error starts with `error:` and a warning with `warning:`.
-Outside a build, most warnings are repeated in a summary at the end; socket activity warnings appear only once per step.
+Outside a build, warnings are repeated in a summary at the end.
 A write that fails, such as one to a closed pipe, is dropped, and kizz goes on with the exit status that its work gives.
 
 Exit statuses that the commands share:
@@ -116,7 +116,9 @@ Prints more detail; it is off by default.
   followed by `(N lookups)` when it was looked up more than once, as [`kizz why`](#kizz-why) shows it.
   A command that looked up more than 1024 distinct names has 1024 such lines and one more,
   `+N more lookups of names past the first 1024`, which counts each lookup of a name that the record does not keep.
-  Each call refused softly, such as a `connect` to port 853, has one line, `refused softly: <target>: <kind>`.
+  Each call refused softly, such as a `connect` to port 853, has one line, `refused softly: <target>: <kind>`;
+  a Unix socket path that kizz resolved to another path for a `sockets` pattern list shows both,
+  such as `refused softly: unix /tmp/link.sock (resolved to /run/s.sock): Unix socket not allowed`.
   A step from the cache has none of these lines.
   When the run of a task ends, the lines its program printed with `print()`, with the same prefix, then the task line.
   Without `--verbose`, a build shows no command output and no `print()` line, except in the block of a failing task.
@@ -683,7 +685,6 @@ warning: <N> <kind text>; first: <file:line>; details: kizz why <file:line>
 | Kind text | Warnings of the kind |
 | --- | --- |
 | `unchecked non-zero exit(s) (--fail-unchecked fails it/them)` | Each unchecked exit in the results that stand once the build settles: the task, the command, how it ended, and whether the result came from the cache. |
-| `network or socket connection(s)` | Each command with Unix socket activity, unless it sets `network = True`: the command, the count of its targets and that kizz cannot see what came back, ended with `:`, then each socket on its own line, indented by two spaces. An IPv4 or IPv6 call is never warned about: `network = False` denies it, a list allows the calls its rules match and denies the others, and `network = True` allows it. Only `network = True` suppresses the Unix socket warning. |
 | `step(s) with DNS lookups refused` | Each `network = False` command whose DNS queries kizz answered with `REFUSED` (without stopping the build): lists the command, distinct hostname count, cache status, each refused name (with query count when > 1), and any overflow count past 1024 names. Unlisted names refused under an allow-list do not emit a build warning; inspect them with `kizz why`. |
 | `self-inflicted rerun(s)` | Each step that ran again in consecutive builds for a reason that it causes itself: the step, its command and the reason, ended with `:`, then each input on its own line, indented by two spaces. |
 | `command(s) traced incompletely` | Each command traced incompletely, with the reason; its result is not cached. |
@@ -879,6 +880,8 @@ Prints the help of `kizz why` and exits with 0.
 * Why the step ran or was cached, its untracked `/proc` and `/sys` accesses, and its connections.
   IPv4 and IPv6 connections whose address was returned by a DNS lookup during the command are annotated with the matching hostname,
   such as `140.82.112.3:443 (github.com)`.
+  A Unix socket path that kizz resolved to another path for a [`sockets`](@/reference/starlark.md#sockets) pattern list shows both,
+  such as `Unix socket /tmp/link.sock (resolved to /run/s.sock)`.
 * Intercepted DNS queries for the step, listed after its connections: `names looked up: none`,
   or one line per hostname showing its returned addresses, `no address`, or `refused` with the reason
   (`unlisted`, `network=False`, or `not an allowed DNS server`),
@@ -1702,8 +1705,7 @@ Without it:
   for each `fetch()` that wrote or removed files.
 * A summary line: `run succeeded`, `run failed` or `run interrupted`, the task,
   and the number of commands that ran and that came from the cache.
-* After it, on standard error, every warning again, in a summary, except the network or socket connection warnings,
-  which print once and are not repeated.
+* After it, on standard error, every warning again, in a summary.
 
 On Ctrl-C, the run stops as a build does: nothing new starts, the running command receives the interrupt once,
 its result is not cached, and kizz exits with 130.

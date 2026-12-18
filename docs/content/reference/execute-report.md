@@ -151,6 +151,12 @@ The report lists each soft-refused call once with its target and kind (JSON name
 
 * `resolver_socket`, `resolver socket`: a `connect` to a local resolver Unix socket
   (`systemd-resolved` or `nscd`) that would otherwise bypass kizz's DNS interception.
+* `unix_socket`, `Unix socket not allowed`: a `connect`, or a send with an address, to a Unix socket, by path or abstract name,
+  that the step's [`sockets`](@/reference/starlark.md#sockets) does not allow and that the command's own process tree did not bind.
+  Under a pattern list, kizz matches the path that the socket's path reaches,
+  with its `..` components and every symbolic link resolved; the report shows that path as `resolved` when it differs,
+  and a path that cannot be resolved, such as a missing one, is refused too.
+  `kizz execute` allows every Unix socket but those of the resolver services, so it never reports this kind.
 * `encrypted_dns`, `encrypted DNS`: a call to port 853 (DNS over TLS or QUIC), prompting fallback to plain DNS.
 * `no_endpoint`, `no DNS endpoint`: a port-53 call when kizz had no loopback DNS endpoint available.
 * `memory_not_written`, `memory not written`:
@@ -200,7 +206,8 @@ Each command block starts with `command`, the command's number from 1, and its a
   plus `(N lookups)` when queried more than once—for example, `other.example: refused, unlisted (2 lookups)`.
   If more than 1024 distinct names were queried, a final summary line reports the overflow count;
 * for a command with soft-refused calls, `refused softly:` followed by one line per call: its target and kind,
-  such as `ip TCP 192.0.2.1:853: encrypted DNS`.
+  such as `ip TCP 192.0.2.1:853: encrypted DNS`; a Unix socket path that kizz resolved to another path is followed by that path,
+  such as `unix /tmp/a/link.sock (resolved to /run/docker.sock): Unix socket not allowed`.
 
 Arguments are separated by spaces and quoted as a POSIX shell would read them: an argument that is empty,
 or holds a character other than a letter, a digit or one of `-_./=:,+@%^`, is put in single quotes,
@@ -219,7 +226,9 @@ in the order they started:
 * Under it, each program: `program`, its path, `inherited` when the process runs it because its creator ran it, and its arguments.
 * Under each program, its paths grouped by access kind: a line with the kind, then each path with its outcomes,
   and last a `connections:` group with each connection: `ip`, the protocol when kizz knows it, and the address,
-  such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path; or `abstract` and the name.
+  such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path,
+  with the path that it reached when kizz resolved it to another, such as `unix /tmp/link.sock (resolved to /run/s.sock)`;
+  or `abstract` and the name.
   IP connections whose address was returned by a DNS lookup during the command are annotated with the matching hostnames in
   parentheses, such as `ip TCP 140.82.112.3:443 (github.com)`.
   Kizz knows the protocol of a connection only when it inspected the socket to check the call,
@@ -1148,13 +1157,19 @@ It is empty for a cached command.
 
 ### `commands[].refusals[].kind`
 
-A string: `resolver_socket`, `encrypted_dns`, `no_endpoint` or `memory_not_written`; both modes.
+A string: `resolver_socket`, `unix_socket`, `encrypted_dns`, `no_endpoint` or `memory_not_written`; both modes.
 [Soft refusals](#soft-refusals) explains each.
 
 ### `commands[].refusals[].target`
 
-A string: what the call named: an address and port, such as `192.0.2.1:853` or `[::1]:53`, the path of a Unix socket,
-or the name of an abstract Unix socket; both modes.
+A string: what the call named: an address and port, such as `192.0.2.1:853` or `[::1]:53`,
+the path of a Unix socket as the command gave it, or the name of an abstract Unix socket; both modes.
+
+### `commands[].refusals[].resolved`
+
+A string, the path that the target reached once kizz resolved its `..` components and symbolic links,
+only for a Unix socket by path that kizz resolved to another path; both modes.
+It is the path that the patterns of the step's [`sockets`](@/reference/starlark.md#sockets) were matched against.
 
 ### `commands[].processes`
 
@@ -1283,7 +1298,15 @@ A name past the cap of `commands[].lookups` is not kept, so it names no connecti
 
 ### `commands[].processes[].programs[].connections[].path`
 
-A string, the absolute path of the socket, only when `kind` is `unix`; hierarchical reports only.
+A string, the absolute path of the socket as the command gave it, only when `kind` is `unix`; hierarchical reports only.
+
+### `commands[].processes[].programs[].connections[].resolved`
+
+A string, the path that the socket's path reached,
+with its `..` components and every symbolic link resolved within the command's root,
+only when `kind` is `unix` and that path differs from `path`; hierarchical reports only.
+Kizz resolves a path only to check it against the patterns of a step's [`sockets`](@/reference/starlark.md#sockets),
+so the member appears only under a pattern list.
 
 ### `commands[].processes[].programs[].connections[].name`
 
@@ -1463,7 +1486,12 @@ only when `kind` is `ip`, as for a program's connections; compact reports only.
 
 ### `connections[].path`
 
-A string, the absolute path of the socket, only when `kind` is `unix`; compact reports only.
+A string, the absolute path of the socket as the command gave it, only when `kind` is `unix`; compact reports only.
+
+### `connections[].resolved`
+
+A string, the path that the socket's path reached once kizz resolved its `..` components and symbolic links,
+only when `kind` is `unix` and kizz resolved the path to another one, as for a program's connections; compact reports only.
 
 ### `connections[].name`
 

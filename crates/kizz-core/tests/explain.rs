@@ -164,6 +164,7 @@ fn script(request: &RunRequest) -> Result<RunResult, TraceError> {
             "unix" => {
                 connections.insert(Connection::UnixPath(
                     AbsolutePath::new(&path).map_err(|error| tracer_failure(&error))?,
+                    None,
                 ));
             },
             "abstract" => {

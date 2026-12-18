@@ -336,9 +336,8 @@ One kind of warning, as its warning line counts it.
 ### `warning.kind`
 
 The kind, in the order of the warning lines: `"general"` for the warnings that belong to no task, then `"unchecked"`,
-`"connections"`, `"lookups_refused"`, `"self_inflicted"`, `"incomplete"`, `"changed_outside"`, `"unknown_syscalls"`,
-`"fetch"` and `"remote_module"`.
-`"connections"` counts only Unix socket connections; a denied IPv4 or IPv6 call is a failure, not a warning.
+`"lookups_refused"`, `"self_inflicted"`, `"incomplete"`, `"changed_outside"`, `"unknown_syscalls"`, `"fetch"` and `"remote_module"`.
+A denied IPv4 or IPv6 call is a failure, not a warning, and a Unix socket that `sockets` refused is a soft refusal, not a warning.
 
 ### `warning.count`
 

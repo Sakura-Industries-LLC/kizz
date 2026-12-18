@@ -30,9 +30,8 @@
 //! task's `print()` lines print at once on standard output, its failure at once on
 //! standard error, and each warning on standard error as it comes, the warnings
 //! about unchecked exits once the run ends. The summary is one line,
-//! `VERDICT: TASK; N commands ran, M cached`, and every warning except the
-//! network or socket connection ones, which print once, is then repeated in a
-//! summary on standard error. `--no-cache` runs every command, as
+//! `VERDICT: TASK; N commands ran, M cached`, and every warning is then repeated
+//! in a summary on standard error. `--no-cache` runs every command, as
 //! if each had `always = True`, and still records each result; nothing forces
 //! caching.
 //!

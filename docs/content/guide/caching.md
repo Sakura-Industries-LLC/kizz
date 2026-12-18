@@ -321,9 +321,10 @@ Mark a command that breaks either assumption with `always = True`.
   Either way kizz records each connection, which `kizz why` lists, and caches the result as usual,
   so mark the command `always = True` too if what comes back changes.
   An [`untraced`](@/reference/starlark.md#untraced) command is not checked at all.
-* Connections to Unix sockets are not denied: kizz warns about each one, naming the socket,
-  unless the command sets `network = True`; a `network` list does not suppress the warning; the result is still cached,
-  and `kizz why` lists the step's connections.
+* Connections to Unix sockets follow [`sockets`](@/reference/starlark.md#sockets), not `network`: by default one is refused softly,
+  failing with `ECONNREFUSED` without stopping the command or the build, and shows under `--verbose` and in observation reports;
+  `sockets = True` or a list of patterns allows them, and a socket that the command's own processes bound is always allowed.
+  The result is cached as usual, and `kizz why` lists the step's connections.
 * A system call that the tracer does not know may have a meaning it cannot judge.
   Kizz warns about it by number, and the result is not cached unless `--cache-unknown-syscalls` is given.
 * Devices, FIFOs and sockets are compared by type only, never by what they deliver.

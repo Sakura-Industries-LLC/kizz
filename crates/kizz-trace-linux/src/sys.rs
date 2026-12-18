@@ -26,7 +26,7 @@ use std::{
             fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
 };
 
@@ -765,6 +765,92 @@ pub(crate) fn copy_descriptor(
     // SAFETY: a successful `pidfd_getfd` returned a new descriptor that nothing
     // else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// The `struct open_how` of `openat2`.
+#[repr(C)]
+struct OpenHow {
+    /// The flags of `open`.
+    flags: u64,
+    /// The mode of a created file; 0 here.
+    mode: u64,
+    /// The `RESOLVE_*` flags.
+    resolve: u64,
+}
+
+/// The `RESOLVE_NO_MAGICLINKS` flag of `openat2`: no step of the lookup goes
+/// through a magic link of `/proc`.
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+/// The `RESOLVE_IN_ROOT` flag of `openat2`: the directory descriptor is the root
+/// of the lookup, for `..` and for absolute symbolic links alike.
+const RESOLVE_IN_ROOT: u64 = 0x10;
+/// The most attempts of one `openat2` that a race with a rename or a mount
+/// fails with `EAGAIN`.
+const RACE_ATTEMPTS: usize = 16;
+
+/// The path that `path` reaches inside the root directory `root`: `path` looked
+/// up with `openat2` and `RESOLVE_IN_ROOT` on `root`, so that `..` never leaves
+/// it and an absolute symbolic link starts at it, with every symbolic link
+/// followed, the final component included, and opened with `O_PATH`; then the
+/// path of the opened file, as `/proc/self/fd` names it, made relative to
+/// `root_path`, the path of `root` as this process sees it. A lookup that a
+/// rename or a mount races with is made again, a few times.
+///
+/// # Errors
+///
+/// The error of `openat2`, such as `ENOENT` for a missing component, `EACCES`
+/// for a directory that cannot be searched or `ELOOP` for a loop of links; the
+/// error of the link of the descriptor; or `EXDEV` for a file outside
+/// `root_path`.
+pub(crate) fn reached_in_root(
+    root: &OwnedFd,
+    root_path: &Path,
+    path: &Path,
+) -> io::Result<PathBuf> {
+    let inside = path.strip_prefix("/").unwrap_or(path);
+    let inside = if inside.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        inside
+    };
+    let name = CString::new(inside.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let how = OpenHow {
+        flags: u64::try_from(libc::O_PATH | libc::O_CLOEXEC).unwrap_or_default(),
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    };
+    let mut attempts: usize = 0;
+    let fd = loop {
+        attempts = attempts.saturating_add(1);
+        // SAFETY: `name` is a C string and `how` a `struct open_how` of the size
+        // given, both alive for the call, which only reads them.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                name.as_ptr(),
+                &raw const how,
+                mem::size_of::<OpenHow>(),
+            )
+        };
+        let fd = c_int::try_from(ret)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        match check(fd) {
+            Ok(fd) => break fd,
+            Err(error)
+                if error.raw_os_error() == Some(libc::EAGAIN) && attempts < RACE_ATTEMPTS => {},
+            Err(error) => return Err(error),
+        }
+    };
+    // SAFETY: a successful `openat2` returned a new descriptor that nothing else
+    // owns.
+    let opened = unsafe { OwnedFd::from_raw_fd(fd) };
+    let reached = fs::read_link(format!("/proc/self/fd/{}", opened.as_raw_fd()))?;
+    let relative = reached
+        .strip_prefix(root_path)
+        .map_err(|_| io::Error::from_raw_os_error(libc::EXDEV))?;
+    Ok(Path::new("/").join(relative))
 }
 
 /// Whether `copy` refers to the same object as the descriptor `fd` of the thread

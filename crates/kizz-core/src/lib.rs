@@ -141,8 +141,8 @@ pub use dns::{
 };
 pub use dotenv::DotenvError;
 pub use engine::{
-    Engine, NoStepEvents, NoTerminal, StandardInput, StepConnections, StepDenial, StepEvents,
-    StepLookupsRefused, TaskSteps, TerminalCheck, UnknownCalls,
+    Engine, NoStepEvents, NoTerminal, StandardInput, StepDenial, StepEvents, StepLookupsRefused,
+    TaskSteps, TerminalCheck, UnknownCalls,
 };
 pub use execute::{
     ExecuteRequest, Executed, STATUS_FAILED, STATUS_NOT_EXECUTABLE, STATUS_NOT_FOUND, execute,

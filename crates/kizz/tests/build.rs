@@ -2541,29 +2541,53 @@ fn a_file_changed_between_the_read_and_the_commands_own_write_is_a_loud_warning(
     Ok(())
 }
 
-/// The C source of `client`, which connects a stream socket to the Unix socket of
-/// each of its arguments, in order, and exits with 0 whatever happens.
-const UNIX_CLIENT: &str = "#include <string.h>
+/// The C source of `client`. For each argument, in order, it connects a stream
+/// socket to the Unix socket at that path; `-l PATH` instead binds and listens on
+/// a socket at `PATH`, which it removes first and again before it exits. It exits
+/// with 0 when every connection succeeded, 1 when the first that failed was
+/// refused with `ECONNREFUSED`, 2 when a `-l` failed, and 3 on any other failure.
+const UNIX_CLIENT: &str = "#include <errno.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+    int failed = 0;
+    const char *bound[16];
+    int count = 0;
     for (int i = 1; i < argc; i++) {
+        int listening = argv[i][0] == '-' && argv[i][1] == 'l' && argv[i][2] == 0 && i + 1 < argc;
+        if (listening) {
+            i++;
+        }
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
         struct sockaddr_un address;
         memset(&address, 0, sizeof address);
         address.sun_family = AF_UNIX;
         strncpy(address.sun_path, argv[i], sizeof address.sun_path - 1);
-        connect(fd, (struct sockaddr *)&address, sizeof address);
+        if (listening) {
+            unlink(argv[i]);
+            if (count == 16 || bind(fd, (struct sockaddr *)&address, sizeof address) != 0
+                || listen(fd, 8) != 0) {
+                return 2;
+            }
+            bound[count++] = argv[i];
+        } else if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0 && failed == 0) {
+            failed = errno;
+        }
     }
-    return 0;
+    for (int i = 0; i < count; i++) {
+        unlink(bound[i]);
+    }
+    return failed == 0 ? 0 : failed == ECONNREFUSED ? 1 : 3;
 }
 ";
 
 /// Build the program `client` of [`UNIX_CLIENT`] in the project with `cc`,
 /// outside kizz, and bind a listener to each Unix socket of `sockets`, relative
-/// to the project; the caller keeps the listeners open.
+/// to the project, which accepts without blocking; the caller keeps the
+/// listeners open.
 fn unix_client(
     project: &Project,
     sockets: &[&str],
@@ -2580,103 +2604,332 @@ fn unix_client(
     }
     let mut listeners = Vec::new();
     for socket in sockets {
-        listeners.push(UnixListener::bind(project.root.join(socket))?);
+        let listener = UnixListener::bind(project.root.join(socket))?;
+        listener.set_nonblocking(true)?;
+        listeners.push(listener);
     }
     Ok(listeners)
 }
 
+/// Whether `listener` has a connection waiting, which this accepts.
+fn accepted(listener: &UnixListener) -> TestResult<bool> {
+    match listener.accept() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The line that `--verbose` prints, without the task's prefix, for a `connect`
+/// to the Unix socket `socket` of the project that the step's `sockets` refused.
+fn refused_line(
+    project: &Project,
+    socket: &str,
+) -> String {
+    format!(
+        "refused softly: unix {}: Unix socket not allowed",
+        project.root.join(socket).display()
+    )
+}
+
 /// A command that connects to a Unix socket, here `client` to a listener that the
-/// test opens, with `network` unset, is cached, and the build ends with one
-/// warning line for it, whose pointer, `kizz why kizz.md:3`, shows the connection;
-/// with `--verbose`, a build of a changed command that connects follows the
-/// line with the whole warning, which names the command and the socket, says that
-/// kizz cannot see what came back and that the result is still cached, and how to
-/// acknowledge it. The record lists the connection, and the next build is a cache
-/// hit without the warning.
+/// test opens, with `sockets` unset, gets `ECONNREFUSED`: the listener accepts
+/// nothing, the build goes on and ends as the client's exit status says, no line
+/// names a warning, and the result is cached with no connection. `network = True`
+/// does not allow it either. With `--verbose`, a build of a changed command prints
+/// the refusal under its step.
 #[test]
-fn a_command_that_connects_to_a_unix_socket_warns_and_is_still_cached() -> TestResult {
+fn a_unix_socket_that_sockets_does_not_allow_is_refused_softly() -> TestResult {
     let project = Project::new()?;
     let listeners = unix_client(&project, &["s.sock"])?;
+    let [listener] = listeners.as_slice() else {
+        return Err("expected one listener".into());
+    };
     project.kizz_md("", &[(
         "Connect",
-        "run(\"./client\", \"s.sock\", expect = [0])",
+        "run(\"./client\", \"s.sock\", expect = [1])",
     )])?;
-    let command = "./client s.sock";
-    let kind = warning_kind("1 network or socket connection", "kizz.md:3");
-
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
         untimed(&first),
         text(&[
             &task("Connect", "kizz.md:3", 1, NEW, "OK"),
-            &bare_step(1, command, "OK"),
-            &kind,
+            &bare_step(1, "./client s.sock", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     assert_eq!(first.stderr, "", "{first:?}");
+    assert!(!accepted(listener)?, "the listener accepted a connection");
     let records = project.step_records()?;
     let [record] = records.as_slice() else {
         return Err(format!("expected one record, found {records:?}").into());
     };
     assert_eq!(record.not_cached, None, "{record:?}");
-    assert_eq!(record.connections, [Connection::UnixPath {
-        path: project.root.join("s.sock"),
-    }]);
+    assert!(record.connections.is_empty(), "{record:?}");
+
+    project.kizz_md("", &[(
+        "Connect",
+        "run(\"./client\", \"s.sock\", \"s.sock\", expect = [1], network = True)",
+    )])?;
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
+    let shown = untimed(&verbose);
+    assert!(
+        shown.contains(&refused_line(&project, "s.sock")),
+        "{verbose:?}"
+    );
+    assert!(!shown.contains("warning"), "{verbose:?}");
+    assert!(!accepted(listener)?, "the listener accepted a connection");
+    Ok(())
+}
+
+/// A step whose `sockets` allows the listener's socket, by its exact path, by a
+/// glob, or with `True`, connects: the listener accepts, no line names a warning
+/// or a refusal, the result is cached, and `kizz why` shows the connection. A step
+/// that differs only in `sockets` is a cache hit of the other's record: its
+/// command does not run again.
+#[test]
+fn a_unix_socket_that_sockets_allows_connects_and_is_cached() -> TestResult {
+    for (allowed, other) in [
+        ("{root}/s.sock", "True"),
+        ("{root}/*.sock", "{root}/s.sock"),
+        ("True", "/**"),
+    ] {
+        let project = Project::new()?;
+        let listeners = unix_client(&project, &["s.sock"])?;
+        let [listener] = listeners.as_slice() else {
+            return Err("expected one listener".into());
+        };
+        let root = project.root.display().to_string();
+        // The task program reads its `sockets` from a file, so that changing the file
+        // changes `sockets` and not the program, whose hash is in the step key.
+        project.write("sockets.txt", &allowed.replace("{root}", &root))?;
+        project.kizz_md("", &[(
+            "Connect",
+            "value = fs.read(\"sockets.txt\")\nrun(\"./client\", \"s.sock\", expect = [0], \
+             sockets = True if value == \"True\" else [value])",
+        )])?;
+        let first = project.run("", &["--verbose", "build", "ci"])?;
+        assert_eq!(first.status, Some(0), "{allowed}: {first:?}");
+        assert_eq!(first.stderr, "", "{allowed}: {first:?}");
+        let shown = untimed(&first);
+        assert!(
+            !shown.contains("warning") && !shown.contains("refused softly"),
+            "{allowed}: {first:?}"
+        );
+        assert!(
+            accepted(listener)?,
+            "{allowed}: the listener accepted nothing"
+        );
+        let records = project.step_records()?;
+        let [record] = records.as_slice() else {
+            return Err(format!("{allowed}: expected one record, found {records:?}").into());
+        };
+        assert_eq!(record.not_cached, None, "{allowed}: {record:?}");
+        assert_eq!(record.connections, [Connection::UnixPath {
+            path: project.root.join("s.sock"),
+            resolved: None,
+        }]);
+
+        let second = project.run("", &["build", "ci"])?;
+        assert_eq!(second.status, Some(0), "{allowed}: {second:?}");
+        assert_eq!(
+            untimed(&second),
+            text(&[
+                "ok: 1 task unchanged",
+                "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+            ]),
+            "{allowed}"
+        );
+        let why = project.run("", &["why", "kizz.md:3"])?;
+        assert_eq!(why.status, Some(0), "{allowed}: {why:?}");
+        assert!(
+            why.stdout
+                .contains("\n    connections:\n      Unix socket `s.sock`\n"),
+            "{allowed}: {why:?}"
+        );
+
+        project.write("sockets.txt", &other.replace("{root}", &root))?;
+        let changed = project.run("", &["build", "ci"])?;
+        assert_eq!(changed.status, Some(0), "{other}: {changed:?}");
+        assert!(!accepted(listener)?, "{other}: the command ran again");
+        assert_eq!(project.step_records()?.len(), 1, "{other}");
+    }
+    Ok(())
+}
+
+/// Under a `sockets` pattern list, a path is matched after kizz resolves its
+/// symbolic links: `client` connects through `link.sock`, a link to the allowed
+/// `s.sock`, and succeeds, and through `bad.sock`, a link in the project to
+/// `outside.sock`, which no pattern names, and is refused. The record keeps the
+/// path as given with the resolved one; `kizz why`, `--verbose` and the JSON
+/// report show both. A connection whose paths are equal is shown as before.
+#[test]
+fn a_link_is_matched_by_the_socket_that_it_reaches() -> TestResult {
+    let project = Project::new()?;
+    let listeners = unix_client(&project, &["s.sock", "outside.sock"])?;
+    let [listener, outside] = listeners.as_slice() else {
+        return Err("expected two listeners".into());
+    };
+    symlink("s.sock", project.root.join("link.sock"))?;
+    symlink("outside.sock", project.root.join("bad.sock"))?;
+    let root = project.root.display().to_string();
+    // The task is `runnable`, so that `kizz run` writes its report below.
+    project.write(
+        "kizz.md",
+        &format!(
+            "# Connect\n\n```starlark Connect runnable tags=[ci]\nenv.inherit(\"PATH\")\n\
+             run(\"./client\", \"link.sock\", \"s.sock\", expect = [0], sockets = \
+             [\"{root}/s.sock\"])\nrun(\"./client\", \"bad.sock\", expect = [1], sockets = \
+             [\"{root}/s.sock\", \"{root}/bad.sock\"])\n```\n"
+        ),
+    )?;
+    let first = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(first.stderr, "", "{first:?}");
+    let shown = untimed(&first);
+    assert!(
+        shown.contains(&format!(
+            "refused softly: unix {root}/bad.sock (resolved to {root}/outside.sock): Unix socket \
+             not allowed"
+        )),
+        "{first:?}"
+    );
+    assert!(accepted(listener)?, "the listener accepted nothing");
+    assert!(accepted(listener)?, "the listener accepted one connection");
+    assert!(
+        !accepted(outside)?,
+        "the outside listener accepted a connection"
+    );
+    let records = project.step_records()?;
+    assert!(
+        records.iter().any(|record| {
+            record.connections
+                == [
+                    Connection::UnixPath {
+                        path: project.root.join("link.sock"),
+                        resolved: Some(project.root.join("s.sock")),
+                    },
+                    Connection::UnixPath {
+                        path: project.root.join("s.sock"),
+                        resolved: None,
+                    },
+                ]
+        }),
+        "{records:?}"
+    );
+
+    let why = project.run("", &["why", "kizz.md:3"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains("Unix socket `link.sock` (resolved to `s.sock`) and Unix socket `s.sock`")
+            || why.stdout.contains(
+                "      Unix socket `link.sock` (resolved to `s.sock`)\n      Unix socket `s.sock`\n"
+            ),
+        "{why:?}"
+    );
+
+    let report = project.run("", &[
+        "run",
+        "--no-cache",
+        "--json",
+        "--output=report.json",
+        "Connect",
+    ])?;
+    assert_eq!(report.status, Some(0), "{report:?}");
+    // The report's paths hold no white space, so the text without it keeps the
+    // members of each object in their order.
+    let text: String = fs::read_to_string(project.root.join("report.json"))?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        text.contains(&format!(
+            "{{\"kind\":\"unix\",\"path\":\"{root}/link.sock\",\"resolved\":\"{root}/s.sock\"}}"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{{\"kind\":\"unix\",\"path\":\"{root}/s.sock\"}}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "{{\"kind\":\"unix_socket\",\"target\":\"{root}/bad.sock\",\"resolved\":\"{root}/\
+             outside.sock\"}}"
+        )),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// A socket that the command's own process tree bound is always allowed: with
+/// `sockets` unset, `client` listens on a socket in a temporary directory and
+/// connects to it itself, and succeeds; `--verbose` prints no refusal for it,
+/// `kizz why` shows the connection, and the step is cached. A second `run()` of
+/// the same task, whose command connects to a socket that the test bound outside
+/// kizz, is refused: only the command's own tree counts, not another step.
+#[test]
+fn a_socket_that_the_command_bound_itself_is_allowed() -> TestResult {
+    let project = Project::new()?;
+    let listeners = unix_client(&project, &["outside.sock"])?;
+    let [listener] = listeners.as_slice() else {
+        return Err("expected one listener".into());
+    };
+    let temporary = tempfile::tempdir()?;
+    let own = temporary.path().canonicalize()?.join("own.sock");
+    let own_text = own.display().to_string();
+    project.kizz_md("", &[(
+        "Connect",
+        &format!(
+            "run(\"./client\", \"-l\", \"{own_text}\", \"{own_text}\", expect = [0])\nrun(\"./\
+             client\", \"outside.sock\", expect = [1])"
+        ),
+    )])?;
+    let first = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(first.stderr, "", "{first:?}");
+    let shown = untimed(&first);
+    assert!(
+        shown.contains(&refused_line(&project, "outside.sock")),
+        "{first:?}"
+    );
+    assert!(
+        !shown.contains(&format!("refused softly: unix {own_text}")),
+        "{first:?}"
+    );
+    assert!(!accepted(listener)?, "the listener accepted a connection");
+    let records = project.step_records()?;
+    assert!(
+        records.iter().any(|record| {
+            record.connections
+                == [Connection::UnixPath {
+                    path: own.clone(),
+                    resolved: None,
+                }]
+        }),
+        "{records:?}"
+    );
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    assert_eq!(second.stderr, "", "{second:?}");
     assert_eq!(
         untimed(&second),
         text(&[
             "ok: 1 task unchanged",
             "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        ])
+        ]),
+        "{second:?}"
     );
-
-    // The pointer of the warning line.
-    let pointer = kind
-        .rsplit_once("details: ")
-        .map(|(_, pointer)| pointer)
-        .ok_or("no pointer")?;
-    let arguments: Vec<&str> = pointer.split(' ').skip(1).collect();
-    assert_eq!(arguments, ["why", "kizz.md:3"]);
-    let why = project.run("", &arguments)?;
+    let why = project.run("", &["why", "kizz.md:3"])?;
     assert_eq!(why.status, Some(0), "{why:?}");
     assert!(
-        why.stdout
-            .contains("\n    connections:\n      Unix socket `s.sock`\n"),
+        why.stdout.contains(&format!("Unix socket `{own_text}`")),
         "{why:?}"
     );
-
-    project.kizz_md("", &[(
-        "Connect",
-        "run(\"./client\", \"s.sock\", \"s.sock\", expect = [0])",
-    )])?;
-    let changed_command = "./client s.sock s.sock";
-    let verbose = project.run("", &["--verbose", "build", "ci"])?;
-    assert_eq!(verbose.status, Some(0), "{verbose:?}");
-    let message = format!(
-        "  `{changed_command}` in . made socket calls to 1 target; kizz cannot see what came \
-         back, and its result is still cached; set `network = True` if this is expected:"
-    );
-    let entry = "    Unix socket `s.sock`";
-    let shown = untimed(&verbose);
-    let tail: Vec<&str> = shown.lines().rev().take(4).collect();
-    assert_eq!(
-        tail,
-        [
-            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
-            entry,
-            message.as_str(),
-            kind.as_str(),
-        ],
-        "{verbose:?}"
-    );
-    assert_eq!(verbose.stderr, "", "{verbose:?}");
-    drop(listeners);
     Ok(())
 }
 
@@ -2882,46 +3135,45 @@ fn kizz_run_of_a_denied_task_fails() -> TestResult {
     Ok(())
 }
 
-/// With `--verbose`, the whole warning for a command that connects to two Unix
-/// sockets ends its reason with `:` and puts each socket on its own line,
-/// indented under it; no line joins the two.
+/// With `--verbose`, a command that connects to two Unix sockets, of which its
+/// `sockets` list allows one, prints one refusal line for the other alone: the
+/// allowed listener accepts, the other accepts nothing, and no line warns.
 #[test]
-fn the_connection_warning_lists_each_target_on_its_own_line() -> TestResult {
+fn a_sockets_list_refuses_only_the_sockets_it_does_not_match() -> TestResult {
     let project = Project::new()?;
     let listeners = unix_client(&project, &["one.sock", "two.sock"])?;
+    let [one, two] = listeners.as_slice() else {
+        return Err("expected two listeners".into());
+    };
+    let allowed = project.root.join("one.sock");
     project.kizz_md("", &[(
         "Connect",
-        "run(\"./client\", \"one.sock\", \"two.sock\", expect = [0])",
+        &format!(
+            "run(\"./client\", \"one.sock\", \"two.sock\", expect = [1], sockets = [\"{}\"])",
+            allowed.display()
+        ),
     )])?;
-    let command = "./client one.sock two.sock";
     let verbose = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(verbose.status, Some(0), "{verbose:?}");
     assert_eq!(verbose.stderr, "", "{verbose:?}");
     let shown = untimed(&verbose);
-    let lines: Vec<&str> = shown.lines().collect();
-    let head = format!(
-        "  `{command}` in . made socket calls to 2 targets; kizz cannot see what came back, \
-         and its result is still cached; set `network = True` if this is expected:"
-    );
-    let at = lines
-        .iter()
-        .position(|line| *line == head)
-        .ok_or_else(|| format!("no warning {head:?} in {shown:?}"))?;
-    let mut entries: Vec<&str> = lines.iter().skip(at + 1).take(2).copied().collect();
-    entries.sort_unstable();
-    assert_eq!(
-        entries,
-        ["    Unix socket `one.sock`", "    Unix socket `two.sock`"],
-        "{shown:?}"
-    );
+    let refused: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("refused softly: "))
+        .collect();
+    let [line] = refused.as_slice() else {
+        return Err(format!("expected one refusal line in {shown:?}").into());
+    };
     assert!(
-        !shown.contains("`one.sock` and")
-            && !shown.contains("`two.sock` and")
-            && !shown.contains("`one.sock`, ")
-            && !shown.contains("`two.sock`, "),
+        line.ends_with(&refused_line(&project, "two.sock")),
         "{shown:?}"
     );
-    drop(listeners);
+    assert!(!shown.contains("warning"), "{shown:?}");
+    assert!(accepted(one)?, "the allowed listener accepted nothing");
+    assert!(
+        !accepted(two)?,
+        "the refused listener accepted a connection"
+    );
     Ok(())
 }
 
@@ -2977,7 +3229,7 @@ fn the_changed_outside_warning_lists_each_file_on_its_own_line() -> TestResult {
     Ok(())
 }
 
-/// Acknowledged socket activity stays in the record and does not affect caching.
+/// An allowed TCP connection stays in the record and does not affect caching.
 #[test]
 fn expected_network_activity_is_recorded_without_a_warning() -> TestResult {
     let project = Project::new()?;
@@ -3323,19 +3575,13 @@ fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
     Ok(())
 }
 
-/// A build with three kinds of warning prints their three lines in the order of
-/// the kinds, not in the order they occurred: the self-inflicted rerun of `Check`
-/// comes first, then the Unix socket connection of `Connect`, then the unchecked
-/// exit of `Ignore`, which warns once the build settles.
+/// A build with two kinds of warning prints their two lines in the order of the
+/// kinds, not in the order they occurred: the self-inflicted rerun of `Check`
+/// occurs first, and the unchecked exit of `Ignore`, which warns once the build
+/// settles, occurs last, but its line comes first.
 #[test]
 fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
-    let project = Project::new()?;
-    let listeners = unix_client(&project, &["s.sock"])?;
-    let connect = "run(\"./client\", \"s.sock\", expect = [0], always = True)";
-    let (_project, third) = self_inflicted_builds_in(project, &[
-        ("Connect", connect),
-        ("Ignore", "run(\"false\")"),
-    ])?;
+    let (_project, third) = self_inflicted_builds(&[("Ignore", "run(\"false\")")])?;
     assert_eq!(
         untimed(&third),
         text(&[
@@ -3343,18 +3589,14 @@ fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
             &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
             &task("Check", "kizz.md:10", 1, "changed (1 read)", "OK"),
             &bare_step(1, "cat shared.txt", "OK"),
-            &task("Connect", "kizz.md:17", 1, "always", "OK"),
-            &bare_step(1, "./client s.sock", "OK"),
             "ok: 1 task unchanged",
-            &unchecked_kind(1, "kizz.md:24"),
-            &warning_kind("1 network or socket connection", "kizz.md:17"),
+            &unchecked_kind(1, "kizz.md:17"),
             &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
-            "build succeeded: 4 tasks, 0 failed, 3 ran, 1 cached",
+            "build succeeded: 3 tasks, 0 failed, 2 ran, 1 cached",
         ]),
         "{third:?}"
     );
     assert_eq!(third.stderr, "", "{third:?}");
-    drop(listeners);
     Ok(())
 }
 
@@ -3852,14 +4094,13 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
 }
 
 /// While a later task still runs, standard output holds the line of a task that
-/// made a Unix socket connection and no warning line: the warning line arrives
+/// left a non-zero exit unchecked and no warning line: the warning line arrives
 /// only after the last task's line, just before the final line.
 #[test]
 fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
     let project = Project::new()?;
-    let listeners = unix_client(&project, &["s.sock"])?;
     project.kizz_md("", &[
-        ("Connect", "run(\"./client\", \"s.sock\", expect = [0])"),
+        ("Ignore", "run(\"false\")"),
         (
             "Hold",
             "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
@@ -3867,15 +4108,15 @@ fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
         ),
     ])?;
     let (child, mut output) = project.start_build()?;
-    // The lines of `Connect`, which ended before `Hold` started.
+    // The lines of `Ignore`, which ended before `Hold` started.
     let mut before = Vec::new();
     for _ in 0..2 {
         let line = output.next().ok_or("kizz ended early")??;
         before.push(support::untimed_line(&line).to_owned());
     }
     assert_eq!(before, [
-        task("Connect", "kizz.md:3", 1, NEW, "OK"),
-        bare_step(1, "./client s.sock", "OK"),
+        task("Ignore", "kizz.md:3", 1, NEW, "OK"),
+        bare_step(1, "false", "OK"),
     ]);
     project.write("go", "")?;
     let rest: Vec<String> = output.collect::<Result<_, _>>()?;
@@ -3898,13 +4139,12 @@ fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
         shown.get(warning..),
         Some(
             &[
-                warning_kind("1 network or socket connection", "kizz.md:3").as_str(),
+                unchecked_kind(1, "kizz.md:3").as_str(),
                 "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
             ][..]
         ),
         "{rest:?}"
     );
-    drop(listeners);
     Ok(())
 }
 

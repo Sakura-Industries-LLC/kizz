@@ -314,6 +314,7 @@ LOCALDOMAIN
 lockfiles
 lremovexattr
 lsetxattr
+MAGICLINKS
 MAXINSNS
 MAXIOV
 MAXSYMLINKS

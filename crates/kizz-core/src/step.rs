@@ -50,7 +50,7 @@ pub struct StepSpec {
     pub network: NetworkPolicy,
     /// Which Unix sockets the command may connect to: `sockets=False` (the
     /// default), `sockets=True`, or a list of patterns. It is never part of the step
-    /// key, and nothing enforces it yet.
+    /// key; the tracer enforces it on a traced command.
     pub sockets: SocketsPolicy,
     /// The user exceptions: patterns of paths not recorded as dependencies.
     pub ignore: Vec<String>,

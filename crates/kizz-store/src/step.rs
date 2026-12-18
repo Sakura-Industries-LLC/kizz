@@ -55,6 +55,57 @@ pub(crate) mod path_bytes {
     }
 }
 
+/// Encodes and decodes an optional path as a CBOR byte string of its bytes, or
+/// leaves it out: a missing field decodes as `None`, and `None` is not written
+/// when it is the last field, so a record without it keeps its encoding.
+#[allow(
+    clippy::ref_option,
+    clippy::option_option,
+    clippy::unnecessary_wraps,
+    reason = "the derive passes the field by reference and expects an optional nil"
+)]
+pub(crate) mod path_option {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::PathBuf};
+
+    use minicbor::{
+        Decoder, Encoder, data::Type, decode::Error as DecodeError, encode::Error as EncodeError,
+    };
+
+    /// Encodes `path` as a byte string, or `null` for `None`.
+    pub fn encode<C, W: minicbor::encode::Write>(
+        path: &Option<PathBuf>,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match path {
+            Some(path) => e.bytes(path.as_os_str().as_bytes())?.ok(),
+            None => e.null()?.ok(),
+        }
+    }
+
+    /// Decodes a path from a byte string, or `None` from `null`.
+    pub fn decode<C>(
+        d: &mut Decoder<'_>,
+        _ctx: &mut C,
+    ) -> Result<Option<PathBuf>, DecodeError> {
+        if d.datatype()? == Type::Null {
+            d.null()?;
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(OsStr::from_bytes(d.bytes()?))))
+    }
+
+    /// Whether `path` is `None`, which is left out.
+    pub const fn is_nil(path: &Option<PathBuf>) -> bool {
+        path.is_none()
+    }
+
+    /// The value of a missing field: `None`.
+    pub const fn nil() -> Option<Option<PathBuf>> {
+        Some(None)
+    }
+}
+
 /// Encodes and decodes a list of paths as a definite-length CBOR array of byte
 /// strings, one per path.
 pub(crate) mod path_list {
@@ -1158,8 +1209,8 @@ pub fn system_call_numbers(numbers: &[u32]) -> String {
 
 /// A connection that a command made to a service outside the trace: an IPv4 or
 /// IPv6 address and port, or a Unix socket by path or abstract name. What came back
-/// is an input that kizz cannot see, so it warns about the connection, and the
-/// result is still cached.
+/// is an input that kizz cannot see; the connection is a record of what the
+/// command did, shown by `kizz why`, and the result is still cached.
 ///
 /// Connections are ordered by their kind, then by address or path, as a record
 /// keeps them: sorted and without repeats.
@@ -1191,9 +1242,16 @@ pub enum Connection {
     /// A Unix socket by its absolute path.
     #[n(2)]
     UnixPath {
-        /// The absolute path.
+        /// The absolute path, as the command gave it.
         #[cbor(n(0), with = "path_bytes")]
         path: PathBuf,
+        /// The path that `path` reached, with its `..` components and symbolic
+        /// links resolved, when the tracer resolved it, under a `sockets`
+        /// pattern list, and the two differ; otherwise `None`, which is not
+        /// written, so a record written before this field decodes with `None`.
+        /// A record of what the command did: never compared by the cache check.
+        #[cbor(n(1), with = "path_option", has_nil)]
+        resolved: Option<PathBuf>,
     },
     /// A Unix socket in the abstract namespace, by its name without the zero byte
     /// that starts it.
@@ -1206,10 +1264,11 @@ pub enum Connection {
 }
 
 impl Connection {
-    /// The connection as text, with a Unix socket's path shown by `path`: an
+    /// The connection as text, with a Unix socket's paths shown by `path`: an
     /// address with its port, such as `127.0.0.1:80` or `[fe80::1%2]:80`;
-    /// `Unix socket PATH`; or `abstract Unix socket @NAME`, with each byte of the
-    /// name that is not printable ASCII escaped, such as `\x00`.
+    /// `Unix socket PATH`, followed by ` (resolved to PATH)` when it was
+    /// resolved to another path; or `abstract Unix socket @NAME`, with each
+    /// byte of the name that is not printable ASCII escaped, such as `\x00`.
     #[must_use]
     pub fn text(
         &self,
@@ -1224,7 +1283,20 @@ impl Connection {
                 port,
                 scope,
             } => std::net::SocketAddrV6::new((*address).into(), *port, 0, *scope).to_string(),
-            Self::UnixPath { path: socket } => format!("Unix socket {}", path(socket.as_path())),
+            Self::UnixPath {
+                path: socket,
+                resolved: None,
+            } => format!("Unix socket {}", path(socket.as_path())),
+            Self::UnixPath {
+                path: socket,
+                resolved: Some(resolved),
+            } => {
+                format!(
+                    "Unix socket {} (resolved to {})",
+                    path(socket.as_path()),
+                    path(resolved.as_path())
+                )
+            },
             Self::UnixAbstract { name } => {
                 format!("abstract Unix socket @{}", name.escape_ascii())
             },
@@ -3165,6 +3237,7 @@ mod tests {
             },
             Connection::UnixPath {
                 path: PathBuf::from("/run/s"),
+                resolved: None,
             },
             Connection::UnixAbstract {
                 name: b"k\0x".to_vec(),
@@ -3274,6 +3347,46 @@ mod tests {
         assert_eq!(
             connections_text(&connections(), relative),
             "127.0.0.1:80, [fe80::1%2]:443, Unix socket s and abstract Unix socket @k\\x00x"
+        );
+    }
+
+    /// A Unix socket path that the tracer resolved to another path keeps both:
+    /// the resolved path is the variant's second field, a byte string, and
+    /// round-trips; without it the encoding is the one that a record written
+    /// before the field has, which decodes with `None`. Text shows both paths.
+    #[test]
+    fn a_resolved_unix_socket_path_encodes_as_an_appended_field() {
+        let resolved = Connection::UnixPath {
+            path: PathBuf::from("/run/s"),
+            resolved: Some(PathBuf::from("/run/t")),
+        };
+        let bytes = minicbor::to_vec(&resolved).unwrap();
+        assert_eq!(bytes, [
+            0x82, 0x02, 0x82, 0x46, b'/', b'r', b'u', b'n', b'/', b's', 0x46, b'/', b'r', b'u',
+            b'n', b'/', b't',
+        ]);
+        assert_eq!(minicbor::decode::<Connection>(&bytes).unwrap(), resolved);
+        let old = [0x82, 0x02, 0x81, 0x46, b'/', b'r', b'u', b'n', b'/', b's'];
+        assert_eq!(
+            minicbor::decode::<Connection>(&old).unwrap(),
+            Connection::UnixPath {
+                path: PathBuf::from("/run/s"),
+                resolved: None,
+            }
+        );
+        assert_eq!(
+            resolved.to_string(),
+            "Unix socket /run/s (resolved to /run/t)"
+        );
+        let relative = |path: &Path| {
+            path.strip_prefix("/run")
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        assert_eq!(
+            connections_text(&[resolved], relative),
+            "Unix socket s (resolved to t)"
         );
     }
 

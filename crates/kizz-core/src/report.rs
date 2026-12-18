@@ -243,6 +243,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::both("commands[].refusals"),
     JsonField::both("commands[].refusals[].kind"),
     JsonField::both("commands[].refusals[].target"),
+    JsonField::both("commands[].refusals[].resolved"),
     JsonField::hierarchical("commands[].processes"),
     JsonField::hierarchical("commands[].processes[].id"),
     JsonField::hierarchical("commands[].processes[].pid"),
@@ -270,6 +271,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::hierarchical("commands[].processes[].programs[].connections[].protocol"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].hosts"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].path"),
+    JsonField::hierarchical("commands[].processes[].programs[].connections[].resolved"),
     JsonField::hierarchical("commands[].processes[].programs[].connections[].name"),
     JsonField::both("task_program"),
     JsonField::both("task_program.task"),
@@ -309,6 +311,7 @@ pub const JSON_FIELDS: &[JsonField] = &[
     JsonField::compact("connections[].protocol"),
     JsonField::compact("connections[].hosts"),
     JsonField::compact("connections[].path"),
+    JsonField::compact("connections[].resolved"),
     JsonField::compact("connections[].name"),
 ];
 
@@ -843,7 +846,7 @@ fn connection_hosts(
 ) -> Vec<String> {
     match connection {
         Connection::Ip(address, _) => looked_up_hosts(lookups, address.ip()),
-        Connection::UnixPath(_) | Connection::UnixAbstract(_) => Vec::new(),
+        Connection::UnixPath(..) | Connection::UnixAbstract(_) => Vec::new(),
     }
 }
 
@@ -1435,14 +1438,22 @@ fn outcome_list<'a>(outcomes: impl Iterator<Item = &'a Outcome>) -> String {
 }
 
 /// A connection as text shows it: `ip`, the protocol when it is known, and the
-/// address, such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix PATH`; or
-/// `abstract NAME`, with the path and the name as [`lossy`] makes them, escaped
-/// as [`escape_text`] escapes them.
+/// address, such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix PATH`,
+/// followed by `(resolved to PATH)` when the tracer resolved the path to
+/// another; or `abstract NAME`, with the paths and the name as [`lossy`] makes
+/// them, escaped as [`escape_text`] escapes them.
 pub(crate) fn connection_text(connection: &Connection) -> String {
     match connection {
         Connection::Ip(address, Some(protocol)) => format!("ip {protocol} {address}"),
         Connection::Ip(address, None) => format!("ip {address}"),
-        Connection::UnixPath(path) => format!("unix {}", text_path(path.as_path())),
+        Connection::UnixPath(path, None) => format!("unix {}", text_path(path.as_path())),
+        Connection::UnixPath(path, Some(resolved)) => {
+            format!(
+                "unix {} (resolved to {})",
+                text_path(path.as_path()),
+                text_path(resolved.as_path())
+            )
+        },
         Connection::UnixAbstract(name) => {
             format!("abstract {}", escape_text(&String::from_utf8_lossy(name)))
         },
@@ -2049,7 +2060,9 @@ fn json_names(names: &[String]) -> Json {
 
 /// The JSON of `connections`: each with its `kind`, `ip`, `unix` or `abstract`,
 /// and its `address`, `protocol`, `null` when it is unknown, and `hosts`, the
-/// names of `hosts` that answered its address, its `path` or its `name`.
+/// names of `hosts` that answered its address; its `path`, followed by
+/// `resolved`, the path that the tracer resolved it to, only when that
+/// differs; or its `name`.
 fn json_connections(
     connections: &BTreeSet<Connection>,
     hosts: &Hosts,
@@ -2074,11 +2087,10 @@ fn json_connections(
                             ),
                         ])
                     },
-                    Connection::UnixPath(path) => {
-                        ("unix", vec![(
-                            "path",
-                            Json::String(lossy_path(path.as_path())),
-                        )])
+                    Connection::UnixPath(path, resolved) => {
+                        let mut members = vec![("path", Json::String(lossy_path(path.as_path())))];
+                        members.extend(json_resolved(resolved.as_ref()));
+                        ("unix", members)
                     },
                     Connection::UnixAbstract(name) => {
                         ("abstract", vec![(
@@ -2172,19 +2184,29 @@ fn json_lookup(looked_up: &NameLookup) -> Json {
     ])
 }
 
+/// The `resolved` member of a Unix socket path that the tracer resolved to the
+/// path `resolved`, which differs from the path as given; none for `None`.
+fn json_resolved(resolved: Option<&AbsolutePath>) -> Option<(&'static str, Json)> {
+    resolved.map(|resolved| ("resolved", Json::String(lossy_path(resolved.as_path()))))
+}
+
 /// The JSON of the soft refusal `refusal`, with the members of
-/// `commands[].refusals[]`: its kind, and its target as a string: the address
-/// and port, the path of a Unix socket, or the name of an abstract one.
+/// `commands[].refusals[]`: its kind; its target as a string: the address
+/// and port, the path of a Unix socket as the command gave it, or the name of
+/// an abstract one; and, only for a Unix socket path that the tracer resolved
+/// to another path, `resolved`, that path.
 fn json_refusal(refusal: &SoftRefusal) -> Json {
-    let target = match &refusal.target {
-        Connection::Ip(address, _) => address.to_string(),
-        Connection::UnixPath(path) => lossy_path(path.as_path()),
-        Connection::UnixAbstract(name) => String::from_utf8_lossy(name).into_owned(),
+    let (target, resolved) = match &refusal.target {
+        Connection::Ip(address, _) => (address.to_string(), None),
+        Connection::UnixPath(path, resolved) => (lossy_path(path.as_path()), resolved.as_ref()),
+        Connection::UnixAbstract(name) => (String::from_utf8_lossy(name).into_owned(), None),
     };
-    Json::Object(vec![
+    let mut members = vec![
         ("kind", Json::text(refusal_kind_name(refusal.kind))),
         ("target", Json::String(target)),
-    ])
+    ];
+    members.extend(json_resolved(resolved));
+    Json::Object(members)
 }
 
 /// The JSON of `denial`, with the members of `commands[].denial`, its process

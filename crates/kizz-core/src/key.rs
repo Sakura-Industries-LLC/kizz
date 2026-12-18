@@ -25,11 +25,13 @@
 //!
 //! The encoding is deterministic: one definite-length array of the thirteen values,
 //! definite lengths throughout, and the environment as a map sorted by name. So the
-//! same step always produces the same key. `always`, `stream`, `expect`, and `network`
-//! are not in the key, because they change what kizz does with a step, not what the
-//! command does: `network=False`, `network=True` and every list of rules give the
-//! same key, and no rule is hashed. `timestamps` is in the key, because a record made
-//! without it keeps the timestamps of its latest cache hit. The `machine` names are in
+//! same step always produces the same key. `always`, `stream`, `expect`, `network`
+//! and `sockets` are not in the key, because they change what kizz does with a step,
+//! not what the command does: `network=False`, `network=True` and every list of rules
+//! give the same key, and no rule is hashed; so do `sockets=False`, `sockets=True`
+//! and every list of socket patterns, and no pattern is hashed. `timestamps` is in
+//! the key, because a record made without it keeps the timestamps of its latest
+//! cache hit. The `machine` names are in
 //! the key, like the `track` patterns, because they decide what the cache check
 //! compares. `interactive` is in the key, because a record of an interactive run
 //! stores empty output: without the flag, a command that loses `interactive = True`

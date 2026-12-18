@@ -21,9 +21,11 @@ The program runs with an empty environment, and its name has a `/`, so kizz look
 Its result is cached, and every access it makes is recorded.
 It connects and sends to loopback addresses, which only `network=True` allows,
 so its connections are recorded and warn about nothing.
+It also connects and sends to missing Unix sockets, which must fail with `ENOENT` as the program expects,
+so `sockets=True` lets every Unix socket call through and only records it.
 
 ```starlark test tags=[coverage-test]
-run("./coverage", capture="merged", expect=[0], network=True)
+run("./coverage", capture="merged", expect=[0], network=True, sockets=True)
 ```
 
 ## Rewrite what the program read

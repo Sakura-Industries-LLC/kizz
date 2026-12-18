@@ -260,7 +260,7 @@ fn tool_script() -> Result<Script, kizz_trace::NotAbsoluteError> {
         termination: Termination::Exited(3),
         unknown_system_calls: BTreeSet::from([1_000_000, 400]),
         connections: BTreeSet::from([
-            Connection::UnixPath(path("/run/tool.sock")?),
+            Connection::UnixPath(path("/run/tool.sock")?, None),
             Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080)), None),
         ]),
     })

@@ -38,7 +38,7 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, NetworkRule, PrintSink, ProgramHash, SocketsPolicy, StepConnections,
+    Engine, NetworkPolicy, NetworkRule, PrintSink, ProgramHash, SocketPattern, SocketsPolicy,
     StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, UnknownCalls, WorkerPool,
     observe::listing, parse_tasks, step_key,
 };
@@ -458,7 +458,6 @@ impl Fixture {
             hashed: engine.files_hashed(),
             not_cached: engine.not_cached()?,
             unknown: engine.unknown_system_calls()?,
-            connections: engine.connections()?,
         };
         drop(task);
         drop(engine);
@@ -547,8 +546,6 @@ struct Built {
     not_cached: Vec<(StepKey, NotCachedReason)>,
     /// The runs that made system calls that the tracer does not know.
     unknown: Vec<UnknownCalls>,
-    /// The runs that made connections.
-    connections: Vec<StepConnections>,
 }
 
 impl Built {
@@ -1835,7 +1832,7 @@ fn connections_made(dir: &AbsolutePath) -> BTreeSet<Connection> {
     [
         Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080)), None),
         Connection::UnixAbstract(b"kizz\0".to_vec()),
-        Connection::UnixPath(dir.join("run/s.sock")),
+        Connection::UnixPath(dir.join("run/s.sock"), None),
         Connection::Ip(
             SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0)),
             None,
@@ -1864,6 +1861,7 @@ fn connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
         },
         StoredConnection::UnixPath {
             path: fixture.path("run/s.sock"),
+            resolved: None,
         },
         StoredConnection::UnixAbstract {
             name: b"kizz\0".to_vec(),
@@ -1871,50 +1869,26 @@ fn connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
     ]
 }
 
-/// The Unix socket connections of [`connections_recorded`], the only ones that
-/// warn: an IPv4 or IPv6 connection of a step without `network=True` is denied
-/// by a real tracer, and this fake one, which ignores the policy, only shows that
-/// the engine never warns about one.
-fn unix_connections_recorded(fixture: &Fixture) -> Vec<StoredConnection> {
-    connections_recorded(fixture)
-        .into_iter()
-        .filter(|connection| {
-            matches!(
-                connection,
-                StoredConnection::UnixPath { .. } | StoredConnection::UnixAbstract { .. }
-            )
-        })
-        .collect()
-}
-
 /// A run that made connections is cached: its record lists each connection once,
-/// sorted, and has no marker, and the engine keeps the run's Unix socket
-/// connections for the warning as cached. The next build finds the record a cache
-/// hit and keeps nothing for a warning, so a cache hit does not warn.
+/// sorted, and has no marker, and no connection gives a warning. The next build
+/// finds the record a cache hit and runs nothing.
 #[test]
-fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult {
+fn a_run_with_connections_is_cached() -> TestResult {
     let fixture = Fixture::new()?;
     let outcome = fixture.write_old("outcome", "connect")?;
     let tracer = outcome_tracer(outcome);
     let step = fixture.step(&["tool"])?;
-    let key = step_key(PROGRAM, &step, 0)?;
 
     let first = fixture.build(&tracer, &[&step])?;
     assert!(!first.cached(0)?);
     assert_eq!(first.not_cached, Vec::new());
     assert_eq!(first.unknown, Vec::new());
-    assert_eq!(first.connections, [StepConnections {
-        key,
-        connections: unix_connections_recorded(&fixture),
-        cached: true,
-    }]);
     let record = fixture.record(&step)?.ok_or("no record")?;
     assert_eq!(record.not_cached, None);
     assert_eq!(record.connections, connections_recorded(&fixture));
 
     let second = fixture.build(&tracer, &[&step])?;
     assert!(second.cached(0)?);
-    assert_eq!(second.connections, Vec::new());
     assert_eq!(tracer.runs(), 1);
     let record = fixture.record(&step)?.ok_or("no record")?;
     assert_eq!(record.connections, connections_recorded(&fixture));
@@ -1922,9 +1896,7 @@ fn a_run_with_connections_is_cached_and_warns_only_when_it_runs() -> TestResult 
 }
 
 /// A run that made connections and is also incompletely traced keeps that reason,
-/// and its marker still lists the connections; the engine keeps the run's Unix
-/// socket connections for the warning as not cached, and the next build runs it
-/// again and warns again.
+/// and its marker still lists the connections; the next build runs it again.
 #[test]
 fn an_incomplete_run_with_connections_keeps_its_reason() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1938,15 +1910,6 @@ fn an_incomplete_run_with_connections_keeps_its_reason() -> TestResult {
         let built = fixture.build(&tracer, &[&step])?;
         assert!(!built.cached(0)?, "{build}");
         assert_eq!(built.not_cached, [(key, why.clone())], "{build}");
-        assert_eq!(
-            built.connections,
-            [StepConnections {
-                key,
-                connections: unix_connections_recorded(&fixture),
-                cached: false,
-            }],
-            "{build}"
-        );
         let marker = fixture.record(&step)?.ok_or("no marker")?;
         assert_eq!(marker.not_cached, Some(why.clone()), "{build}");
         assert_eq!(
@@ -2540,10 +2503,39 @@ fn network_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
     );
     let first = fixture.build(&tracer, &[&allowed])?;
     assert!(!first.cached(0)?);
-    assert_eq!(first.connections, Vec::new());
     let hit = fixture.build(&tracer, &[&denied])?;
     assert!(hit.cached(0)?);
-    assert_eq!(hit.connections, Vec::new());
+    assert_eq!(tracer.runs(), 1);
+    Ok(())
+}
+
+/// `sockets` is in no step key either: the same step with `sockets=True`, with a
+/// list of patterns and without it has one key, and the record of a run with
+/// `sockets=True` is a cache hit for the step with a list and for the step
+/// without it, which then run nothing.
+#[test]
+fn sockets_is_in_no_step_key_and_a_cache_hit_runs_nothing() -> TestResult {
+    let fixture = Fixture::new()?;
+    let outcome = fixture.write_old("outcome", "connect")?;
+    let tracer = outcome_tracer(outcome);
+    let denied = fixture.step(&["tool"])?;
+    let allowed = StepSpec {
+        sockets: SocketsPolicy::AllowAll,
+        ..denied.clone()
+    };
+    let listed = StepSpec {
+        sockets: SocketsPolicy::Patterns(vec![SocketPattern::parse("/run/*.sock")?]),
+        ..denied.clone()
+    };
+    let key = step_key(PROGRAM, &denied, 0)?;
+    assert_eq!(step_key(PROGRAM, &allowed, 0)?, key);
+    assert_eq!(step_key(PROGRAM, &listed, 0)?, key);
+    let first = fixture.build(&tracer, &[&allowed])?;
+    assert!(!first.cached(0)?);
+    for step in [&listed, &denied] {
+        let hit = fixture.build(&tracer, &[step])?;
+        assert!(hit.cached(0)?);
+    }
     assert_eq!(tracer.runs(), 1);
     Ok(())
 }

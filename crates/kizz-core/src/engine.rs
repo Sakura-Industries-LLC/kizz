@@ -95,9 +95,11 @@
 //! again, with that stated as the reason.
 //!
 //! A run's connections to IPv4 and IPv6 addresses and to Unix sockets, which the
-//! tracer reports, never keep its result out of the cache: the record lists them,
-//! and the engine keeps each run that made any for the build's warnings (see
-//! [`Engine::connections`]). A cache hit runs nothing, so it adds no warning.
+//! tracer reports, never keep its result out of the cache: the record lists them.
+//! Each traced command runs under the Unix socket policy of its step's `sockets`
+//! ([`SocketsPolicy::access`](crate::SocketsPolicy::access)), which the tracer
+//! enforces by refusing softly what it does not allow, so a connection gives no
+//! warning.
 //!
 //! Unchecked steps ("Exit codes and failure"): with [`Engine::with_fail_unchecked`],
 //! a task run that leaves a non-zero exit unchecked fails when its program ends.
@@ -338,19 +340,6 @@ pub struct UnknownCalls {
     pub cached: bool,
 }
 
-/// A run of a step that connected to IPv4 or IPv6 addresses or to Unix sockets, as
-/// the engine keeps it for the build's warnings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepConnections {
-    /// The step key.
-    pub key: StepKey,
-    /// Each connection, sorted and without repeats.
-    pub connections: Vec<Connection>,
-    /// Whether the result was cached: connections never keep it out of the cache,
-    /// but another reason may.
-    pub cached: bool,
-}
-
 /// A run of a step under `network=False` whose command looked names up, all of
 /// them refused, as the engine keeps it for the build's warnings ("DNS
 /// interception").
@@ -441,8 +430,6 @@ pub struct Engine<'a> {
     /// The runs of the build that made system calls that the tracer does not know,
     /// in the order they ended.
     unknown_calls: Mutex<Vec<UnknownCalls>>,
-    /// The runs of the build that made connections, in the order they ended.
-    connections: Mutex<Vec<StepConnections>>,
     /// The runs of the build under `network=False` that looked names up, in the
     /// order they ended.
     lookups_refused: Mutex<Vec<StepLookupsRefused>>,
@@ -565,7 +552,6 @@ impl fmt::Debug for Engine<'_> {
                 &self.cache_unknown_system_calls,
             )
             .field("unknown_calls", &self.unknown_calls)
-            .field("connections", &self.connections)
             .field("denial", &self.denial)
             .field("fail_unchecked", &self.fail_unchecked)
             .field("command_name", &self.command_name)
@@ -594,8 +580,6 @@ const WARNINGS: &str = "the build's warnings for repeated reasons";
 /// What the engine's field `unknown_calls` holds, as a [`LockError`] names it.
 const UNKNOWN_CALLS: &str = "the build's runs that made unknown system calls";
 
-/// What the engine's field `connections` holds, as a [`LockError`] names it.
-const CONNECTIONS: &str = "the build's runs that made connections";
 /// What the engine's field `lookups_refused` holds, as a [`LockError`] names it.
 const LOOKUPS_REFUSED: &str = "the build's runs whose lookups were refused";
 
@@ -656,7 +640,6 @@ impl<'a> Engine<'a> {
             warnings: Mutex::new(Vec::new()),
             cache_unknown_system_calls: false,
             unknown_calls: Mutex::new(Vec::new()),
-            connections: Mutex::new(Vec::new()),
             lookups_refused: Mutex::new(Vec::new()),
             denial: OnceLock::new(),
             fail_unchecked: false,
@@ -1025,17 +1008,6 @@ impl<'a> Engine<'a> {
     /// A [`LockError`] when the runs stay locked.
     pub fn unknown_system_calls(&self) -> Result<Vec<UnknownCalls>, LockError> {
         Ok(lock(&self.unknown_calls, UNKNOWN_CALLS, self.lock_patience)?.clone())
-    }
-
-    /// The runs of the build that connected to IPv4 or IPv6 addresses or to Unix
-    /// sockets, in the order they ended, each with its connections and whether its
-    /// result was cached. A cache hit is no run, so it adds nothing.
-    ///
-    /// # Errors
-    ///
-    /// A [`LockError`] when the runs stay locked.
-    pub fn connections(&self) -> Result<Vec<StepConnections>, LockError> {
-        Ok(lock(&self.connections, CONNECTIONS, self.lock_patience)?.clone())
     }
 
     /// The runs of the build under `network=False` whose command looked names up,
@@ -1595,7 +1567,9 @@ fn machine_record(state: &MachineState) -> MachineStateRecord {
 
 /// The connection `connection` that the tracer reported, as a record keeps it:
 /// an IPv4 or IPv6 connection by its address and port, without the protocol,
-/// which is live data only and is never stored.
+/// which is live data only and is never stored; a Unix socket by its path as
+/// the command gave it, with the path that the tracer resolved it to when that
+/// differs.
 fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
     match connection {
         kizz_trace::Connection::Ip(SocketAddr::V4(address), _) => {
@@ -1611,9 +1585,12 @@ fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
                 scope: address.scope_id(),
             }
         },
-        kizz_trace::Connection::UnixPath(path) => {
+        kizz_trace::Connection::UnixPath(path, resolved) => {
             Connection::UnixPath {
                 path: path.as_path().to_path_buf(),
+                resolved: resolved
+                    .as_ref()
+                    .map(|resolved| resolved.as_path().to_path_buf()),
             }
         },
         kizz_trace::Connection::UnixAbstract(name) => {
@@ -1784,7 +1761,9 @@ fn kept_output(
 /// network access `network`: [`NetworkAccess::Deny`] for a step without
 /// `network`, [`NetworkAccess::AllowAll`] for one with `network=True`, and the
 /// step's own [`NetworkAccess::Allow`] list for one with rules
-/// ([`Engine::network_access`]); a command run untraced is never checked.
+/// ([`Engine::network_access`]); a command run untraced is never checked. Its
+/// socket access is [`SocketAccess::AllowAll`] here; [`TaskSteps::run`] gives a
+/// traced command the access of its step's `sockets`.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
@@ -2971,6 +2950,7 @@ impl TaskSteps<'_> {
             request
                 .refused_sockets
                 .clone_from(&self.engine.refused_sockets);
+            request.sockets = step.sockets.access();
         }
         let started = Instant::now();
         let result = self.run_command(step, &request);
@@ -3244,9 +3224,8 @@ impl TaskSteps<'_> {
     /// rewrote itself, and nothing else changed, keep the result cached: the record
     /// lists them in [`StepRecord::rewritten`], and one whose content changed makes
     /// the record no cache hit at its next check ([`TaskSteps::decide`]). A run that
-    /// made system calls that the tracer does not know, and a run that made
-    /// connections, is kept for the build's warnings, with whether its result was
-    /// cached.
+    /// made system calls that the tracer does not know is kept for the build's
+    /// warnings, with whether its result was cached.
     fn finish_run(
         &self,
         step: &StepSpec,
@@ -3282,31 +3261,6 @@ impl TaskSteps<'_> {
             .push(UnknownCalls {
                 key: pending.key,
                 numbers: record.unknown_system_calls.clone(),
-                cached: why.is_none(),
-            });
-        }
-        // Only Unix socket connections warn: an IPv4 or IPv6 connection of a step
-        // without `network=True` is denied, so it never reaches a record here.
-        let unix: Vec<Connection> = record
-            .connections
-            .iter()
-            .filter(|connection| {
-                !matches!(
-                    connection,
-                    Connection::Ipv4 { .. } | Connection::Ipv6 { .. }
-                )
-            })
-            .cloned()
-            .collect();
-        if !matches!(step.network, NetworkPolicy::AllowAll) && !unix.is_empty() {
-            step_lock(
-                &self.engine.connections,
-                CONNECTIONS,
-                self.engine.lock_patience,
-            )?
-            .push(StepConnections {
-                key: pending.key,
-                connections: unix,
                 cached: why.is_none(),
             });
         }
