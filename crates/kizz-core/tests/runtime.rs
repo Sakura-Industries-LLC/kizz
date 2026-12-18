@@ -1722,3 +1722,72 @@ fn gethostname_returns_local_hostname() -> TestResult {
     assert_eq!(printed, vec![format!("build-it: {expected} {expected}")]);
     Ok(())
 }
+
+/// `fs.file()` gives a value of the type `file` whose `path`, `str()` and `repr()`
+/// show the path as written; two files are equal when their paths are, and a file
+/// is a dict key.
+#[test]
+fn fs_file_is_a_file_value() -> TestResult {
+    let fixture = Fixture::new()?;
+    let task = fixture.block(
+        "a = fs.file(\"dir/a.txt\")\nprint(type(a), a.path, str(a), repr(a))\nprint(a == \
+         fs.file(\"dir/a.txt\"), a == fs.file(\"b\"), a == \"dir/a.txt\")\nkeys = {a: 1, \
+         fs.file(\"b\"): 2}\nprint(keys[fs.file(\"dir/a.txt\")], keys[fs.file(\"b\")], \
+         len(keys), dir(a))\nprint(json.encode([a]))\n",
+    )?;
+    let (result, printed) = run(task, &FakeExecutor::new())?;
+    result?;
+    assert_eq!(printed, [
+        "build-it: file dir/a.txt dir/a.txt fs.file(\"dir/a.txt\")",
+        "build-it: True False False",
+        "build-it: 1 2 2 [\"path\"]",
+        "build-it: [\"dir/a.txt\"]",
+    ]);
+    Ok(())
+}
+
+/// `fs.file()` with no argument, two arguments or a path that is not a string fails
+/// the task with a message that names `fs.file()`.
+#[test]
+fn invalid_fs_file_calls_fail_the_task() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        ("fs.file()\n", "fs.file() takes one path, not 0 arguments"),
+        (
+            "fs.file(\"a\", \"b\")\n",
+            "fs.file() takes one path, not 2 arguments",
+        ),
+        (
+            "fs.file(1)\n",
+            "fs.file(): the path must be a string, not int",
+        ),
+    ] {
+        let message = program_message(run(fixture.block(source)?, &FakeExecutor::new())?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+    Ok(())
+}
+
+/// `fs.file()` works in a module while it loads, and a file whose path does not
+/// exist is created without recording any access.
+#[test]
+fn fs_file_works_in_modules_and_records_no_access() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("lib.star", "INPUT = fs.file(\"input.txt\")\n")?;
+    let task = fixture.block("load(\"lib.star\", \"INPUT\")\nprint(INPUT.path)\n")?;
+    let (result, printed) = run(task, &FakeExecutor::new())?;
+    result?;
+    assert_eq!(printed, ["build-it: input.txt"]);
+
+    let task = fixture.block("print(fs.file(\"missing\"))\n")?;
+    let printed = Printed::default();
+    let load = TaskProgram::load(task, &printed);
+    assert!(load.accesses.is_empty(), "{:?}", load.accesses);
+    let run = load
+        .program?
+        .run(&BTreeMap::new(), &FakeExecutor::new(), &printed);
+    run.result?;
+    assert_eq!(printed.lines(), ["build-it: missing"]);
+    assert!(run.accesses.is_empty(), "{:?}", run.accesses);
+    Ok(())
+}

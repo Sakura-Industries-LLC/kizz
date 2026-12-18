@@ -1249,6 +1249,34 @@ for manifest in fs.glob("services/*/package.json"):
     print(manifest)
 ```
 
+### `fs.file()`
+
+`fs.file(path)` returns a [`file`](#the-file-type) value for a path.
+
+* Parameters: `path`, a string, given positionally.
+* Returns: a `file` whose `path` is `path`, as written.
+* Tracks: nothing: the path is not read or checked, and it need not exist.
+* Side effects: none.
+* Errors: no argument, more than one argument, and a path that is not a string.
+
+```starlark
+source = fs.file("data/input.txt")
+print(source.path)
+```
+
+### The `file` type
+
+A `file` names a file by its path, so that a parameter can tell a path from text.
+`fs.file()` creates one.
+
+* `path` is the path as written, relative to the task directory unless absolute, like every `fs` path.
+* `str()` gives the path, and `repr()` gives `fs.file("...")`.
+* Two `file` values are equal when their paths are, and a `file` can be a dict key.
+  A `file` never equals a string.
+* `json.encode()` and `fs.write_json()` write a `file` as its path, a string.
+* A `file` stands for its path where a parameter's entry says that it accepts one.
+* A `file` exists only while its task runs, and is never stored.
+
 ## `task`
 
 Describes the running task.

@@ -88,7 +88,7 @@ use kizz_trace::{
 use starlark::{
     PrintHandler,
     any::ProvidesStaticType,
-    collections::SmallMap,
+    collections::{SmallMap, StarlarkHasher},
     docs::{DocFunction, DocItem, DocMember},
     environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module},
     eval::{Evaluator, FileLoader},
@@ -105,6 +105,7 @@ use starlark::{
         list_or_tuple::UnpackListOrTuple,
         none::{NoneOr, NoneType},
         starlark_value,
+        string::StarlarkStr,
         structs::AllocStruct,
         tuple::{TupleRef, UnpackTuple},
     },
@@ -822,6 +823,16 @@ enum RunError {
     /// because a result exists only while its program runs.
     #[error("a fetch() result exists only while its program runs, so it cannot be stored")]
     FetchResultNotStored,
+    /// `fs.file()` was not given exactly one argument.
+    #[error("fs.file() takes one path, not {0} arguments")]
+    FileArguments(usize),
+    /// The argument of `fs.file()` was not a string.
+    #[error("fs.file(): the path must be a string, not {0}")]
+    FilePath(String),
+    /// A `file` value was to be stored as a frozen value, which never happens,
+    /// because a `file` exists only while its program runs.
+    #[error("a file value exists only while its program runs, so it cannot be stored")]
+    FileNotStored,
 }
 
 /// The state of the task whose program is being evaluated, reached by `run()`
@@ -1790,6 +1801,120 @@ impl<'v> StarlarkValue<'v> for FetchResult {
     }
 }
 
+/// The value `fs.file()` returns, of the Starlark type `file`: a path relative to
+/// the task directory, as written. Creating one records no access, and the path
+/// need not exist.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, ProvidesStaticType, Allocative)]
+struct FileValue {
+    /// The path, as the program wrote it.
+    path: String,
+}
+
+/// `str()` gives the path.
+impl fmt::Display for FileValue {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(&self.path)
+    }
+}
+
+impl<'v> AllocValue<'v> for FileValue {
+    fn alloc_value(
+        self,
+        heap: Heap<'v>,
+    ) -> Value<'v> {
+        heap.alloc_simple(self)
+    }
+}
+
+/// The JSON encoding of `json.encode` and `fs.write_json`: the path, a string.
+impl serde::Serialize for FileValue {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.path)
+    }
+}
+
+/// A `file` exists only while its program runs and is never stored as a frozen
+/// value, so this storage, which is not JSON, refuses it.
+impl StarlarkSerialize for FileValue {
+    fn starlark_serialize(
+        &self,
+        _ctx: &mut dyn StarlarkSerializeContext,
+    ) -> starlark::Result<()> {
+        Err(starlark::Error::new_other(RunError::FileNotStored))
+    }
+}
+
+/// A `file` is never stored, so it is never read back from storage either.
+impl StarlarkDeserialize for FileValue {
+    fn starlark_deserialize(
+        _ctx: &mut dyn StarlarkDeserializeContext<'_>
+    ) -> starlark::Result<Self> {
+        Err(starlark::Error::new_other(RunError::FileNotStored))
+    }
+}
+
+#[starlark_value(type = "file")]
+impl<'v> StarlarkValue<'v> for FileValue {
+    fn collect_repr(
+        &self,
+        collector: &mut String,
+    ) {
+        collector.push_str("fs.file(");
+        collector.push_str(&StarlarkStr::repr(&self.path));
+        collector.push(')');
+    }
+
+    fn collect_str(
+        &self,
+        collector: &mut String,
+    ) {
+        collector.push_str(&self.path);
+    }
+
+    fn get_attr(
+        &self,
+        attribute: &str,
+        heap: Heap<'v>,
+    ) -> Option<Value<'v>> {
+        (attribute == "path").then(|| heap.alloc(self.path.as_str()))
+    }
+
+    fn has_attr(
+        &self,
+        attribute: &str,
+        _heap: Heap<'v>,
+    ) -> bool {
+        attribute == "path"
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        vec!["path".to_owned()]
+    }
+
+    fn equals(
+        &self,
+        other: Value<'v>,
+    ) -> starlark::Result<bool> {
+        Ok(other
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other))
+    }
+
+    fn write_hash(
+        &self,
+        hasher: &mut StarlarkHasher,
+    ) -> starlark::Result<()> {
+        std::hash::Hash::hash(&self.path, hasher);
+        Ok(())
+    }
+}
+
 /// Check that `name` and `value` can be a variable of an environment: a name that
 /// is not empty and holds no `=`, and neither holding a NUL character.
 fn check_variable(
@@ -2742,6 +2867,25 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
                 }
             })
         })
+    }
+
+    /// A `file` value for `path`, relative to the task directory. It records no
+    /// access, and the path need not exist.
+    fn file<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let [path] = args.items.as_slice() else {
+            return Err(starlark::Error::new_other(RunError::FileArguments(
+                args.items.len(),
+            )));
+        };
+        let path = path.unpack_str().ok_or_else(|| {
+            starlark::Error::new_other(RunError::FilePath(path.get_type().to_owned()))
+        })?;
+        Ok(eval.heap().alloc(FileValue {
+            path: path.to_owned(),
+        }))
     }
 }
 
@@ -4435,6 +4579,7 @@ mod names_tests {
         let members: Vec<String> = names.members.iter().map(ProgramName::written).collect();
         assert!(members.contains(&"env.inherit()".to_owned()), "{members:?}");
         assert!(members.contains(&"task.args".to_owned()), "{members:?}");
+        assert!(members.contains(&"fs.file()".to_owned()), "{members:?}");
         assert_eq!(names.run_parameters, [
             "argv",
             "stdin",
