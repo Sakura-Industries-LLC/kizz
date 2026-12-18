@@ -40,6 +40,25 @@ const SHELLS: [&str; 8] = ["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "f
 /// The shells that `busybox` runs as its first argument.
 const BUSYBOX_SHELLS: [&str; 2] = ["sh", "ash"];
 
+/// The section of the recommended usage that shows the steps that replace an
+/// inline shell script; the error for an inline shell without a reason points
+/// to it.
+pub const INLINE_SHELL_URL: &str = "https://sakura-industries-llc.github.io/kizz/guide/recommended-usage/#prefer-steps-to-inline-shell-scripts";
+
+/// What the error for an inline shell without `inline_shell_reason` says after
+/// it names the shell and how the script is given.
+pub const INLINE_SHELL_ADVICE: &str = "kizz steps replace inline shell scripts: one `run()` for \
+     each command, `stdin=` or files under `tmp/` in place of pipes and `>`, `cwd=` \
+     and `env=` in place of `cd` and `export`, and Starlark for conditions and loops, so that \
+     each step is cached and explained on its own. Rewrite this call as such steps; see";
+
+/// The end of the error for an inline shell without `inline_shell_reason`, after
+/// the URL.
+pub const INLINE_SHELL_REASON_ADVICE: &str = "Add `inline_shell_reason=\"...\"` (at least 20 \
+     characters, saying why) to this `run()` only if the step cannot be expressed with those \
+     alternatives, or if expressing it that way would be clearly worse, such as when the shell \
+     itself is what a test checks.";
+
 /// A shell given an inline script, as [`inline_shell`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineShell {
@@ -421,5 +440,20 @@ mod tests {
             found.map(|shell| shell.to_string()),
             Some("`bash` with an inline script given with `-c`".to_owned()),
         );
+    }
+
+    /// The advice of the error names the keyword, its minimum and the URL's page and
+    /// anchor of the recommended usage.
+    #[test]
+    fn the_advice_names_the_keyword_and_the_section() {
+        assert!(INLINE_SHELL_URL.starts_with("https://"));
+        assert!(
+            INLINE_SHELL_URL
+                .ends_with("/guide/recommended-usage/#prefer-steps-to-inline-shell-scripts")
+        );
+        assert!(INLINE_SHELL_ADVICE.ends_with("see"));
+        assert!(INLINE_SHELL_REASON_ADVICE.contains("inline_shell_reason=\"...\""));
+        assert!(INLINE_SHELL_REASON_ADVICE.contains("at least 20"));
+        assert!(INLINE_SHELL_REASON_ADVICE.contains("only if"));
     }
 }

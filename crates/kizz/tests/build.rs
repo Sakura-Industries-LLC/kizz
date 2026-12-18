@@ -4054,6 +4054,97 @@ fn a_failure_without_a_command_shows_the_starlark_error() -> TestResult {
     Ok(())
 }
 
+/// A task with an inline shell and no `inline_shell_reason` fails at the call,
+/// with the Starlark error block and the source line; its command never runs and
+/// no step is recorded.
+#[test]
+fn an_inline_shell_without_a_reason_fails_the_task_before_it_runs() -> TestResult {
+    let source = "run(\"sh\", \"-c\", \"echo made > out.txt\")";
+    let (project, failed) = failing_build(source)?;
+    let mut expected = lines(&[
+        &task("Show", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Show  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        &format!(
+            "run(): this call runs `sh` with an inline script given with `-c` and gives no \
+             inline_shell_reason. {} {}. {}",
+            kizz_core::shell::INLINE_SHELL_ADVICE,
+            kizz_core::shell::INLINE_SHELL_URL,
+            kizz_core::shell::INLINE_SHELL_REASON_ADVICE,
+        ),
+        5,
+        source,
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&failed), owned_text(&expected));
+    assert!(!project.root.join("out.txt").exists(), "the command ran");
+    assert_eq!(project.step_records()?, []);
+    Ok(())
+}
+
+/// The check looks only at the `run()` call: a script file whose commands run
+/// `sh -c` runs without a reason, as a traced build tool's recipe would.
+#[test]
+fn a_script_file_that_runs_sh_c_needs_no_reason() -> TestResult {
+    let project = Project::new()?;
+    project.write("build.sh", "sh -c 'echo made > out.txt'\n")?;
+    project.kizz_md("", &[("Make", "run(\"sh\", \"build.sh\", expect = [0])")])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "made\n");
+    Ok(())
+}
+
+/// After a build, `kizz why --inline-shell-reasons` lists the inline shell that
+/// gave a reason, and not a call that is no inline shell, whose reason is ignored
+/// and not stored.
+#[test]
+fn only_inline_shell_reasons_are_stored_and_listed() -> TestResult {
+    let project = Project::new()?;
+    let reason = "build test: the shell script is the step under test";
+    project.kizz_md("", &[
+        (
+            "Shell",
+            &format!(
+                "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"{reason}\")"
+            ),
+        ),
+        (
+            "Plain",
+            "run(\"true\", inline_shell_reason = \"a reason that this call does not need\")",
+        ),
+    ])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let reasons: Vec<Option<String>> = project
+        .step_records()?
+        .into_iter()
+        .map(|record| record.spec.inline_shell_reason)
+        .collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert_eq!(
+        reasons.iter().flatten().collect::<Vec<_>>(),
+        [reason],
+        "{reasons:?}"
+    );
+    let listed = project.run("", &["why", "--inline-shell-reasons"])?;
+    assert_eq!(listed.status, Some(0), "{listed:?}");
+    assert!(
+        listed.stdout.starts_with(
+            "In the most recent build under `.`, 1 step gave an inline shell reason.\n"
+        ),
+        "{listed:?}"
+    );
+    assert!(listed.stdout.contains("task `Shell`, step 1"), "{listed:?}");
+    assert!(
+        listed.stdout.contains(&format!("  reason: {reason}\n")),
+        "{listed:?}"
+    );
+    assert!(!listed.stdout.contains("Plain"), "{listed:?}");
+    Ok(())
+}
+
 /// The program of a task that looks for each of `paths`, which do not exist, with
 /// `fs.exists()`, then fails with `fail("missing")`.
 fn looks_for(paths: &[&str]) -> String {

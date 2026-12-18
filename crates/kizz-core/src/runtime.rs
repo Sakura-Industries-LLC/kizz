@@ -121,6 +121,7 @@ use crate::{
     files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
     mirror::{self, TreeMatch},
     network::{NetworkPolicy, NetworkRule, RuleError},
+    shell::{self, InlineShell},
     sockets::{SocketPattern, SocketPatternError, SocketsPolicy},
     step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin},
     tasks::Task,
@@ -786,6 +787,14 @@ enum RunError {
         min = MIN_INLINE_SHELL_REASON
     )]
     InlineShellReasonTooShort(usize),
+    /// A shell runs an inline script, and the call gave no `inline_shell_reason`.
+    #[error(
+        "run(): this call runs {0} and gives no inline_shell_reason. {advice} {url}. {reason}",
+        advice = shell::INLINE_SHELL_ADVICE,
+        url = shell::INLINE_SHELL_URL,
+        reason = shell::INLINE_SHELL_REASON_ADVICE
+    )]
+    InlineShell(InlineShell),
     /// The executor could not run the step.
     #[error("run(): {0}")]
     Step(#[from] StepError),
@@ -2216,7 +2225,8 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// standard input and records as an input that the command read.
     /// `inline_shell_reason` says why a shell runs an inline script; it is at
     /// least 20 characters after trimming, stored with the step, and not part of
-    /// the step key.
+    /// the step key. A shell given an inline script without it fails the task
+    /// before anything runs; on any other call it is accepted and not stored.
     #[expect(
         clippy::too_many_arguments,
         reason = "run() takes every parameter that \"Running commands\" lists, as Starlark \
@@ -2302,6 +2312,15 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             .map(inline_shell_reason_text)
             .transpose()
             .map_err(starlark::Error::new_other)?;
+        // The inline-shell check (Q18, Q19): a shell given an inline script needs a
+        // reason; a reason on any other call is accepted and not kept.
+        let inline_shell_reason = match shell::inline_shell(&argv, &stdin) {
+            Some(found) if inline_shell_reason.is_none() => {
+                return Err(starlark::Error::new_other(RunError::InlineShell(found)));
+            },
+            Some(_) => inline_shell_reason,
+            None => None,
+        };
         let mut step_env = cells::cloned(&state.env);
         if let NoneOr::Other(entries) = env {
             for (name, value) in entries.entries {

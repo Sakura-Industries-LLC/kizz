@@ -484,7 +484,8 @@ fn a_stdin_of_another_type_fails_with_the_accepted_kinds() -> TestResult {
 }
 
 /// An `inline_shell_reason` of 20 characters after trimming is accepted and
-/// reaches the step trimmed; no reason, or `None`, gives none.
+/// reaches the step of an inline shell trimmed; no reason, `None`, or a reason on
+/// a call that is not an inline shell gives none.
 #[test]
 fn an_inline_shell_reason_of_twenty_characters_reaches_the_step_trimmed() -> TestResult {
     let fixture = Fixture::new()?;
@@ -492,7 +493,8 @@ fn an_inline_shell_reason_of_twenty_characters_reaches_the_step_trimmed() -> Tes
     let task = fixture.block(
         "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"  twenty characters!!!\\n\")\n\
          run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} \
-         fifteen more c\")\nrun(\"true\")\nrun(\"true\", inline_shell_reason = None)\n",
+         fifteen more c\")\nrun(\"true\")\nrun(\"true\", inline_shell_reason = None)\n\
+         run(\"true\", inline_shell_reason = \"a reason that is not needed\")\n",
     )?;
     let (result, _) = run(task, &executor)?;
     result?;
@@ -504,6 +506,7 @@ fn an_inline_shell_reason_of_twenty_characters_reaches_the_step_trimmed() -> Tes
     assert_eq!(given, [
         Some("twenty characters!!!".to_owned()),
         Some("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} fifteen more c".to_owned()),
+        None,
         None,
         None,
     ]);
@@ -553,6 +556,116 @@ fn a_short_or_mistyped_inline_shell_reason_fails() -> TestResult {
         }
         assert!(executor.steps().is_empty(), "{source}");
     }
+    Ok(())
+}
+
+/// A shell given an inline script without `inline_shell_reason` fails the task at
+/// the call, with the shell, how the script was given, the section's URL, the
+/// keyword and the location; the executor receives no step. `interactive` and
+/// `untraced` calls are checked too.
+#[test]
+fn an_inline_shell_without_a_reason_fails_before_anything_runs() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, shell, how) in [
+        ("x = 1\nrun(\"sh\", \"-c\", \"true\")\n", "`sh`", "`-c`"),
+        (
+            "x = 1\nrun(\"sh\", stdin = \"echo hi\")\n",
+            "`sh`",
+            "no script file",
+        ),
+        (
+            "x = 1\nrun(\"/bin/bash\", \"-s\", stdin = \"echo hi\")\n",
+            "`bash`",
+            "`-s`",
+        ),
+        (
+            "x = 1\nrun(\"bash\", \"-ec\", \"true\", untraced = True)\n",
+            "`bash`",
+            "`-c`",
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        for part in [
+            shell,
+            how,
+            kizz_core::shell::INLINE_SHELL_URL,
+            "inline_shell_reason=",
+            // The call is on the second line of the block, line 5 of `kizz.md`.
+            "kizz.md:5",
+        ] {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+        assert_eq!(executor.steps(), [], "{source}");
+    }
+    let executor = FakeExecutor::new();
+    let task = fixture.task(
+        "# Shell\n\n```starlark shell interactive\nrun(\"zsh\", \"-c\", \"true\", interactive = \
+         True)\n```\n",
+    )?;
+    let message = program_message(run(task, &executor)?.0)?;
+    assert!(
+        message.contains(kizz_core::shell::INLINE_SHELL_URL),
+        "{message}"
+    );
+    assert!(message.contains("kizz.md:4"), "the location in {message}");
+    assert_eq!(executor.steps(), []);
+    Ok(())
+}
+
+/// A shell with a reason, a shell that runs a script file, and a shell whose
+/// `stdin` is a file reach the executor; only the first keeps a reason.
+#[test]
+fn a_shell_with_a_reason_or_a_script_file_runs() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("script.sh", "echo hi\n")?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"12345678901234567890\")\n\
+         run(\"sh\", \"script.sh\")\nrun(\"sh\", stdin = fs.file(\"script.sh\"))\n\
+         run(\"sh\", \"-s\", stdin = fs.file(\"script.sh\"))\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let steps = executor.steps();
+    assert_eq!(steps.len(), 4);
+    let reasons: Vec<Option<String>> = steps
+        .into_iter()
+        .map(|step| step.inline_shell_reason)
+        .collect();
+    assert_eq!(reasons, [
+        Some("12345678901234567890".to_owned()),
+        None,
+        None,
+        None,
+    ]);
+    Ok(())
+}
+
+/// The URL constant ends with the anchor of the heading of
+/// `docs/content/guide/recommended-usage.md` that it names.
+#[test]
+fn the_inline_shell_url_names_a_heading_of_the_recommended_usage() -> TestResult {
+    let guide = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/guide/recommended-usage.md"),
+    )?;
+    let url = kizz_core::shell::INLINE_SHELL_URL;
+    let (page, anchor) = url.split_once('#').ok_or("no anchor in the URL")?;
+    assert!(page.ends_with("/guide/recommended-usage/"), "{url}");
+    let found = guide
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .any(|heading| {
+            let slug: String = heading
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+                .map(|c| if c == ' ' { '-' } else { c })
+                .collect();
+            slug == anchor
+        });
+    assert!(found, "no heading with the anchor {anchor:?}");
+    assert!(guide.contains("\n## Prefer steps to inline shell scripts\n"));
     Ok(())
 }
 

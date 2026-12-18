@@ -143,6 +143,8 @@ Each is a string, or a list or tuple whose elements are strings, lists or tuples
 * What it does: kizz runs the program directly, without a shell, with these arguments.
   For what a shell would do, such as pipes, chain steps instead,
   as [Prefer steps to inline shell scripts](@/guide/recommended-usage.md#prefer-steps-to-inline-shell-scripts) describes.
+  A shell given an inline script, such as `run("sh", "-c", "...")`,
+  fails the task unless the call gives [`inline_shell_reason`](@/reference/starlark.md#inline-shell-reason).
   The program is looked up as [Program lookup](@/reference/starlark.md#program-lookup) describes.
 * Step key: part of it, word by word, as the expanded strings, so a changed argument gives another step key.
   Forms that expand to the same strings are the same step:
@@ -859,19 +861,40 @@ Why the step runs a shell with an inline script, such as `run("sh", "-c", "...")
 * Type and default: `None`, the default, or a string of at least 20 characters after trimming white space.
   A shorter string, an empty one or one of only white space fails the task with a message that gives the minimum and the length;
   a value of another type fails it with the type named.
+
 * What it does: records the reason with the step, trimmed.
   It is required for a shell with an inline script; give it only when the step cannot be expressed as plain commands,
   chained through files or `stdin`, or when doing so is worse
   ([Prefer steps to inline shell scripts](@/guide/recommended-usage.md#prefer-steps-to-inline-shell-scripts)).
+  Given on a call that is not a shell with an inline script, it is accepted and ignored: not stored and not listed,
+  so that a helper can pass it through.
   [`kizz why`](@/reference/command-line.md#kizz-why) shows it under the step's command,
   `kizz build --verbose` and `kizz run --verbose` print it under the step's line when the step runs,
   and [`kizz why --inline-shell-reasons`](@/reference/command-line.md#inline-shell-reasons) lists every step that gave one,
   for review.
+  The check looks at the expanded arguments and `stdin` of each `run()` call, `interactive` and `untraced` ones included,
+  before anything runs or is looked up.
+  The program is a shell, `sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`, `ash` or `fish` at any path, or `busybox sh` or `busybox ash`,
+  also after a leading `env` with its options and `NAME=value` arguments.
+  Its script is inline when it is given with `-c`
+  (alone or in a group such as `-ec`; for `fish` also `--command`, `-C` and `--init-command`),
+  or when `stdin` is text or bytes and the shell has `-s` or no script operand.
+  A shell that runs a script file, or reads a `file` on `stdin`, is not checked, and neither is what a command starts,
+  such as a `make` recipe that runs `sh -c`.
+  The check is best-effort: it catches the common cases and is not foolproof.
+  Without a reason, such a call fails the task with the location of the call, starts no command and stores no record:
+
+  ```text
+  error: run(): this call runs `sh` with an inline script given with `-c` and gives no inline_shell_reason. kizz steps replace inline shell scripts: one `run()` for each command, `stdin=` or files under `tmp/` in place of pipes and `>`, `cwd=` and `env=` in place of `cd` and `export`, and Starlark for conditions and loops, so that each step is cached and explained on its own. Rewrite this call as such steps; see https://sakura-industries-llc.github.io/kizz/guide/recommended-usage/#prefer-steps-to-inline-shell-scripts. Add `inline_shell_reason="..."` (at least 20 characters, saying why) to this `run()` only if the step cannot be expressed with those alternatives, or if expressing it that way would be clearly worse, such as when the shell itself is what a test checks.
+  ```
+
 * Step key: not part of it, so changing only the reason does not run the step again by itself.
   A reason written as a literal in the task program still changes the task program's hash,
   so its step runs again and its record holds the new reason.
   A reason computed from a value outside the program, such as an environment variable, can be stale in a cached record.
+
 * Tracks: nothing; the step record keeps the reason.
+
 * Side effects: none of its own.
 
 ### Program lookup
@@ -896,6 +919,8 @@ These fail the task at the `run()` call, with a Starlark error and the stack:
 * a positional argument, or a value inside one, that is neither a string nor a list or tuple, a list or tuple that contains itself,
   or arguments that expand to more than 1,000,000 values, each with the message that [`argv`](@/reference/starlark.md#argv) gives;
 * a call without a program, an invalid `capture`, or an unknown `machine` part;
+* a shell with an inline script and no [`inline_shell_reason`](@/reference/starlark.md#inline-shell-reason),
+  or a reason shorter than 20 characters;
 * an invalid `ignore` or `track` pattern;
 * a bare program name without `PATH`;
 * a tracer failure;
