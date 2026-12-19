@@ -80,7 +80,7 @@ impl Cli {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
         let records_only = matches!(self.command, Command::Build { json: true, .. });
-        let completions = matches!(self.command, Command::Completions { .. });
+        let plain_text = matches!(self.command, Command::Completions { .. } | Command::Skill);
         if records_only {
             ui::records_only();
         }
@@ -89,7 +89,7 @@ impl Cli {
             && !self.no_banner
             && !execute
             && !records_only
-            && !completions
+            && !plain_text
             && ui::stdout_is_terminal()
         {
             ui::print_banner();
@@ -169,6 +169,7 @@ impl Cli {
                 })
             },
             Command::Completions { shell } => emit_completions(shell),
+            Command::Skill => crate::skill::run(),
             Command::Graph => stub("graph", "Show the learned task graph.", None),
             Command::Image => stub("image", "Build container images.", None),
         }
@@ -208,6 +209,7 @@ fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
         | Command::List { .. }
         | Command::Cache(_)
         | Command::Completions { .. }
+        | Command::Skill
         | Command::Graph
         | Command::Image => return Ok(None),
     };
@@ -354,6 +356,7 @@ fn build(
         | Command::Graph
         | Command::Run { .. }
         | Command::Completions { .. }
+        | Command::Skill
         | Command::Image => ExitCode::from(USAGE_ERROR),
     }
 }
@@ -672,6 +675,10 @@ pub enum Command {
         #[bpaf(external(completion_shell))]
         shell: complete::Shell,
     },
+
+    /// Print the agent skill for kizz, a guide to writing `kizz.md` and using kizz.
+    #[bpaf(command)]
+    Skill,
 
     /// Show the learned task graph (not implemented yet).
     #[bpaf(command, hide)]

@@ -220,6 +220,7 @@ fpath
 fprog
 freeaddrinfo
 fremovexattr
+frontmatter
 frsize
 fsconfig
 fsetxattr

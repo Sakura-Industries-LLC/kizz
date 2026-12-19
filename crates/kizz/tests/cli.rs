@@ -85,6 +85,7 @@ fn help_lists_every_subcommand() {
         "cache",
         "execute",
         "completions",
+        "skill",
     ] {
         assert!(
             run.stdout
@@ -252,6 +253,7 @@ fn command_line_errors_exit_with_status_2() {
         &["cache", "optimize", "extra"][..],
         &["cache", "optimize", "--all"][..],
         &["graph", "extra"][..],
+        &["skill", "extra"][..],
     ] {
         let run = kizz(args).unwrap();
         assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
@@ -345,6 +347,26 @@ fn why_help_and_completion_know_the_inline_shell_reasons_option() {
     let completion = kizz(&["--bpaf-complete-rev=1", "why", "--inline"]).unwrap();
     assert!(
         completion.stdout.contains("--inline-shell-reasons"),
+        "{completion:?}"
+    );
+}
+
+/// `kizz skill --help` shows the summary of `kizz skill` and exits with 0, and the
+/// completion of `kizz sk` offers `skill`.
+#[test]
+fn skill_help_and_completion() {
+    let help = kizz(&["skill", "--help"]).unwrap();
+    assert_eq!(help.status, Some(0), "{help:?}");
+    assert!(
+        help.stdout.contains("Print the agent skill for kizz"),
+        "{help:?}"
+    );
+    let completion = kizz(&["--bpaf-complete-rev=1", "sk"]).unwrap();
+    assert!(
+        completion
+            .stdout
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("skill")),
         "{completion:?}"
     );
 }
