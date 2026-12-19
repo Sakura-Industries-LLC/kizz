@@ -14,7 +14,7 @@ and lets you carve out only what should be ignored.
 Build tasks live as fenced `starlark` blocks inside `kizz.md` Markdown files—so your build definitions
 and your project documentation are the same file.
 
-![A kizz build, the same build cached, kizz why and kizz execute](https://sakura-industries-llc.github.io/kizz/demo/kizz-demo.svg)
+![A kizz build, the same build cached, kizz why and kizz execute](docs/static/demo/kizz-demo.svg)
 
 ## Quick example
 
@@ -97,6 +97,22 @@ kizz completions zsh > "${fpath[1]}/_kizz"
 
 # Fish
 kizz completions fish > ~/.config/fish/completions/kizz.fish
+```
+
+### Install the agent skill
+
+A project that uses kizz should install the agent skill, so that AI agents working in it know how to use kizz.
+The installed file is a small stub that tells the agent to run `kizz skill`:
+
+```sh
+# Install the stub into the project's skills directory
+kizz skill --install .agents/skills
+
+# Print the full, current guide
+kizz skill
+
+# Or write a frozen copy that you can edit
+kizz skill > path/SKILL.md
 ```
 
 ## Inspect any command with `kizz execute`

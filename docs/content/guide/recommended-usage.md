@@ -194,6 +194,8 @@ Kizz is designed to give agents fast, complete feedback without flooding their c
 * `print(..., debug=True)` writes directly to stderr without polluting stdout or JSON records.
 * A `run()` of a shell with an inline script fails unless it gives `inline_shell_reason`;
   [prefer steps to inline shell scripts](#prefer-steps-to-inline-shell-scripts).
+* [`kizz skill`](@/reference/command-line.md#kizz-skill) prints a guide for agents, the [agent skill](@/skill/_index.md),
+  and `kizz skill --install <dir>` installs a stub of it into the agent's skills directory, such as `.agents/skills`.
 
 ## How kizz compares to other tools
 
@@ -217,3 +219,15 @@ Kizz is designed to give agents fast, complete feedback without flooding their c
   each build works on its own clone of it and holds the cache lock only for moments, so the jobs do not wait for each other
   ([the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
   Give each job its own worktree, though: two builds in one worktree at the same time overwrite each other's files.
+* **Prefer several small tasks to one large one**:
+  kizz [learns the order](@/guide/kizz-md.md#execution-order-passes-and-failure-handling) between tasks from what each reads of what
+  another wrote, and [parallel builds](@/guide/planned.md#kizz-build-parallel), which are planned, will run independent tasks at
+  once, while the `run()` calls of one task always run in order.
+  Split a target into several tasks unless its steps must stay in sequence.
+* **Put each `kizz.md` close to what it builds**, one for each directory or component, instead of one master file:
+  kizz [discovers](@/guide/kizz-md.md#discovery) every `kizz.md` in the current directory and below,
+  and a build started in a directory builds only that tree.
+* **Use the [standard library](@/stdlib/_index.md)** where it covers the job, not only for its ignore and network lists:
+  `load()` its modules by path or as a [remote module](@/reference/starlark.md#remote-modules) pinned with `?ref=`.
+* **Share the logic of common tasks** as Starlark functions in a module that the tasks [`load()`](@/reference/starlark.md#load),
+  such as `build/common.star`, instead of repeating it in each task.

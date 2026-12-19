@@ -21,6 +21,7 @@ These are the commands:
 * [`kizz execute`](#kizz-execute) runs any program under the tracer and writes a report of what it touched.
 * [`kizz run`](#kizz-run) runs one runnable task by name.
 * [`kizz completions`](#kizz-completions) prints shell tab-completion scripts for bash, zsh, and fish.
+* [`kizz skill`](#kizz-skill) prints the agent skill for kizz, and `--install` writes a stub of it into a skills directory.
 * [`kizz graph`](#kizz-graph) and [`kizz image`](#kizz-image) are planned: they are parsed, but not implemented yet.
 
 Each section below gives a command's synopsis, options, positional arguments, output, exit statuses, and examples.
@@ -1937,6 +1938,77 @@ Target shell: `bash`, `zsh`, `fish`, or `elvish`.
 ### `-h`, `--help`
 
 Prints the help of `kizz completions` and exits with 0.
+
+## `kizz skill`
+
+Prints the agent skill for kizz: a short guide for AI agents to writing `kizz.md` and working with kizz,
+which the [Agent skill](@/skill/_index.md) page shows.
+
+```text
+kizz skill [--install=<dir> [--force]]
+```
+
+It needs no `kizz.md` and no cache: it never opens the cache, and it never prints the banner.
+The skill starts with its frontmatter, and names the version of the kizz that printed it.
+For a frozen or customized copy, redirect it to a file and edit that, such as `kizz skill > path/SKILL.md`.
+
+### `--install`
+
+The skills directory to install the skill into: `--install=<dir>` or `--install <dir>`.
+A relative path is relative to the current directory.
+Kizz writes a stub skill to `<dir>/kizz/SKILL.md`, and creates `<dir>` and `<dir>/kizz` when they are missing.
+The stub has the same frontmatter as the skill, and its body tells the agent to run `kizz skill` and to follow its output,
+so it holds no rules of its own and never goes stale.
+
+* A file that is already the stub, byte for byte, is left as it is, and nothing is written.
+* Any other existing path there is refused, with status 2, unless `--force` is given.
+  A path that `--force` cannot write, such as a directory, still fails with status 2.
+* The stub is written as [`--output` of `kizz execute`](#kizz-execute) writes its report: an existing file in place,
+  following a symlink, and a missing file through a new hidden file renamed to it.
+
+### `--force`
+
+Overwrites a `<dir>/kizz/SKILL.md` that is not the stub.
+It requires `--install`; without it, it is an error, with status 2.
+It is off by default.
+
+### `-h`, `--help`
+
+Prints the help of `kizz skill` and exits with 0.
+
+### Output
+
+* Without `--install`: the skill, on standard output.
+* After writing the stub: `wrote <dir>/kizz/SKILL.md`.
+* When the file is already the stub: `<dir>/kizz/SKILL.md is already the kizz skill stub`.
+
+### Exit statuses
+
+* 0 when the skill was printed, the stub was written, or the file was already the stub.
+* 2 for `--force` without `--install`, for an existing file that is not the stub without `--force`,
+  and for a directory or file that cannot be created, read or written.
+
+### Examples
+
+```sh
+kizz skill --install .agents/skills
+```
+
+```text
+wrote .agents/skills/kizz/SKILL.md
+```
+
+Run again, it finds the stub and writes nothing:
+
+```text
+.agents/skills/kizz/SKILL.md is already the kizz skill stub
+```
+
+If `.agents/skills/kizz/SKILL.md` holds a skill of your own, it refuses, with status 2:
+
+```text
+error: .agents/skills/kizz/SKILL.md exists and is not the kizz skill stub; pass --force to overwrite it
+```
 
 ## `kizz graph`
 
