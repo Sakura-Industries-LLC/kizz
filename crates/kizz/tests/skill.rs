@@ -411,3 +411,57 @@ fn the_stub_shares_the_frontmatter_and_states_no_rule() {
         "a version number: {stub}"
     );
 }
+
+/// The page of the site that `build/gen_skill_docs.py` generates starts with the
+/// Zola front matter and the generated comment, and ends with exactly what
+/// `kizz skill` prints without its frontmatter. The generator runs with
+/// `python3 -I`, an environment that holds only `PATH`, and `--out` in a
+/// temporary directory, so it writes nothing into the worktree.
+#[test]
+fn the_generated_page_ends_with_the_printed_skill_body() {
+    let run = kizz(&["skill"]);
+    assert_eq!(run.status, Some(0));
+    let printed = String::from_utf8(run.stdout).unwrap();
+    let after_open = printed
+        .strip_prefix("---\n")
+        .expect("the frontmatter is first");
+    let (_, body) = after_open
+        .split_once("\n---\n")
+        .expect("the frontmatter ends");
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/gen_skill_docs.py");
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("skill");
+    let mut command = Command::new("python3");
+    command.arg("-I").arg(&script).arg("--out").arg(&out);
+    command.env_clear().current_dir(work.path());
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let output = command.output().expect("run python3");
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        script.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(entries(&out), ["_index.md"]);
+    let page = fs::read_to_string(out.join("_index.md")).unwrap();
+    assert!(
+        page.starts_with("+++\ntitle = \"Agent skill\"\nweight = 6\n+++\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains(
+            "<!-- Generated from crates/kizz/skill/SKILL.md by build/gen_skill_docs.py. \
+             Do not edit by hand. -->"
+        ),
+        "{page}"
+    );
+    assert!(
+        page.ends_with(body),
+        "the page does not end with the skill's body:\n{page}"
+    );
+    assert!(!page.contains(VERSION_PLACEHOLDER), "{page}");
+}

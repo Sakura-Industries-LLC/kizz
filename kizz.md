@@ -204,7 +204,7 @@ cargo_fmt(check="fix" not in task.selected, toolchain="nightly")
 ## Starlark formatting
 
 Ruff recursively discovers `*.star` through [ruff.toml](ruff.toml), including `build/` and `stdlib/`.
-It excludes `target/`, `vendor/`, and the generated `.rumdl_cache/`, `docs/content/stdlib/`, `docs/public/`,
+It excludes `target/`, `vendor/`, and the generated `.rumdl_cache/`, `docs/content/stdlib/`, `docs/content/skill/`, `docs/public/`,
 `docs/static/diagrams/`, and `docs/static/rustdoc/` directories;
 rumdl and cspell exclude the same generated paths in [.rumdl.toml](.rumdl.toml) and [cspell.json](cspell.json)
 so tree scans never race with another task's output.
@@ -348,6 +348,16 @@ load("build/docs.star", "build_stdlib_docs")
 build_stdlib_docs()
 ```
 
+## Build the agent skill page
+
+[build/gen_skill_docs.py](build/gen_skill_docs.py) renders the agent skill that `kizz skill` prints,
+from `crates/kizz/skill/SKILL.md` and the version in `crates/kizz/Cargo.toml`, into `docs/content/skill/`.
+
+```starlark skill-docs tags=[docs,ci]
+load("build/docs.star", "build_skill_docs")
+build_skill_docs()
+```
+
 ## Render documentation diagrams
 
 [build/diagrams.star](build/diagrams.star) compiles every Typst diagram under `docs/diagrams/`
@@ -370,8 +380,8 @@ run(mise_tool("cspell"), "lint", "--config", "cspell.json", "--no-progress", "."
 ## Build the documentation site
 
 Zola builds the site into the ignored `docs/public/` directory and validates all internal links.
-It includes the generated Standard library appendix (`docs/content/stdlib/`), Typst diagrams (`docs/static/diagrams/`),
-and workspace Rustdoc (`docs/static/rustdoc/`).
+It includes the generated Standard library appendix (`docs/content/stdlib/`), the agent skill page (`docs/content/skill/`),
+Typst diagrams (`docs/static/diagrams/`), and workspace Rustdoc (`docs/static/rustdoc/`).
 GitHub sets `ZOLA_BASE_URL` to the Pages URL for release builds; local builds default to [docs/config.toml](docs/config.toml).
 
 ```starlark site tags=[docs,ci]

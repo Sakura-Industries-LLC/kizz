@@ -33,6 +33,7 @@
         "docs/static/demo/**",
         "docs/static/asciinema-player/**",
         "docs/content/stdlib/**",
+        "docs/content/skill/**",
         "target/**",
         "Cargo.lock",
         "vendor/**"
