@@ -94,13 +94,11 @@ impl fmt::Display for LockError {
         &self,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        let tenths = self.waited.as_millis().checked_div(100).unwrap_or_default();
+        let (seconds, tenth) = rounded_up_tenths(self.waited);
         write!(
             f,
-            "could not lock {}: it stayed locked for {}.{} seconds",
+            "could not lock {}: it stayed locked for {seconds}.{tenth} seconds",
             self.what,
-            tenths.checked_div(10).unwrap_or_default(),
-            tenths.checked_rem(10).unwrap_or_default(),
         )
     }
 }
@@ -213,10 +211,10 @@ impl fmt::Display for StartError {
         &self,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        let tenths = self.waited.as_millis().checked_div(100).unwrap_or_default();
+        let (seconds, tenth) = rounded_up_tenths(self.waited);
         write!(
             f,
-            "could not start {} after {} {} in {}.{} seconds: {}",
+            "could not start {} after {} {} in {seconds}.{tenth} seconds: {}",
             self.what,
             self.attempts,
             if self.attempts == 1 {
@@ -224,11 +222,23 @@ impl fmt::Display for StartError {
             } else {
                 "attempts"
             },
-            tenths.checked_div(10).unwrap_or_default(),
-            tenths.checked_rem(10).unwrap_or_default(),
             self.error,
         )
     }
+}
+
+/// `duration` as whole seconds and tenths, rounded up to the next tenth of a
+/// second: a wait is better overstated than shown with precision it doesn't need,
+/// so 50 milliseconds shows as 0.1 seconds and only no wait at all shows as 0.0.
+fn rounded_up_tenths(duration: Duration) -> (u128, u128) {
+    let nanos = duration.as_nanos();
+    let whole = nanos.checked_div(100_000_000).unwrap_or_default();
+    let part = nanos.checked_rem(100_000_000).unwrap_or_default();
+    let tenths = whole.saturating_add(u128::from(part > 0));
+    (
+        tenths.checked_div(10).unwrap_or_default(),
+        tenths.checked_rem(10).unwrap_or_default(),
+    )
 }
 
 // The message holds the system's error, so the error has no source of its own,
@@ -740,7 +750,7 @@ mod tests {
     };
 
     use super::{
-        LOCK_PATIENCE, WAITS, lock, lock_within, spawn, spawn_scoped,
+        LOCK_PATIENCE, WAITS, lock, lock_within, rounded_up_tenths, spawn, spawn_scoped,
         testing::{Failure, fail_starts, fail_starts_named},
     };
 
@@ -756,13 +766,33 @@ mod tests {
         assert!(error.waited() >= Duration::from_millis(30), "{error:?}");
         assert!(error.waited() < LOCK_PATIENCE, "{error:?}");
         let message = error.to_string();
-        assert!(
-            message.starts_with("could not lock the test value: it stayed locked for 0."),
-            "{message}"
+        assert_eq!(
+            message,
+            format!(
+                "could not lock the test value: it stayed locked for {}.{} seconds",
+                rounded_up_tenths(error.waited()).0,
+                rounded_up_tenths(error.waited()).1,
+            )
         );
-        assert!(message.ends_with(" seconds"), "{message}");
+        assert!(!message.contains(" 0.0 seconds"), "{message}");
         drop(held);
         assert_eq!(*lock(&value, "the test value").unwrap(), 5);
+    }
+
+    /// Waits round up to the next tenth of a second; no wait at all is 0.0.
+    #[test]
+    fn waits_round_up_to_the_next_tenth_of_a_second() {
+        for (duration, shown) in [
+            (Duration::ZERO, (0, 0)),
+            (Duration::from_nanos(1), (0, 1)),
+            (Duration::from_millis(50), (0, 1)),
+            (Duration::from_millis(100), (0, 1)),
+            (Duration::from_millis(101), (0, 2)),
+            (Duration::from_millis(999), (1, 0)),
+            (Duration::from_millis(22_300), (22, 3)),
+        ] {
+            assert_eq!(rounded_up_tenths(duration), shown, "{duration:?}");
+        }
     }
 
     /// A lock that another thread holds for a moment is taken once it lets go.

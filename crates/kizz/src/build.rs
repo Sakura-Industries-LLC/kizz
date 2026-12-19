@@ -2599,6 +2599,15 @@ mod tests {
                 .starts_with("could not lock the build's warnings for repeated reasons"),
             "{error}"
         );
+        // `unreadable` prints the error to standard error, which the test harness
+        // does not capture, so say first that it is expected.
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"NOTICE: warnings_that_stay_locked_are_printed_once_and_fail_the_build: \
+              an error message about the build's warnings will print next; it is \
+              expected and not a failure\n",
+        )
+        .unwrap();
         assert!(locked.unreadable(&error), "the first error was not printed");
         assert!(!locked.unreadable(&error), "the error was printed again");
         // A task that finishes while the state is still locked meets the error
