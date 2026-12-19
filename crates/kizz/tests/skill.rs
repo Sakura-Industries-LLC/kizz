@@ -17,7 +17,12 @@
     reason = "test code: the tests assert, read files and fail on any error"
 )]
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::Path,
+    process::Command,
+};
 
 /// The placeholder that `kizz skill` replaces with its version.
 const VERSION_PLACEHOLDER: &str = "{{kizz_version}}";
@@ -176,4 +181,233 @@ fn the_skill_is_short_and_has_no_level_1_heading() {
         }
         assert!(fenced || !line.starts_with("# "), "level-1 heading: {line}");
     }
+}
+
+/// The stub that `kizz skill --install` writes, read from the repository.
+fn stub() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("skill/stub.md");
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// What one run of `kizz` in a given working directory produced.
+#[derive(Debug)]
+struct Install {
+    /// The exit code, or `None` when a signal killed the process.
+    status: Option<i32>,
+    /// Standard output.
+    stdout: String,
+    /// Standard error.
+    stderr: String,
+}
+
+/// Run the `kizz` binary with `args` in the working directory `work`, with an
+/// empty temporary cache directory.
+fn kizz_in(
+    work: &Path,
+    args: &[&str],
+) -> Install {
+    let cache = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
+        .args(args)
+        .env_clear()
+        .env("KIZZ_CACHE_DIR", cache.path())
+        .current_dir(work)
+        .output()
+        .unwrap();
+    Install {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// The names of the entries of `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `--install` with a missing directory creates it and `kizz/SKILL.md` with
+/// exactly the stub, prints `wrote` and the path, exits with 0, and leaves no
+/// temporary file.
+#[test]
+fn install_creates_the_stub_in_a_missing_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("a/skills");
+    let run = kizz_in(work.path(), &["skill", "--install", dir.to_str().unwrap()]);
+    let path = dir.join("kizz/SKILL.md");
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stdout, format!("wrote {}\n", path.display()), "{run:?}");
+    assert_eq!(run.stderr, "", "{run:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), stub());
+    assert_eq!(entries(&dir), ["kizz"]);
+    assert_eq!(entries(&dir.join("kizz")), ["SKILL.md"]);
+}
+
+/// A relative directory is relative to the working directory.
+#[test]
+fn install_resolves_a_relative_directory_against_the_working_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let run = kizz_in(work.path(), &["skill", "--install", ".agents/skills"]);
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        run.stdout, "wrote .agents/skills/kizz/SKILL.md\n",
+        "{run:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(work.path().join(".agents/skills/kizz/SKILL.md")).unwrap(),
+        stub()
+    );
+}
+
+/// A second run, with or without `--force`, finds the stub, prints the "already"
+/// line, exits with 0 and leaves the file's inode and modification time alone.
+#[test]
+fn install_leaves_an_identical_stub_untouched() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("skills");
+    let dir = dir.to_str().unwrap();
+    assert_eq!(
+        kizz_in(work.path(), &["skill", "--install", dir]).status,
+        Some(0)
+    );
+    let path = work.path().join("skills/kizz/SKILL.md");
+    let before = fs::metadata(&path).unwrap();
+    for args in [
+        &["skill", "--install", dir][..],
+        &["skill", "--install", dir, "--force"][..],
+    ] {
+        let run = kizz_in(work.path(), args);
+        assert_eq!(run.status, Some(0), "{args:?}: {run:?}");
+        assert_eq!(
+            run.stdout,
+            format!("{} is already the kizz skill stub\n", path.display()),
+            "{args:?}: {run:?}"
+        );
+        assert_eq!(run.stderr, "", "{args:?}: {run:?}");
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), before.ino(), "{args:?}");
+        assert_eq!(
+            after.modified().unwrap(),
+            before.modified().unwrap(),
+            "{args:?}"
+        );
+    }
+}
+
+/// A different file is refused without `--force`: status 2, an error that names
+/// the path and `--force`, nothing on standard output, and the file unchanged.
+/// With `--force` it holds the stub, written in place: same inode and mode.
+#[test]
+fn install_refuses_a_different_file_unless_forced() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("skills/kizz/SKILL.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "my own skill\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&path).unwrap();
+    let run = kizz_in(work.path(), &["skill", "--install", "skills"]);
+    assert_eq!(run.status, Some(2), "{run:?}");
+    assert_eq!(run.stdout, "", "{run:?}");
+    assert!(run.stderr.contains("skills/kizz/SKILL.md"), "{run:?}");
+    assert!(run.stderr.contains("--force"), "{run:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "my own skill\n");
+    let run = kizz_in(work.path(), &["skill", "--install", "skills", "--force"]);
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.stdout, "wrote skills/kizz/SKILL.md\n", "{run:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), stub());
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.mode() & 0o7777, 0o640);
+}
+
+/// Through a symbolic link, `--force` writes the link's target, and the link stays
+/// a link.
+#[test]
+fn install_force_writes_through_a_symbolic_link() {
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("target.md");
+    fs::write(&target, "other\n").unwrap();
+    let path = work.path().join("skills/kizz/SKILL.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    symlink(&target, &path).unwrap();
+    let refused = kizz_in(work.path(), &["skill", "--install", "skills"]);
+    assert_eq!(refused.status, Some(2), "{refused:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "other\n");
+    let run = kizz_in(work.path(), &["skill", "--install", "skills", "--force"]);
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert!(
+        fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), stub());
+}
+
+/// `<dir>/kizz` as a regular file, and `<dir>/kizz/SKILL.md` as a directory: status
+/// 2 and an error that names the path, with and without `--force`.
+#[test]
+fn install_fails_on_paths_of_the_wrong_kind() {
+    let work = tempfile::tempdir().unwrap();
+    fs::create_dir(work.path().join("files")).unwrap();
+    fs::write(work.path().join("files/kizz"), "a file\n").unwrap();
+    fs::create_dir_all(work.path().join("dirs/kizz/SKILL.md")).unwrap();
+    for (dir, named) in [("files", "files/kizz"), ("dirs", "dirs/kizz/SKILL.md")] {
+        for force in [false, true] {
+            let mut args = vec!["skill", "--install", dir];
+            if force {
+                args.push("--force");
+            }
+            let run = kizz_in(work.path(), &args);
+            assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
+            assert_eq!(run.stdout, "", "{args:?}: {run:?}");
+            assert!(run.stderr.contains(named), "{args:?}: {run:?}");
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(work.path().join("files/kizz")).unwrap(),
+        "a file\n"
+    );
+    assert_eq!(entries(&work.path().join("dirs/kizz/SKILL.md")).len(), 0);
+}
+
+/// `--force` without `--install` is a usage error, and prints no skill.
+#[test]
+fn force_without_install_is_a_usage_error() {
+    let run = kizz(&["skill", "--force"]);
+    assert_eq!(run.status, Some(2));
+    assert!(
+        run.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert!(String::from_utf8_lossy(&run.stderr).contains("--install"));
+    assert!(!run.left_files);
+}
+
+/// The stub's frontmatter and copyright comment are the full skill's, byte for
+/// byte; its body names `kizz skill` and holds no placeholder, no version and no
+/// `run(`.
+#[test]
+fn the_stub_shares_the_frontmatter_and_states_no_rule() {
+    let stub = stub();
+    let source = source();
+    let (stub_head, stub_body) = stub.split_once(&format!("{COPYRIGHT}\n")).unwrap();
+    let (source_head, _) = source.split_once(&format!("{COPYRIGHT}\n")).unwrap();
+    assert!(stub_head.starts_with("---\n"));
+    assert_eq!(stub_head, source_head);
+    assert!(stub_body.contains("`kizz skill`"), "{stub}");
+    assert!(!stub.contains("{{"), "{stub}");
+    assert!(!stub_body.contains("run("), "{stub}");
+    assert!(
+        !stub_body
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .any(|word| word.contains('.') && word.chars().any(|c| c.is_ascii_digit())),
+        "a version number: {stub}"
+    );
 }

@@ -80,7 +80,10 @@ impl Cli {
         self.color.apply();
         let execute = matches!(self.command, Command::Execute { .. });
         let records_only = matches!(self.command, Command::Build { json: true, .. });
-        let plain_text = matches!(self.command, Command::Completions { .. } | Command::Skill);
+        let plain_text = matches!(
+            self.command,
+            Command::Completions { .. } | Command::Skill { .. }
+        );
         if records_only {
             ui::records_only();
         }
@@ -169,7 +172,7 @@ impl Cli {
                 })
             },
             Command::Completions { shell } => emit_completions(shell),
-            Command::Skill => crate::skill::run(),
+            Command::Skill { install, force } => crate::skill::run(install.as_deref(), force),
             Command::Graph => stub("graph", "Show the learned task graph.", None),
             Command::Image => stub("image", "Build container images.", None),
         }
@@ -209,7 +212,7 @@ fn command_resolvers(command: &Command) -> Result<Option<Resolvers>, String> {
         | Command::List { .. }
         | Command::Cache(_)
         | Command::Completions { .. }
-        | Command::Skill
+        | Command::Skill { .. }
         | Command::Graph
         | Command::Image => return Ok(None),
     };
@@ -356,7 +359,7 @@ fn build(
         | Command::Graph
         | Command::Run { .. }
         | Command::Completions { .. }
-        | Command::Skill
+        | Command::Skill { .. }
         | Command::Image => ExitCode::from(USAGE_ERROR),
     }
 }
@@ -678,7 +681,16 @@ pub enum Command {
 
     /// Print the agent skill for kizz, a guide to writing `kizz.md` and using kizz.
     #[bpaf(command)]
-    Skill,
+    Skill {
+        /// Write a stub skill, which tells agents to run `kizz skill`, to
+        /// DIR/kizz/SKILL.md.
+        #[bpaf(external(skill_install))]
+        install: Option<PathBuf>,
+
+        /// Overwrite a DIR/kizz/SKILL.md that is not the stub (requires --install).
+        #[bpaf(long)]
+        force: bool,
+    },
 
     /// Show the learned task graph (not implemented yet).
     #[bpaf(command, hide)]
@@ -743,6 +755,16 @@ fn completion_shell() -> impl Parser<complete::Shell> {
 fn reset_path() -> impl Parser<Option<PathBuf>> {
     bpaf::positional::<String>("PATH")
         .help("Directory to reset (current directory by default).")
+        .complete(complete::paths)
+        .map(PathBuf::from)
+        .optional()
+}
+
+/// Optional skills directory for `kizz skill --install` with dynamic completion.
+fn skill_install() -> impl Parser<Option<PathBuf>> {
+    bpaf::long("install")
+        .help("Write a stub skill, which tells agents to run `kizz skill`, to DIR/kizz/SKILL.md.")
+        .argument::<String>("DIR")
         .complete(complete::paths)
         .map(PathBuf::from)
         .optional()

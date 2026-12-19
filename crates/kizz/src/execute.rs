@@ -316,7 +316,8 @@ fn failure(outcome: &CommandOutcome) -> Option<String> {
 /// and links; it is synced when it is a regular file. A `path` that does not
 /// exist is created: `content` goes to a new file in the directory of `path`,
 /// which is renamed to `path`, and the new file is removed when a step fails.
-/// `kizz run --output` writes its report with it too.
+/// `kizz run --output` writes its report with it too, and `kizz skill --install`
+/// its stub.
 ///
 /// # Errors
 ///

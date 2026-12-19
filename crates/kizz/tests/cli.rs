@@ -371,6 +371,18 @@ fn skill_help_and_completion() {
     );
 }
 
+/// `kizz skill --help` shows `--install` and `--force`, and the completion of
+/// `kizz skill --in` offers `--install`.
+#[test]
+fn skill_help_and_completion_know_the_install_options() {
+    let help = kizz(&["skill", "--help"]).unwrap();
+    assert_eq!(help.status, Some(0), "{help:?}");
+    assert!(help.stdout.contains("--install"), "{help:?}");
+    assert!(help.stdout.contains("--force"), "{help:?}");
+    let completion = kizz(&["--bpaf-complete-rev=1", "skill", "--in"]).unwrap();
+    assert!(completion.stdout.contains("--install"), "{completion:?}");
+}
+
 /// `kizz cache optimize` parses with no argument and runs: on an empty cache it says
 /// that there is nothing to optimize, creates no database, and exits with status 0.
 /// Its help starts with its summary.
