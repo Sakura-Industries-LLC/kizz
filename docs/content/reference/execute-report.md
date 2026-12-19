@@ -3,180 +3,183 @@ title = "The kizz execute report"
 weight = 3
 +++
 
-This page describes the report that `kizz execute` and `kizz run --output` write, in each of its formats, with every JSON field.
+This page describes the report written by `kizz execute` and `kizz run --output` in every format, along with every JSON field.
 
 ## Overview
 
-The report is text by default or JSON with `--json`, and hierarchical by default or compact with `--compact`.
-All four forms come from the same observations.
+Reports default to text (or JSON with `--json`) and to hierarchical mode (or compact mode with `--compact`).
+All four combinations are built from the same observations.
 
-* `kizz execute` writes a report of the one command that it runs, as [the command line](@/reference/command-line.md) says.
-* `kizz run --output` writes a report of the commands of its task, in the order they ran, and of the task program's own accesses.
-  Each command that ran is the root of its own process tree, and a command that came from the cache is listed as cached,
-  without processes or observations.
+* `kizz execute` writes a report for the single command it runs, as described in [the command line](@/reference/command-line.md).
+* `kizz run --output` writes a report for the task's commands in execution order, plus the task program's own file accesses.
+  Each executed command is the root of its own process tree; cached commands are listed as cached without processes or observations.
 
-A report aggregates what the tracer saw: each path appears once in its scope, with every access kind and outcome it had.
-Every observation is reported, `/proc` and `/sys` included; the `ignore` patterns and other rules of builds do not apply.
-An output file that exists is written in place, truncated first, and stays what it was;
-one that does not exist is created through a new hidden file in its directory, which is then renamed to it.
-[Observing a command](@/guide/execute.md) explains how to read a report.
+A report aggregates everything the tracer observed: each path appears once within its scope,
+with all of its access kinds and outcomes.
+Every observation is included, including `/proc` and `/sys`; build `ignore` patterns and other build rules do not apply.
+If the output file already exists, kizz truncates and overwrites it in place so its file identity stays the same.
+If it does not exist, kizz creates a hidden temporary file in the same directory and renames it into place.
+See [Observing a command](@/guide/execute.md) for a guide to reading reports.
 
-Both formats follow these rules:
+Both text and JSON formats follow these ordering rules:
 
-* Commands are in the order they ran, and each command's processes are in the order they started.
-* Processes are numbered from 1 across the whole report, so a number names one process of one command.
-* A process's programs are in the order the process ran them.
-* Paths are sorted, and each path's access kinds are in the order `read`, `probe`, `list`, `write`, `exec`, `xattr`.
-* Connections are sorted by kind, then by address, path or name.
-* A command's reasons for an incomplete trace are sorted by process, then by kind, number and detail, each once.
+* Commands appear in execution order, and each command's processes appear in the order they started.
+* Processes are numbered sequentially from 1 across the entire report,
+  so each number uniquely identifies one process of one command.
+* A process's programs appear in the order the process ran them.
+* Paths are sorted, and each path's access kinds appear in the order `read`, `probe`, `list`, `write`, `exec`, `xattr`.
+* Connections are sorted by kind, then by address, path, or name.
+* A command's incomplete-trace reasons are deduplicated and sorted by process, then by kind, syscall number, and detail.
 
 ## Access kinds
 
-Each observation gives the kinds of access that a path had:
+Each observation records the ways a path was accessed:
 
 * `read`: the path's content was read.
-* `probe`: the path's existence or metadata was checked, including a lookup that found nothing.
+* `probe`: the path's existence or metadata was checked, including lookups that found nothing.
 * `list`: a directory's entries were read.
-* `write`: the path was created, modified, renamed or removed, or its metadata changed.
-* `exec`: the path was run as a program, or the kernel loaded it to run one, as a `#!` interpreter or an ELF loader.
+* `write`: the path was created, modified, renamed, or removed, or its metadata changed.
+* `exec`: the path was executed as a program, or loaded by the kernel to run one (such as a `#!` interpreter or an ELF loader).
 * `xattr`: the path's extended attributes were read or listed.
 
 ## Outcomes
 
-Each access kind of a path has one or more outcomes, the ways in which the calls of that kind ended:
+Each access kind on a path lists one or more outcomes showing how those system calls ended:
 
 * `ok`: a call succeeded.
 * An error name, such as `ENOENT` or `EACCES`: a call failed with that error.
-* `errno` and a number, such as `errno 200`: a call failed with an error number that has no name.
-* `unknown`: the tracer never saw the call's result, because the call's thread was killed during the call.
+* `errno` followed by a number, such as `errno 200`: a call failed with an unnamed error number.
+* `unknown`: the tracer did not see the call finish because the thread was killed during the call.
 
-`ok` comes first, then the error names in the byte order of their names, then `unknown`.
+Outcomes are ordered with `ok` first, then error names in byte order, then `unknown`.
 
-A command's own outcome says how it ended, or why it did not run:
+A command's own outcome describes how it finished, or why it did not run:
 
 * `exited`, with the exit code;
-* `signaled`, with the number of the signal that killed it;
-* `not_found`, when the program was not found, with the error;
-* `not_executable`, when it was found but cannot be run, with the error;
-* `start_failed`, when it was found but could not be started for another reason, with the error;
-* `failed`, when kizz or its tracer failed, with the error; the trace is then incomplete, with a `tracer_failed` reason.
+* `signaled`, with the signal number that killed it;
+* `not_found`, when the program could not be found, with the error;
+* `not_executable`, when the program was found but cannot be executed, with the error;
+* `start_failed`, when the program was found but failed to start for another reason, with the error;
+* `failed`, when kizz or its tracer failed, with the error (this also marks the trace incomplete with a `tracer_failed` reason).
 
-When kizz started no process for a command, its one process has no process ID and no exit,
-and its program is the name that kizz looked up, with every location that the lookup checked.
+When kizz does not start a process for a command, its single placeholder process has no process ID or exit status,
+and its program entry records the name kizz looked up along with every path the lookup checked.
 
 ## Completeness
 
-Each command that ran says whether it was traced completely, and lists every reason that it was not.
-A reason has one of these kinds, which JSON names in the first form and text in the second:
+Each executed command reports whether its trace was complete and lists every reason if it was not.
+Each reason has one of these kinds (JSON name first, text label second):
 
-* `non_native_system_call`, `non-native system call`: a process made a system call through a non-native interface,
-  the 32-bit `int 0x80` or x32.
-* `untraceable_system_call`, `untraceable system call`: a process made a call that can change what a path means,
-  or use a path in a way that the tracer does not record, such as `unshare` with `CLONE_NEWNS`.
-  It counts when the call is made, whether or not it succeeds.
-* `unknown_system_call`, `unknown system call`: a process made a system call that the tracer does not know, by its number.
-  It makes the report incomplete even when a build may cache such a result with `--cache-unknown-syscalls`.
-* `tracer_failed`, `tracer failed`: the tracer itself failed, which also makes the command's outcome `failed`.
-* `other`, `other`: any other reason that the tracer gives.
+* `non_native_system_call`, `non-native system call`: a process made a system call through a non-native ABI
+  (32-bit `int 0x80` or x32).
+* `untraceable_system_call`, `untraceable system call`:
+  a process made a call that can change how paths resolve or use a path in a way the tracer does not record
+  (such as `unshare` with `CLONE_NEWNS`).
+  The call is counted as soon as it is made, whether or not it succeeds.
+* `unknown_system_call`, `unknown system call`: a process made a system call whose number the tracer does not recognize.
+  This marks the report incomplete even if a build allows caching such results with `--cache-unknown-syscalls`.
+* `tracer_failed`, `tracer failed`: the tracer itself failed, which also sets the command's outcome to `failed`.
+* `other`, `other`: any other incompleteness reason reported by the tracer.
 
-A command that came from the cache was not traced, so its completeness is `null` in JSON and `cached, not traced` in text.
-The report as a whole is complete when every command that ran was traced completely; cached commands do not count.
-A report never claims a complete trace when the tracer reported otherwise.
+Cached commands are not traced, so their completeness is `null` in JSON and `cached, not traced` in text.
+The overall report is complete when every executed command was traced completely; cached commands do not affect completeness.
+A report never claims to be complete when the tracer reported otherwise.
 
 ## Denials
 
-Under `kizz run`, kizz checks the network calls of each traced command, and a call that the command's step does not allow is denied:
-kizz skips the call, kills the command and stops the run.
-The report still gets written, and the command that made the call holds the denial:
+Under `kizz run`, kizz checks the network calls of every traced command and denies any call the step does not allow:
+it skips the call, kills the command, and stops the run.
+The report is still written, and the offending command records the denial:
 
 * the system call, such as `connect`;
-* the protocol of the socket, whenever kizz could inspect it; not for a non-native call,
-  when kizz could not read the call's registers, or when it could not inspect the socket;
-* the address and port of the destination, when kizz could read them;
-* the address and port that the socket reached instead, when they differ from the destination;
-* the program that made the call, when kizz could tell, and its process ID;
-* in a hierarchical report, the process, by its number in the report;
-* the names that the command looked up and that answered the address of the destination, when any did;
-* the reason, with its detail when it has one.
+* the socket protocol, whenever kizz could inspect it
+  (omitted for non-native calls, when kizz could not read the call's registers, or when it could not inspect the socket);
+* the destination address and port, when kizz could read them;
+* the peer address and port the socket actually reached, when they differ from the destination;
+* the program that made the call (when known) and its process ID;
+* in a hierarchical report, the process number in the report;
+* any hostnames the command looked up through kizz that resolved to the destination address;
+* the denial reason, plus its detail when available.
 
-The reason has one of these kinds, which JSON names in the first form and text in the second:
+Each denial reason has one of these kinds (JSON name first, text label second):
 
-* `not_allowed`, `not allowed`: the destination is not allowed: under `network=False` any destination,
-  and under a list one that no rule allows on the socket's protocol and the destination's port.
-* `non_native_call`, `non-native call`: the call went through a non-native interface, `int 0x80` or x32, which kizz does not check,
-  with the call as its detail.
-* `unread_destination`, `destination not read`: kizz could not read the destination, with what it could not read as its detail.
-* `unspecified_family`, `unspecified address family`: a send named an address of the unspecified family,
-  which kizz cannot tell apart from an IPv4 or an IPv6 address.
-* `uninspectable_socket`, `socket not inspected`: kizz could not inspect the socket of the call to learn its protocol,
-  or could not shut down for writing the socket of a UDP `connect` that a list allows only as glibc's address probe,
-  with what it could not do as its detail.
+* `not_allowed`, `not allowed`: the destination is disallowed—any destination under `network=False`,
+  or any destination not matched by a rule for the socket's protocol and destination port under an allow-list.
+* `non_native_call`, `non-native call`: the call used a non-native interface
+  (`int 0x80` or x32) that kizz does not inspect, with the call as its detail.
+* `unread_destination`, `destination not read`: kizz could not read the destination address,
+  with what could not be read as its detail.
+* `unspecified_family`, `unspecified address family`: a send used the unspecified address family,
+  which kizz cannot distinguish from IPv4 or IPv6.
+* `uninspectable_socket`, `socket not inspected`: kizz could not inspect the socket to determine its protocol,
+  or could not shut down writes on a UDP `connect` socket allowed only as glibc's address probe, with what failed as its detail.
 * `peer_mismatch`, `peer not the allowed destination`: after an allowed `connect` returned,
-  the socket's peer was not the destination that kizz allowed, as when another thread changed the address after kizz checked it;
-  the denial names both the destination and the peer.
+  the socket's peer did not match the destination kizz allowed
+  (for example, another thread overwrote the address after the check); the denial records both the destination and the peer.
 * `redirect_changed`, `redirected destination changed during the call`:
-  kizz had rewritten the destination of a call to port 53 to the command's own DNS endpoint, and when the call returned,
-  the destination in the command's memory was no longer what kizz wrote, as when another thread changed it during the call.
+  kizz rewrote a port-53 call's destination to the command's own DNS endpoint,
+  but when the call returned the destination in memory had changed (for example, another thread modified it during the call).
 
-The denial is what the run reported; kizz neither stores it nor reads it back, and a cached command never holds one.
-`kizz execute` checks no network call, so its reports hold no denial.
+Denials are live data from the run: kizz does not store or replay them, so cached commands never have one.
+`kizz execute` does not enforce network policy, so its reports never include denials.
 
 ## Names looked up
 
-Kizz answers the DNS lookups of each traced command itself, and the report lists the names that each command looked up, each once,
-sorted by name:
+Kizz intercepts and answers DNS lookups for each traced command.
+The report lists every hostname a command queried, deduplicated and sorted by name:
 
-* the name, as the question asked it;
-* how many questions asked for it;
-* the addresses answered for it, whether kizz answered from its own resolvers or forwarded the question;
-* whether it was answered, or refused and why.
+* the hostname as queried;
+* how many queries asked for it;
+* the IP addresses returned for it, whether answered by kizz's own resolvers or forwarded;
+* whether the lookup was answered or refused, and why.
 
-A refused name has one of these reasons, which JSON names in the first form and text in the second:
+A refused lookup has one of these reasons (JSON name first, text label second):
 
-* `unlisted`, `unlisted`: the step's list does not name it.
-* `network_false`, `network=False`: the step runs under `network=False`, which refuses every lookup.
-* `not_an_allowed_dns_server`, `not an allowed DNS server`: the command asked a server that is not an allowed DNS server.
+* `unlisted`, `unlisted`: the hostname is not in the step's allow-list.
+* `network_false`, `network=False`: the step runs with `network=False`, which refuses all lookups.
+* `not_an_allowed_dns_server`, `not an allowed DNS server`: the command queried a server that is not an allowed DNS server.
 
-A command keeps at most 1024 distinct names.
-Past them, a lookup of a name that is not kept only adds 1 to the count of omitted lookups, so each lookup of such a name counts,
-and the count can exceed the number of names left out.
-An IP connection and a denial name each kept name that answered their address.
-The names are live data from the run: a cached command has none, and they never enter a step's key or its cache check.
+Each command records at most 1024 distinct hostnames.
+Once that cap is reached, each subsequent lookup for an unrecorded name increments the omitted-lookups counter by 1,
+so the omitted count can be higher than the number of distinct omitted hostnames.
+IP connections and denials are annotated with any recorded hostnames that resolved to their address.
+Lookups are live data from the run: cached commands do not have them, and they never affect a step's cache key or cache check.
 
 ## Soft refusals
 
-Some calls from a traced command are soft-refused: kizz skips the call with `ECONNREFUSED` without denying or stopping the command,
+Some calls from a traced command are soft-refused: kizz skips the call with `ECONNREFUSED` without denying or killing the command,
 allowing resolvers to fall back to plain DNS or their next server.
 The report lists each soft-refused call once with its target and kind (JSON name first, text label second):
 
 * `resolver_socket`, `resolver socket`: under `kizz execute` only, a `connect` to a local resolver Unix socket
   (`systemd-resolved` or `nscd`) that would otherwise bypass kizz's DNS interception.
-  `kizz execute` always refuses these sockets, and no variable changes that; a build refuses them as `unix_socket` instead,
-  like any Unix socket that its `sockets` does not allow.
-* `unix_socket`, `Unix socket not allowed`: a `connect`, or a send with an address, to a Unix socket, by path or abstract name,
+  `kizz execute` always refuses these sockets regardless of environment variables; builds refuse them as `unix_socket` instead,
+  like any Unix socket not allowed by `sockets`.
+* `unix_socket`, `Unix socket not allowed`: a `connect`, or a send with an address, to a Unix socket
+  (by path or abstract name)
   that the step's [`sockets`](@/reference/starlark.md#sockets) does not allow and that the command's own process tree did not bind.
-  Under a pattern list, kizz matches the path that the socket's path reaches,
-  with its `..` components and every symbolic link resolved; the report shows that path as `resolved` when it differs,
-  and a path that cannot be resolved, such as a missing one, is refused too.
-  `kizz execute` allows every Unix socket but those of the resolver services, so it never reports this kind.
+  Under a pattern list, kizz matches against the resolved path after expanding `..` components and symbolic links.
+  The report shows that path as `resolved` when it differs from the requested path; paths that cannot be resolved
+  (such as missing ones) are also refused.
+  `kizz execute` allows all Unix sockets except resolver services, so it never reports this kind.
 * `encrypted_dns`, `encrypted DNS`: a call to port 853 (DNS over TLS or QUIC), prompting fallback to plain DNS.
-* `no_endpoint`, `no DNS endpoint`: a port-53 call when kizz had no loopback DNS endpoint available.
+* `no_endpoint`, `no DNS endpoint`: a port-53 call when kizz did not have a loopback DNS endpoint available.
 * `memory_not_written`, `memory not written`:
   a port-53 call whose destination address could not be safely rewritten in the tracee's memory.
 
-Soft refusals are live data from the run: cached commands have none.
-Kizz persists only the sockets of `unix_socket` refusals, in the step's record,
-where [`kizz why`](@/reference/command-line.md#kizz-why) lists them; the other kinds are never persisted.
+Soft refusals are live data from the run, so cached commands do not have them.
+Kizz persists only the sockets from `unix_socket` refusals in the step's cache record
+so [`kizz why`](@/reference/command-line.md#kizz-why) can list them; other soft-refusal kinds are never persisted.
 
 ## Text
 
-Text is for reading.
-It starts with a header, then a block for each command, then the task program, if any, then the task's fetches, if any,
-with a blank line between blocks.
-Lines are indented by two spaces for each level.
+Text output is designed for human reading.
+It starts with a header, followed by a block for each command, then the task program (if any), and finally the task's fetches
+(if any), separated by blank lines.
+Nested lines are indented by two spaces per level.
 
-The header has four lines: the format and its version with the mode, whether the trace is complete, the totals,
-and the number of paths of each access kind:
+The header has four lines: the format, version, and mode; whether the trace is complete; the totals;
+and the path count for each access kind:
 
 ```text
 kizz observation report, version 1, hierarchical
@@ -185,63 +188,66 @@ totals: commands 1, cached 0, processes 1, programs 1, paths 6, connections 0
 paths by access: read 3, probe 2, list 0, write 0, exec 2, xattr 0
 ```
 
-Each command block starts with `command`, the command's number from 1, and its arguments, then gives:
+Each command block starts with `command`, its 1-based index, and its arguments, followed by:
 
-* `program:` and the absolute path of the program, or `not found` when the lookup found none;
+* `program:` and the program's absolute path, or `not found` if lookup failed;
 * `directory:` and the working directory;
-* `outcome:` and how it ended: `exited with` and the code, `signaled with` and the signal, or `not found:`, `not executable:`,
-  `start failed:` or `failed:` and the error;
-* `denied` and the denied call on one line, when kizz denied a network call of the command,
-  with its process in a hierarchical report,
-  such as `denied, process 2: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed`; the protocol,
-  the address that the socket reached and the program appear only when known,
-  the names looked up that answered the destination follow its address in parentheses,
-  such as `connect to TCP 140.82.112.3:22 (github.com)`, and the detail of the reason follows it in parentheses;
-* `trace:` and `complete`, `incomplete` or `cached, not traced`, with each reason on a line of its own below it: its kind,
-  in a hierarchical report its process, and its detail;
-* under `kizz run`, for a command that ran because inputs changed, `1 input changed:` or `N inputs changed:`,
-  then each changed input on a line of its own, as an explanation shows it: its kinds,
-  joined with `+` and padded to the longest of the list, two spaces, the path in backticks, `:`,
-  the change and `; last written by` and the writer, and under a self-inflicted input the line that says why;
+* `outcome:` and how the command ended (`exited with` and the code, `signaled with` and the signal, or `not found:`,
+  `not executable:`, `start failed:`, or `failed:` followed by the error);
+* `denied` and the denied call on one line when kizz denied a network call, including the process number in hierarchical reports
+  (for example, `denied, process 2: connect to TCP 127.0.0.1:9 by /usr/bin/curl (process 4301): not allowed`).
+  The protocol, peer address, and program appear only when known;
+  hostnames that resolved to the destination follow its address in parentheses
+  (for example, `connect to TCP 140.82.112.3:22 (github.com)`); and any reason detail follows the reason in parentheses;
+* `trace:` followed by `complete`, `incomplete`, or `cached, not traced`, with each incompleteness reason on its own indented line
+  (showing its kind, its process number in hierarchical reports, and its detail);
+* under `kizz run`, when a command ran because inputs changed, `1 input changed:` or `N inputs changed:`,
+  followed by one line per changed input in the same format as `kizz why`:
+  its access kinds joined with `+` and padded to the widest entry, two spaces, the path in backticks, `:`,
+  the change description and `; last written by` with the writer, plus the explanatory line beneath any self-inflicted input;
 * for a command that queried DNS, `names looked up:` followed by one line per hostname
   (matching `kizz why`):
-  the name, `:`, and either its addresses, `no address`, or `refused,` with the reason
+  the hostname, `:`, and either its IP addresses, `no address`, or `refused,` with the reason
   (`unlisted`, `network=False`, or `not an allowed DNS server`),
-  plus `(N lookups)` when queried more than once—for example, `other.example: refused, unlisted (2 lookups)`.
-  If more than 1024 distinct names were queried, a final summary line reports the overflow count;
-* for a command with soft-refused calls, `refused softly:` followed by one line per call: its target and kind,
-  such as `ip TCP 192.0.2.1:853: encrypted DNS`; a Unix socket path that kizz resolved to another path is followed by that path,
-  such as `unix /tmp/a/link.sock (resolved to /run/docker.sock): Unix socket not allowed`.
+  plus `(N lookups)` when queried more than once (for example, `other.example: refused, unlisted (2 lookups)`).
+  If more than 1024 distinct hostnames were queried, a final summary line reports the overflow count;
+* for a command with soft-refused calls, `refused softly:` followed by one line per call showing its target and kind
+  (for example, `ip TCP 192.0.2.1:853: encrypted DNS`).
+  When kizz resolved a Unix socket path to a different path, the resolved path appears in parentheses
+  (for example, `unix /tmp/a/link.sock (resolved to /run/docker.sock): Unix socket not allowed`).
 
-Arguments are separated by spaces and quoted as a POSIX shell would read them: an argument that is empty,
-or holds a character other than a letter, a digit or one of `-_./=:,+@%^`, is put in single quotes,
-and each single quote in it is written `'\''`.
+Arguments are space-separated and quoted using POSIX shell rules:
+any argument that is empty or contains a character other than letters, digits, or `-_./=:,+@%^` is wrapped in single quotes,
+with embedded single quotes written as `'\''`.
 
 ### Hierarchical text
 
-A hierarchical report, the default, lists each command's processes after its block's lines, each under the process that created it,
-in the order they started:
+Hierarchical mode (the default) lists each command's processes beneath its command block,
+nested under their parent process in start order:
 
-* `process` and its number, then `pid` and its process ID, or `no pid` when none is known,
-  `child of process` and its parent's number when it has a parent, and how it ended: `exited with` and the code,
-  `signaled with` and the signal, or `end not seen`.
-  A process with neither a process ID nor an exit, such as the placeholder of a command that kizz never started, reads `process`,
-  its number and `not started`.
-* Under it, each program: `program`, its path, `inherited` when the process runs it because its creator ran it, and its arguments.
-* Under each program, its paths grouped by access kind: a line with the kind, then each path with its outcomes,
-  and last a `connections:` group with each connection: `ip`, the protocol when kizz knows it, and the address,
-  such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`; `unix` and the path,
-  with the path that it reached when kizz resolved it to another, such as `unix /tmp/link.sock (resolved to /run/s.sock)`;
-  or `abstract` and the name.
-  IP connections whose address was returned by a DNS lookup during the command are annotated with the matching hostnames in
-  parentheses, such as `ip TCP 140.82.112.3:443 (github.com)`.
-  Kizz knows the protocol of a connection only when it inspected the socket to check the call,
-  so `kizz execute` and a step with `network=True`, whose calls kizz does not check, do not show it.
-  The protocol is live data: the record of a step never keeps it,
-  and two connections that differ only in their protocol are one connection to `kizz why`.
-  A group with nothing in it is left out.
+* `process` and its number, then `pid` and its process ID
+  (or `no pid` if unknown),
+  `child of process` and its parent's number when it has a parent, and how it ended
+  (`exited with` and the code, `signaled with` and the signal, or `end not seen`).
+  A process with neither a process ID nor an exit status—such as the placeholder for a command kizz never started—reads `process`,
+  its number, and `not started`.
+* Under each process, its programs: `program`, its path, `inherited` when the process inherited the program from its parent,
+  and its arguments.
+* Under each program, its paths grouped by access kind
+  (one line for the kind, then each path with its outcomes),
+  followed by a `connections:` group listing each connection: `ip`, the protocol when known, and the address
+  (such as `ip TCP 127.0.0.1:80` or `ip 127.0.0.1:80`);
+  `unix` and the path, plus the resolved path when different
+  (such as `unix /tmp/link.sock (resolved to /run/s.sock)`); or `abstract` and the socket name.
+  IP connections whose address came from a DNS lookup during the command include the matching hostnames in parentheses
+  (such as `ip TCP 140.82.112.3:443 (github.com)`).
+  Kizz learns a connection's protocol only when it inspects the socket to enforce policy,
+  so `kizz execute` and steps with `network=True` omit the protocol.
+  Protocols are live data only: they are never stored in a step's cache record,
+  and `kizz why` treats two connections that differ only in protocol as the same connection.
+  Empty groups are omitted.
 
-The task program of `kizz run` follows the commands: `task program:` and the task, with its paths grouped by access kind.
+For `kizz run`, the task program follows the commands: `task program:` and the task name, with its paths grouped by access kind.
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
@@ -272,7 +278,7 @@ command 1: wc -w notes.txt
         /usr/bin/wc: ok
 ```
 
-A command whose trace is incomplete lists each reason under its `trace:` line:
+When a command's trace is incomplete, each reason appears under its `trace:` line:
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- unshare -m true
@@ -303,13 +309,13 @@ command 1: unshare -m true
         /usr/bin/unshare: ok
 ```
 
-The [`kizz run` examples](@/reference/command-line.md) show a task program's block.
+See the [`kizz run` examples](@/reference/command-line.md) for an example of a task program block.
 
 ### Compact text
 
-A compact report lists no process: after the command blocks and the task program's line,
-a last block holds every path of the report once, grouped by access kind, and then every connection.
-The paths of the task program are among them.
+Compact mode omits individual processes: after the command blocks and the task program line,
+a final block lists every path across the report once (grouped by access kind), followed by every connection.
+Paths accessed by the task program are included in this list.
 
 ```sh
 PATH=/usr/bin kizz execute --compact --output=report.txt -- wc -w notes.txt
@@ -339,15 +345,15 @@ exec:
   /usr/bin/wc: ok
 ```
 
-A compact report combines the observations that a hierarchical report lists by program, so its paths are the same.
+Compact mode merges the per-program observations from hierarchical mode, so the set of paths is identical.
 
 ### Fetches in text
 
-After the task program, the report of `kizz run` has a block of the task's fetches, the same in both modes.
-The block is left out when the task made no fetch, while the JSON report still has `"fetches": []`.
-The block holds `fetches:` and their number, then each fetch with its number, its kind and its canonical URL,
-and under it `decision:`, `revision:`, `stale:` and `files:`.
-A fetch that is fresh by `ttl` gives its age, and one reused after a failed check gives the error:
+For `kizz run`, a fetches block follows the task program (identical in hierarchical and compact modes).
+Text output omits this block when the task did not perform any fetches, whereas JSON output still includes `"fetches": []`.
+The block starts with `fetches:` and the count, followed by each fetch's number, kind, and canonical URL, with `decision:`,
+`revision:`, `stale:`, and `files:` underneath.
+A fetch reused via `ttl` includes its age, and a fetch reused after a failed check includes the error:
 
 ```text
 fetches: 2
@@ -363,24 +369,24 @@ fetches: 2
     files: written 3, removed 1, adopted 0
 ```
 
-The JSON fields of [`fetches`](#fetches) hold the same values.
+The JSON fields under [`fetches`](#fetches) record the same values.
 
 ### Escapes in text
 
-Text escapes each backslash and control character of every string that it shows, such as paths, arguments, error messages,
-reason details, the task and connections, so that no string can break its line:
+Text output escapes backslashes and control characters in every string—including paths, arguments, error messages, reason details,
+task names, and connections—so no value can split across lines:
 
-* a backslash is written `\\`, a newline `\n`, a tab `\t`, and a carriage return `\r`;
-* every other control character, U+0000 through U+001F and U+007F through U+009F,
-  and the separators U+2028 and U+2029 are written `\u{`, the code in lowercase hexadecimal without leading zeros, and `}`,
-  such as `\u{1b}` for the escape character and `\u{0}` for U+0000;
-* every other character is written as it is.
+* backslashes are written `\\`, newlines `\n`, tabs `\t`, and carriage returns `\r`;
+* all other control characters (U+0000 through U+001F and U+007F through U+009F) and the line/paragraph separators
+  (U+2028 and U+2029)
+  are written as `\u{...}` using lowercase hexadecimal without leading zeros (for example, `\u{1b}` for ESC and `\u{0}` for U+0000);
+* all other characters are written verbatim.
 
-Because the backslash itself is escaped, each escape reads one way, so the escapes never make two different strings read alike.
-An argument is escaped first and then quoted, so an argument with an escape is always quoted.
-JSON keeps its own standard escaping, and the escapes of text do not apply to it.
+Because backslashes themselves are escaped, the encoding is unambiguous and never causes two distinct strings to render identically.
+Arguments are escaped before shell quoting, so any argument containing an escape sequence is always quoted.
+JSON uses standard JSON string escaping instead of these text escapes.
 
-This command passes `sh` an argument that holds a tab and a backslash, and has it look for a name that holds the byte `0xFF`:
+The following command passes an argument containing a tab and a backslash to `sh`, and checks a filename containing the byte `0xFF`:
 
 ```sh
 PATH=/usr/bin kizz execute --compact --output=report.txt -- \
@@ -413,45 +419,45 @@ exec:
   /usr/bin/sh: ok
 ```
 
-The path with the tab reads `a\tb\\c`, and the byte `0xFF`, which is not valid UTF-8, reads as U+FFFD, as the next section says.
-The file system of that machine refused the name with `EILSEQ`.
+The path with the tab renders as `a\tb\\c`, and the invalid UTF-8 byte `0xFF` renders as U+FFFD (as described below).
+The file system on that machine rejected the invalid filename with `EILSEQ`.
 
 ## Strings that are not valid UTF-8
 
-Paths, arguments and the names of abstract Unix sockets
-that are not valid UTF-8 appear with each invalid sequence replaced by U+FFFD, the replacement character `�`, in both formats.
-So two names that differ only in their invalid bytes, or one with invalid bytes and one that holds U+FFFD itself,
-read the same in a report.
-In the example of the escapes, the JSON report of the same command holds the paths `"/tmp/ref/demo/a\tb\\c"`
-and `"/tmp/ref/demo/d�e"`.
+In both text and JSON reports, any invalid UTF-8 byte sequence in a path, argument,
+or abstract Unix socket name is replaced by U+FFFD (the replacement character `�`).
+As a result, two names that differ only in invalid bytes—or one with invalid bytes
+and one containing a literal U+FFFD—render identically.
+In the escaping example above, the JSON report records the paths as `"/tmp/ref/demo/a\tb\\c"` and `"/tmp/ref/demo/d�e"`.
 
 ## JSON
 
-JSON is for programs.
-It is one object, indented by two spaces, with each member and element on a line of its own, and it ends with a newline.
-Members appear in the order of the field list below, and an empty array is written `[]`.
-Strings are escaped as JSON requires: `"` and `\` with a backslash, a newline, a carriage return, a tab,
-a backspace and a form feed as `\n`, `\r`, `\t`, `\b` and `\f`,
-every other character below U+0020 as `\u00` and two lowercase hexadecimal digits, and every other character as it is.
+JSON output is designed for programmatic consumption.
+It is formatted as a single JSON object indented by two spaces,
+with each field and array element on its own line and a trailing newline.
+Fields appear in the order listed below, and empty arrays are written `[]`.
+Strings follow standard JSON escaping: `"` and `\` are backslash-escaped; newlines, carriage returns, tabs, backspaces,
+and form feeds are written as `\n`, `\r`, `\t`, `\b`, and `\f`;
+other characters below U+0020 use `\u00xx` with lowercase hexadecimal digits; and all other characters are written verbatim.
 
 ### Versions
 
-`format` is `kizz-execute`, and `version` is 1.
-A new field may appear without a new version, but a field that changes its meaning or disappears raises the version.
-The `denial` of a command and its members, for example, came without a new version, and so did a connection's `protocol`,
-and the names looked up and the soft refusals of a command.
-So a program that reads a report should check `format` and `version`, and ignore fields that it does not know.
+`format` is `"kizz-execute"` and `version` is `1`.
+New fields may be added without incrementing `version`; changing a field's meaning or removing a field increments `version`.
+For example, `denial` and its members, connection `protocol`, DNS `lookups`, and soft `refusals` were all added in version 1.
+Consumers should check `format` and `version`, and ignore unknown fields.
 
 ### Fields that some objects lack
 
-Every field below is always present in the mode that holds it, `null` when it has no value, with three exceptions:
+Every field listed below is always present in the modes that include it (set to `null` when empty), with three exceptions:
 
-* an outcome has `code`, `signal` or `error`, as its `kind` says;
-* a process's `exit` has `code` or `signal`, as its `kind` says;
-* a connection has `address`, `protocol` and `hosts`, `path` or `name`, as its `kind` says.
+* an `outcome` object includes `code`, `signal`, or `error` depending on its `kind`;
+* a process's `exit` object includes `code` or `signal` depending on its `kind`;
+* a connection object includes `address`, `protocol`, and `hosts` (for `ip`), `path` and optional `resolved` (for `unix`), or `name`
+  (for `abstract`) depending on its `kind`.
 
-An observation's `access` object holds only the access kinds that its path had.
-Some fields are in hierarchical reports only, and some in compact reports only, as each entry below says.
+An observation's `access` object contains only the access kinds observed for that path.
+Some fields appear only in hierarchical mode or only in compact mode, as noted in each entry below.
 
 ### Hierarchical JSON
 
@@ -581,7 +587,7 @@ PATH=/usr/bin kizz execute --json --output=report.json -- wc -w notes.txt
 }
 ```
 
-A program that is not found has the placeholder process, without a process ID or exit:
+When a program is not found, the command includes a placeholder process with `pid` and `exit` set to `null`:
 
 ```sh
 PATH=/usr/bin kizz execute --json --output=report.json -- no-such-tool
@@ -659,8 +665,8 @@ PATH=/usr/bin kizz execute --json --output=report.json -- no-such-tool
 }
 ```
 
-The report of `kizz run --json --output=run.json count`, after the command of the task named `count` was cached,
-lists the command as cached and the file that the task program wrote:
+Running `kizz run --json --output=run.json count` after the `count` task's command is cached marks the command as cached
+and records the file written by the task program:
 
 ```json
 {
@@ -723,8 +729,8 @@ lists the command as cached and the file that the task program wrote:
 
 ### Compact JSON
 
-A compact report has no `processes`, and no `process` in its reasons.
-It has the top-level `observations` and `connections` instead, and its `task_program` has only `task`.
+Compact mode omits `processes` (and omits `process` from `incomplete` reasons and `denial`).
+Instead, it includes top-level `observations` and `connections` arrays, and `task_program` contains only `task`.
 
 ```sh
 PATH=/usr/bin kizz execute --compact --json --output=report.json -- unshare -m true
@@ -830,673 +836,813 @@ PATH=/usr/bin kizz execute --compact --json --output=report.json -- unshare -m t
 
 ## JSON fields
 
-Each field is named by its path from the top-level object, with `.` between members and `[]` after an array for its elements.
-"Both modes" means that hierarchical and compact reports hold the field.
+Each field is named by its path from the top-level object, using `.` for object members and `[]` for array elements.
+"Both modes" means the field appears in both hierarchical and compact reports.
 
 ### `format`
 
-A string, `kizz-execute`, the name of the format; both modes.
+String (`"kizz-execute"`): format name.
+Both modes.
 
 ### `version`
 
-A number, `1`, the version of the format; both modes.
-[Versions](#versions) says when it changes.
+Number (`1`): format version.
+See [Versions](#versions) for compatibility rules.
+Both modes.
 
 ### `mode`
 
-A string, `hierarchical` or `compact`, which `--compact` chooses; both modes.
+String (`"hierarchical"` or `"compact"`): report mode, selected by `--compact`.
+Both modes.
 
 ### `complete`
 
-A boolean: `true` when every command that ran was traced completely, and `false` otherwise; both modes.
-Cached commands do not count, so a report of cached commands alone is complete.
+Boolean: `true` if every executed command was traced completely; `false` otherwise.
+Cached commands do not affect this flag, so a report with only cached commands is complete.
+Both modes.
 
 ### `totals`
 
-An object that counts what the report holds; both modes.
+Object containing aggregate counts for the report.
+Both modes.
 
 ### `totals.commands`
 
-A number: the commands of the report, cached ones included; both modes.
+Number: total commands in the report, including cached ones.
+Both modes.
 
 ### `totals.cached`
 
-A number: the commands that came from the cache; both modes.
+Number: commands served from the cache.
+Both modes.
 
 ### `totals.processes`
 
-A number: the processes of every command, placeholder processes included; both modes.
-A cached command has no process.
+Number: total processes across all commands, including placeholder processes.
+Cached commands do not have processes.
+Both modes.
 
 ### `totals.programs`
 
-A number: the programs of every process that are not inherited; both modes.
+Number: total non-inherited program entries across all processes.
+Both modes.
 
 ### `totals.paths`
 
-A number: the distinct paths of the whole report, the task program's included; both modes.
+Number: distinct paths across the entire report, including the task program's accesses.
+Both modes.
 
 ### `totals.connections`
 
-A number: the distinct connections of the whole report; both modes.
+Number: distinct connections across the entire report.
+Both modes.
 
 ### `totals.kinds`
 
-An object with a member for each access kind, in the order `read`, `probe`, `list`, `write`, `exec`, `xattr`; both modes.
-Each member counts the distinct paths of the report that had that kind, so a path can count under several kinds.
+Object with one count per access kind, in the order `read`, `probe`, `list`, `write`, `exec`, `xattr`.
+Each field counts distinct paths that had that access kind, so a single path can be counted under multiple kinds.
+Both modes.
 
 ### `totals.kinds.read`
 
-A number: the paths whose content was read; both modes.
+Number: distinct paths whose content was read.
+Both modes.
 
 ### `totals.kinds.probe`
 
-A number: the paths whose existence or metadata was checked; both modes.
+Number: distinct paths whose existence or metadata was checked.
+Both modes.
 
 ### `totals.kinds.list`
 
-A number: the directories whose entries were read; both modes.
+Number: distinct directories whose entries were read.
+Both modes.
 
 ### `totals.kinds.write`
 
-A number: the paths that were written; both modes.
+Number: distinct paths that were written.
+Both modes.
 
 ### `totals.kinds.exec`
 
-A number: the paths that were run as programs or loaded to run one; both modes.
+Number: distinct paths executed as programs or loaded to run a program.
+Both modes.
 
 ### `totals.kinds.xattr`
 
-A number: the paths whose extended attributes were read or listed; both modes.
+Number: distinct paths whose extended attributes were read or listed.
+Both modes.
 
 ### `commands`
 
-An array of the commands, in the order they ran; both modes.
-`kizz execute` has one, and `kizz run` one for each step that the run reached.
+Array of commands in execution order.
+`kizz execute` includes one command; `kizz run` includes one for each step reached during the run.
+Both modes.
 
 ### `commands[].argv`
 
-An array of strings: the command's arguments, starting with the program as given, such as `wc`; both modes.
+Array of strings: command arguments, starting with the program name as invoked (for example, `wc`).
+Both modes.
 
 ### `commands[].program`
 
-A string, the absolute path of the program, or `null` when the lookup found none; both modes.
+String or `null`: absolute path of the resolved program, or `null` if lookup failed.
+Both modes.
 
 ### `commands[].cwd`
 
-A string: the command's working directory, an absolute path; both modes.
+String: command's working directory as an absolute path.
+Both modes.
 
 ### `commands[].cached`
 
-A boolean: `true` when the result came from the cache, so nothing was traced; both modes.
+Boolean: `true` if the command result came from the cache (and was not traced).
+Both modes.
 
 ### `commands[].outcome`
 
-An object that says how the command ended, or why it did not run; both modes.
+Object describing how the command ended, or why it did not run.
+Both modes.
 
 ### `commands[].outcome.kind`
 
-A string: `exited`, `signaled`, `not_found`, `not_executable`, `start_failed` or `failed`; both modes.
-[Outcomes](#outcomes) explains each.
+String: `exited`, `signaled`, `not_found`, `not_executable`, `start_failed`, or `failed`.
+See [Outcomes](#outcomes).
+Both modes.
 
 ### `commands[].outcome.code`
 
-A number: the exit code, only when `kind` is `exited`; both modes.
+Number: exit code.
+Present only when `kind` is `exited`.
+Both modes.
 
 ### `commands[].outcome.signal`
 
-A number: the number of the signal that killed the command, only when `kind` is `signaled`; both modes.
+Number: signal number that killed the command.
+Present only when `kind` is `signaled`.
+Both modes.
 
 ### `commands[].outcome.error`
 
-A string: the error message, only when `kind` is `not_found`, `not_executable`, `start_failed` or `failed`; both modes.
+String: error message.
+Present only when `kind` is `not_found`, `not_executable`, `start_failed`, or `failed`.
+Both modes.
 
 ### `commands[].complete`
 
-A boolean, `true` when the command was traced completely, or `null` when it came from the cache; both modes.
+Boolean or `null`: `true` if the command was traced completely, `false` if incomplete, or `null` if cached.
+Both modes.
 
 ### `commands[].denial`
 
-An object: the network call of the command that kizz denied, as [Denials](#denials) explains, or `null` when kizz denied none,
-always for a cached command and under `kizz execute`; both modes.
-When it is an object, it holds every member below, each `null` when it has no value.
+Object or `null`: the network call kizz denied (see [Denials](#denials)), or `null` if no call was denied
+(always `null` for cached commands and under `kizz execute`).
+When non-null, all members below are present, with `null` for unknown values.
+Both modes.
 
 ### `commands[].denial.system_call`
 
-A string: the name of the denied system call, such as `connect` or `sendto`; both modes.
+String: name of the denied system call (for example, `connect` or `sendto`).
+Both modes.
 
 ### `commands[].denial.protocol`
 
-A string: `tcp`, `udp`, or `protocol` and the kernel's number of another protocol, such as `protocol 132`,
-or `null` when kizz could not learn the protocol of the socket: a non-native call, registers that kizz could not read,
-or a socket that it could not inspect; both modes.
+String or `null`: socket protocol (`tcp`, `udp`, or `protocol <N>` such as `protocol 132`), or `null` if kizz could not determine it
+(for example, a non-native call, unreadable registers, or an uninspectable socket).
+Both modes.
 
 ### `commands[].denial.address`
 
-A string: the IP address of the destination, such as `127.0.0.1` or `::1`, or `null` when kizz could not read it; both modes.
+String or `null`: destination IP address (for example, `127.0.0.1` or `::1`), or `null` if kizz could not read it.
+Both modes.
 
 ### `commands[].denial.port`
 
-A number: the port of the destination, or `null` when kizz could not read the destination; both modes.
+Number or `null`: destination port, or `null` if kizz could not read the destination.
+Both modes.
 
 ### `commands[].denial.hosts`
 
-An array of strings: the names that the command looked up through kizz and that answered the address of the destination, sorted,
-each once; both modes.
-It is empty when no such name answered it, or when kizz could not read the destination.
+Array of strings: hostnames the command looked up through kizz that resolved to the destination address, deduplicated and sorted.
+Empty if no recorded lookup matched or if kizz could not read the destination.
+Both modes.
 
 ### `commands[].denial.peer_address`
 
-A string: the IP address that the socket reached instead of the destination, or `null` when there is no such peer; both modes.
+String or `null`: IP address the socket actually reached when it differed from the destination, or `null` otherwise.
+Both modes.
 
 ### `commands[].denial.peer_port`
 
-A number: the port that the socket reached instead of the destination's, or `null` when there is no such peer; both modes.
+Number or `null`: port the socket actually reached when it differed from the destination, or `null` otherwise.
+Both modes.
 
 ### `commands[].denial.program`
 
-A string: the absolute path of the program that made the call, or `null` when kizz could not tell; both modes.
+String or `null`: absolute path of the program that made the call, or `null` if unknown.
+Both modes.
 
 ### `commands[].denial.pid`
 
-A number: the process ID of the process that made the call; both modes.
+Number: process ID of the process that made the call.
+Both modes.
 
 ### `commands[].denial.process`
 
-A number: the process that made the call, as `commands[].processes[].id` gives it; hierarchical reports only.
+Number: process number matching `commands[].processes[].id`.
+Hierarchical reports only.
 
 ### `commands[].denial.reason`
 
-A string: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family`, `uninspectable_socket`,
-`peer_mismatch` or `redirect_changed`; both modes.
-[Denials](#denials) explains each.
+String: `not_allowed`, `non_native_call`, `unread_destination`, `unspecified_family`, `uninspectable_socket`, `peer_mismatch`,
+or `redirect_changed`.
+See [Denials](#denials).
+Both modes.
 
 ### `commands[].denial.detail`
 
-A string that describes the reason, for `non_native_call`, `unread_destination` and `uninspectable_socket`,
-and `null` for the other reasons; both modes.
+String or `null`: detail for `non_native_call`, `unread_destination`, and `uninspectable_socket`; `null` for other reasons.
+Both modes.
 
 ### `commands[].incomplete`
 
-An array of the reasons that the command was traced incompletely, sorted, each once; both modes.
-It is empty for a command traced completely and for a cached command.
+Array of reasons the command's trace was incomplete, deduplicated and sorted.
+Empty for completely traced commands and cached commands.
+Both modes.
 
 ### `commands[].incomplete[].kind`
 
-A string: `non_native_system_call`, `untraceable_system_call`, `unknown_system_call`, `tracer_failed` or `other`; both modes.
-[Completeness](#completeness) explains each.
+String: `non_native_system_call`, `untraceable_system_call`, `unknown_system_call`, `tracer_failed`, or `other`.
+See [Completeness](#completeness).
+Both modes.
 
 ### `commands[].incomplete[].detail`
 
-A string that describes the reason, such as the process and the call; both modes.
+String: human-readable description of the reason (such as the process and system call).
+Both modes.
 
 ### `commands[].incomplete[].number`
 
-A number, the number of the unknown system call for `unknown_system_call`, and `null` for every other kind; both modes.
+Number or `null`: system call number for `unknown_system_call`; `null` for all other kinds.
+Both modes.
 
 ### `commands[].incomplete[].process`
 
-A number, the number of the process whose program caused the reason, as `commands[].processes[].id` gives it;
-hierarchical reports only.
-It is `null` when no process is known.
+Number or `null`: process number (`commands[].processes[].id`) whose program triggered the reason, or `null` if unknown.
+Hierarchical reports only.
 
 ### `commands[].changed_inputs`
 
-An array of the inputs whose change made the command run, under `kizz run`, in the order of the command's reasons; both modes.
-It is empty for a cached command, for a command that ran for a reason that names no changed input, such as a new command,
-and always under `kizz execute`, which has no cache.
-Each element describes one input as the entry of an explanation does, from the same model.
+Array of changed inputs that triggered the command under `kizz run`, in reason order.
+Empty for cached commands, commands that ran without a changed input (such as a new command), and always empty under `kizz execute`
+(which does not use a cache).
+Each element uses the same data model as `kizz why` explanations.
+Both modes.
 
 ### `commands[].changed_inputs[].path`
 
-A string: the absolute path of the input; both modes.
+String: absolute path of the input.
+Both modes.
 
 ### `commands[].changed_inputs[].kind`
 
-A string, the summary kind of the input, the first of `kinds`: `read`, `exec`, `list`, `xattr`, `probe`, `missing`,
-`write` or `unknown`; both modes.
-`missing` is a path that the command looked for and did not find, and that now exists;
-`unknown` is an input whose access kinds are not known.
+String: primary access kind (the first element of `kinds`): `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write`,
+or `unknown`.
+`missing` means the command probed a path that did not exist and now does; `unknown` means the access kinds are not known.
+Both modes.
 
 ### `commands[].changed_inputs[].kinds`
 
-An array of strings: every kind of the input, in the order `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write`, `unknown`;
-both modes.
-`missing` and `unknown` are always alone, and `write` is listed only for a self-inflicted input or one that was only written.
+Array of strings: all access kinds for the input, in the order `read`, `exec`, `list`, `xattr`, `probe`, `missing`, `write`,
+`unknown`.
+`missing` and `unknown` always appear alone.
+`write` appears only for a self-inflicted input or a path that was only written.
+Both modes.
 
 ### `commands[].changed_inputs[].change`
 
-A string, the kind of change: `content`, `metadata`, `size`, `permissions`, `owner`, `timestamps`, `type`, `appeared`,
-`disappeared`, `entries`, `order`, `attributes` or `link_target`; both modes.
+String: kind of change (`content`, `metadata`, `size`, `permissions`, `owner`, `timestamps`, `type`, `appeared`, `disappeared`,
+`entries`, `order`, `attributes`, or `link_target`).
+Both modes.
 
 ### `commands[].changed_inputs[].detail`
 
-A string: the text of the change as an explanation prints it, without the writer,
-such as `metadata only, not read, so not hashed: inode 1234 → 5678`; both modes.
+String: description of the change as printed in an explanation, without the writer suffix
+(for example, `metadata only, not read, so not hashed: inode 1234 → 5678`).
+Both modes.
 
 ### `commands[].changed_inputs[].fields`
 
-An array of the fields that differ, one object for each, with their old and new values; both modes.
-It is empty when the change has no such field, as for `content`, `appeared`, `entries` or `order`.
+Array of differing metadata fields, each with its old and new values.
+Empty when the change does not report individual fields (such as `content`, `appeared`, `entries`, or `order`).
+Both modes.
 
 ### `commands[].changed_inputs[].fields[].name`
 
-A string, the name of the field: `size`, `modified`, `changed`, `inode`, `device`, `mode`, `owner`, `type` or `target`; both modes.
+String: field name (`size`, `modified`, `changed`, `inode`, `device`, `mode`, `owner`, `type`, or `target`).
+Both modes.
 
 ### `commands[].changed_inputs[].fields[].old`
 
-A string, the recorded value, as the explanation writes it: times in seconds since the Unix epoch with nine decimals,
-`mode` as four octal digits, `owner` as `uid:gid`; both modes.
+String: previously recorded value, formatted as in explanations
+(timestamps as seconds since the Unix epoch with nine decimal places, `mode` as four octal digits, `owner` as `uid:gid`).
+Both modes.
 
 ### `commands[].changed_inputs[].fields[].new`
 
-A string, the current value, written as `old` is; both modes.
+String: current value, formatted the same way as `old`.
+Both modes.
 
 ### `commands[].changed_inputs[].added`
 
-An array of strings: the entries of a listed directory, or the extended attributes, that appeared, every one,
-in the order of their names; empty for any other change; both modes.
+Array of strings: directory entries or extended attributes that appeared, sorted by name.
+Empty for any other kind of change.
+Both modes.
 
 ### `commands[].changed_inputs[].removed`
 
-An array of strings: the entries or the extended attributes that disappeared, as `added` lists them; both modes.
+Array of strings: directory entries or extended attributes that disappeared, sorted by name (same format as `added`).
+Both modes.
 
 ### `commands[].changed_inputs[].retyped`
 
-An array of strings: the entries whose type changed, or the extended attributes whose value changed, as `added` lists them;
-both modes.
+Array of strings: directory entries whose file type changed, or extended attributes whose value changed, sorted by name
+(same format as `added`).
+Both modes.
 
 ### `commands[].changed_inputs[].writer`
 
-A string: who last wrote the input, the text that follows `last written by` in the explanation, such as `something outside kizz`;
-both modes.
+String: who last wrote the input—the text following `last written by` in an explanation (for example, `something outside kizz`).
+Both modes.
 
 ### `commands[].changed_inputs[].self_inflicted`
 
-A boolean, `true` when the change is self-inflicted: the command writes the input and also reads it,
-or another step writes it on every build; both modes.
+Boolean: `true` if the change is self-inflicted
+(the command both writes and reads the input, or another step writes it on every build); `false` otherwise.
+Both modes.
 
 ### `commands[].lookups`
 
-An array of the names that the command looked up through kizz, as [Names looked up](#names-looked-up) explains, sorted by name,
-each once; both modes.
-It holds at most 1024 names; `lookups_omitted` counts the lookups past them.
-It is empty for a command that looked nothing up, for a cached command, and for a command whose DNS kizz did not intercept.
+Array of hostnames the command looked up through kizz (see [Names looked up](#names-looked-up)), deduplicated and sorted by name.
+Holds at most 1024 entries; `lookups_omitted` counts lookups beyond that cap.
+Empty if the command did not make any DNS queries, came from the cache, or did not have its DNS intercepted.
+Both modes.
 
 ### `commands[].lookups[].name`
 
-A string: the name, as the question asked it; both modes.
+String: hostname as queried.
+Both modes.
 
 ### `commands[].lookups[].count`
 
-A number: how many questions asked for the name; both modes.
+Number: total queries made for this hostname.
+Both modes.
 
 ### `commands[].lookups[].addresses`
 
-An array of strings: the IP addresses answered for the name, such as `140.82.112.3`, sorted, each once,
-whether kizz answered from its own resolvers or forwarded the question; both modes.
-It is empty for a refused name and for a name that had no address.
+Array of strings: IP addresses returned for the hostname
+(for example, `140.82.112.3`), deduplicated and sorted, whether answered by kizz's own resolvers or forwarded.
+Empty for refused lookups or names with no address.
+Both modes.
 
 ### `commands[].lookups[].result`
 
-A string: `answered` when at least one question for the name was answered or forwarded,
-and `refused` when every question was refused; both modes.
+String: `answered` if at least one query for the name was answered or forwarded; `refused` if every query was refused.
+Both modes.
 
 ### `commands[].lookups[].reason`
 
-A string, why the questions were refused, when `result` is `refused`: `unlisted`, `network_false` or `not_an_allowed_dns_server`,
-as [Names looked up](#names-looked-up) explains; `null` when `result` is `answered`; both modes.
+String or `null`: refusal reason when `result` is `refused`
+(`unlisted`, `network_false`, or `not_an_allowed_dns_server`; see [Names looked up](#names-looked-up)),
+or `null` when `result` is `answered`.
+Both modes.
 
 ### `commands[].lookups_omitted`
 
-A number: the lookups of names that `lookups` does not hold, because the command had already looked up 1024 distinct names;
-0 for a command under that cap; both modes.
-A name past the cap is not kept, so each of its lookups counts, and the number can exceed the number of names left out.
+Number: count of DNS lookups for unrecorded hostnames after reaching the 1024-name cap (0 if under the cap).
+Because names past the cap are not tracked, every lookup for them is counted,
+so this number can exceed the number of distinct omitted names.
+Both modes.
 
 ### `commands[].refusals`
 
-An array of the calls of the command that kizz refused softly, as [Soft refusals](#soft-refusals) explains, sorted by kind,
-then by target, each once; both modes.
-It is empty for a cached command.
+Array of soft-refused calls made by the command
+(see [Soft refusals](#soft-refusals)), deduplicated and sorted by kind, then by target.
+Empty for cached commands.
+Both modes.
 
 ### `commands[].refusals[].kind`
 
-A string: `resolver_socket`, `unix_socket`, `encrypted_dns`, `no_endpoint` or `memory_not_written`; both modes.
-[Soft refusals](#soft-refusals) explains each.
+String: `resolver_socket`, `unix_socket`, `encrypted_dns`, `no_endpoint`, or `memory_not_written`.
+See [Soft refusals](#soft-refusals).
+Both modes.
 
 ### `commands[].refusals[].target`
 
-A string: what the call named: an address and port, such as `192.0.2.1:853` or `[::1]:53`,
-the path of a Unix socket as the command gave it, or the name of an abstract Unix socket; both modes.
+String: call target—an IP address and port
+(such as `192.0.2.1:853` or `[::1]:53`), a Unix socket path as given by the command, or an abstract Unix socket name.
+Both modes.
 
 ### `commands[].refusals[].resolved`
 
-A string, the path that the target reached once kizz resolved its `..` components and symbolic links,
-only for a Unix socket by path that kizz resolved to another path; both modes.
-It is the path that the patterns of the step's [`sockets`](@/reference/starlark.md#sockets) were matched against.
+String: resolved path after expanding `..` components and symbolic links,
+present only for path-based Unix sockets that resolved to a different path.
+This is the path matched against the step's [`sockets`](@/reference/starlark.md#sockets) patterns.
+Both modes.
 
 ### `commands[].processes`
 
-An array of the command's processes, in the order they started; hierarchical reports only.
-It is empty for a cached command; a command that started no process has one placeholder process.
+Array of the command's processes in start order.
+Empty for cached commands; a command that did not start a process has one placeholder process.
+Hierarchical reports only.
 
 ### `commands[].processes[].id`
 
-A number: the process's number, unique in the report, counting from 1 across every command; hierarchical reports only.
+Number: sequential process ID starting at 1, unique across all commands in the report.
 The first process of each command is the command itself.
+Hierarchical reports only.
 
 ### `commands[].processes[].pid`
 
-A number, the process ID that the system gave the process, or `null` when kizz started no process or none is known;
-hierarchical reports only.
+Number or `null`: OS process ID, or `null` if no process was started or the PID is unknown.
+Hierarchical reports only.
 
 ### `commands[].processes[].parent`
 
-A number, the `id` of the process that created this one, or `null` when it has none in the command's tree,
-as the command's first process has none; hierarchical reports only.
+Number or `null`: `id` of the parent process within the command's tree, or `null` if it has no parent in the tree
+(such as the command's first process).
+Hierarchical reports only.
 
 ### `commands[].processes[].exit`
 
-An object that says how the process ended, or `null` when the tracer did not see it end; hierarchical reports only.
+Object or `null`: how the process ended, or `null` if the tracer did not observe it exit.
+Hierarchical reports only.
 
 ### `commands[].processes[].exit.kind`
 
-A string, `exited` or `signaled`; hierarchical reports only.
+String: `exited` or `signaled`.
+Hierarchical reports only.
 
 ### `commands[].processes[].exit.code`
 
-A number: the process's exit code, only when `kind` is `exited`; hierarchical reports only.
+Number: process exit code.
+Present only when `kind` is `exited`.
+Hierarchical reports only.
 
 ### `commands[].processes[].exit.signal`
 
-A number: the signal that killed the process, only when `kind` is `signaled`; hierarchical reports only.
+Number: signal number that killed the process.
+Present only when `kind` is `signaled`.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs`
 
-An array of the programs that the process ran, in order; hierarchical reports only.
-A process that a fork, a vfork or a clone created first runs its creator's program, which is listed, as inherited,
-only when something is attributed to it; each successful `exec` then adds the program that it started.
+Array of programs executed by the process, in execution order.
+A process created by `fork`, `vfork`, or `clone` initially runs its parent's program,
+which is listed with `inherited: true` only if observations or connections are attributed to it;
+each successful `exec` appends the new program.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].path`
 
-A string: the program's path, as the `exec` named it, resolved; hierarchical reports only.
-For a placeholder process, it is the name that kizz looked up.
+String: resolved program path from `exec`, or the looked-up command name for a placeholder process.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].args`
 
-An array of strings: the arguments that the program received, starting with its `argv[0]`; hierarchical reports only.
+Array of strings: arguments passed to the program, starting with `argv[0]`.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].inherited`
 
-A boolean: `true` when the process runs the program because its creator ran it; hierarchical reports only.
+Boolean: `true` if the process inherited this program from its parent rather than executing it directly.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations`
 
-An array of the paths that the program touched, sorted by path, each once; hierarchical reports only.
-A successful `exec` belongs to the program that it starts, and a failed one to the program that made the call.
-The locations that kizz's own lookup of the command's program checked belong to the first program of the first process.
+Array of paths accessed by the program, deduplicated and sorted by path.
+A successful `exec` is attributed to the newly executed program; a failed `exec` is attributed to the calling program.
+Paths checked by kizz when looking up the command's executable are attributed to the first program of the first process.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].path`
 
-A string: the absolute path; hierarchical reports only.
+String: absolute path.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access`
 
-An object that maps each access kind that the path had to its outcomes; hierarchical reports only.
+Object mapping each observed access kind on this path to its array of outcomes.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access.read`
 
-An array of outcome strings, such as `["ok"]`, when the path's content was read; hierarchical reports only.
+Array of outcome strings (such as `["ok"]`), present when the path's content was read.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access.probe`
 
-An array of outcome strings, when the path's existence or metadata was checked; hierarchical reports only.
+Array of outcome strings, present when the path's existence or metadata was checked.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access.list`
 
-An array of outcome strings, when the directory's entries were read; hierarchical reports only.
+Array of outcome strings, present when the directory's entries were read.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access.write`
 
-An array of outcome strings, when the path was written; hierarchical reports only.
+Array of outcome strings, present when the path was written.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access.exec`
 
-An array of outcome strings, when the path was run or loaded to run a program; hierarchical reports only.
+Array of outcome strings, present when the path was executed or loaded to run a program.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].observations[].access.xattr`
 
-An array of outcome strings, when the path's extended attributes were read or listed; hierarchical reports only.
+Array of outcome strings, present when the path's extended attributes were read or listed.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections`
 
-An array of the connections that the program made to the network or to Unix sockets, sorted, each once; hierarchical reports only.
-An IP connection appears once for each protocol that it was made with, and once more when kizz did not learn the protocol.
-Kizz cannot see what came back over a connection.
+Array of network and Unix socket connections made by the program, deduplicated and sorted.
+An IP connection appears once per observed protocol, and once more with `protocol: null` if kizz did not learn the protocol.
+Kizz does not observe data received over connections.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].kind`
 
-A string: `ip` for an IPv4 or IPv6 address and port, `unix` for a Unix socket by its path,
-or `abstract` for a Unix socket in the abstract namespace; hierarchical reports only.
+String: `ip` (IPv4/IPv6 address and port), `unix` (path-based Unix socket), or `abstract` (abstract-namespace Unix socket).
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].address`
 
-A string, the address and port, such as `127.0.0.1:80` or `[::1]:443`, only when `kind` is `ip`; hierarchical reports only.
+String: IP address and port (such as `127.0.0.1:80` or `[::1]:443`).
+Present only when `kind` is `ip`.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].protocol`
 
-A string, the protocol of the socket, only when `kind` is `ip`: `tcp`, `udp`,
-or `protocol` and the kernel's number of another protocol, such as `protocol 132`, as for `commands[].denial.protocol`;
-or `null` when kizz did not learn it.
-Kizz learns it only when it inspects the socket to check the call,
-so it is `null` for `kizz execute` and for a step with `network=True`; hierarchical reports only.
-The protocol is live data and is never stored.
+String or `null`: socket protocol (`tcp`, `udp`, or `protocol <N>` such as `protocol 132`, matching `commands[].denial.protocol`),
+or `null` if unknown.
+Kizz learns the protocol only when it inspects the socket to enforce policy,
+so it is `null` under `kizz execute` and for steps with `network=True`.
+Protocols are live data and are never persisted.
+Present only when `kind` is `ip`.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].hosts`
 
-An array of strings: the names that the command looked up through kizz and that answered the address, sorted, each once,
-only when `kind` is `ip`; hierarchical reports only.
-It is empty when no name that the command looked up answered the address,
-as for a connection to an address that the command had without a lookup.
-A name past the cap of `commands[].lookups` is not kept, so it names no connection.
+Array of strings: hostnames the command looked up through kizz that resolved to this address, deduplicated and sorted.
+Empty if no recorded lookup matched (for example, when connecting directly to an IP address).
+Names beyond the `commands[].lookups` cap are not tracked and do not appear here.
+Present only when `kind` is `ip`.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].path`
 
-A string, the absolute path of the socket as the command gave it, only when `kind` is `unix`; hierarchical reports only.
+String: absolute Unix socket path as given by the command.
+Present only when `kind` is `unix`.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].resolved`
 
-A string, the path that the socket's path reached,
-with its `..` components and every symbolic link resolved within the command's root,
-only when `kind` is `unix` and that path differs from `path`; hierarchical reports only.
-Kizz resolves a path only to check it against the patterns of a step's [`sockets`](@/reference/starlark.md#sockets),
-so the member appears only under a pattern list.
+String: resolved path after expanding `..` components and symbolic links within the command's root.
+Present only when `kind` is `unix` and the resolved path differs from `path`.
+Kizz resolves socket paths only when matching against a step's [`sockets`](@/reference/starlark.md#sockets) pattern list,
+so this field appears only under a pattern list.
+Hierarchical reports only.
 
 ### `commands[].processes[].programs[].connections[].name`
 
-A string, the socket's name without the zero byte that starts it, only when `kind` is `abstract`; hierarchical reports only.
+String: abstract Unix socket name without its leading null byte.
+Present only when `kind` is `abstract`.
+Hierarchical reports only.
 
 ### `task_program`
 
-An object with the task program's own accesses for `kizz run`, and `null` for `kizz execute`; both modes.
-The task program's accesses are those of the program itself, not of its commands, such as the files it writes with `fs.write`.
+Object recording the task program's own file accesses for `kizz run`, or `null` for `kizz execute`.
+This covers accesses made directly by the Starlark program (such as `fs.write`), not by commands it runs.
+Both modes.
 
 ### `task_program.task`
 
-A string: the task, as kizz's output names it, such as `kizz.md:5 (Count the words)`; both modes.
+String: task label as shown in kizz output (for example, `kizz.md:5 (Count the words)`).
+Both modes.
 
 ### `task_program.observations`
 
-An array of the paths that the task program touched, sorted by path, each once; hierarchical reports only.
-In a compact report, these paths are among the top-level `observations`.
+Array of paths accessed by the task program, deduplicated and sorted by path.
+In compact mode, these paths are merged into the top-level `observations` array.
+Hierarchical reports only.
 
 ### `task_program.observations[].path`
 
-A string: the absolute path; hierarchical reports only.
+String: absolute path.
+Hierarchical reports only.
 
 ### `task_program.observations[].access`
 
-An object that maps each access kind that the path had to its outcomes; hierarchical reports only.
+Object mapping each observed access kind on this path to its array of outcomes.
+Hierarchical reports only.
 
 ### `task_program.observations[].access.read`
 
-An array of outcome strings, when the task program read the path's content; hierarchical reports only.
+Array of outcome strings, present when the task program read the path's content.
+Hierarchical reports only.
 
 ### `task_program.observations[].access.probe`
 
-An array of outcome strings, when the task program checked the path's existence or metadata; hierarchical reports only.
+Array of outcome strings, present when the task program checked the path's existence or metadata.
+Hierarchical reports only.
 
 ### `task_program.observations[].access.list`
 
-An array of outcome strings, when the task program read the directory's entries; hierarchical reports only.
+Array of outcome strings, present when the task program read the directory's entries.
+Hierarchical reports only.
 
 ### `task_program.observations[].access.write`
 
-An array of outcome strings, when the task program wrote the path; hierarchical reports only.
+Array of outcome strings, present when the task program wrote the path.
+Hierarchical reports only.
 
 ### `task_program.observations[].access.exec`
 
-An array of outcome strings for running the path; hierarchical reports only.
-A task program's own accesses only read, check, list and write paths, so its paths never have `exec`.
+Array of outcome strings for executing a path.
+Task programs only read, probe, list, and write paths, so this field never appears.
+Hierarchical reports only.
 
 ### `task_program.observations[].access.xattr`
 
-An array of outcome strings for extended attributes; hierarchical reports only.
-A task program's own accesses only read, check, list and write paths, so its paths never have `xattr`.
+Array of outcome strings for extended attributes.
+Task programs only read, probe, list, and write paths, so this field never appears.
+Hierarchical reports only.
 
 ### `fetches`
 
-An array of the task's fetches for `kizz run`, and `null` for `kizz execute`; both modes, the same in each.
-It lists each `fetch()` of the task program and each remote module that it loads, in the order the program made them,
-as [Seeing what was fetched](@/guide/fetching.md#seeing-what-was-fetched) explains.
-No fetch holds a password, a header or a header value.
+Array of fetches performed by the task for `kizz run`, or `null` for `kizz execute` (identical in both modes).
+Lists every `fetch()` call and remote `load()` in execution order,
+as described in [Seeing what was fetched](@/guide/fetching.md#seeing-what-was-fetched).
+Passwords, headers, and header values are never included.
+Both modes.
 
 ### `fetches[].url`
 
-A string: the canonical URL of the source; both modes.
-It never holds a password, and it holds a user name only for `git+ssh`.
+String: canonical source URL.
+Never includes a password, and includes a username only for `git+ssh`.
+Both modes.
 
 ### `fetches[].kind`
 
-A string: `file` for a `fetch()` of one file, `tree` for a `fetch()` that mirrors a tree, or `module` for a remote module;
-both modes.
+String: `file` (single-file `fetch()`), `tree` (mirrored directory `fetch()`), or `module` (remote Starlark module).
+Both modes.
 
 ### `fetches[].decision`
 
-A string, how kizz decided; both modes:
+String describing how kizz resolved the fetch (both modes):
 
-* `changed`: upstream was checked, and the content changed, or the cache held none;
-* `unchanged`: upstream was checked, and the content is the one the cache holds;
-* `fresh`: the last successful check is fresh by `ttl`, so upstream was not checked, and `age` says how old it is;
-* `reused`: upstream was checked earlier in the same build, and that result holds;
-* `at_commit`: a module that a remote module loads by a relative path was read at the commit of the module that loads it,
-  which the cache held, so upstream was not asked;
-* `immutable`: the source is immutable and the cache holds it, so it is never checked;
-* `offline`: the run was offline, so what the cache holds, or the files on disk, were used without a check;
-* `reused_after_failure`: the check failed without an answer from upstream, and `on_failure` used the copy in the cache;
-  `error` gives the error.
+* `changed`: checked upstream and content changed (or nothing was cached).
+* `unchanged`: checked upstream and content matched the cache.
+* `fresh`: skipped upstream check because the last successful check is still within `ttl` (`age` gives its age in seconds).
+* `reused`: reused an upstream check already performed earlier in the same build.
+* `at_commit`: loaded a relative module at the parent remote module's cached commit without contacting upstream.
+* `immutable`: source is immutable and already cached, so upstream is never checked.
+* `offline`: running offline, so the cached copy or on-disk files were used without checking upstream.
+* `reused_after_failure`: upstream check failed without a response and `on_failure` fell back to the cached copy
+  (`error` gives the error message).
 
 ### `fetches[].old_revision`
 
-A string, the revision that the cache held before, such as a commit ID or an `ETag`, or `null`; both modes.
+String or `null`: previously cached revision (such as a commit ID or `ETag`), or `null`.
+Both modes.
 
 ### `fetches[].new_revision`
 
-A string, the revision that the fetch used, or `null` when upstream gives none; both modes.
+String or `null`: revision used by this fetch, or `null` if upstream did not provide one.
+Both modes.
 
 ### `fetches[].age`
 
-A number, the seconds since the last successful check, when `decision` is `fresh`, and `null` otherwise; both modes.
+Number or `null`: seconds since the last successful check when `decision` is `fresh`; `null` otherwise.
+Both modes.
 
 ### `fetches[].error`
 
-A string, the error of the failed check, when `decision` is `reused_after_failure`, and `null` otherwise; both modes.
+String or `null`: error message from the failed check when `decision` is `reused_after_failure`; `null` otherwise.
+Both modes.
 
 ### `fetches[].stale`
 
-`true` when the copy used was not verified upstream: after a failed check, or offline; both modes.
+Boolean: `true` if the copy used was not verified against upstream (after a failed check or offline).
+Both modes.
 
 ### `fetches[].written`
 
-A number: the files that the fetch created or changed; both modes.
+Number: files created or updated by the fetch.
+Both modes.
 
 ### `fetches[].removed`
 
-A number: the files that the fetch removed from its mirror; both modes.
+Number: files removed from the mirror by the fetch.
+Both modes.
 
 ### `fetches[].adopted`
 
-A number: the files that a mirror found with upstream's content where no fetch had recorded them,
-and took into its record without writing them; both modes.
+Number: existing files on disk that already matched upstream content without a prior fetch record,
+and were adopted into the record without rewriting.
+Both modes.
 
 ### `observations`
 
-An array of every path of the report, the task program's included, sorted by path, each once,
-with every access kind and outcome that the path had anywhere; compact reports only.
+Array of every distinct path across the report
+(including task program accesses), sorted by path, with all access kinds and outcomes observed anywhere in the report.
+Compact reports only.
 
 ### `observations[].path`
 
-A string: the absolute path; compact reports only.
+String: absolute path.
+Compact reports only.
 
 ### `observations[].access`
 
-An object that maps each access kind that the path had to its outcomes; compact reports only.
+Object mapping each observed access kind on this path to its array of outcomes.
+Compact reports only.
 
 ### `observations[].access.read`
 
-An array of outcome strings, when the path's content was read; compact reports only.
+Array of outcome strings, present when the path's content was read.
+Compact reports only.
 
 ### `observations[].access.probe`
 
-An array of outcome strings, when the path's existence or metadata was checked; compact reports only.
+Array of outcome strings, present when the path's existence or metadata was checked.
+Compact reports only.
 
 ### `observations[].access.list`
 
-An array of outcome strings, when the directory's entries were read; compact reports only.
+Array of outcome strings, present when the directory's entries were read.
+Compact reports only.
 
 ### `observations[].access.write`
 
-An array of outcome strings, when the path was written; compact reports only.
+Array of outcome strings, present when the path was written.
+Compact reports only.
 
 ### `observations[].access.exec`
 
-An array of outcome strings, when the path was run or loaded to run a program; compact reports only.
+Array of outcome strings, present when the path was executed or loaded to run a program.
+Compact reports only.
 
 ### `observations[].access.xattr`
 
-An array of outcome strings, when the path's extended attributes were read or listed; compact reports only.
+Array of outcome strings, present when the path's extended attributes were read or listed.
+Compact reports only.
 
 ### `connections`
 
-An array of every connection of the report, sorted, each once; compact reports only.
+Array of every distinct connection across the report, sorted.
+Compact reports only.
 
 ### `connections[].kind`
 
-A string, `ip`, `unix` or `abstract`, as for a program's connections; compact reports only.
+String: `ip`, `unix`, or `abstract` (same as program connections).
+Compact reports only.
 
 ### `connections[].address`
 
-A string, the address and port, only when `kind` is `ip`; compact reports only.
+String: IP address and port.
+Present only when `kind` is `ip`.
+Compact reports only.
 
 ### `connections[].protocol`
 
-A string, the protocol of the socket, or `null` when kizz did not learn it, only when `kind` is `ip`,
-as for a program's connections; compact reports only.
+String or `null`: socket protocol, or `null` if unknown (same as program connections).
+Present only when `kind` is `ip`.
+Compact reports only.
 
 ### `connections[].hosts`
 
-An array of strings: the names that a command which made the connection looked up and that answered its address, sorted, each once,
-only when `kind` is `ip`, as for a program's connections; compact reports only.
+Array of strings: hostnames looked up by the command that made this connection and resolving to its address, deduplicated and sorted
+(same as program connections).
+Present only when `kind` is `ip`.
+Compact reports only.
 
 ### `connections[].path`
 
-A string, the absolute path of the socket as the command gave it, only when `kind` is `unix`; compact reports only.
+String: absolute Unix socket path as given by the command.
+Present only when `kind` is `unix`.
+Compact reports only.
 
 ### `connections[].resolved`
 
-A string, the path that the socket's path reached once kizz resolved its `..` components and symbolic links,
-only when `kind` is `unix` and kizz resolved the path to another one, as for a program's connections; compact reports only.
+String: resolved path after expanding `..` components and symbolic links,
+present only when `kind` is `unix` and the resolved path differs from `path` (same as program connections).
+Compact reports only.
 
 ### `connections[].name`
 
-A string, the socket's name without the zero byte that starts it, only when `kind` is `abstract`; compact reports only.
+String: abstract Unix socket name without its leading null byte.
+Present only when `kind` is `abstract`.
+Compact reports only.

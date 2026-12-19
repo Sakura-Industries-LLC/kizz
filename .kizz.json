@@ -48,7 +48,6 @@
         "kizz.md#sort-dictionary",
         "kizz.md#rustfmt",
         "kizz.md#diagrams",
-        "kizz.md#build-release",
         "kizz.md#rustdoc",
         "kizz.md#stdlib-docs",
         "kizz.md#skill-docs",
@@ -59,7 +58,8 @@
         "kizz.md#format-markdown",
         "kizz.md#format-starlark",
         "kizz.md#test",
-        "kizz.md#licenses"
+        "kizz.md#licenses",
+        "kizz.md#build-release"
       ],
       "fix docs": [
         "kizz.md#check-rumdl",

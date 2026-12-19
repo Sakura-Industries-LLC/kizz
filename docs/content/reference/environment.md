@@ -3,76 +3,77 @@ title = "Environment variables"
 weight = 2
 +++
 
-This page lists every environment variable that kizz reads, with what it changes and its default.
+This page lists every environment variable that kizz reads, what it controls, and its default behavior.
 
 ## Overview
 
-Each task starts with an empty environment.
-This page covers the variables that kizz itself reads, not those that a task gives its commands.
+Every task starts with an empty environment.
+This page documents the variables that kizz itself reads from its own process environment,
+not the variables a task passes to its commands.
 
-* `KIZZ_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME` locate the cache, and `HOME` also stands for `~` in output and in patterns.
-* `PATH` is where `kizz execute` looks up its program, and where a remote `load()` or a `fetch()` of a `git+` URL finds `git`.
-* The proxy variables, upper- and lower-case,
-  `SSL_CERT_FILE` and `SSL_CERT_DIR` set how kizz reaches remote modules and fetched files over `https` and `http`.
-* `GITHUB_TOKEN`, `GH_TOKEN` and `KIZZ_GITHUB_API` are for `github://` sources, and the `AWS_` variables for `s3://` sources,
-  whether a remote `load()` or a `fetch()` names them.
-* `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE` and `TERM` decide whether kizz styles its output, under `--color=auto`,
-  together with whether standard output is a terminal.
-* `KIZZ_DNS_SERVERS` adds DNS servers for kizz's own name lookups in `kizz build` and `kizz run`.
-* `KIZZ_CACHE_TIMINGS` makes `kizz build` and `kizz run` print how long their clone of the cache and its merge took.
-* The caller's environment is what `env.caller`, `env.inherit` and `kizz execute` read.
-* `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`, `KIZZ_TEST_FAULT`,
-  `KIZZ_TEST_FAIL_MERGE` and `KIZZ_TEST_RESOLV_CONF` are for the developers of kizz.
+* **Cache location and home directory**: `KIZZ_CACHE_DIR`, `XDG_CACHE_HOME`, and `HOME` locate the cache.
+  `HOME` is also used to expand `~/` in patterns and shorten paths in output.
+* **Executable lookup**: `PATH` is used by `kizz execute` to find its target program,
+  and by remote `load()` and `fetch()` calls to find `git` for `git+` URLs.
+* **HTTP/HTTPS transport**: Upper- and lower-case proxy variables, `SSL_CERT_FILE`,
+  and `SSL_CERT_DIR` configure how kizz fetches remote modules and files over `https://` and `http://`.
+* **Remote source credentials**: `GITHUB_TOKEN`, `GH_TOKEN`, and `KIZZ_GITHUB_API` configure `github://` sources;
+  `AWS_*` variables configure `s3://` sources for both remote `load()` and `fetch()`.
+* **Terminal colors**: `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, and `TERM` control ANSI styling under `--color=auto`,
+  along with whether stdout is a terminal.
+* **DNS**: `KIZZ_DNS_SERVERS` adds extra DNS servers for kizz's own hostname lookups in `kizz build` and `kizz run`.
+* **Diagnostics**: `KIZZ_CACHE_TIMINGS` makes `kizz build` and `kizz run` print cache clone and merge timings.
+* **Caller environment**: Read by `env.caller`, `env.inherit`, and `kizz execute`.
+* **Developer testing**: `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`, `KIZZ_TEST_FAIL_THREAD_STARTS`, `KIZZ_TEST_FAULT`,
+  `KIZZ_TEST_FAIL_MERGE`, and `KIZZ_TEST_RESOLV_CONF` are internal variables for kizz developers.
 
-Kizz reads each variable from its own environment, which the command was started with.
-A task's commands see a variable only when the task program puts it into the task environment.
+Kizz reads all of these from the environment it was launched with.
+A task's commands only see an environment variable if the task program explicitly adds it to the task environment.
 
-The variables of remote sources are read from the caller's environment, as kizz was started,
-by the fetchers that kizz runs for a [remote `load()`](@/reference/starlark.md#remote-modules) and
-for [`fetch()`](@/reference/starlark.md#fetch).
-Their values are credentials and transport settings: they are never stored in the cache, never printed,
-and never part of a source's identity or of a task program's hash.
-`git`, which kizz runs for `git+` URLs, gets the whole caller's environment, so its own settings work as they do outside kizz:
-ssh keys through an ssh agent, credential helpers, and git's own choice of ssh,
-such as `core.sshCommand` in its configuration or the `GIT_SSH_COMMAND` and `GIT_SSH` variables.
-Kizz neither reads nor sets those two variables; they reach `git` untouched,
-and [git and ssh](@/guide/fetching.md#git-and-ssh) explains what that means for prompts.
+Variables for remote sources are read by the fetchers used for [remote `load()`](@/reference/starlark.md#remote-modules)
+and [`fetch()`](@/reference/starlark.md#fetch).
+Because they hold credentials and transport settings, kizz never stores them in the cache, never prints them,
+and excludes them from source identities and task hashes.
+For `git+` URLs, kizz passes your full environment to `git`, so SSH agents, credential helpers, and Git SSH settings
+(`core.sshCommand`, `GIT_SSH_COMMAND`, `GIT_SSH`) work just as they do outside kizz.
+Kizz neither reads nor modifies `GIT_SSH_COMMAND` or `GIT_SSH`;
+see [Git and ssh](@/guide/fetching.md#git-and-ssh) for how non-interactive prompts are handled.
 
-Kizz reaches upstream with fixed time limits, which no variable changes: a connection, proxy and TLS handshake included,
-may take 30 seconds, and a transfer fails after 60 seconds in which no byte was received or sent;
-a transfer has no limit on its total time.
-`git` is held to the same 60 seconds without progress, where git offers the setting.
+Kizz uses fixed network timeouts that cannot be changed via environment variables: connections
+(including proxy and TLS handshakes)
+time out after 30 seconds, and transfers fail after 60 seconds with no bytes sent or received
+(with no limit on total transfer duration).
+Where Git supports it, kizz applies the same 60-second idle timeout to `git`.
 
 ## The caller's environment
 
-The caller's environment is the environment that kizz itself was started with.
+The caller's environment is the process environment kizz inherited when it started.
 
-* `kizz build` and `kizz run` give it to each task program,
-  where `env.caller(name)` reads one variable and `env.inherit(names...)` copies variables into the task environment.
-  These two functions see only the variables whose name and value are valid UTF-8.
-  They read a copy that kizz takes once, before the first task program runs, not the process environment itself.
-* `kizz execute` gives the program kizz's whole environment, unchanged, whatever bytes it holds,
-  and looks the program up in its `PATH`.
-* The variables that a task copies with `env.inherit`, or sets from a value of `env.caller`, are part of each command's step key,
-  so a change to one runs the commands that received it again.
+* `kizz build` and `kizz run` expose it to task programs through `env.caller(name)` (read one variable) and `env.inherit(names...)`
+  (copy variables into the task environment).
+  Both functions only see variables whose names and values are valid UTF-8,
+  and they read from a snapshot captured once before the first task runs rather than the live process environment.
+* `kizz execute` passes kizz's entire environment unchanged
+  (including non-UTF-8 bytes) to the target program and searches `PATH` to locate it.
+* Any variable copied into a task with `env.inherit` or set via `env.caller` becomes part of each command's step key,
+  so changing its value re-runs the commands that received it.
 
-[The kizz.md page](@/guide/kizz-md.md) explains the task environment.
+See [the kizz.md guide](@/guide/kizz-md.md) for how task environments work.
 
 ## `KIZZ_CACHE_DIR`
 
-The cache directory.
-When it is set and not empty, it must be an absolute path, and kizz uses that directory as the cache.
-A relative path is an error, `KIZZ_CACHE_DIR must be an absolute path`, and the command exits with 2.
-When it is unset or empty, kizz uses `$XDG_CACHE_HOME/kizz`, or else `~/.cache/kizz`.
+Overrides the cache directory location.
+When set and non-empty, it must be an absolute path;
+a relative path exits with status 2 and `KIZZ_CACHE_DIR must be an absolute path`.
+When unset or empty, kizz falls back to `$XDG_CACHE_HOME/kizz`, then `~/.cache/kizz`.
 
-* `kizz build`, `kizz run`, `kizz why`, `kizz cache clean` and `kizz cache reset` read it,
-  and create the directory when it does not exist.
-  `kizz cache optimize` reads it too, but does not create a database when the cache is empty.
-* `kizz list`, `kizz execute`, `kizz graph` and `kizz image` never use the cache, so they do not read it.
-* Builds and runs on one cache do not wait for each other while their tasks run,
-  because each holds the cache's lock only to clone the cache and to merge its results back
-  ([the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
-  So parallel jobs on one host can share one cache.
+* `kizz build`, `kizz run`, `kizz why`, `kizz cache clean`,
+  and `kizz cache reset` read `KIZZ_CACHE_DIR` and create the directory if it does not exist.
+  `kizz cache optimize` also reads it, but does not create a database if the cache is empty.
+* `kizz list`, `kizz execute`, `kizz graph`, and `kizz image` never touch the cache and ignore `KIZZ_CACHE_DIR`.
+* Parallel builds on the same host can share one cache directory safely:
+  each build holds the cache lock only briefly to clone the database at startup and merge results back at the end
+  (see [the clone and the merge](@/reference/command-line.md#the-clone-and-the-merge)).
 
 ```sh
 KIZZ_CACHE_DIR=/var/tmp/kizz-ci kizz build ci
@@ -80,36 +81,36 @@ KIZZ_CACHE_DIR=/var/tmp/kizz-ci kizz build ci
 
 ## `XDG_CACHE_HOME`
 
-The base directory for user caches, from the XDG Base Directory Specification.
-When `KIZZ_CACHE_DIR` is unset or empty and `XDG_CACHE_HOME` is an absolute path, the cache is `$XDG_CACHE_HOME/kizz`.
-An empty or relative value is ignored, as that specification requires, and kizz goes on to `HOME`.
-It has no default of its own.
+Base directory for user caches, following the XDG Base Directory Specification.
+When `KIZZ_CACHE_DIR` is unset or empty and `XDG_CACHE_HOME` is an absolute path, kizz stores its cache at `$XDG_CACHE_HOME/kizz`.
+Empty or relative values are ignored per the XDG spec, and kizz falls back to `HOME`.
+Unset by default.
 
 ## `HOME`
 
-The home directory of the user.
+The user's home directory.
 
-* The cache: when neither `KIZZ_CACHE_DIR` nor a usable `XDG_CACHE_HOME` gives one, the cache is `$HOME/.cache/kizz`.
-  When `HOME` is then unset, empty or relative, the command exits with 2 and the error
+* **Cache fallback**: Used as `$HOME/.cache/kizz` when neither `KIZZ_CACHE_DIR` nor a valid `XDG_CACHE_HOME` is set.
+  If `HOME` is unset, empty, or relative in that case, kizz exits with status 2 and prints
   `cannot locate the kizz cache: set KIZZ_CACHE_DIR or XDG_CACHE_HOME to an absolute path, or set HOME to an absolute path`.
-* Output: `kizz build`, `kizz run` and `kizz why` show a path under an absolute `HOME` with `~/` in its place.
-* Patterns: a pattern of `ignore` or `track` in a `run()` that starts with `~/` starts in an absolute `HOME`.
-  Without an absolute `HOME`, such a pattern is an error of that `run()`.
+* **Output formatting**: `kizz build`, `kizz run`, and `kizz why` shorten paths under an absolute `HOME` to start with `~/`.
+* **Patterns**: `ignore` and `track` patterns in `run()` starting with `~/` expand against an absolute `HOME`.
+  If `HOME` is not an absolute path, using `~/` in a pattern fails that `run()`.
 
-`kizz execute` does not read `HOME` itself; its program gets it with the rest of the environment.
+`kizz execute` does not read `HOME` itself, though it passes it through to the traced program.
 
 ## `PATH`
 
-The directories in which `kizz execute` looks up a program name without `/`, in order.
-An empty entry means the current directory, and a relative entry is relative to it.
-The first location that holds a regular file with an execute bit is the program,
-and every location checked is an observation of the command's first program in the report.
-When `PATH` is unset, a name without `/` is not found, and `kizz execute` exits with 127.
+Colon-separated list of directories searched in order when `kizz execute` resolves a program name without `/`.
+An empty entry means the current directory, and relative entries are resolved from the current directory.
+Kizz selects the first regular file with an execute bit
+and records every checked path under the command's first program in the report.
+If `PATH` is unset, a program name without `/` is not found and `kizz execute` exits with status 127.
 
-`kizz build` and `kizz run` do not use kizz's own `PATH` for commands:
-`run()` looks a program up in the `PATH` of the task environment, which a task usually copies with `env.inherit("PATH")`.
-They use it to find `git` for remote `load()` or `fetch()` calls with `git+https`, `git`, `git+ssh`, or `git+file` URLs;
-builds without those URLs do not need `git`.
+`kizz build` and `kizz run` do not use kizz's own `PATH` to resolve `run()` commands—those use the task environment's `PATH`
+(usually copied with `env.inherit("PATH")`).
+They do use kizz's `PATH` to find `git` for remote `load()` or `fetch()` calls using `git+https`, `git`, `git+ssh`,
+or `git+file` URLs; builds without Git URLs do not require `git`.
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
@@ -117,10 +118,10 @@ PATH=/usr/bin kizz execute --output=report.txt -- wc -w notes.txt
 
 ## `NO_COLOR`
 
-Disables ANSI styling on both stdout and stderr whenever `NO_COLOR` is set (even if empty).
-It applies only under `--color=auto`, the default: `--color=always` still styles, and `CLICOLOR_FORCE` overrides it.
-It leaves the banner and the live status line of `kizz build` on a terminal as they are: they need a terminal, not color.
-It is unset by default.
+Disables ANSI color styling on both stdout and stderr whenever set (even if empty).
+Applies only under `--color=auto` (the default): `--color=always` still enables color, and `CLICOLOR_FORCE` overrides `NO_COLOR`.
+Does not affect the banner or live status line of `kizz build`, which depend on stdout being a terminal rather than color support.
+Unset by default.
 
 ```sh
 NO_COLOR=1 kizz build ci
@@ -128,19 +129,18 @@ NO_COLOR=1 kizz build ci
 
 ## `CLICOLOR`
 
-`CLICOLOR=0` turns color off, as `NO_COLOR` does.
-Any other value, and an unset `CLICOLOR`, leave the choice to the other rules.
-It applies only under `--color=auto`, and `CLICOLOR_FORCE` overrides it.
-It leaves the banner and the live status line as they are.
+Setting `CLICOLOR=0` disables color styling just like `NO_COLOR`.
+Any other value (or unset) defers to the remaining color rules.
+Applies only under `--color=auto`, is overridden by `CLICOLOR_FORCE`, and does not affect the banner or live status line.
 
 ## `CLICOLOR_FORCE`
 
-Turns color on: when `CLICOLOR_FORCE` is set to anything but `0`, an empty value included, kizz styles both of its output streams,
-also when they go to a file or a pipe.
-It wins over `NO_COLOR`, `CLICOLOR` and `TERM`.
-It applies only under `--color=auto`: `--color=never` turns color off whatever it says.
-It styles only: the banner and the live status line still need standard output to be a terminal.
-It is unset by default, which is the same as `0`.
+Forces ANSI color styling on both stdout and stderr when set to any value other than `0`
+(including empty), even when output is redirected to a file or pipe.
+Overrides `NO_COLOR`, `CLICOLOR`, and `TERM`.
+Applies only under `--color=auto` (`--color=never` always disables color).
+Does not enable the banner or live status line when stdout is not a terminal.
+Unset by default (equivalent to `0`).
 
 ```sh
 CLICOLOR_FORCE=1 kizz build ci | less -R
@@ -148,40 +148,39 @@ CLICOLOR_FORCE=1 kizz build ci | less -R
 
 ## `TERM`
 
-The type of the terminal.
-Under `--color=auto`, kizz styles its output, when standard output is a terminal, only when `TERM` is set and is not `dumb`,
-unless `CLICOLOR_FORCE` turns color on.
-It changes nothing else in kizz's own output: a task's commands see it only when the task copies it into the task environment.
+Terminal type.
+Under `--color=auto` when stdout is a terminal, kizz enables color only if `TERM` is set and not `dumb`
+(unless `CLICOLOR_FORCE` forces color on).
+`TERM` does not affect anything else in kizz's output,
+and task commands only see it if the task copies it into the task environment.
 
-Under `--color=auto`, kizz decides once, for standard output, from these four variables, and styles both streams the same:
-both are styled when `CLICOLOR_FORCE` is set and not `0`, or when standard output is a terminal, `NO_COLOR` is unset,
+Under `--color=auto`, kizz evaluates these four variables once for stdout and applies the result to both stdout and stderr:
+both streams are styled if `CLICOLOR_FORCE` is set and not `0`, or if stdout is a terminal, `NO_COLOR` is unset,
 `TERM` is set and not `dumb`, and `CLICOLOR` is not `0`.
-Standard error is styled only when standard output is, whether or not standard error is a terminal itself.
-A value that is not valid UTF-8 counts as unset for each of the four.
-The test of each variable belongs to the terminal library that kizz uses, `console`.
-`TERM` does not decide the banner or the live status line, which show whenever standard output is a terminal.
+Stderr is styled if and only if stdout is styled, regardless of whether stderr itself is a terminal.
+Non-UTF-8 values are treated as unset for all four variables (handled by kizz's terminal library, `console`).
+`TERM` does not affect the banner or live status line, which appear whenever stdout is a terminal.
 
 ## `KIZZ_CACHE_TIMINGS`
 
-Prints cache clone and merge timings on stderr when set to `1` during `kizz build` and `kizz run`.
+When set to `1`, prints cache clone and merge timing lines to stderr during `kizz build` and `kizz run`.
 Any other value (or unset) prints nothing.
-It is unset by default, and no other command reads it.
+Unset by default, and ignored by all other commands.
 
-* The clone's line, printed once the run has made its clone of the cache database:
+* **Clone line** (printed after cloning the cache database):
   `kizz cache timings: clone: method <method>, <n> files (<r> reflinked, <h> hard-linked, <c> copied), <time>`.
-  The method is the one in force when the copy ended, `reflink`, `hard-link` or `copy`,
-  and the time runs from the start of the clone to its completion.
-* The merge's line, printed once the run has merged its clone back:
+  `<method>` is the active copy strategy when the clone finished
+  (`reflink`, `hard-link`, or `copy`), and `<time>` is the total clone duration.
+* **Merge line** (printed after merging the clone back):
   `kizz cache timings: merge: <n> journal entries, <a> applied, <s> skipped, <d> dropped, <time>; after it <l> L0 tables, <t> tables in all; compacted: no`.
-  The time is that of the merge, the sync of the cache database and the deletion of the clone.
-  The tables are those of the cache database after the merge and the compaction check, before kizz closes it,
-  and L0 is its top level.
-  A compaction shows as `compacted: yes, L0 tables <a> → <b>, tables <c> → <d>, <time>`.
-  When the clone was not merged, the first part is `not merged`, with the time when the merge was tried;
-  tables that cannot be read show as `after it the tables are unknown`, and a compaction check that failed as `compacted: unknown`.
+  `<time>` covers merging, syncing the cache database, and deleting the clone.
+  Table counts reflect the database state after merging and compaction checks (L0 is the top LSM level).
+  If compaction ran, the suffix reads `compacted: yes, L0 tables <a> → <b>, tables <c> → <d>, <time>`.
+  If the merge failed, the prefix reads `not merged` with the elapsed attempt time;
+  unreadable table counts print as `after it the tables are unknown`, and a failed compaction check prints as `compacted: unknown`.
 
-Every time is in milliseconds with three decimals, such as `12.345 ms`.
-The lines are meant for measuring a busy cache; their form may change.
+All durations are formatted in milliseconds to three decimal places (such as `12.345 ms`).
+These lines are intended for profiling a busy cache, and their exact format may change.
 
 ```sh
 KIZZ_CACHE_TIMINGS=1 kizz build ci
@@ -189,12 +188,12 @@ KIZZ_CACHE_TIMINGS=1 kizz build ci
 
 ## `HTTPS_PROXY`
 
-Proxy for `https` requests (`https://`, `github://`, and `s3://` to an `https` endpoint).
-It is an `http://`, `https://` or `socks5://` URL; an `http` or `https` proxy carries the request through a `CONNECT` tunnel.
-`https_proxy` wins when both are set.
-When neither is set, `ALL_PROXY` applies.
-It is unset by default, and then kizz connects directly.
-`git` reads its own proxy settings for `git+` URLs.
+Proxy URL for `https` requests (`https://`, `github://`, and `s3://` with an `https` endpoint).
+Accepts `http://`, `https://`, or `socks5://` URLs; `http` and `https` proxies tunnel traffic using `CONNECT`.
+`https_proxy` takes precedence if both are set.
+If neither is set, `ALL_PROXY` / `all_proxy` applies.
+Unset by default (direct connection).
+`git` uses its own proxy settings for `git+` URLs.
 
 ```sh
 HTTPS_PROXY=http://proxy.internal:3128 kizz build ci
@@ -202,41 +201,42 @@ HTTPS_PROXY=http://proxy.internal:3128 kizz build ci
 
 ## `https_proxy`
 
-The lower-case form of `HTTPS_PROXY`, with the same meaning.
-When both are set, `https_proxy` wins, as in curl.
+Lowercase equivalent of `HTTPS_PROXY`.
+Takes precedence over `HTTPS_PROXY` when both are set, matching `curl`.
 
 ## `HTTP_PROXY`
 
-The proxy of plain `http` requests: those of `http://` sources, and those of `s3://` sources to an `http` endpoint.
-`http_proxy` wins when both are set.
-When neither is set, `ALL_PROXY` applies.
-It is unset by default.
+Proxy URL for plain `http` requests (`http://` sources and `s3://` sources with an `http` endpoint).
+`http_proxy` takes precedence if both are set.
+If neither is set, `ALL_PROXY` / `all_proxy` applies.
+Unset by default.
 
 ## `http_proxy`
 
-The lower-case form of `HTTP_PROXY`, with the same meaning.
-When both are set, `http_proxy` wins.
+Lowercase equivalent of `HTTP_PROXY`.
+Takes precedence over `HTTP_PROXY` when both are set.
 
 ## `ALL_PROXY`
 
-Fallback proxy for any request whose scheme-specific proxy variable is unset.
-`all_proxy` wins when both are set.
-It is unset by default.
+Fallback proxy URL for requests when no scheme-specific proxy variable is set.
+`all_proxy` takes precedence if both are set.
+Unset by default.
 
 ## `all_proxy`
 
-The lower-case form of `ALL_PROXY`, with the same meaning.
-When both are set, `all_proxy` wins.
+Lowercase equivalent of `ALL_PROXY`.
+Takes precedence over `ALL_PROXY` when both are set.
 
 ## `NO_PROXY`
 
-The hosts that kizz reaches directly, without a proxy: a list separated by commas or spaces of host names, domains and addresses,
-each with an optional port, or `*` for every host.
-A domain, written with or without a leading `.` or `*.`, also covers the names under it.
-`no_proxy` wins when both are set: its list replaces this one, and the two are not merged.
-It is unset by default, so every request goes through a proxy when one is set.
-A local S3 endpoint over `http` with keys set belongs here,
-because kizz refuses to send a signed request through a proxy over `http`
+Comma- or space-separated list of hosts that kizz connects to directly, bypassing any configured proxy.
+Entries can be hostnames, domains, or IP addresses (each with an optional port), or `*` to bypass proxies for all hosts.
+Domain entries (with or without a leading `.` or `*.`) match subdomains as well.
+`no_proxy` takes precedence over `NO_PROXY` when both are set—the two lists are not merged.
+Unset by default, meaning all requests use the configured proxy.
+
+If you use a local S3 endpoint over `http://` with static AWS keys, add it to `NO_PROXY` / `no_proxy`,
+because kizz refuses to send signed requests through a proxy over plain HTTP
 (see [`AWS_ENDPOINT_URL_S3`](@/reference/environment.md#aws-endpoint-url-s3)).
 
 ```sh
@@ -245,14 +245,14 @@ NO_PROXY=localhost,127.0.0.1,.internal HTTPS_PROXY=http://proxy.internal:3128 ki
 
 ## `no_proxy`
 
-The lower-case form of `NO_PROXY`, with the same meaning.
-When both are set, `no_proxy` wins.
+Lowercase equivalent of `NO_PROXY`.
+Takes precedence over `NO_PROXY` when both are set.
 
 ## `SSL_CERT_FILE`
 
-A file of trusted certificate authorities, in PEM form, for `https` requests.
-When it or `SSL_CERT_DIR` is set, kizz trusts the authorities that they name instead of the system trust store.
-It is unset by default, and then kizz uses the system trust store, the distribution's bundle.
+Path to a PEM file of trusted certificate authorities for `https` requests.
+When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, kizz uses those certificates instead of the system trust store.
+Unset by default (uses the system's CA bundle).
 
 ```sh
 SSL_CERT_FILE=/etc/company/ca.pem kizz build ci
@@ -260,17 +260,21 @@ SSL_CERT_FILE=/etc/company/ca.pem kizz build ci
 
 ## `SSL_CERT_DIR`
 
-Directories of trusted certificate authorities, in PEM files, separated by `:`, for `https` requests, with `SSL_CERT_FILE` or alone.
-It is unset by default.
+Colon-separated list of directories containing PEM certificate authority files for `https` requests,
+used alone or together with `SSL_CERT_FILE`.
+Unset by default.
 
 ## `GITHUB_TOKEN`
 
-Bearer token sent to the GitHub API for `github://` sources (sent as `Authorization: Bearer` to the API origin only).
-It wins over `GH_TOKEN`.
-Without either, the requests are anonymous, which works for public repositories within GitHub's lower rate limit;
-a refusal for that limit says when it resets and suggests a token.
-A token is sent over `https` only: with a token set and `KIZZ_GITHUB_API` an `http` URL,
-every `github://` load or fetch fails before any request, with an error that names `KIZZ_GITHUB_API`.
+Bearer token sent to the GitHub API for `github://` sources (`Authorization: Bearer`, sent only to the API origin).
+Takes precedence over `GH_TOKEN`.
+Without either token, requests are anonymous
+(which works for public repositories under GitHub's lower rate limit;
+rate-limit errors report the reset time and suggest setting a token).
+
+Tokens are only sent over `https://`.
+If a token is set while `KIZZ_GITHUB_API` uses `http://`, every `github://` load or fetch fails before sending any request,
+with an error naming `KIZZ_GITHUB_API`.
 
 ```sh
 GITHUB_TOKEN=$(gh auth token) kizz build ci
@@ -278,12 +282,12 @@ GITHUB_TOKEN=$(gh auth token) kizz build ci
 
 ## `GH_TOKEN`
 
-The token of `github://` sources when `GITHUB_TOKEN` is not set, the name that the GitHub command-line tool uses.
+Fallback GitHub token for `github://` sources when `GITHUB_TOKEN` is unset (matches the GitHub CLI convention).
 
 ## `KIZZ_GITHUB_API`
 
-The URL of the GitHub API, for GitHub Enterprise, in place of `https://api.github.com`, the default.
-It is an `https` URL, or an `http` URL used without a token.
+Base URL for the GitHub API (for GitHub Enterprise), replacing the default `https://api.github.com`.
+Must be an `https://` URL, or an `http://` URL when no GitHub token is set.
 
 ```sh
 KIZZ_GITHUB_API=https://github.example.com/api/v3 kizz build ci
@@ -291,52 +295,52 @@ KIZZ_GITHUB_API=https://github.example.com/api/v3 kizz build ci
 
 ## `AWS_ACCESS_KEY_ID`
 
-Access key used to sign `s3://` requests with AWS Signature Version 4.
-Without it, requests are sent anonymously (which works for public buckets).
+AWS access key ID used to sign `s3://` requests with AWS Signature Version 4.
+When unset, requests are sent anonymously (which works for public buckets).
 When set, `AWS_SECRET_ACCESS_KEY` is also required.
 Kizz supports static keys only: it does not read `~/.aws` profiles, SSO sessions, instance roles, or assumed roles.
 
 ## `AWS_SECRET_ACCESS_KEY`
 
-The secret of `AWS_ACCESS_KEY_ID`, required with it;
-an access key without its secret fails every `s3://` load or fetch with an error that names this variable.
+Secret key paired with `AWS_ACCESS_KEY_ID`.
+Required whenever `AWS_ACCESS_KEY_ID` is set; if missing, every `s3://` load or fetch fails with an error naming this variable.
 
 ## `AWS_SESSION_TOKEN`
 
-The optional session token of temporary keys, sent with signed requests.
-It is unset by default.
+Optional session token for temporary AWS credentials, included in signed `s3://` requests.
+Unset by default.
 
 ## `AWS_REGION`
 
-The region of `s3://` requests.
-It wins over `AWS_DEFAULT_REGION`; without either, the region is `us-east-1`.
+AWS region for `s3://` requests.
+Takes precedence over `AWS_DEFAULT_REGION`; if neither is set, defaults to `us-east-1`.
 
 ## `AWS_DEFAULT_REGION`
 
-The region of `s3://` requests when `AWS_REGION` is not set.
+Fallback AWS region for `s3://` requests when `AWS_REGION` is unset.
 
 ## `AWS_ENDPOINT_URL_S3`
 
-The URL of the S3 endpoint, in place of the AWS endpoint of the region, for an S3-compatible service;
-it wins over `AWS_ENDPOINT_URL`.
-A custom endpoint uses path-style addressing, `<endpoint>/<bucket>/<key>`.
-Without either variable, kizz uses the AWS endpoint of the region.
+Custom S3 endpoint URL for S3-compatible services, replacing the regional AWS endpoint.
+Takes precedence over `AWS_ENDPOINT_URL`.
+Custom endpoints use path-style addressing (`<endpoint>/<bucket>/<key>`).
+When neither variable is set, kizz uses the standard AWS endpoint for the configured region.
 
-How the endpoint's scheme and the keys go together:
+Rules for combining endpoint schemes and AWS keys:
 
-* With no key set, an `http` endpoint is used anonymously.
-* With keys set and an `https` endpoint, requests are signed.
-* With keys set and an `http` endpoint, requests are signed and sent only when the endpoint's address is a loopback,
-  private or link-local address: `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`,
-  `169.254.0.0/16` or `fe80::/10`, whether the endpoint is written as an address or reached through a host name.
-  An IPv4-mapped IPv6 address counts as its IPv4 address.
-  Every other address is refused, carrier-grade NAT `100.64.0.0/10` included.
-  For a host name, `localhost` included, every address that it resolves to must be in those ranges,
-  and kizz connects only to an address that passed the check.
-  Otherwise every `s3://` load or fetch fails before anything is sent,
-  with an error that names the endpoint variable and the key's variable and holds no key, token or signature.
-* A signed request to an `http` endpoint that a proxy would carry is refused the same way,
-  because it would cross the proxy in clear text; the error says to add the endpoint to `no_proxy`.
+* **No keys set**: an `http://` endpoint is accessed anonymously.
+* **Keys set + `https://` endpoint**: requests are signed normally.
+* **Keys set + `http://` endpoint**: requests are signed and sent only if the endpoint resolves to a loopback, private,
+  or link-local IP address (`127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `169.254.0.0/16`,
+  or `fe80::/10`), whether written as a literal IP or a hostname.
+  IPv4-mapped IPv6 addresses are evaluated as their underlying IPv4 address.
+  All other addresses—including carrier-grade NAT (`100.64.0.0/10`)—are refused.
+  For hostnames (including `localhost`), every resolved IP must fall within those ranges,
+  and kizz connects only to a validated address.
+  Otherwise, every `s3://` load or fetch fails before sending anything,
+  with an error naming both the endpoint variable and the key variable (never leaking keys, tokens, or signatures).
+* **Signed `http://` through a proxy**: Refused for the same reason, since credentials would cross the proxy in plain text;
+  the error instructs you to add the endpoint to `no_proxy`.
 
 ```sh
 AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACCESS_KEY=minio-secret kizz build ci
@@ -344,24 +348,24 @@ AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=minio AWS_SECRET_ACC
 
 ## `AWS_ENDPOINT_URL`
 
-The URL of the S3 endpoint when `AWS_ENDPOINT_URL_S3` is not set, with the same rules.
+Fallback custom S3 endpoint URL when `AWS_ENDPOINT_URL_S3` is unset, subject to the same rules.
 
 ## `KIZZ_DNS_SERVERS`
 
 Comma-separated list of extra DNS servers for kizz's own hostname lookups in `kizz build` and `kizz run`
-(for [`network`](@/reference/starlark.md#names-in-rules) allow-list rules),
-using the same syntax as [`--dns-server`](@/reference/command-line.md#dns-server), such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
-Unset by default; an empty value adds no servers.
+(for [`network`](@/reference/starlark.md#names-in-rules) allow-list rules).
+Uses the same syntax as [`--dns-server`](@/reference/command-line.md#dns-server), such as `doh:1.1.1.1,dot:9.9.9.9,8.8.8.8`.
+Unset by default; an empty value does not add any servers.
 
-`KIZZ_DNS_SERVERS` and `--dns-server` combine: kizz uses the deduplicated union of both alongside the system resolver
-(`/etc/resolv.conf` and `/etc/hosts`).
-Neither replaces the other.
-An invalid spec (such as `9.9.9.9.9`) or non-UTF-8 value exits with status 2 before anything runs,
-even when `--dns-server` is valid.
-These servers are used only by kizz's own lookups and are never automatically added to a command's `network` allow-list.
-They are allowed DNS servers, though: a command's DNS query to one of them, at port 53, may be forwarded to it,
-as [DNS lookups](@/reference/starlark.md#dns-lookups) describes, with no rule.
-DNS server settings are not part of step keys, so changing them does not invalidate cached steps.
+`KIZZ_DNS_SERVERS` and `--dns-server` are combined: kizz uses the deduplicated union of both alongside the system resolver
+(`/etc/resolv.conf` and `/etc/hosts`), and neither overrides the other.
+An invalid server specification (such as `9.9.9.9.9`) or non-UTF-8 value exits with status 2 before anything runs,
+even if `--dns-server` is valid.
+These servers are used only for kizz's own lookups and are not automatically added to a command's `network` allow-list.
+However, they are treated as allowed DNS servers:
+a command's port-53 DNS query addressed to one of them may be forwarded without needing an explicit `network` rule
+(see [DNS lookups](@/reference/starlark.md#dns-lookups)).
+DNS server settings are not part of step keys, so changing them never invalidates cached steps.
 
 ```sh
 KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
@@ -369,49 +373,49 @@ KIZZ_DNS_SERVERS=dot:9.9.9.9 kizz build --dns-server=8.8.8.8 ci
 
 ## `KIZZ_TEST_SKIP_BLOCKED_SYSCALLS`
 
-For developers: only tests of the tracer read it, never the `kizz` command.
-They are the tracer's system-call tests, in `crates/kizz-trace-linux/tests/system_calls.rs`, and the tracer conformance test,
-in `crates/kizz/tests/tracer_coverage.rs`.
-They check that the tracer sees certain system calls and system-call numbers that the tests make.
-Where a seccomp filter installed before kizz's own refuses such a call, the tracer never sees it, and the test fails.
-When the variable is `1`, the tests skip the checks of each call that the tracer never saw,
-and print a line that starts with `NOTICE:` and names the calls; any other value, or none, keeps the tests strict.
-A call that the tracer saw is checked in full either way.
+For developers only: read by the tracer test suites
+(`crates/kizz-trace-linux/tests/system_calls.rs` and `crates/kizz/tests/tracer_coverage.rs`), never by the `kizz` binary itself.
+Those tests verify that the tracer observes specific system calls and syscall numbers.
+If an outer seccomp filter blocks a syscall before kizz's tracer sees it, the test normally fails.
+Setting this variable to `1` skips assertions for blocked syscalls that the tracer never saw
+and prints a `NOTICE:` line naming them.
+Any other value (or unset) keeps all checks strict.
+Syscalls that the tracer does observe are always checked in full.
 
 ## `KIZZ_TEST_FAIL_THREAD_STARTS`
 
-For developers: a number N that makes the first N attempts to start a thread in the `kizz` process fail with `EAGAIN`,
-so that tests can show how kizz waits, tries again, and finally fails with an error instead of a panic.
-The waits of the attempts that it fails are recorded instead of spent.
-Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
-A value that is not a whole number from 0 to 4294967295 is ignored, and so is the variable when it is unset, the default.
+For developers only: an integer `N` (`0` to `4294967295`)
+that makes the first `N` thread-spawn attempts in the `kizz` process fail with `EAGAIN`,
+letting tests verify retry backoff and graceful error handling without panicking.
+Retry wait durations for injected failures are recorded rather than slept.
+Read only in builds with debug assertions enabled (such as test builds); release builds ignore it.
+Unset by default; non-integer or out-of-range values are ignored.
 
 ## `KIZZ_TEST_FAULT`
 
-For developers: when it is set, to any value, kizz reads a page of memory that it mapped without access,
-right after it installs its handler of stack overflows.
-That fault lies outside every stack guard, so the handler hands it on, and kizz dies of `SIGSEGV` without an error of its own.
-The end-to-end test of stack overflows sets it to show that kizz never swallows a real crash.
-Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+For developers only: when set to any value,
+kizz intentionally reads an inaccessible memory page immediately after installing its stack-overflow handler.
+Because the fault lies outside any stack guard,
+the handler passes it through and kizz terminates with `SIGSEGV` without printing its own error.
+Used by end-to-end stack-overflow tests to confirm kizz never swallows real crashes.
+Read only in builds with debug assertions enabled; release builds ignore it.
 
 ## `KIZZ_TEST_FAIL_MERGE`
 
-For developers: when it is set, to any value,
-the merge of a build's or a run's own clone into the cache stops before it applies its first journal entry,
-as a failure that may be temporary would.
-The build or the run then prints that its results were not merged into the cache yet, keeps its exit status, and leaves its clone,
-which the next build or run recovers.
-The end-to-end tests of cache clones set it to show that.
-Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
+For developers only: when set to any value, merging a build's or run's cache clone aborts before applying the first journal entry,
+simulating a transient merge failure.
+The build prints that its results were not merged yet, preserves its exit status,
+and leaves the clone on disk for the next build or run to recover.
+Used by end-to-end cache-clone tests.
+Read only in builds with debug assertions enabled; release builds ignore it.
 
 ## `KIZZ_TEST_RESOLV_CONF`
 
-For developers: `PORT:FILE`, which replaces the system resolver configuration of `kizz build`, `kizz run` and `kizz execute`,
-so that end-to-end tests can use host names in `network` rules and intercepted DNS without the machine's resolver or port 53.
-The system resolver then asks the nameservers of the `resolv.conf` file `FILE` at the port `PORT`, without `/etc/hosts`.
-The intercepted DNS of traced commands takes the nameservers of `FILE` as the system's,
-and every query that kizz forwards goes to the port `PORT` of its server instead of port 53.
-A missing, unreadable, or empty `resolv.conf` leaves a system resolver that fails all lookups.
-Only builds with debug assertions read it, as the test builds of kizz have, and a release build ignores it.
-A value that is not a whole number from 0 to 65535, a colon and a file is ignored, and so is the variable when it is unset,
-the default.
+For developers only: formatted as `PORT:FILE`, replaces the system resolver configuration for `kizz build`, `kizz run`,
+and `kizz execute` so end-to-end tests can exercise hostnames in `network` rules
+and intercepted DNS without relying on the host's resolver or port 53.
+The system resolver queries the nameservers listed in `FILE` on port `PORT` and ignores `/etc/hosts`.
+Intercepted DNS for traced commands also treats `FILE`'s nameservers as the system's and forwards queries to `PORT` instead of 53.
+A missing, unreadable, or empty `FILE` causes all system resolver lookups to fail.
+Read only in builds with debug assertions enabled; release builds ignore it.
+Unset by default; values that do not match `<0..65535>:<file>` are ignored.
