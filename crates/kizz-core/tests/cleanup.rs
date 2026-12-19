@@ -93,6 +93,9 @@ fn step(
             expect: None,
             occurrence: 0,
             machine: Vec::new(),
+            stdin_bytes: None,
+            stdin_file: None,
+            inline_shell_reason: None,
         },
         program: None,
         observations,
@@ -120,6 +123,7 @@ fn step(
         cumulative_run_time: 1,
         total_hits: 0,
         lookups: None,
+        refused_sockets: None,
     }
 }
 

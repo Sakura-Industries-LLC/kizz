@@ -74,6 +74,9 @@ fn step_record(n: u8) -> StepRecord {
             } else {
                 Vec::new()
             },
+            stdin_bytes: None,
+            stdin_file: None,
+            inline_shell_reason: None,
         },
         program: Some(ProgramPath(PathBuf::from("/bin/tool"))),
         observations: vec![
@@ -147,6 +150,7 @@ fn step_record(n: u8) -> StepRecord {
         cumulative_run_time: u64::from(n),
         total_hits: u64::from(n),
         lookups: None,
+        refused_sockets: None,
     }
 }
 

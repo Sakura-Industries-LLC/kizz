@@ -8,6 +8,10 @@ Go from installing kizz to running your first cached build, interactive help, an
 ## Requirements
 
 * **Linux 5.4 or later on x86_64** (`pidfd_open` and `waitid` with `P_PIDFD` are required by the tracer).
+  Network allow-lists and `sockets` patterns need Linux 5.6 or later
+  (`pidfd_getfd` and `openat2`); on an older kernel their checks fail closed, denying or refusing the calls that they inspect.
+  A command's own Unix sockets ([`sockets`](../reference/starlark.md#sockets)) also need Linux 5.6 (`pidfd_getfd`);
+  on an older kernel they are refused softly, like any other socket that `sockets` does not allow.
 * **Permission to trace**: `ptrace` and seccomp-BPF must be allowed (some locked-down containers restrict them).
 * Commands run under `no_new_privs`, so setuid binaries such as `sudo` will not elevate privileges.
 

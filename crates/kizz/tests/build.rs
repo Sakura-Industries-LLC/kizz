@@ -118,7 +118,8 @@ fn owned_text(lines: &[String]) -> String {
 /// The `error:` lines of a failure block for the Starlark error `message` of the
 /// call `source`, a whole statement on line `line` of `kizz.md`: the message, then
 /// where it is, then the Starlark stack, as Starlark shows them, indented by two
-/// spaces.
+/// spaces. The stack shows a source longer than 80 characters as its first 77
+/// and `...`.
 fn starlark_error(
     message: &str,
     line: usize,
@@ -127,6 +128,11 @@ fn starlark_error(
     let width = line.to_string().len();
     let margin = " ".repeat(width.saturating_add(1));
     let carets = "^".repeat(source.chars().count());
+    let frame = if source.chars().count() > 80 {
+        format!("{}...", source.chars().take(77).collect::<String>())
+    } else {
+        source.to_owned()
+    };
     vec![
         format!("error: {message}"),
         format!("  {}--> kizz.md:{line}:1", " ".repeat(width)),
@@ -136,7 +142,7 @@ fn starlark_error(
         format!("  {margin}|"),
         "  Traceback (most recent call last):".to_owned(),
         format!("    * kizz.md:{line}, in <module>"),
-        format!("        {source}"),
+        format!("        {frame}"),
     ]
 }
 
@@ -443,7 +449,7 @@ fn two_tasks_in_the_wrong_order_settle_in_two_passes_then_one() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
 
     let first = project.run("", &["build", "ci"])?;
@@ -496,7 +502,7 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
 
     let first = project.run("", &["build", "--explain", "ci"])?;
@@ -545,7 +551,7 @@ fn explain_prints_the_full_reason_for_every_command() -> TestResult {
     let fresh = Project::new()?;
     fresh.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let plain = fresh.run("", &["build", "ci"])?;
     assert_eq!(plain.status, Some(0), "{plain:?}");
@@ -576,7 +582,7 @@ run(\"cat\", \"in.txt\")
 
 ```starlark deploy runnable
 env.inherit(\"PATH\")
-run(\"sh\", \"-c\", \"echo deployed > deployed.txt\")
+run(\"sh\", \"-c\", \"echo deployed > deployed.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")
 ```
 ";
 
@@ -725,7 +731,7 @@ fn building_in_a_subdirectory_then_its_parent_reuses_the_results() -> TestResult
     let project = Project::new()?;
     project.kizz_md("sub", &[(
         "Sub",
-        "run(\"sh\", \"-c\", \"echo sub > sub.txt\")",
+        "run(\"sh\", \"-c\", \"echo sub > sub.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     project.kizz_md("", &[("Top", "run(\"cat\", \"sub/sub.txt\")")])?;
 
@@ -767,7 +773,7 @@ fn an_interrupted_build_leaves_no_lock_file_and_no_cache_entry() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Wait",
-        "run(\"sh\", \"-c\", \": > started; sleep 30\", stream = True)",
+        "run(\"sh\", \"-c\", \": > started; sleep 30\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let (child, lines) = project.start_build()?;
     let pid = libc::pid_t::try_from(child.id())?;
@@ -831,7 +837,7 @@ fn interrupt_a_command_that_handles_it(interrupt: Interrupt) -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Trap",
-        &format!("run(\"sh\", \"-c\", \"{HANDLES_INTERRUPTS}\")"),
+        &format!("run(\"sh\", \"-c\", \"{HANDLES_INTERRUPTS}\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let mut command = project.command("", &["build", "ci"]);
     if matches!(interrupt, Interrupt::Group) {
@@ -922,7 +928,7 @@ fn a_task_that_fails_for_a_missing_file_runs_again_once_a_later_task_creates_it(
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Check", "run(\"cat\", \"gen.txt\", expect = [0])"),
-        ("Gen", "run(\"sh\", \"-c\", \"echo gen > gen.txt\")"),
+        ("Gen", "run(\"sh\", \"-c\", \"echo gen > gen.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
 
     let run = project.run("", &["build", "ci"])?;
@@ -1147,7 +1153,7 @@ fn a_run_without_path_does_not_keep_the_build_from_settling() -> TestResult {
         "",
         "```starlark Make tags=[ci]",
         "env.inherit(\"PATH\")",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         "```",
     ];
     project.write("kizz.md", &format!("{BARE}\n{}", text(&make)))?;
@@ -1245,7 +1251,7 @@ fn a_command_run_with_timestamps_runs_again_after_touch() -> TestResult {
         };
         project.kizz_md("", &[(
             "Copy",
-            &format!("run(\"sh\", \"-c\", \"cat in.txt > out.txt\"{option})"),
+            &format!("run(\"sh\", \"-c\", \"cat in.txt > out.txt\"{option}, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         )])?;
         let first = project.run("", &["build", "--no-save-preload", "ci"])?;
         assert_eq!(first.status, Some(0), "{first:?}");
@@ -1788,11 +1794,11 @@ fn a_build_that_does_not_settle_names_the_changing_inputs() -> TestResult {
     project.kizz_md("", &[
         (
             "Ping",
-            "run(\"sh\", \"-c\", \"cat b.txt; date +%s%N > a.txt\")",
+            "run(\"sh\", \"-c\", \"cat b.txt; date +%s%N > a.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         (
             "Pong",
-            "run(\"sh\", \"-c\", \"cat a.txt; date +%s%N > b.txt\")",
+            "run(\"sh\", \"-c\", \"cat a.txt; date +%s%N > b.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let run = project.run("", &["build", "ci"])?;
@@ -1874,7 +1880,7 @@ fn oscillation(project: &Project) -> TestResult {
     project.kizz_md("", &[
         (
             "Reader",
-            "run(\"sh\", \"-c\", \"cat m.txt 2>/dev/null; true\")",
+            "run(\"sh\", \"-c\", \"cat m.txt 2>/dev/null; true\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         (
             "Osc",
@@ -1956,7 +1962,7 @@ fn a_command_that_reads_dev_fd_paths_is_cached_on_the_next_build() -> TestResult
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Descriptors",
-        "run(\"sh\", \"-c\", \"cat /dev/stdin; exec 3</dev/null; cat /dev/fd/3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"cat /dev/stdin; exec 3</dev/null; cat /dev/fd/3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let command = "sh -c cat /dev/stdin; exec 3</dev/null; cat /dev/fd/3";
 
@@ -2110,7 +2116,7 @@ fn retargeting_or_replacing_a_link_into_proc_runs_the_command_again() -> TestRes
 /// The `kizz.md` body of a task that reads `input` and rewrites it with `new`, a
 /// command that changes its input once and then leaves it as it is.
 const REWRITE_INPUT: &str = "run(\"sh\", \"-c\", \"cat input > output; printf 'new\\\\n' > \
-                             input\")";
+                             input\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
 
 /// The command of [`REWRITE_INPUT`] as a step line shows it.
 const REWRITE_COMMAND: &str = "sh -c cat input > output; printf 'new\\n' > input";
@@ -2187,7 +2193,7 @@ fn a_command_that_rewrites_a_file_it_read_settles_in_two_passes() -> TestResult 
 )]
 fn a_step_that_rewrites_files_it_read_lists_them_and_runs_again() -> TestResult {
     let body = "run(\"sh\", \"-c\", \"cat a.txt b.txt > output; echo new > a.txt; echo new > \
-                b.txt\")";
+                b.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
     let command = "sh -c cat a.txt b.txt > output; echo new > a.txt; echo new > b.txt";
     let start = || -> TestResult<Project> {
         let project = Project::new()?;
@@ -2330,7 +2336,7 @@ fn a_rewrite_with_the_same_bytes_an_open_for_writing_or_a_new_time_takes_one_pas
     let script = "cat a b c > /dev/null; printf 'same\\\\n' > a; : >> b; touch -t 200001010000 c";
     project.kizz_md("", &[(
         "Same",
-        &format!("run(\"sh\", \"-c\", \"{script}\")"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let command = "sh -c cat a b c > /dev/null; printf 'same\\n' > a; : >> b; touch -t \
                    200001010000 c";
@@ -2440,7 +2446,7 @@ fn a_file_changed_by_something_else_during_a_run_is_a_loud_warning() -> TestResu
     let script = "cat input > copy; : > started; cat fifo";
     project.kizz_md("", &[(
         "Wait",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, lines) = project.start_build()?;
     // The command has read `input`: edit it, then let the command finish.
@@ -2502,7 +2508,7 @@ fn a_file_changed_between_the_read_and_the_commands_own_write_is_a_loud_warning(
     let script = "cat input > copy; : > started; cat fifo; echo mine > input";
     project.kizz_md("", &[(
         "Wait",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, lines) = project.start_build()?;
     project.write("input", "edited while the command ran\n")?;
@@ -2541,29 +2547,53 @@ fn a_file_changed_between_the_read_and_the_commands_own_write_is_a_loud_warning(
     Ok(())
 }
 
-/// The C source of `client`, which connects a stream socket to the Unix socket of
-/// each of its arguments, in order, and exits with 0 whatever happens.
-const UNIX_CLIENT: &str = "#include <string.h>
+/// The C source of `client`. For each argument, in order, it connects a stream
+/// socket to the Unix socket at that path; `-l PATH` instead binds and listens on
+/// a socket at `PATH`, which it removes first and again before it exits. It exits
+/// with 0 when every connection succeeded, 1 when the first that failed was
+/// refused with `ECONNREFUSED`, 2 when a `-l` failed, and 3 on any other failure.
+const UNIX_CLIENT: &str = "#include <errno.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+    int failed = 0;
+    const char *bound[16];
+    int count = 0;
     for (int i = 1; i < argc; i++) {
+        int listening = argv[i][0] == '-' && argv[i][1] == 'l' && argv[i][2] == 0 && i + 1 < argc;
+        if (listening) {
+            i++;
+        }
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
         struct sockaddr_un address;
         memset(&address, 0, sizeof address);
         address.sun_family = AF_UNIX;
         strncpy(address.sun_path, argv[i], sizeof address.sun_path - 1);
-        connect(fd, (struct sockaddr *)&address, sizeof address);
+        if (listening) {
+            unlink(argv[i]);
+            if (count == 16 || bind(fd, (struct sockaddr *)&address, sizeof address) != 0
+                || listen(fd, 8) != 0) {
+                return 2;
+            }
+            bound[count++] = argv[i];
+        } else if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0 && failed == 0) {
+            failed = errno;
+        }
     }
-    return 0;
+    for (int i = 0; i < count; i++) {
+        unlink(bound[i]);
+    }
+    return failed == 0 ? 0 : failed == ECONNREFUSED ? 1 : 3;
 }
 ";
 
 /// Build the program `client` of [`UNIX_CLIENT`] in the project with `cc`,
 /// outside kizz, and bind a listener to each Unix socket of `sockets`, relative
-/// to the project; the caller keeps the listeners open.
+/// to the project, which accepts without blocking; the caller keeps the
+/// listeners open.
 fn unix_client(
     project: &Project,
     sockets: &[&str],
@@ -2580,139 +2610,432 @@ fn unix_client(
     }
     let mut listeners = Vec::new();
     for socket in sockets {
-        listeners.push(UnixListener::bind(project.root.join(socket))?);
+        let listener = UnixListener::bind(project.root.join(socket))?;
+        listener.set_nonblocking(true)?;
+        listeners.push(listener);
     }
     Ok(listeners)
 }
 
+/// Whether `listener` has a connection waiting, which this accepts.
+fn accepted(listener: &UnixListener) -> TestResult<bool> {
+    match listener.accept() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The line that `--verbose` prints, without the task's prefix, for a `connect`
+/// to the Unix socket `socket` of the project that the step's `sockets` refused.
+fn refused_line(
+    project: &Project,
+    socket: &str,
+) -> String {
+    format!(
+        "refused softly: unix {}: Unix socket not allowed",
+        project.root.join(socket).display()
+    )
+}
+
 /// A command that connects to a Unix socket, here `client` to a listener that the
-/// test opens, with `network` unset, is cached, and the build ends with one
-/// warning line for it, whose pointer, `kizz why kizz.md:3`, shows the connection;
-/// with `--verbose`, a build of a changed command that connects follows the
-/// line with the whole warning, which names the command and the socket, says that
-/// kizz cannot see what came back and that the result is still cached, and how to
-/// acknowledge it. The record lists the connection, and the next build is a cache
-/// hit without the warning.
+/// test opens, with `sockets` unset, gets `ECONNREFUSED`: the listener accepts
+/// nothing, the build goes on and ends as the client's exit status says, no line
+/// names a warning, and the result is cached with no connection. `network = True`
+/// does not allow it either. With `--verbose`, a build of a changed command prints
+/// the refusal under its step.
 #[test]
-fn a_command_that_connects_to_a_unix_socket_warns_and_is_still_cached() -> TestResult {
+fn a_unix_socket_that_sockets_does_not_allow_is_refused_softly() -> TestResult {
     let project = Project::new()?;
     let listeners = unix_client(&project, &["s.sock"])?;
+    let [listener] = listeners.as_slice() else {
+        return Err("expected one listener".into());
+    };
     project.kizz_md("", &[(
         "Connect",
-        "run(\"./client\", \"s.sock\", expect = [0])",
+        "run(\"./client\", \"s.sock\", expect = [1])",
     )])?;
-    let command = "./client s.sock";
-    let kind = warning_kind("1 network or socket connection", "kizz.md:3");
-
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
     assert_eq!(
         untimed(&first),
         text(&[
             &task("Connect", "kizz.md:3", 1, NEW, "OK"),
-            &bare_step(1, command, "OK"),
-            &kind,
+            &bare_step(1, "./client s.sock", "OK"),
             "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
         ])
     );
     assert_eq!(first.stderr, "", "{first:?}");
+    assert!(!accepted(listener)?, "the listener accepted a connection");
     let records = project.step_records()?;
     let [record] = records.as_slice() else {
         return Err(format!("expected one record, found {records:?}").into());
     };
     assert_eq!(record.not_cached, None, "{record:?}");
-    assert_eq!(record.connections, [Connection::UnixPath {
-        path: project.root.join("s.sock"),
-    }]);
+    assert!(record.connections.is_empty(), "{record:?}");
+
+    project.kizz_md("", &[(
+        "Connect",
+        "run(\"./client\", \"s.sock\", \"s.sock\", expect = [1], network = True)",
+    )])?;
+    let verbose = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(verbose.status, Some(0), "{verbose:?}");
+    assert_eq!(verbose.stderr, "", "{verbose:?}");
+    let shown = untimed(&verbose);
+    assert!(
+        shown.contains(&refused_line(&project, "s.sock")),
+        "{verbose:?}"
+    );
+    assert!(!shown.contains("warning"), "{verbose:?}");
+    assert!(!accepted(listener)?, "the listener accepted a connection");
+    Ok(())
+}
+
+/// The Unix sockets that a command was refused are kept in its step record:
+/// after a build whose `client` was refused `b.sock` and `a.sock`, `kizz why`
+/// lists both, sorted, each with the hint to add it to `sockets`, and still
+/// does after a second build that hits the cache. The task's other step, which
+/// was refused nothing, shows no such section.
+#[test]
+fn kizz_why_lists_the_sockets_that_a_command_was_refused() -> TestResult {
+    let project = Project::new()?;
+    let _listeners = unix_client(&project, &["a.sock", "b.sock"])?;
+    project.kizz_md("", &[(
+        "Connect",
+        "run(\"./client\", \"b.sock\", \"a.sock\", expect = [1])\nrun(\"./client\", expect = [0])",
+    )])?;
+    let refused = "    sockets refused:\n      Unix socket `a.sock`: add it to sockets = [...] if \
+                   the command needs it\n      Unix socket `b.sock`: add it to sockets = [...] \
+                   if the command needs it\n    names looked up";
+    for build in 0..2 {
+        let built = project.run("", &["build", "ci"])?;
+        assert_eq!(built.status, Some(0), "build {build}: {built:?}");
+        let records = project.step_records()?;
+        assert_eq!(records.len(), 2, "build {build}: {records:?}");
+        let why = project.run("", &["why", "kizz.md:3"])?;
+        assert_eq!(why.status, Some(0), "build {build}: {why:?}");
+        assert!(why.stdout.contains(refused), "build {build}: {why:?}");
+        assert_eq!(
+            why.stdout.matches("sockets refused").count(),
+            1,
+            "build {build}: {why:?}"
+        );
+        if build == 1 {
+            assert!(
+                why.stdout.contains("    cached; ") && why.stdout.contains("cached: no recorded"),
+                "{why:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A step whose `sockets` allows the listener's socket, by its exact path, by a
+/// glob, or with `True`, connects: the listener accepts, no line names a warning
+/// or a refusal, the result is cached, and `kizz why` shows the connection. A step
+/// that differs only in `sockets` is a cache hit of the other's record: its
+/// command does not run again.
+#[test]
+fn a_unix_socket_that_sockets_allows_connects_and_is_cached() -> TestResult {
+    for (allowed, other) in [
+        ("{root}/s.sock", "True"),
+        ("{root}/*.sock", "{root}/s.sock"),
+        ("True", "/**"),
+    ] {
+        let project = Project::new()?;
+        let listeners = unix_client(&project, &["s.sock"])?;
+        let [listener] = listeners.as_slice() else {
+            return Err("expected one listener".into());
+        };
+        let root = project.root.display().to_string();
+        // The task program reads its `sockets` from a file, so that changing the file
+        // changes `sockets` and not the program, whose hash is in the step key.
+        project.write("sockets.txt", &allowed.replace("{root}", &root))?;
+        project.kizz_md("", &[(
+            "Connect",
+            "value = fs.read(\"sockets.txt\")\nrun(\"./client\", \"s.sock\", expect = [0], \
+             sockets = True if value == \"True\" else [value])",
+        )])?;
+        let first = project.run("", &["--verbose", "build", "ci"])?;
+        assert_eq!(first.status, Some(0), "{allowed}: {first:?}");
+        assert_eq!(first.stderr, "", "{allowed}: {first:?}");
+        let shown = untimed(&first);
+        assert!(
+            !shown.contains("warning") && !shown.contains("refused softly"),
+            "{allowed}: {first:?}"
+        );
+        assert!(
+            accepted(listener)?,
+            "{allowed}: the listener accepted nothing"
+        );
+        let records = project.step_records()?;
+        let [record] = records.as_slice() else {
+            return Err(format!("{allowed}: expected one record, found {records:?}").into());
+        };
+        assert_eq!(record.not_cached, None, "{allowed}: {record:?}");
+        assert_eq!(record.connections, [Connection::UnixPath {
+            path: project.root.join("s.sock"),
+            resolved: None,
+        }]);
+
+        let second = project.run("", &["build", "ci"])?;
+        assert_eq!(second.status, Some(0), "{allowed}: {second:?}");
+        assert_eq!(
+            untimed(&second),
+            text(&[
+                "ok: 1 task unchanged",
+                "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
+            ]),
+            "{allowed}"
+        );
+        let why = project.run("", &["why", "kizz.md:3"])?;
+        assert_eq!(why.status, Some(0), "{allowed}: {why:?}");
+        assert!(
+            why.stdout
+                .contains("\n    connections:\n      Unix socket `s.sock`\n"),
+            "{allowed}: {why:?}"
+        );
+
+        project.write("sockets.txt", &other.replace("{root}", &root))?;
+        let changed = project.run("", &["build", "ci"])?;
+        assert_eq!(changed.status, Some(0), "{other}: {changed:?}");
+        assert!(!accepted(listener)?, "{other}: the command ran again");
+        assert_eq!(project.step_records()?.len(), 1, "{other}");
+    }
+    Ok(())
+}
+
+/// Under a `sockets` pattern list, a path is matched after kizz resolves its
+/// symbolic links: `client` connects through `link.sock`, a link to the allowed
+/// `s.sock`, and succeeds, and through `bad.sock`, a link in the project to
+/// `outside.sock`, which no pattern names, and is refused. The record keeps the
+/// path as given with the resolved one; `kizz why`, `--verbose` and the JSON
+/// report show both. A connection whose paths are equal is shown as before.
+#[test]
+fn a_link_is_matched_by_the_socket_that_it_reaches() -> TestResult {
+    let project = Project::new()?;
+    let listeners = unix_client(&project, &["s.sock", "outside.sock"])?;
+    let [listener, outside] = listeners.as_slice() else {
+        return Err("expected two listeners".into());
+    };
+    symlink("s.sock", project.root.join("link.sock"))?;
+    symlink("outside.sock", project.root.join("bad.sock"))?;
+    let root = project.root.display().to_string();
+    // The task is `runnable`, so that `kizz run` writes its report below.
+    project.write(
+        "kizz.md",
+        &format!(
+            "# Connect\n\n```starlark Connect runnable tags=[ci]\nenv.inherit(\"PATH\")\n\
+             run(\"./client\", \"link.sock\", \"s.sock\", expect = [0], sockets = \
+             [\"{root}/s.sock\"])\nrun(\"./client\", \"bad.sock\", expect = [1], sockets = \
+             [\"{root}/s.sock\", \"{root}/bad.sock\"])\n```\n"
+        ),
+    )?;
+    let first = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(first.stderr, "", "{first:?}");
+    let shown = untimed(&first);
+    assert!(
+        shown.contains(&format!(
+            "refused softly: unix {root}/bad.sock (resolved to {root}/outside.sock): Unix socket \
+             not allowed"
+        )),
+        "{first:?}"
+    );
+    assert!(accepted(listener)?, "the listener accepted nothing");
+    assert!(accepted(listener)?, "the listener accepted one connection");
+    assert!(
+        !accepted(outside)?,
+        "the outside listener accepted a connection"
+    );
+    let records = project.step_records()?;
+    assert!(
+        records.iter().any(|record| {
+            record.connections
+                == [
+                    Connection::UnixPath {
+                        path: project.root.join("link.sock"),
+                        resolved: Some(project.root.join("s.sock")),
+                    },
+                    Connection::UnixPath {
+                        path: project.root.join("s.sock"),
+                        resolved: None,
+                    },
+                ]
+        }),
+        "{records:?}"
+    );
+
+    let why = project.run("", &["why", "kizz.md:3"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains("Unix socket `link.sock` (resolved to `s.sock`) and Unix socket `s.sock`")
+            || why.stdout.contains(
+                "      Unix socket `link.sock` (resolved to `s.sock`)\n      Unix socket `s.sock`\n"
+            ),
+        "{why:?}"
+    );
+    // The refused link is kept in the second step's record, and the hint of `kizz
+    // why` names the resolved path, which a pattern must match.
+    assert!(
+        why.stdout.contains(&format!(
+            "    sockets refused:\n      Unix socket `bad.sock` (resolved to `outside.sock`): add \
+             `{root}/outside.sock` to sockets = [...] if the command needs it\n"
+        )),
+        "{why:?}"
+    );
+
+    let report = project.run("", &[
+        "run",
+        "--no-cache",
+        "--json",
+        "--output=report.json",
+        "Connect",
+    ])?;
+    assert_eq!(report.status, Some(0), "{report:?}");
+    // The report's paths hold no white space, so the text without it keeps the
+    // members of each object in their order.
+    let text: String = fs::read_to_string(project.root.join("report.json"))?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        text.contains(&format!(
+            "{{\"kind\":\"unix\",\"path\":\"{root}/link.sock\",\"resolved\":\"{root}/s.sock\"}}"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{{\"kind\":\"unix\",\"path\":\"{root}/s.sock\"}}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "{{\"kind\":\"unix_socket\",\"target\":\"{root}/bad.sock\",\"resolved\":\"{root}/\
+             outside.sock\"}}"
+        )),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// A socket that the command's own process tree bound is always allowed: with
+/// `sockets` unset, `client` listens on a socket in a temporary directory and
+/// connects to it itself, and succeeds; `--verbose` prints no refusal for it,
+/// `kizz why` shows the connection, and the step is cached. A second `run()` of
+/// the same task, whose command connects to a socket that the test bound outside
+/// kizz, is refused: only the command's own tree counts, not another step.
+#[test]
+fn a_socket_that_the_command_bound_itself_is_allowed() -> TestResult {
+    let project = Project::new()?;
+    let listeners = unix_client(&project, &["outside.sock"])?;
+    let [listener] = listeners.as_slice() else {
+        return Err("expected one listener".into());
+    };
+    let temporary = tempfile::tempdir()?;
+    let own = temporary.path().canonicalize()?.join("own.sock");
+    let own_text = own.display().to_string();
+    project.kizz_md("", &[(
+        "Connect",
+        &format!(
+            "run(\"./client\", \"-l\", \"{own_text}\", \"{own_text}\", expect = [0])\nrun(\"./\
+             client\", \"outside.sock\", expect = [1])"
+        ),
+    )])?;
+    let first = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(first.stderr, "", "{first:?}");
+    let shown = untimed(&first);
+    assert!(
+        shown.contains(&refused_line(&project, "outside.sock")),
+        "{first:?}"
+    );
+    assert!(
+        !shown.contains(&format!("refused softly: unix {own_text}")),
+        "{first:?}"
+    );
+    assert!(!accepted(listener)?, "the listener accepted a connection");
+    let records = project.step_records()?;
+    assert!(
+        records.iter().any(|record| {
+            record.connections
+                == [Connection::UnixPath {
+                    path: own.clone(),
+                    resolved: None,
+                }]
+        }),
+        "{records:?}"
+    );
 
     let second = project.run("", &["build", "ci"])?;
     assert_eq!(second.status, Some(0), "{second:?}");
-    assert_eq!(second.stderr, "", "{second:?}");
     assert_eq!(
         untimed(&second),
         text(&[
             "ok: 1 task unchanged",
             "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-        ])
+        ]),
+        "{second:?}"
     );
-
-    // The pointer of the warning line.
-    let pointer = kind
-        .rsplit_once("details: ")
-        .map(|(_, pointer)| pointer)
-        .ok_or("no pointer")?;
-    let arguments: Vec<&str> = pointer.split(' ').skip(1).collect();
-    assert_eq!(arguments, ["why", "kizz.md:3"]);
-    let why = project.run("", &arguments)?;
+    let why = project.run("", &["why", "kizz.md:3"])?;
     assert_eq!(why.status, Some(0), "{why:?}");
     assert!(
-        why.stdout
-            .contains("\n    connections:\n      Unix socket `s.sock`\n"),
+        why.stdout.contains(&format!("Unix socket `{own_text}`")),
         "{why:?}"
     );
-
-    project.kizz_md("", &[(
-        "Connect",
-        "run(\"./client\", \"s.sock\", \"s.sock\", expect = [0])",
-    )])?;
-    let changed_command = "./client s.sock s.sock";
-    let verbose = project.run("", &["--verbose", "build", "ci"])?;
-    assert_eq!(verbose.status, Some(0), "{verbose:?}");
-    let message = format!(
-        "  `{changed_command}` in . made socket calls to 1 target; kizz cannot see what came \
-         back, and its result is still cached; set `network = True` if this is expected:"
-    );
-    let entry = "    Unix socket `s.sock`";
-    let shown = untimed(&verbose);
-    let tail: Vec<&str> = shown.lines().rev().take(4).collect();
-    assert_eq!(
-        tail,
-        [
-            "build succeeded: 1 task, 0 failed, 1 ran, 0 cached",
-            entry,
-            message.as_str(),
-            kind.as_str(),
-        ],
-        "{verbose:?}"
-    );
-    assert_eq!(verbose.stderr, "", "{verbose:?}");
-    drop(listeners);
     Ok(())
 }
 
-/// `KIZZ_ALLOW_NSS_RESOLVE` and `KIZZ_ALLOW_NSCD_SOCKETS` are in no step key: a
-/// build with both set after a build without them is a cache hit, and so is a
-/// build without them after one with them.
+/// A build has no special case for the resolver sockets: with `sockets` unset, a
+/// `connect` to `resolve.sock`, which stands in for the socket of
+/// `systemd-resolved`, is refused softly as any Unix socket is, with the kind
+/// `Unix socket not allowed`, under `network` `False`, a list and `True`; and
+/// `sockets = [that path]` lets it connect.
 #[test]
-fn the_resolver_socket_variables_keep_the_step_key() -> TestResult {
-    let project = Project::new()?;
-    project.kizz_md("", &[("Fine", "run(\"true\")")])?;
-    let build = |allowed: bool| -> TestResult<Run> {
-        let mut command = project.command("", &["build", "ci"]);
-        if allowed {
-            command
-                .env("KIZZ_ALLOW_NSS_RESOLVE", "1")
-                .env("KIZZ_ALLOW_NSCD_SOCKETS", "1");
-        }
-        let output = command.output()?;
-        Ok(Run {
-            status: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
-    };
-    let cached = text(&[
-        "ok: 1 task unchanged",
-        "build succeeded: 1 task, 0 failed, 0 ran, 1 cached",
-    ]);
-    let first = build(false)?;
-    assert_eq!(first.status, Some(0), "{first:?}");
-    let with = build(true)?;
-    assert_eq!(with.status, Some(0), "{with:?}");
-    assert_eq!(untimed(&with), cached, "{with:?}");
-    let without = build(false)?;
-    assert_eq!(without.status, Some(0), "{without:?}");
-    assert_eq!(untimed(&without), cached, "{without:?}");
+fn a_resolver_socket_is_refused_in_a_build_like_any_other() -> TestResult {
+    for network in ["False", "[\"TCP:127.0.0.1:9\"]", "True"] {
+        let project = Project::new()?;
+        let listeners = unix_client(&project, &["resolve.sock"])?;
+        let [listener] = listeners.as_slice() else {
+            return Err("expected one listener".into());
+        };
+        project.kizz_md("", &[(
+            "Connect",
+            &format!("run(\"./client\", \"resolve.sock\", expect = [1], network = {network})"),
+        )])?;
+        let refused = project.run("", &["--verbose", "build", "ci"])?;
+        assert_eq!(refused.status, Some(0), "{network}: {refused:?}");
+        let shown = untimed(&refused);
+        assert!(
+            shown.contains(&refused_line(&project, "resolve.sock")),
+            "{network}: {refused:?}"
+        );
+        assert!(!shown.contains("resolver socket"), "{network}: {refused:?}");
+        assert!(
+            !accepted(listener)?,
+            "{network}: the listener accepted a connection"
+        );
+
+        let path = project.root.join("resolve.sock").display().to_string();
+        project.kizz_md("", &[(
+            "Connect",
+            &format!(
+                "run(\"./client\", \"resolve.sock\", \"resolve.sock\", expect = [0], network = \
+                 {network}, sockets = [\"{path}\"])"
+            ),
+        )])?;
+        let allowed = project.run("", &["--verbose", "build", "ci"])?;
+        assert_eq!(allowed.status, Some(0), "{network}: {allowed:?}");
+        assert!(
+            !untimed(&allowed).contains("refused softly"),
+            "{network}: {allowed:?}"
+        );
+        assert!(
+            accepted(listener)?,
+            "{network}: the listener accepted nothing"
+        );
+    }
     Ok(())
 }
 
@@ -2733,9 +3056,9 @@ fn a_command_that_connects_with_network_unset_stops_the_build() -> TestResult {
     project.kizz_md("", &[
         (
             "Connect",
-            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0])"),
+            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let address = format!("127.0.0.1:{port}");
 
@@ -2830,9 +3153,9 @@ fn a_command_that_connects_with_network_true_builds_without_a_warning() -> TestR
     project.kizz_md("", &[
         (
             "Connect",
-            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0], network = True)"),
+            &format!("run(\"bash\", \"-c\", \"{script}\", expect = [0], network = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(0), "{run:?}");
@@ -2863,7 +3186,7 @@ fn kizz_run_of_a_denied_task_fails() -> TestResult {
         "kizz.md",
         &format!(
             "# Connect\n\n```starlark Connect runnable\nenv.inherit(\"PATH\")\nrun(\"bash\", \
-             \"-c\", \"{script}\", expect = [0])\n```\n"
+             \"-c\", \"{script}\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")\n```\n"
         ),
     )?;
     let run = project.run("", &["run", "Connect"])?;
@@ -2882,46 +3205,200 @@ fn kizz_run_of_a_denied_task_fails() -> TestResult {
     Ok(())
 }
 
-/// With `--verbose`, the whole warning for a command that connects to two Unix
-/// sockets ends its reason with `:` and puts each socket on its own line,
-/// indented under it; no line joins the two.
+/// With `--verbose`, a command that connects to two Unix sockets, of which its
+/// `sockets` list allows one, prints one refusal line for the other alone: the
+/// allowed listener accepts, the other accepts nothing, and no line warns.
 #[test]
-fn the_connection_warning_lists_each_target_on_its_own_line() -> TestResult {
+fn a_sockets_list_refuses_only_the_sockets_it_does_not_match() -> TestResult {
     let project = Project::new()?;
     let listeners = unix_client(&project, &["one.sock", "two.sock"])?;
+    let [one, two] = listeners.as_slice() else {
+        return Err("expected two listeners".into());
+    };
+    let allowed = project.root.join("one.sock");
     project.kizz_md("", &[(
         "Connect",
-        "run(\"./client\", \"one.sock\", \"two.sock\", expect = [0])",
+        &format!(
+            "run(\"./client\", \"one.sock\", \"two.sock\", expect = [1], sockets = [\"{}\"])",
+            allowed.display()
+        ),
     )])?;
-    let command = "./client one.sock two.sock";
     let verbose = project.run("", &["--verbose", "build", "ci"])?;
     assert_eq!(verbose.status, Some(0), "{verbose:?}");
     assert_eq!(verbose.stderr, "", "{verbose:?}");
     let shown = untimed(&verbose);
-    let lines: Vec<&str> = shown.lines().collect();
-    let head = format!(
-        "  `{command}` in . made socket calls to 2 targets; kizz cannot see what came back, \
-         and its result is still cached; set `network = True` if this is expected:"
-    );
-    let at = lines
-        .iter()
-        .position(|line| *line == head)
-        .ok_or_else(|| format!("no warning {head:?} in {shown:?}"))?;
-    let mut entries: Vec<&str> = lines.iter().skip(at + 1).take(2).copied().collect();
-    entries.sort_unstable();
-    assert_eq!(
-        entries,
-        ["    Unix socket `one.sock`", "    Unix socket `two.sock`"],
-        "{shown:?}"
-    );
+    let refused: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("refused softly: "))
+        .collect();
+    let [line] = refused.as_slice() else {
+        return Err(format!("expected one refusal line in {shown:?}").into());
+    };
     assert!(
-        !shown.contains("`one.sock` and")
-            && !shown.contains("`two.sock` and")
-            && !shown.contains("`one.sock`, ")
-            && !shown.contains("`two.sock`, "),
+        line.ends_with(&refused_line(&project, "two.sock")),
         "{shown:?}"
     );
-    drop(listeners);
+    assert!(!shown.contains("warning"), "{shown:?}");
+    assert!(accepted(one)?, "the allowed listener accepted nothing");
+    assert!(
+        !accepted(two)?,
+        "the refused listener accepted a connection"
+    );
+    Ok(())
+}
+
+/// The nine combinations of `sockets` and `network` for a stream `connect`:
+/// `network` covers IP only, so under each of its modes `sockets = False` and a
+/// list that does not match refuse the listener's socket softly, and a list that
+/// matches it and `True` let it connect. Each combination is its own program, so
+/// each runs.
+#[test]
+fn sockets_alone_decides_a_unix_connect_under_every_network_mode() -> TestResult {
+    let project = Project::new()?;
+    let listeners = unix_client(&project, &["s.sock"])?;
+    let [listener] = listeners.as_slice() else {
+        return Err("expected one listener".into());
+    };
+    let path = project.root.join("s.sock").display().to_string();
+    let matching = format!("[\"{path}\"]");
+    let other = format!("[\"{path}.other\"]");
+    for network in ["False", "[\"TCP:127.0.0.1:9\"]", "True"] {
+        for (sockets, allowed) in [
+            ("False", false),
+            (other.as_str(), false),
+            (matching.as_str(), true),
+            ("True", true),
+        ] {
+            let case = format!("network = {network}, sockets = {sockets}");
+            let status = i32::from(!allowed);
+            project.kizz_md("", &[(
+                "Connect",
+                &format!(
+                    "run(\"./client\", \"s.sock\", expect = [{status}], network = {network}, \
+                     sockets = {sockets})"
+                ),
+            )])?;
+            let run = project.run("", &["--verbose", "build", "ci"])?;
+            assert_eq!(run.status, Some(0), "{case}: {run:?}");
+            assert_eq!(run.stderr, "", "{case}: {run:?}");
+            assert!(untimed(&run).contains("1 ran, 0 cached"), "{case}: {run:?}");
+            assert_eq!(
+                untimed(&run).contains(&refused_line(&project, "s.sock")),
+                !allowed,
+                "{case}: {run:?}"
+            );
+            assert_eq!(accepted(listener)?, allowed, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The observation report of `kizz run --output`, in text and in JSON, shows the
+/// Unix socket that the step's `sockets` refused, with its kind.
+#[test]
+fn kizz_run_reports_a_refused_socket_in_text_and_json() -> TestResult {
+    let project = Project::new()?;
+    let _listeners = unix_client(&project, &["s.sock"])?;
+    project.write(
+        "kizz.md",
+        "# Connect\n\n```starlark Connect runnable tags=[ci]\nenv.inherit(\"PATH\")\n\
+         run(\"./client\", \"s.sock\", expect = [1])\n```\n",
+    )?;
+    let root = project.root.display().to_string();
+    let text = project.run("", &["run", "--no-cache", "--output=report.txt", "Connect"])?;
+    assert_eq!(text.status, Some(0), "{text:?}");
+    let report = fs::read_to_string(project.root.join("report.txt"))?;
+    assert!(
+        report.contains(&format!("unix {root}/s.sock: Unix socket not allowed")),
+        "{report}"
+    );
+    let json = project.run("", &[
+        "run",
+        "--no-cache",
+        "--json",
+        "--output=report.json",
+        "Connect",
+    ])?;
+    assert_eq!(json.status, Some(0), "{json:?}");
+    // The report's paths hold no white space, so the text without it keeps the
+    // members of each object in their order.
+    let compact: String = fs::read_to_string(project.root.join("report.json"))?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        compact.contains(&format!(
+            "{{\"kind\":\"unix_socket\",\"target\":\"{root}/s.sock\""
+        )),
+        "{compact}"
+    );
+    Ok(())
+}
+
+/// Two builds of two projects at the same time on one cache, each with a step
+/// that `sockets` refuses a socket and a step that it allows the same socket:
+/// both succeed, each allowed step reaches its listener, `kizz why` lists the
+/// refused socket of each project, and the next build of each is a cache hit of
+/// both steps.
+#[test]
+fn two_parallel_builds_on_one_cache_keep_their_refused_sockets() -> TestResult {
+    let cache = tempfile::tempdir()?;
+    let projects = [Project::new()?, Project::new()?];
+    let mut listeners = Vec::new();
+    for project in &projects {
+        let mut bound = unix_client(project, &["a.sock"])?;
+        listeners.push(bound.pop().ok_or("expected one listener")?);
+        project.kizz_md("", &[
+            ("Refused", "run(\"./client\", \"a.sock\", expect = [1])"),
+            (
+                "Allowed",
+                &format!(
+                    "run(\"./client\", \"a.sock\", expect = [0], sockets = [\"{}\"])",
+                    project.root.join("a.sock").display()
+                ),
+            ),
+        ])?;
+    }
+    let shared = |project: &Project, args: &[&str]| {
+        let mut command = project.command("", args);
+        command.env("KIZZ_CACHE_DIR", cache.path());
+        command
+    };
+    let children = projects
+        .iter()
+        .map(|project| {
+            shared(project, &["build", "ci"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for child in children {
+        let output = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        assert!(
+            stdout.contains("build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached"),
+            "{stdout}"
+        );
+    }
+    for (project, listener) in projects.iter().zip(&listeners) {
+        assert!(accepted(listener)?, "the allowed step connected nowhere");
+        assert!(!accepted(listener)?, "the refused step connected");
+        let why = shared(project, &["why", "kizz.md:3"]).output()?;
+        let why = String::from_utf8_lossy(&why.stdout);
+        assert!(
+            why.contains("    sockets refused:\n      Unix socket `a.sock`"),
+            "{why}"
+        );
+        let hit = shared(project, &["build", "ci"]).output()?;
+        let hit = String::from_utf8_lossy(&hit.stdout);
+        assert!(
+            hit.contains("build succeeded: 2 tasks, 0 failed, 0 ran, 2 cached"),
+            "{hit}"
+        );
+        assert!(!accepted(listener)?, "a cache hit connected");
+    }
     Ok(())
 }
 
@@ -2937,7 +3414,7 @@ fn the_changed_outside_warning_lists_each_file_on_its_own_line() -> TestResult {
     let script = "cat one two > copy; : > started; cat fifo";
     project.kizz_md("", &[(
         "Wait",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, lines) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
     project.write("one", "edited while the command ran\n")?;
@@ -2977,7 +3454,7 @@ fn the_changed_outside_warning_lists_each_file_on_its_own_line() -> TestResult {
     Ok(())
 }
 
-/// Acknowledged socket activity stays in the record and does not affect caching.
+/// An allowed TCP connection stays in the record and does not affect caching.
 #[test]
 fn expected_network_activity_is_recorded_without_a_warning() -> TestResult {
     let project = Project::new()?;
@@ -2986,7 +3463,7 @@ fn expected_network_activity_is_recorded_without_a_warning() -> TestResult {
     project.kizz_md("", &[(
         "Connect",
         &format!(
-            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = True, expect = [0])"
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = True, expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"
         ),
     )])?;
 
@@ -3180,7 +3657,7 @@ fn only_the_unchecked_exits_that_stand_warn() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
         ("Ignore", "run(\"false\")"),
     ])?;
 
@@ -3273,7 +3750,7 @@ fn self_inflicted_builds_in(
     let mut tasks = vec![
         (
             "Stamp",
-            "run(\"sh\", \"-c\", \"echo x >> shared.txt\", always = True)",
+            "run(\"sh\", \"-c\", \"echo x >> shared.txt\", always = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         ("Check", "run(\"cat\", \"shared.txt\")"),
     ];
@@ -3323,19 +3800,13 @@ fn a_self_inflicted_rerun_in_consecutive_builds_warns() -> TestResult {
     Ok(())
 }
 
-/// A build with three kinds of warning prints their three lines in the order of
-/// the kinds, not in the order they occurred: the self-inflicted rerun of `Check`
-/// comes first, then the Unix socket connection of `Connect`, then the unchecked
-/// exit of `Ignore`, which warns once the build settles.
+/// A build with two kinds of warning prints their two lines in the order of the
+/// kinds, not in the order they occurred: the self-inflicted rerun of `Check`
+/// occurs first, and the unchecked exit of `Ignore`, which warns once the build
+/// settles, occurs last, but its line comes first.
 #[test]
 fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
-    let project = Project::new()?;
-    let listeners = unix_client(&project, &["s.sock"])?;
-    let connect = "run(\"./client\", \"s.sock\", expect = [0], always = True)";
-    let (_project, third) = self_inflicted_builds_in(project, &[
-        ("Connect", connect),
-        ("Ignore", "run(\"false\")"),
-    ])?;
+    let (_project, third) = self_inflicted_builds(&[("Ignore", "run(\"false\")")])?;
     assert_eq!(
         untimed(&third),
         text(&[
@@ -3343,18 +3814,14 @@ fn the_kinds_of_warning_have_their_lines_in_a_fixed_order() -> TestResult {
             &bare_step(1, "sh -c echo x >> shared.txt", "OK"),
             &task("Check", "kizz.md:10", 1, "changed (1 read)", "OK"),
             &bare_step(1, "cat shared.txt", "OK"),
-            &task("Connect", "kizz.md:17", 1, "always", "OK"),
-            &bare_step(1, "./client s.sock", "OK"),
             "ok: 1 task unchanged",
-            &unchecked_kind(1, "kizz.md:24"),
-            &warning_kind("1 network or socket connection", "kizz.md:17"),
+            &unchecked_kind(1, "kizz.md:17"),
             &warning_kind("1 self-inflicted rerun", "kizz.md:10"),
-            "build succeeded: 4 tasks, 0 failed, 3 ran, 1 cached",
+            "build succeeded: 3 tasks, 0 failed, 2 ran, 1 cached",
         ]),
         "{third:?}"
     );
     assert_eq!(third.stderr, "", "{third:?}");
-    drop(listeners);
     Ok(())
 }
 
@@ -3487,7 +3954,7 @@ fn fail_unchecked_prints_the_captured_output() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Noisy",
-        "run(\"sh\", \"-c\", \"echo printed; echo complained >&2; exit 3\")",
+        "run(\"sh\", \"-c\", \"echo printed; echo complained >&2; exit 3\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let run = project.run("", &["build", "--fail-unchecked", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -3537,12 +4004,12 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
     project.kizz_md("", &[
         (
             "One",
-            "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0])",
+            "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
         ("Fine", "run(\"true\")"),
         (
             "Two",
-            "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0])",
+            "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let run = project.run("", &["build", "ci"])?;
@@ -3565,7 +4032,7 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c echo one; exit 3`: exit code 3, which `expect` does not accept",
         5,
-        "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo one; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.extend(lines(&[
         "━━ FAIL Two  kizz.md:17  step 1 ━━",
@@ -3580,7 +4047,7 @@ fn failures_are_held_and_printed_once_after_the_progress_lines() -> TestResult {
         "run(): command `sh -c echo two >&2; exit 4`: exit code 4, which `expect` does not \
          accept",
         19,
-        "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo two >&2; exit 4\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 3 tasks, 2 failed, 3 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
@@ -3604,7 +4071,7 @@ fn numbers(
 #[test]
 fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     let source = "run(\"seq\", \"212\", capture = \"merged\", expect = [0, 1])\nrun(\"sh\", \"-c\", \
-                  \"seq 212; exit 3\", capture = \"merged\", expect = [0])";
+                  \"seq 212; exit 3\", capture = \"merged\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
     let (project, run) = failing_build(source)?;
     let mut expected = lines(&[
         &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
@@ -3621,7 +4088,7 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c seq 212; exit 3`: exit code 3, which `expect` does not accept",
         6,
-        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0])",
+        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
@@ -3636,7 +4103,9 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
         .collect();
     assert_eq!(shown, (1..=212).collect::<Vec<usize>>(), "{why:?}");
 
-    let (_, forty) = failing_build("run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])")?;
+    let (_, forty) = failing_build(
+        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
+    )?;
     let mut expected = lines(&[
         &task("Show", "kizz.md:3", 1, NEW, "FAIL"),
         &bare_step(1, "sh -c seq 40; exit 3", "FAIL"),
@@ -3651,7 +4120,7 @@ fn a_block_shows_the_last_40_lines_and_points_to_kizz_why() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c seq 40; exit 3`: exit code 3, which `expect` does not accept",
         5,
-        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"seq 40; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
     assert_eq!(untimed(&forty), owned_text(&expected));
@@ -3667,9 +4136,9 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     project.kizz_md("", &[
         (
             "Sub",
-            "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0])",
+            "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
-        ("Kill", "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0])"),
+        ("Kill", "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -3688,7 +4157,7 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c exit 5`: exit code 5, which `expect` does not accept",
         5,
-        "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0])",
+        "run(\"sh\", \"-c\", \"exit 5\", cwd = \"sub\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.extend(lines(&[
         "━━ FAIL Kill  kizz.md:10  step 1 ━━",
@@ -3701,7 +4170,7 @@ fn a_block_shows_the_working_directory_and_the_signal() -> TestResult {
     expected.extend(starlark_error(
         "run(): command `sh -c kill -9 $$`: killed by signal 9, which `expect` does not accept",
         12,
-        "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0])",
+        "run(\"sh\", \"-c\", \"kill -9 $$\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push("build failed: 2 tasks, 2 failed, 2 ran, 0 cached".to_owned());
     assert_eq!(untimed(&run), owned_text(&expected));
@@ -3737,6 +4206,114 @@ fn a_failure_without_a_command_shows_the_starlark_error() -> TestResult {
     ]));
     expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
     assert_eq!(untimed(&script), owned_text(&expected));
+    Ok(())
+}
+
+/// A task with an inline shell and no `inline_shell_reason` fails at the call,
+/// with the Starlark error block and the source line; its command never runs and
+/// no step is recorded.
+#[test]
+fn an_inline_shell_without_a_reason_fails_the_task_before_it_runs() -> TestResult {
+    let source = "run(\"sh\", \"-c\", \"echo made > out.txt\")";
+    let (project, failed) = failing_build(source)?;
+    let mut expected = lines(&[
+        &task("Show", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Show  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        &format!(
+            "run(): this call runs `sh` with an inline script given with `-c` and gives no \
+             inline_shell_reason. {} {}. {}",
+            kizz_core::shell::INLINE_SHELL_ADVICE,
+            kizz_core::shell::INLINE_SHELL_URL,
+            kizz_core::shell::INLINE_SHELL_REASON_ADVICE,
+        ),
+        5,
+        source,
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&failed), owned_text(&expected));
+    assert!(!project.root.join("out.txt").exists(), "the command ran");
+    assert_eq!(project.step_records()?, []);
+    Ok(())
+}
+
+/// The check looks only at the `run()` call: a script file whose commands run
+/// `sh -c` runs without a reason, as a traced build tool's recipe would.
+#[test]
+fn a_script_file_that_runs_sh_c_needs_no_reason() -> TestResult {
+    let project = Project::new()?;
+    project.write("build.sh", "sh -c 'echo made > out.txt'\n")?;
+    project.kizz_md("", &[("Make", "run(\"sh\", \"build.sh\", expect = [0])")])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "made\n");
+    Ok(())
+}
+
+/// A build with `--verbose` shows the reason of the inline shell under its step,
+/// and `kizz why` under its command; after the build, `kizz why
+/// --inline-shell-reasons` lists the inline shell that gave a reason, and not a
+/// call that is no inline shell, whose reason is ignored and not stored.
+#[test]
+fn only_inline_shell_reasons_are_stored_and_listed() -> TestResult {
+    let project = Project::new()?;
+    let reason = "build test: the shell script is the step under test";
+    project.kizz_md("", &[
+        (
+            "Shell",
+            &format!(
+                "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"{reason}\")"
+            ),
+        ),
+        (
+            "Plain",
+            "run(\"true\", inline_shell_reason = \"a reason that this call does not need\")",
+        ),
+    ])?;
+    let run = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        untimed(&run).matches("inline shell reason: ").count(),
+        1,
+        "{run:?}"
+    );
+    assert!(
+        untimed(&run).contains(&format!("inline shell reason: {reason}")),
+        "{run:?}"
+    );
+    let why = project.run("", &["why", "kizz.md:3"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains(&format!("    inline shell reason: {reason}\n")),
+        "{why:?}"
+    );
+    let reasons: Vec<Option<String>> = project
+        .step_records()?
+        .into_iter()
+        .map(|record| record.spec.inline_shell_reason)
+        .collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert_eq!(
+        reasons.iter().flatten().collect::<Vec<_>>(),
+        [reason],
+        "{reasons:?}"
+    );
+    let listed = project.run("", &["why", "--inline-shell-reasons"])?;
+    assert_eq!(listed.status, Some(0), "{listed:?}");
+    assert!(
+        listed.stdout.starts_with(
+            "In the most recent build under `.`, 1 step gave an inline shell reason.\n"
+        ),
+        "{listed:?}"
+    );
+    assert!(listed.stdout.contains("task `Shell`, step 1"), "{listed:?}");
+    assert!(
+        listed.stdout.contains(&format!("  reason: {reason}\n")),
+        "{listed:?}"
+    );
+    assert!(!listed.stdout.contains("Plain"), "{listed:?}");
     Ok(())
 }
 
@@ -3792,8 +4369,7 @@ fn a_block_lists_up_to_five_missing_paths() -> TestResult {
 /// the output.
 #[test]
 fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
-    let (_, run) =
-        failing_build("print(\"starting\")\nrun(\"sh\", \"-c\", \"exit 2\", expect = [0])")?;
+    let (_, run) = failing_build("print(\"starting\")\nrun(\"false\", expect = [0])")?;
     let block: Vec<String> = untimed(&run)
         .lines()
         .skip_while(|line| !line.starts_with("━━ "))
@@ -3802,9 +4378,9 @@ fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
         .collect();
     assert_eq!(block, [
         "━━ FAIL Show  kizz.md:3  step 1 ━━",
-        "command: sh -c exit 2",
+        "command: false",
         "cwd: .",
-        "exit: 2 (expect accepts 0)",
+        "exit: 1 (expect accepts 0)",
         "print: Show: starting",
         "stdout: none",
     ]);
@@ -3817,11 +4393,11 @@ fn a_block_holds_the_print_lines_of_its_task() -> TestResult {
 fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
-        ("Bad", "run(\"sh\", \"-c\", \"exit 3\", expect = [0])"),
+        ("Bad", "run(\"false\", expect = [0])"),
         (
             "Hold",
             "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
-             sleep 0.1; i=$((i + 1)); done\")",
+             sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let (child, mut output) = project.start_build()?;
@@ -3833,7 +4409,7 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
     }
     assert_eq!(before, [
         task("Bad", "kizz.md:3", 1, NEW, "FAIL"),
-        bare_step(1, "sh -c exit 3", "FAIL"),
+        bare_step(1, "false", "FAIL"),
     ]);
     project.write("go", "")?;
     let rest: Vec<String> = output.collect::<Result<_, _>>()?;
@@ -3852,30 +4428,29 @@ fn no_line_of_a_block_arrives_before_the_last_task_ends() -> TestResult {
 }
 
 /// While a later task still runs, standard output holds the line of a task that
-/// made a Unix socket connection and no warning line: the warning line arrives
+/// left a non-zero exit unchecked and no warning line: the warning line arrives
 /// only after the last task's line, just before the final line.
 #[test]
 fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
     let project = Project::new()?;
-    let listeners = unix_client(&project, &["s.sock"])?;
     project.kizz_md("", &[
-        ("Connect", "run(\"./client\", \"s.sock\", expect = [0])"),
+        ("Ignore", "run(\"false\")"),
         (
             "Hold",
             "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 ]; do \
-             sleep 0.1; i=$((i + 1)); done\")",
+             sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let (child, mut output) = project.start_build()?;
-    // The lines of `Connect`, which ended before `Hold` started.
+    // The lines of `Ignore`, which ended before `Hold` started.
     let mut before = Vec::new();
     for _ in 0..2 {
         let line = output.next().ok_or("kizz ended early")??;
         before.push(support::untimed_line(&line).to_owned());
     }
     assert_eq!(before, [
-        task("Connect", "kizz.md:3", 1, NEW, "OK"),
-        bare_step(1, "./client s.sock", "OK"),
+        task("Ignore", "kizz.md:3", 1, NEW, "OK"),
+        bare_step(1, "false", "OK"),
     ]);
     project.write("go", "")?;
     let rest: Vec<String> = output.collect::<Result<_, _>>()?;
@@ -3898,13 +4473,12 @@ fn no_warning_line_arrives_before_the_last_task_ends() -> TestResult {
         shown.get(warning..),
         Some(
             &[
-                warning_kind("1 network or socket connection", "kizz.md:3").as_str(),
+                unchecked_kind(1, "kizz.md:3").as_str(),
                 "build succeeded: 2 tasks, 0 failed, 2 ran, 0 cached",
             ][..]
         ),
         "{rest:?}"
     );
-    drop(listeners);
     Ok(())
 }
 
@@ -3957,7 +4531,7 @@ fn checked_exits_warn_about_nothing() -> TestResult {
 /// The body of the task `Show` of the tests of streaming: a `print()` line and a
 /// command with `stream = True` that writes to both streams.
 const SHOW_STREAMED: &str = "print(\"hello\")\nrun(\"sh\", \"-c\", \"echo out; echo err >&2\", stream \
-                             = True)";
+                             = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")";
 
 /// The command of [`SHOW_STREAMED`], as its lines show it.
 const SHOWN_COMMAND: &str = "sh -c echo out; echo err >&2";
@@ -4004,6 +4578,7 @@ fn verbose_shows_started_steps_their_output_and_the_print_lines() -> TestResult 
         text(&[
             &format!("Show  step 1  {SHOWN_COMMAND}  started"),
             &bare_step(1, SHOWN_COMMAND, "OK"),
+            "Show: inline shell reason: build test: the shell script is the step under test or the simplest stand-in for one",
             "Show: out",
             "Show: err",
             "Show: hello",
@@ -4056,7 +4631,7 @@ fn two_pass_tasks(debug: Option<&str>) -> [(&'static str, String); 2] {
         ),
         (
             "Make",
-            "run(\"sh\", \"-c\", \"echo made > out.txt\")".to_owned(),
+            "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")".to_owned(),
         ),
     ]
 }
@@ -4146,8 +4721,7 @@ fn a_block_holds_plain_print_lines_and_not_debug_lines() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Show",
-        "print(\"plain\")\nprint(\"dbg\", debug = True)\nrun(\"sh\", \"-c\", \"exit 2\", expect \
-         = [0])",
+        "print(\"plain\")\nprint(\"dbg\", debug = True)\nrun(\"false\", expect = [0])",
     )])?;
     let run = project.run("", &["build", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -4176,7 +4750,7 @@ fn a_debug_line_arrives_before_the_command_ends() -> TestResult {
     project.kizz_md("", &[(
         "Hold",
         "print(\"early\", debug = True)\nrun(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] \
-         && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\")",
+         && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let mut child = project
         .command("", &["build", "ci"])
@@ -4205,7 +4779,7 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
                   i=$((i + 1)); done";
     project.kizz_md("", &[(
         "Hold",
-        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True)"),
+        &format!("run(\"sh\", \"-c\", \"{script}\", stream = True, inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     )])?;
     let (child, mut output) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
     let command = cut(&format!("sh -c {script}"));
@@ -4221,6 +4795,7 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
         .collect();
     assert_eq!(shown, [
         bare_step(1, &command, "OK").as_str(),
+        "Hold: inline shell reason: build test: the shell script is the step under test or the simplest stand-in for one",
         "Hold: out",
         task("Hold", "kizz.md:3", 1, NEW, "OK").as_str(),
         "  ran because:",
@@ -4238,10 +4813,13 @@ fn verbose_output_arrives_only_after_the_command_ended() -> TestResult {
 const RECORD_TASKS: [(&str, &str); 5] = [
     ("Stable", "run(\"true\")"),
     ("Use", "run(\"cat\", \"out.txt\", expect = [0])"),
-    ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+    (
+        "Make",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
+    ),
     (
         "Bad",
-        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ),
     ("Ignore", "run(\"false\")"),
 ];
@@ -4323,7 +4901,7 @@ fn expected_records() -> Vec<Value> {
     let error = starlark_error(
         &format!("run(): command `{bad}`: exit code 3, which `expect` does not accept"),
         26,
-        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     );
     vec![
         json!({"type": "build", "format": "kizz-build", "version": 1, "targets": "ci"}),
@@ -4390,7 +4968,7 @@ fn expected_text() -> String {
     expected.extend(starlark_error(
         "run(): command `sh -c echo bad; exit 3`: exit code 3, which `expect` does not accept",
         26,
-        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0])",
+        "run(\"sh\", \"-c\", \"echo bad; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     ));
     expected.push(unchecked_kind(1, "kizz.md:31"));
     expected.push(
@@ -4494,7 +5072,7 @@ fn the_records_of_a_successful_build_hold_their_fields() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"),
     ])?;
     for (ran, cached) in [(2, 0), (0, 2)] {
         let run = project.run("", &["build", "--json", "ci"])?;
@@ -4526,7 +5104,7 @@ fn a_failure_record_holds_the_last_40_lines() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Show",
-        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0])",
+        "run(\"sh\", \"-c\", \"seq 212; exit 3\", capture = \"merged\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let run = project.run("", &["build", "--json", "ci"])?;
     assert_eq!(run.status, Some(1), "{run:?}");
@@ -4547,7 +5125,7 @@ fn a_failure_record_holds_the_last_40_lines() -> TestResult {
 #[test]
 fn output_usage_errors_exit_with_2_also_while_the_cache_is_locked() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("", &[("Mark", "run(\"sh\", \"-c\", \": > ran\")")])?;
+    project.kizz_md("", &[("Mark", "run(\"touch\", \"ran\")")])?;
     let cases = [
         (
             &["build", "--output=missing/report.jsonl", "ci"][..],
@@ -4603,7 +5181,7 @@ fn a_records_file_that_cannot_be_written_makes_a_successful_build_exit_with_2() 
     for (body, status) in [
         ("run(\"rmdir\", \"out\")", 2),
         (
-            "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0])",
+            "run(\"sh\", \"-c\", \"rmdir out; exit 3\", expect = [0], inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
             1,
         ),
     ] {
@@ -4631,7 +5209,7 @@ fn an_interrupted_build_writes_its_records() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Wait",
-        "run(\"sh\", \"-c\", \": > started; sleep 30\")",
+        "run(\"sh\", \"-c\", \": > started; sleep 30\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
     )])?;
     let (child, lines) =
         project.start(project.command("", &["build", "--output=report.jsonl", "ci"]))?;
@@ -4663,10 +5241,7 @@ fn an_interrupted_build_writes_its_records() -> TestResult {
 #[test]
 fn json_writes_no_banner_and_no_escape() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("", &[(
-        "Fail",
-        "run(\"sh\", \"-c\", \"exit 3\", expect = [0])",
-    )])?;
+    project.kizz_md("", &[("Fail", "run(\"false\", expect = [0])")])?;
     let output = Command::new(env!("CARGO_BIN_EXE_kizz"))
         .args(["--color", "always", "build", "--json", "ci"])
         .env_clear()
@@ -4816,6 +5391,337 @@ fn a_read_input_names_its_kind_in_every_explanation() -> TestResult {
     Ok(())
 }
 
+/// `run("cat", stdin = fs.file("in.txt"))` runs once, hits the cache in the next
+/// build, and runs again after the file's content changes, with `in.txt` as the
+/// changed `read` input in `--verbose` and `kizz why`; the file reaches `cat`.
+#[test]
+fn a_stdin_file_is_an_input_that_the_cache_check_compares() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "aaa")?;
+    project.kizz_md("", &[(
+        "Feed",
+        "r = run(\"cat\", stdin = fs.file(\"in.txt\"), expect = [0])\nfs.write(\"out.txt\", \
+         r.stdout)",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert!(
+        untimed(&first).contains("build succeeded: 1 task, 0 failed, 1 ran, 0 cached"),
+        "{first:?}"
+    );
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "aaa");
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("build succeeded: 1 task, 0 failed, 0 ran, 1 cached"),
+        "{second:?}"
+    );
+
+    let entry = format!("      read  `in.txt`: content changed (hash differs); {OUTSIDE}");
+    project.write("in.txt", "bbb")?;
+    let third = project.run("", &["--verbose", "build", "ci"])?;
+    assert_eq!(third.status, Some(0), "{third:?}");
+    assert!(
+        untimed(&third).contains(&format!("    1 input changed:\n{entry}\n")),
+        "{third:?}"
+    );
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "bbb");
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains(&format!("      1 input changed:\n  {entry}\n")),
+        "{why:?}"
+    );
+    Ok(())
+}
+
+/// A `stdin` file that the step's `ignore` patterns match is no input: a change of
+/// its content is no reason to run, and the step stays cached.
+#[test]
+fn an_ignored_stdin_file_is_no_reason_to_run() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "aaa")?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"cat\", stdin = fs.file(\"in.txt\"), ignore = [\"in.txt\"], expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("in.txt", "bbb, longer")?;
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("build succeeded: 1 task, 0 failed, 0 ran, 1 cached"),
+        "{second:?}"
+    );
+    Ok(())
+}
+
+/// A `stdin` file that does not exist fails the task with `run(): stdin file`, its
+/// absolute path, the reason and the source line, before the command starts: no
+/// step line shows, and nothing is stored.
+#[test]
+fn a_missing_stdin_file_fails_the_task_before_the_command_starts() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"tee\", \"out.txt\", stdin = fs.file(\"missing.txt\"))",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(1), "{run:?}");
+    let message = format!(
+        "run(): stdin file {}: No such file or directory (os error 2)",
+        project.root.join("missing.txt").display()
+    );
+    let mut expected = lines(&[
+        &task("Feed", "kizz.md:3", 1, "program changed", "FAIL"),
+        "━━ FAIL Feed  kizz.md:3 ━━",
+    ]);
+    expected.extend(starlark_error(
+        &message,
+        5,
+        "run(\"tee\", \"out.txt\", stdin = fs.file(\"missing.txt\"))",
+    ));
+    expected.push("build failed: 1 task, 1 failed, 1 ran, 0 cached".to_owned());
+    assert_eq!(untimed(&run), owned_text(&expected));
+    assert!(!project.root.join("out.txt").exists());
+    assert_eq!(project.step_records()?.len(), 0);
+    Ok(())
+}
+
+/// Bytes that are not UTF-8 reach the command unchanged: `tee` writes them to a
+/// file byte for byte.
+#[test]
+fn stdin_bytes_reach_the_command_unchanged() -> TestResult {
+    let project = Project::new()?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"tee\", \"out.bin\", stdin = b\"\\xff\\x00a\\xc3\", expect = [0])",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(fs::read(project.root.join("out.bin"))?, b"\xff\x00a\xc3");
+    Ok(())
+}
+
+/// The binary output of one command chains into the `stdin` of the next: `cat`
+/// writes a fixture that is not UTF-8, and `tee` gets `stdout_bytes`, or
+/// `output_bytes` with `capture = "merged"`, and writes the same bytes; a second
+/// build takes both steps from the cache, and their files still match.
+#[test]
+fn binary_output_chains_into_stdin() -> TestResult {
+    let fixture: &[u8] = b"\xff\xfe\x00kizz\xc3\n\x80";
+    let project = Project::new()?;
+    fs::write(project.root.join("in.bin"), fixture)?;
+    project.kizz_md("", &[(
+        "Chain",
+        "a = run(\"cat\", \"in.bin\", expect = [0])\nrun(\"tee\", \"out.bin\", stdin = \
+         a.stdout_bytes, expect = [0])\nm = run(\"cat\", \"in.bin\", capture = \"merged\", \
+         expect = [0])\nrun(\"tee\", \"merged.bin\", stdin = m.output_bytes, expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(fs::read(project.root.join("out.bin"))?, fixture);
+    assert_eq!(fs::read(project.root.join("merged.bin"))?, fixture);
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("build succeeded: 1 task, 0 failed, 0 ran, 1 cached"),
+        "{second:?}"
+    );
+    assert_eq!(fs::read(project.root.join("out.bin"))?, fixture);
+    assert_eq!(fs::read(project.root.join("merged.bin"))?, fixture);
+    Ok(())
+}
+
+/// An untraced command gets each kind of `stdin` as a traced one does: text,
+/// bytes that are not UTF-8, and a file, which `tee` writes byte for byte.
+#[test]
+fn an_untraced_command_gets_text_bytes_or_a_file_on_stdin() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "from the file\n")?;
+    project.kizz_md("", &[(
+        "Feed",
+        "run(\"tee\", \"text.txt\", stdin = \"text\\n\", untraced = True, expect = [0])\n\
+         run(\"tee\", \"bytes.bin\", stdin = b\"\\xff\\x00a\", untraced = True, expect = [0])\n\
+         run(\"tee\", \"file.txt\", stdin = fs.file(\"in.txt\"), untraced = True, expect = [0])",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(fs::read_to_string(project.root.join("text.txt"))?, "text\n");
+    assert_eq!(fs::read(project.root.join("bytes.bin"))?, b"\xff\x00a");
+    assert_eq!(
+        fs::read_to_string(project.root.join("file.txt"))?,
+        "from the file\n"
+    );
+    Ok(())
+}
+
+/// A large `stdin` file, 64 MiB and sparse, reaches the command whole: `wc -c`
+/// counts every byte. kizz opens the file as the command's descriptor 0 and does
+/// not read it into memory; that is checked by design review, not measured here.
+#[test]
+fn a_large_sparse_stdin_file_reaches_the_command() -> TestResult {
+    const SIZE: u64 = 64 * 1024 * 1024;
+    let project = Project::new()?;
+    fs::File::create(project.root.join("big.bin"))?.set_len(SIZE)?;
+    project.kizz_md("", &[(
+        "Count",
+        "r = run(\"wc\", \"-c\", stdin = fs.file(\"big.bin\"), expect = [0])\nfs.write(\"count.txt\", \
+         r.stdout.strip())",
+    )])?;
+    let run = project.run("", &["build", "ci"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        fs::read_to_string(project.root.join("count.txt"))?,
+        SIZE.to_string()
+    );
+    Ok(())
+}
+
+/// A `stdin` file that an earlier step of the same task writes is an input of the
+/// later step: when the earlier step writes other content, the later step runs
+/// again, and `kizz why` names the earlier step as the file's writer.
+#[test]
+fn a_stdin_file_written_by_an_earlier_step_names_that_step() -> TestResult {
+    let project = Project::new()?;
+    project.write("v.txt", "aaa")?;
+    project.kizz_md("", &[(
+        "Feed",
+        "v = fs.read(\"v.txt\")\nrun(\"tee\", \"in.txt\", stdin = v, expect = [0])\nr = \
+         run(\"cat\", stdin = fs.file(\"in.txt\"), expect = [0])\nfs.write(\"out.txt\", r.stdout)",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "aaa");
+    project.write("v.txt", "bbb")?;
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert_eq!(fs::read_to_string(project.root.join("out.txt"))?, "bbb");
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout.contains(
+            "`in.txt`: content changed (hash differs); last written by step 1 of kizz.md:3 (Feed)"
+        ),
+        "{why:?}"
+    );
+    Ok(())
+}
+
+/// A `stdin` file that something else changes while the command runs, after the
+/// command started reading it, is not cached: the build warns with the file, and
+/// the step's record says it was not cached, so the next build runs it again.
+#[test]
+fn a_stdin_file_changed_during_the_run_is_not_cached() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "the old input\n")?;
+    make_fifo(&project.root.join("fifo"))?;
+    let script = "cat > copy; : > started; cat fifo";
+    project.kizz_md("", &[(
+        "Wait",
+        &format!(
+            "run(\"sh\", \"-c\", \"{script}\", stdin = fs.file(\"in.txt\"), stream = True, \
+             inline_shell_reason = \"build test: the shell script is the step under test or the \
+             simplest stand-in for one\")"
+        ),
+    )])?;
+    let (child, lines) = project.start(project.command("", &["--verbose", "build", "ci"]))?;
+    project.write("in.txt", "edited while the command ran\n")?;
+    {
+        let mut fifo = fs::OpenOptions::new()
+            .write(true)
+            .open(project.root.join("fifo"))?;
+        io::Write::write_all(&mut fifo, b"done\n")?;
+    }
+    let rest: Vec<String> = lines.collect::<Result<_, _>>()?;
+    let output = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{rest:?} {stderr}");
+    assert!(
+        rest.iter()
+            .any(|line| line.contains("something else changed 1 file while")),
+        "{rest:?}"
+    );
+    assert!(
+        rest.iter().any(|line| line.contains("`in.txt`")),
+        "{rest:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.root.join("copy"))?,
+        "the old input\n"
+    );
+    let records = project.step_records()?;
+    let [record] = records.as_slice() else {
+        return Err(format!("expected one record, found {records:?}").into());
+    };
+    assert!(record.not_cached.is_some(), "{record:?}");
+    Ok(())
+}
+
+/// The bytes of a step that is taken from the cache are its recorded output: the
+/// task program runs again because a file it read changed, its `cat` step is a
+/// cache hit, and the `stdout_bytes` of that hit reach a new `tee` step unchanged.
+#[test]
+fn the_bytes_of_a_cached_step_chain_into_a_step_that_runs() -> TestResult {
+    let fixture: &[u8] = b"\xff\xfe\x00kizz\xc3\n\x80";
+    let project = Project::new()?;
+    fs::write(project.root.join("in.bin"), fixture)?;
+    project.write("v.txt", "1")?;
+    project.kizz_md("", &[(
+        "Chain",
+        "v = fs.read(\"v.txt\")\na = run(\"cat\", \"in.bin\", expect = [0])\nrun(\"tee\", \
+         \"out-\" + v + \".bin\", stdin = a.stdout_bytes, expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    assert_eq!(fs::read(project.root.join("out-1.bin"))?, fixture);
+    project.write("v.txt", "2")?;
+    let second = project.run("", &["build", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    let shown = untimed(&second);
+    assert!(
+        shown.contains(&bare_step(2, "tee out-2.bin", "OK")) && !shown.contains("step 1  cat"),
+        "the `cat` step ran again: {second:?}"
+    );
+    assert_eq!(fs::read(project.root.join("out-2.bin"))?, fixture);
+    Ok(())
+}
+
+/// A step whose `stdin` changes from text to a file at the same position runs
+/// again, explained as "`stdin` changed" with the file's path.
+#[test]
+fn a_stdin_that_changes_from_text_to_a_file_names_the_file() -> TestResult {
+    let project = Project::new()?;
+    project.write("in.txt", "file\n")?;
+    project.write("kind.txt", "text")?;
+    // The task program reads the kind from a file, so that changing the file
+    // changes `stdin` and not the program.
+    project.kizz_md("", &[(
+        "Feed",
+        "kind = fs.read(\"kind.txt\")\nrun(\"cat\", stdin = fs.file(\"in.txt\") if kind == \
+         \"file\" else \"text\\n\", expect = [0])",
+    )])?;
+    let first = project.run("", &["build", "ci"])?;
+    assert_eq!(first.status, Some(0), "{first:?}");
+    project.write("kind.txt", "file")?;
+    let second = project.run("", &["build", "--explain", "ci"])?;
+    assert_eq!(second.status, Some(0), "{second:?}");
+    assert!(
+        untimed(&second).contains("      `stdin` changed from text to the file `in.txt`\n"),
+        "{second:?}"
+    );
+    let why = project.run("", &["why"])?;
+    assert_eq!(why.status, Some(0), "{why:?}");
+    assert!(
+        why.stdout
+            .contains("`stdin` changed from text to the file `in.txt`"),
+        "{why:?}"
+    );
+    Ok(())
+}
+
 /// A program whose content changed, with the same size, is an `exec` input: the
 /// program changed. The program is a copy of `/bin/sh` whose last byte, in its
 /// section headers, which running it never reads, is changed.
@@ -4902,7 +5808,7 @@ fn the_status_counts_changed_inputs_by_kind() -> TestResult {
     // status.
     project.kizz_md("", &[(
         "Mix",
-        "run(\"sh\", \"-c\", \"cat a.txt b.txt && test -e c.txt\")\nrun(\"cat\", \"a.txt\")",
+        "run(\"sh\", \"-c\", \"cat a.txt b.txt && test -e c.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")\nrun(\"cat\", \"a.txt\")",
     )])?;
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
@@ -4954,7 +5860,7 @@ fn a_path_that_appeared_is_a_missing_input() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Look",
-        "run(\"sh\", \"-c\", \"test -e later.txt || true\")",
+        "run(\"test\", \"-e\", \"later.txt\", expect = [0, 1])",
     )])?;
     let first = project.run("", &["build", "ci"])?;
     assert_eq!(first.status, Some(0), "{first:?}");
@@ -5234,8 +6140,11 @@ fn a_changed_extended_attribute_is_an_xattr_input() -> TestResult {
 fn a_file_its_command_writes_and_reads_lists_write() -> TestResult {
     let project = Project::new()?;
     project.write("state.txt", "x")?;
-    let step =
-        |text: &str| format!("run(\"sh\", \"-c\", \"echo {text} >> state.txt; cat state.txt\")");
+    let step = |text: &str| {
+        format!(
+            "run(\"sh\", \"-c\", \"echo {text} >> state.txt; cat state.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")"
+        )
+    };
     for text in ["a", "bb"] {
         project.kizz_md("", &[("State", &step(text))])?;
         let built = project.run("", &["build", "ci"])?;
@@ -5278,7 +6187,7 @@ fn a_capped_list_of_inputs_keeps_its_labels_aligned() -> TestResult {
     project.kizz_md("", &[(
         "Many",
         &format!(
-            "run(\"sh\", \"-c\", \"cat {} >/dev/null; test -e p.txt\")",
+            "run(\"sh\", \"-c\", \"cat {} >/dev/null; test -e p.txt\", inline_shell_reason = \"build test: the shell script is the step under test or the simplest stand-in for one\")",
             names.join(" ")
         ),
     )])?;

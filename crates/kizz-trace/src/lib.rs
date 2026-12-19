@@ -26,8 +26,9 @@
 //!
 //! A connection to an IPv4 or IPv6 address, or to a Unix socket by path or abstract
 //! name, is an input that the tracer cannot see: the tracer reports it in
-//! [`RunResult::connections`], and the engine records it, warns about it and still
-//! caches the result.
+//! [`RunResult::connections`], and the engine records it, shows it in `kizz why`
+//! and still caches the result. Which Unix sockets a command may connect to is
+//! the request's [`RunRequest::sockets`].
 //!
 //! [`RunRequest::network`] controls which IPv4 and IPv6 network calls a command
 //! may make: none ([`NetworkAccess::Deny`]), an explicit allow-list
@@ -801,6 +802,40 @@ pub enum CaptureMode {
     Merged,
 }
 
+/// What a command reads on its standard input.
+///
+/// A request that keeps the terminal ([`RunRequest::terminal`]) ignores it: its
+/// command reads the standard input of the process that runs the tracer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum Stdin {
+    /// `/dev/null`: the command reads end of file at once.
+    #[default]
+    Null,
+    /// The bytes that a thread of the tracer writes through a pipe, so a program
+    /// that writes before it reads never blocks the tracer.
+    Bytes(Vec<u8>),
+    /// The regular file at the path, which the tracer opens read-only before the
+    /// command starts and makes its descriptor 0; nothing of it is read into the
+    /// tracer's memory. A path that cannot be opened, or that names no regular
+    /// file, fails the start with [`TraceError::StartFailed`], whose message names
+    /// the path and the reason, and no process runs. A traced run lists the file
+    /// among its [`RunResult::accesses`] as a read, and in its
+    /// [`RunResult::first_reads`] with its metadata at the open, whether or not
+    /// the command reads it, like a file that the command opened itself.
+    File(AbsolutePath),
+}
+
+impl Stdin {
+    /// The bytes of [`Stdin::Bytes`], or `None` for the other kinds.
+    #[must_use]
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Null | Self::File(_) => None,
+        }
+    }
+}
+
 /// One command for a [`Tracer`] to run.
 ///
 /// The request is exact: the tracer adds nothing to it and looks nothing up.
@@ -815,11 +850,11 @@ pub struct RunRequest {
     pub env: BTreeMap<OsString, OsString>,
     /// The absolute working directory of the process.
     pub cwd: AbsolutePath,
-    /// The content written to standard input, or `None` to connect `/dev/null`;
-    /// a request that keeps the terminal ([`RunRequest::terminal`]) connects
-    /// neither, and its command reads the standard input of the process that runs
+    /// What the command reads on its standard input, as [`Stdin`] describes; a
+    /// request that keeps the terminal ([`RunRequest::terminal`]) connects
+    /// nothing, and its command reads the standard input of the process that runs
     /// the tracer.
-    pub stdin: Option<Vec<u8>>,
+    pub stdin: Stdin,
     /// How standard output and standard error are captured.
     pub capture: CaptureMode,
     /// Whether output is also echoed live, through the [`EchoSink`] given to
@@ -855,9 +890,15 @@ pub struct RunRequest {
     /// The absolute paths of the Unix sockets to which the tracer refuses a
     /// `connect` softly ([`RefusalKind::ResolverSocket`]), such as the sockets of
     /// `systemd-resolved` and `nscd`, so that name lookups fall back to the DNS
-    /// calls that the tracer redirects. Empty for none. It is never stored or
-    /// hashed into a step key or the cache check.
+    /// calls that the tracer redirects. Only `kizz execute` fills it; a build and
+    /// `kizz run` leave it empty, and their steps' [`SocketAccess`] decides
+    /// instead. It is never stored or hashed into a step key or the cache check.
     pub refused_sockets: BTreeSet<AbsolutePath>,
+    /// Which Unix sockets the command may connect and send to, as
+    /// [`SocketAccess`] describes. It is never stored or hashed into a step key
+    /// or the cache check, and two requests compare an
+    /// [`SocketAccess::Allow`] by identity.
+    pub sockets: SocketAccess,
 }
 
 /// The stream a chunk of live output came from.
@@ -1171,8 +1212,11 @@ pub enum Connection {
     /// The protocol is live data: it is reported, never stored.
     Ip(SocketAddr, Option<Protocol>),
     /// A Unix socket by its path, absolute and normalized like every recorded
-    /// path.
-    UnixPath(AbsolutePath),
+    /// path, as the command gave it; then, when the tracer resolved it under a
+    /// [`SocketAccess::Allow`] and the result differs, the path that it reached
+    /// inside the thread's root, with every `..` and symbolic link resolved,
+    /// which the policy judged; otherwise `None`.
+    UnixPath(AbsolutePath, Option<AbsolutePath>),
     /// A Unix socket in the abstract namespace, by its name without the zero byte
     /// that starts it; the name may hold more zero bytes.
     UnixAbstract(Vec<u8>),
@@ -1180,15 +1224,19 @@ pub enum Connection {
 
 impl fmt::Display for Connection {
     /// An IP address with its port, such as `127.0.0.1:80` or `[fe80::1%2]:80`;
-    /// `Unix socket /path`; or `abstract Unix socket @name`, with each byte of the
-    /// name that is not printable ASCII escaped, such as `\x00`.
+    /// `Unix socket /path`, followed by ` (resolved to /other)` when it was
+    /// resolved to another path; or `abstract Unix socket @name`, with each byte
+    /// of the name that is not printable ASCII escaped, such as `\x00`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
         match self {
             Self::Ip(address, _) => write!(f, "{address}"),
-            Self::UnixPath(path) => write!(f, "Unix socket {path}"),
+            Self::UnixPath(path, None) => write!(f, "Unix socket {path}"),
+            Self::UnixPath(path, Some(resolved)) => {
+                write!(f, "Unix socket {path} (resolved to {resolved})")
+            },
             Self::UnixAbstract(name) => {
                 write!(f, "abstract Unix socket @{}", name.escape_ascii())
             },
@@ -1245,8 +1293,9 @@ impl fmt::Display for Protocol {
 /// Which IPv4 and IPv6 network calls the command of a request may make.
 ///
 /// It governs only `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an
-/// address, to an IPv4 or IPv6 destination; Unix sockets are only recorded, in
-/// every mode. The engine asks for [`NetworkAccess::Deny`] for a step without
+/// address, to an IPv4 or IPv6 destination; Unix sockets are governed by
+/// [`SocketAccess`] instead, in every mode. The engine asks for
+/// [`NetworkAccess::Deny`] for a step without
 /// `network`, for [`NetworkAccess::AllowAll`] for a step with `network=True`, and
 /// for [`NetworkAccess::Allow`] with the step's own [`LiveAllowList`] for a step
 /// with a list of rules. A command run without a trace, an `untraced` one, is
@@ -1861,20 +1910,123 @@ impl PartialEq for dyn DnsRedirect {
 
 impl Eq for dyn DnsRedirect {}
 
+/// The policy of a [`SocketAccess::Allow`]: which Unix sockets, by path or
+/// abstract name, a command may connect and send to.
+///
+/// The engine implements it with the patterns of a step's `sockets`; tests
+/// implement it with fixed answers. Nothing of it is stored, and nothing of it
+/// is hashed into a step key or the cache check.
+///
+/// Two policies are equal only when they are the same object.
+pub trait SocketPolicy: Send + Sync + fmt::Debug {
+    /// Whether the command may connect or send to `socket`, a
+    /// [`Connection::UnixPath`] or [`Connection::UnixAbstract`]. The tracer never
+    /// asks about a [`Connection::Ip`]. A path is the one that the kernel will
+    /// reach, which the tracer resolved within the thread's root, with every
+    /// `..` and symbolic link resolved, never the path as the command gave it;
+    /// the tracer asks about no path that it could not resolve.
+    fn allows(
+        &self,
+        socket: &Connection,
+    ) -> bool;
+}
+
+impl PartialEq for dyn SocketPolicy {
+    /// Whether both are the same object.
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        std::ptr::addr_eq(self, other)
+    }
+}
+
+impl Eq for dyn SocketPolicy {}
+
+/// Which Unix sockets the command of a request may connect and send to.
+///
+/// It governs `connect`, and `sendto`, `sendmsg` and `sendmmsg` with an
+/// address, to a Unix socket, by path or abstract name, in every
+/// [`NetworkAccess`] mode. A call to a socket that it does not allow is refused
+/// softly ([`RefusalKind::UnixSocket`]): skipped with `ECONNREFUSED`, with no
+/// denial and no kill, and recorded as no connection. A socket that a process
+/// of the command's own tree bound, and that is still the same file, is always
+/// allowed. `bind` and `listen`, `socketpair`, and sockets inherited already
+/// connected are not governed. A command run without a trace is never checked.
+///
+/// Two accesses are equal when their modes are, and, for
+/// [`SocketAccess::Allow`], when their policies are the same object.
+#[derive(Debug, Clone, Default)]
+pub enum SocketAccess {
+    /// Every governed call is refused softly, except to the command's own
+    /// sockets.
+    #[default]
+    Deny,
+    /// Every call is allowed and only recorded in [`RunResult::connections`],
+    /// with no check and no extra system call.
+    AllowAll,
+    /// Only the calls to sockets that the policy allows, and to the command's
+    /// own sockets; any other governed call is refused softly as with
+    /// [`SocketAccess::Deny`].
+    Allow(Arc<dyn SocketPolicy>),
+}
+
+impl PartialEq for SocketAccess {
+    /// Whether both have the same mode and, for [`SocketAccess::Allow`], the
+    /// same policy object.
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        match (self, other) {
+            (Self::Deny, Self::Deny) | (Self::AllowAll, Self::AllowAll) => true,
+            (Self::Allow(left), Self::Allow(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SocketAccess {}
+
+impl SocketAccess {
+    /// Whether `socket`, a Unix socket, is allowed without regard to the
+    /// command's own sockets: always with [`SocketAccess::AllowAll`], never with
+    /// [`SocketAccess::Deny`], and as the policy says with
+    /// [`SocketAccess::Allow`].
+    #[must_use]
+    pub fn allows(
+        &self,
+        socket: &Connection,
+    ) -> bool {
+        match self {
+            Self::Deny => false,
+            Self::AllowAll => true,
+            Self::Allow(policy) => policy.allows(socket),
+        }
+    }
+}
+
 /// Why the tracer refused a call softly: it skipped the call with
 /// `ECONNREFUSED`, so that the command moves on, as a resolver moves to its next
 /// server or to plain DNS, and neither denied the call nor stopped the command.
 ///
-/// A kind is live data, for the report: never stored, and never hashed into a
-/// step key or the cache check.
+/// A kind is live data, for the report: never hashed into a step key or the
+/// cache check, and never stored, except that the engine keeps the targets of
+/// [`RefusalKind::UnixSocket`] in the step record.
 ///
 /// Kinds sort in the order below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RefusalKind {
     /// A `connect` to a Unix socket of a resolver service, such as
     /// `systemd-resolved` or `nscd`, which would look names up outside the
-    /// redirect of DNS calls ([`RunRequest::refused_sockets`]).
+    /// redirect of DNS calls ([`RunRequest::refused_sockets`]). Only `kizz
+    /// execute` refuses with this kind; a build refuses with
+    /// [`RefusalKind::UnixSocket`].
     ResolverSocket,
+    /// A `connect` or send to a Unix socket, by path or abstract name, that the
+    /// request's [`SocketAccess`] does not allow and that is not one of the
+    /// command's own sockets ([`RunRequest::sockets`]).
+    UnixSocket,
     /// A call to port 853, of encrypted DNS (DNS over TLS or QUIC), so that the
     /// command falls back to plain DNS, which the tracer redirects.
     EncryptedDns,
@@ -1886,14 +2038,15 @@ pub enum RefusalKind {
 }
 
 impl fmt::Display for RefusalKind {
-    /// `resolver socket`, `encrypted DNS`, `no DNS endpoint` or `memory not
-    /// written`.
+    /// `resolver socket`, `Unix socket not allowed`, `encrypted DNS`, `no DNS
+    /// endpoint` or `memory not written`.
     fn fmt(
         &self,
         f: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
         match self {
             Self::ResolverSocket => write!(f, "resolver socket"),
+            Self::UnixSocket => write!(f, "Unix socket not allowed"),
             Self::EncryptedDns => write!(f, "encrypted DNS"),
             Self::NoEndpoint => write!(f, "no DNS endpoint"),
             Self::MemoryNotWritten => write!(f, "memory not written"),
@@ -1906,7 +2059,9 @@ impl fmt::Display for RefusalKind {
 ///
 /// Refusals sort by kind, then by target, so a set of them is sorted and
 /// without repeats. They are live data, for the report and the verbose output:
-/// never stored, and never hashed into a step key or the cache check.
+/// never hashed into a step key or the cache check, and never stored, except
+/// that the engine keeps the targets of [`RefusalKind::UnixSocket`] refusals in
+/// the step record, which `kizz why` lists.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SoftRefusal {
     /// Why the call was refused.
@@ -2779,13 +2934,24 @@ mod tests {
         Connection, DenialReason, DnsRedirect, EchoSink, ExtendedAttributes, FileMetadata,
         FirstReads, IncompleteReason, LiveAllowList, MachineState, NetworkAccess, NetworkDenial,
         NotAbsoluteError, Observations, Outcome, Process, ProcessTree, Program, Protocol,
-        RefusalKind, RunRequest, RunResult, Signal, SoftRefusal, Termination, TraceError, Tracer,
-        same_peer, unnamed_error,
+        RefusalKind, RunRequest, RunResult, Signal, SocketAccess, SocketPolicy, SoftRefusal, Stdin,
+        Termination, TraceError, Tracer, same_peer, unnamed_error,
     };
 
     /// Build an absolute path for a test.
     fn path(text: &str) -> AbsolutePath {
         AbsolutePath::new(text).unwrap()
+    }
+
+    /// A request reads `/dev/null` unless it says otherwise, and only
+    /// [`Stdin::Bytes`] has bytes for the tracer to feed.
+    #[test]
+    fn stdin_is_null_by_default_and_only_bytes_have_bytes() {
+        assert_eq!(Stdin::default(), Stdin::Null);
+        assert_eq!(Stdin::Null.bytes(), None);
+        assert_eq!(Stdin::Bytes(b"in".to_vec()).bytes(), Some(b"in".as_slice()));
+        assert_eq!(Stdin::Bytes(Vec::new()).bytes(), Some(b"".as_slice()));
+        assert_eq!(Stdin::File(path("/in")).bytes(), None);
     }
 
     /// Combining kinds is a set union that ignores order and repetition.
@@ -3169,12 +3335,17 @@ mod tests {
             )),
             Some(Protocol::Udp),
         );
-        let unix = Connection::UnixPath(path("/run/kizz.sock"));
+        let unix = Connection::UnixPath(path("/run/kizz.sock"), None);
         let abstract_name = Connection::UnixAbstract(b"kizz\0x".to_vec());
         assert_eq!(v4.to_string(), "127.0.0.1:80");
         assert_eq!(v4_tcp.to_string(), "127.0.0.1:80");
         assert_eq!(v6.to_string(), "[fe80::1%2]:443");
         assert_eq!(unix.to_string(), "Unix socket /run/kizz.sock");
+        let linked = Connection::UnixPath(path("/tmp/link.sock"), Some(path("/run/kizz.sock")));
+        assert_eq!(
+            linked.to_string(),
+            "Unix socket /tmp/link.sock (resolved to /run/kizz.sock)"
+        );
         assert_eq!(
             abstract_name.to_string(),
             "abstract Unix socket @kizz\\x00x"
@@ -3253,7 +3424,7 @@ mod tests {
             args: vec![OsString::from("tool"), OsString::from("--flag")],
             env: BTreeMap::new(),
             cwd: path("/work"),
-            stdin: None,
+            stdin: Stdin::Null,
             capture: CaptureMode::Split,
             echo: false,
             tree: true,
@@ -3261,6 +3432,7 @@ mod tests {
             network: NetworkAccess::AllowAll,
             dns: None,
             refused_sockets: BTreeSet::new(),
+            sockets: SocketAccess::AllowAll,
         }
     }
 
@@ -4094,7 +4266,7 @@ mod tests {
     fn a_soft_refusal_displays_its_target_and_kind() {
         let socket = SoftRefusal {
             kind: RefusalKind::ResolverSocket,
-            target: Connection::UnixPath(path("/run/nscd/socket")),
+            target: Connection::UnixPath(path("/run/nscd/socket"), None),
         };
         assert_eq!(
             socket.to_string(),
@@ -4121,15 +4293,62 @@ mod tests {
             unwritten.to_string(),
             "192.0.2.1:53 refused softly: memory not written"
         );
+        let unix = SoftRefusal {
+            kind: RefusalKind::UnixSocket,
+            target: Connection::UnixPath(path("/tmp/s"), None),
+        };
+        assert_eq!(
+            unix.to_string(),
+            "Unix socket /tmp/s refused softly: Unix socket not allowed"
+        );
         let sorted: Vec<_> = BTreeSet::from([
             unwritten.clone(),
             no_endpoint.clone(),
+            unix.clone(),
             encrypted.clone(),
             socket.clone(),
         ])
         .into_iter()
         .collect();
-        assert_eq!(sorted, [socket, encrypted, no_endpoint, unwritten]);
+        assert_eq!(sorted, [socket, unix, encrypted, no_endpoint, unwritten]);
+    }
+
+    /// A socket policy that allows the one path it holds.
+    #[derive(Debug)]
+    struct OnePath(AbsolutePath);
+
+    impl SocketPolicy for OnePath {
+        fn allows(
+            &self,
+            socket: &Connection,
+        ) -> bool {
+            matches!(socket, Connection::UnixPath(path, _) if *path == self.0)
+        }
+    }
+
+    /// Socket accesses are equal by mode, and an `Allow` only to one with the
+    /// same policy object; `Deny` is the default. `Deny` allows nothing,
+    /// `AllowAll` everything, and `Allow` what its policy allows.
+    #[test]
+    fn socket_accesses_compare_allow_by_identity() {
+        let policy: Arc<dyn SocketPolicy> = Arc::new(OnePath(path("/tmp/s")));
+        let same: Arc<dyn SocketPolicy> = Arc::new(OnePath(path("/tmp/s")));
+        let allow = SocketAccess::Allow(Arc::clone(&policy));
+        assert_eq!(SocketAccess::default(), SocketAccess::Deny);
+        assert_eq!(SocketAccess::AllowAll, SocketAccess::AllowAll);
+        assert_ne!(SocketAccess::Deny, SocketAccess::AllowAll);
+        assert_eq!(allow, SocketAccess::Allow(Arc::clone(&policy)));
+        assert_eq!(allow, allow.clone());
+        assert_ne!(allow, SocketAccess::Allow(same));
+        assert_ne!(allow, SocketAccess::Deny);
+        let listed = Connection::UnixPath(path("/tmp/s"), None);
+        let other = Connection::UnixPath(path("/tmp/t"), None);
+        let named = Connection::UnixAbstract(b"s".to_vec());
+        assert!(allow.allows(&listed));
+        assert!(!allow.allows(&other));
+        assert!(!allow.allows(&named));
+        assert!(!SocketAccess::Deny.allows(&listed));
+        assert!(SocketAccess::AllowAll.allows(&named));
     }
 
     /// A redirect that always gives the IPv4 loopback endpoint.

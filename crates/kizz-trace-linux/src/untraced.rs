@@ -312,7 +312,8 @@ pub(crate) fn run(
             tree: None,
         }
     })?;
-    let (child_stdio, parent_stdio) = capture::pipes(request)
+    let stdin_file = capture::open_stdin(request)?.map(|opened| opened.file);
+    let (child_stdio, parent_stdio) = capture::pipes(request, stdin_file)
         .map_err(|error| tracer_error("could not create the standard streams", error))?;
     if child_stdio.is_none() && !request.terminal {
         return Err(TraceError::Tracer {
@@ -320,7 +321,7 @@ pub(crate) fn run(
             source: None,
         });
     }
-    let mut streams = Streams::new(parent_stdio, request.stdin.as_deref().unwrap_or_default())
+    let mut streams = Streams::new(parent_stdio, request.stdin.bytes().unwrap_or_default())
         .map_err(|error| tracer_error("could not prepare nonblocking streams", error))?;
     let (report_read, report_write) =
         sys::pipe().map_err(|error| tracer_error("could not create the failure pipe", error))?;

@@ -27,8 +27,9 @@ use std::{
 };
 
 use kizz_core::{
-    NetworkPolicy, NetworkRule, PrintSink, ProgramHash, StepError, StepExecutor, StepOutcome,
-    StepSpec, TaskFailure, TaskInfo, TaskProgram, TaskRun, UncheckedExit, parse_tasks,
+    NetworkPolicy, NetworkRule, PrintSink, ProgramHash, SocketPattern, SocketsPolicy, StepError,
+    StepExecutor, StepOutcome, StepSpec, TaskFailure, TaskInfo, TaskProgram, TaskRun,
+    UncheckedExit, parse_tasks,
 };
 use kizz_trace::{AbsolutePath, AccessKind, Accesses, CaptureMode, CapturedOutput, Termination};
 use tempfile::TempDir;
@@ -341,7 +342,10 @@ fn captured_output_reaches_the_next_step() -> TestResult {
     let steps = executor.steps();
     assert_eq!(steps.len(), 4);
     assert_eq!(steps[1].argv, ["echo", "v1.2.3"]);
-    assert_eq!(steps[2].stdin.as_deref(), Some("v1.2.3"));
+    assert_eq!(
+        steps[2].stdin,
+        kizz_core::StepStdin::Text("v1.2.3".to_owned())
+    );
     assert_eq!(
         steps[3].env,
         BTreeMap::from([("VERSION".to_owned(), "v1.2.3".to_owned())])
@@ -368,7 +372,7 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
     assert_eq!(executor.steps(), [
         StepSpec {
             argv: vec!["prog".to_owned()],
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: BTreeMap::new(),
             cwd: dir.clone(),
             capture: CaptureMode::Split,
@@ -377,15 +381,17 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
             machine: vec![],
             expect: None,
+            inline_shell_reason: None,
         },
         StepSpec {
             argv: vec!["prog".to_owned(), "a b".to_owned(), "c".to_owned()],
-            stdin: Some("input".to_owned()),
+            stdin: kizz_core::StepStdin::Text("input".to_owned()),
             env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
             cwd: dir.join("sub/dir"),
             capture: CaptureMode::Merged,
@@ -394,15 +400,17 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec!["*.log".to_owned(), "tmp/**".to_owned()],
             track: vec!["/proc/cpuinfo".to_owned()],
             timestamps: true,
             machine: vec!["kernel".to_owned(), "memory".to_owned()],
             expect: Some(vec![0, 2]),
+            inline_shell_reason: None,
         },
         StepSpec {
             argv: vec!["prog".to_owned()],
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: BTreeMap::new(),
             cwd: AbsolutePath::new("/elsewhere")?,
             capture: CaptureMode::Split,
@@ -411,13 +419,276 @@ fn the_step_specification_carries_every_parameter() -> TestResult {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: vec![],
             track: vec![],
             timestamps: false,
             machine: vec![],
             expect: None,
+            inline_shell_reason: None,
         },
     ]);
+    Ok(())
+}
+
+/// `stdin` takes text, bytes, which pass unchanged, and a `file`, which resolves
+/// against the task directory, not against `cwd`, and need not exist here.
+#[test]
+fn stdin_takes_text_bytes_or_a_file() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"cat\", stdin = \"text\")\nrun(\"cat\", stdin = b\"\\xff\\x00a\")\nrun(\"cat\", \
+         stdin = fs.file(\"in.txt\"), cwd = \"sub\")\nrun(\"cat\", stdin = \
+         fs.file(\"/abs/in.txt\"))\nrun(\"cat\", stdin = None)\n",
+    )?;
+    let dir = AbsolutePath::new(fixture.path())?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let given: Vec<kizz_core::StepStdin> = executor
+        .steps()
+        .into_iter()
+        .map(|step| step.stdin)
+        .collect();
+    assert_eq!(given, [
+        kizz_core::StepStdin::Text("text".to_owned()),
+        kizz_core::StepStdin::Bytes(vec![0xFF, 0, b'a']),
+        kizz_core::StepStdin::File(dir.join("in.txt")),
+        kizz_core::StepStdin::File(AbsolutePath::new("/abs/in.txt")?),
+        kizz_core::StepStdin::None,
+    ]);
+    Ok(())
+}
+
+/// A `stdin` that is no string, bytes or `file`, such as an int, a list or a
+/// `run()` result, fails the task with the accepted kinds named, and the step
+/// does not run.
+#[test]
+fn a_stdin_of_another_type_fails_with_the_accepted_kinds() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, kind) in [
+        ("run(\"cat\", stdin = 1)\n", "int"),
+        ("run(\"cat\", stdin = [\"a\"])\n", "list"),
+        ("r = run(\"echo\")\nrun(\"cat\", stdin = r)\n", "run_result"),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        let expected = format!("run(): stdin must be a string, bytes or a file, not {kind}");
+        assert!(message.contains(&expected), "{expected:?} in {message}");
+        assert!(
+            executor.steps().iter().all(|step| step.argv[0] != "cat"),
+            "{source}"
+        );
+    }
+    Ok(())
+}
+
+/// An `inline_shell_reason` of 20 characters after trimming is accepted and
+/// reaches the step of an inline shell trimmed; no reason, `None`, or a reason on
+/// a call that is not an inline shell gives none.
+#[test]
+fn an_inline_shell_reason_of_twenty_characters_reaches_the_step_trimmed() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"  twenty characters!!!\\n\")\n\
+         run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} \
+         fifteen more c\")\nrun(\"true\")\nrun(\"true\", inline_shell_reason = None)\n\
+         run(\"true\", inline_shell_reason = \"a reason that is not needed\")\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let given: Vec<Option<String>> = executor
+        .steps()
+        .into_iter()
+        .map(|step| step.inline_shell_reason)
+        .collect();
+    assert_eq!(given, [
+        Some("twenty characters!!!".to_owned()),
+        Some("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} fifteen more c".to_owned()),
+        None,
+        None,
+        None,
+    ]);
+    Ok(())
+}
+
+/// An `inline_shell_reason` of 19 characters, an empty string or a string of
+/// white space fails with the minimum and the length named, and an int fails with
+/// the type named; the step does not run.
+#[test]
+fn a_short_or_mistyped_inline_shell_reason_fails() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \" nineteen characters \")\n",
+            &[
+                "run(): inline_shell_reason must be at least 20 characters long after trimming \
+                 white space, and it has 19",
+            ][..],
+        ),
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"\")\n",
+            &[
+                "run(): inline_shell_reason must be at least 20 characters long after trimming \
+               white space, and it has 0",
+            ],
+        ),
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"    \\t\\n          \")\n",
+            &[
+                "run(): inline_shell_reason must be at least 20 characters long after trimming \
+               white space, and it has 0",
+            ],
+        ),
+        (
+            "run(\"sh\", \"-c\", \"true\", inline_shell_reason = 1)\n",
+            &[
+                "Type of parameter `inline_shell_reason` doesn't match",
+                "actual `int",
+            ],
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        for part in expected {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+        assert!(executor.steps().is_empty(), "{source}");
+    }
+    Ok(())
+}
+
+/// A shell given an inline script without `inline_shell_reason` fails the task at
+/// the call, with the shell, how the script was given, the section's URL, the
+/// keyword and the location; the executor receives no step. `interactive` and
+/// `untraced` calls are checked too.
+#[test]
+fn an_inline_shell_without_a_reason_fails_before_anything_runs() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, shell, how) in [
+        ("x = 1\nrun(\"sh\", \"-c\", \"true\")\n", "`sh`", "`-c`"),
+        (
+            "x = 1\nrun(\"sh\", stdin = \"echo hi\")\n",
+            "`sh`",
+            "no script file",
+        ),
+        (
+            "x = 1\nrun(\"/bin/bash\", \"-s\", stdin = \"echo hi\")\n",
+            "`bash`",
+            "`-s`",
+        ),
+        (
+            "x = 1\nrun(\"bash\", \"-ec\", \"true\", untraced = True)\n",
+            "`bash`",
+            "`-c`",
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        for part in [
+            shell,
+            how,
+            kizz_core::shell::INLINE_SHELL_URL,
+            "inline_shell_reason=",
+            // The call is on the second line of the block, line 5 of `kizz.md`.
+            "kizz.md:5",
+        ] {
+            assert!(message.contains(part), "{part:?} in {message}");
+        }
+        assert_eq!(executor.steps(), [], "{source}");
+    }
+    let executor = FakeExecutor::new();
+    let task = fixture.task(
+        "# Shell\n\n```starlark shell interactive\nrun(\"zsh\", \"-c\", \"true\", interactive = \
+         True)\n```\n",
+    )?;
+    let message = program_message(run(task, &executor)?.0)?;
+    assert!(
+        message.contains(kizz_core::shell::INLINE_SHELL_URL),
+        "{message}"
+    );
+    assert!(message.contains("kizz.md:4"), "the location in {message}");
+    assert_eq!(executor.steps(), []);
+    Ok(())
+}
+
+/// A shell with a reason, a shell that runs a script file, and a shell whose
+/// `stdin` is a file reach the executor; only the first keeps a reason.
+#[test]
+fn a_shell_with_a_reason_or_a_script_file_runs() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("script.sh", "echo hi\n")?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"sh\", \"-c\", \"true\", inline_shell_reason = \"12345678901234567890\")\n\
+         run(\"sh\", \"script.sh\")\nrun(\"sh\", stdin = fs.file(\"script.sh\"))\n\
+         run(\"sh\", \"-s\", stdin = fs.file(\"script.sh\"))\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let steps = executor.steps();
+    assert_eq!(steps.len(), 4);
+    let reasons: Vec<Option<String>> = steps
+        .into_iter()
+        .map(|step| step.inline_shell_reason)
+        .collect();
+    assert_eq!(reasons, [
+        Some("12345678901234567890".to_owned()),
+        None,
+        None,
+        None,
+    ]);
+    Ok(())
+}
+
+/// The URL constant ends with the anchor of the heading of
+/// `docs/content/guide/recommended-usage.md` that it names.
+#[test]
+fn the_inline_shell_url_names_a_heading_of_the_recommended_usage() -> TestResult {
+    let guide = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/guide/recommended-usage.md"),
+    )?;
+    let url = kizz_core::shell::INLINE_SHELL_URL;
+    let (page, anchor) = url.split_once('#').ok_or("no anchor in the URL")?;
+    assert!(page.ends_with("/guide/recommended-usage/"), "{url}");
+    let found = guide
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .any(|heading| {
+            let slug: String = heading
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+                .map(|c| if c == ' ' { '-' } else { c })
+                .collect();
+            slug == anchor
+        });
+    assert!(found, "no heading with the anchor {anchor:?}");
+    assert!(guide.contains("\n## Prefer steps to inline shell scripts\n"));
+    Ok(())
+}
+
+/// The example of the inline-shell error in `docs/content/reference/starlark.md`
+/// is the message that the constants of `kizz_core::shell` give for `sh -c`.
+#[test]
+fn the_reference_shows_the_inline_shell_error_as_kizz_gives_it() -> TestResult {
+    let reference = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/reference/starlark.md"),
+    )?;
+    let argv = ["sh", "-c", "true"].map(str::to_owned);
+    let shell = kizz_core::shell::inline_shell(&argv, &kizz_core::step::StepStdin::None)
+        .ok_or("`sh -c` is not an inline shell")?;
+    let expected = format!(
+        "error: run(): this call runs {shell} and gives no inline_shell_reason. {} {}. {}",
+        kizz_core::shell::INLINE_SHELL_ADVICE,
+        kizz_core::shell::INLINE_SHELL_URL,
+        kizz_core::shell::INLINE_SHELL_REASON_ADVICE,
+    );
+    assert!(
+        reference.lines().any(|line| line.trim() == expected),
+        "no line {expected:?} in starlark.md"
+    );
     Ok(())
 }
 
@@ -614,6 +885,89 @@ fn an_invalid_network_value_fails_the_task_with_its_location() -> TestResult {
     Ok(())
 }
 
+/// `sockets` takes a boolean, or a list or tuple of patterns, an empty one
+/// included; no argument is `sockets=False`. The policy is in no step key.
+#[test]
+fn sockets_takes_a_boolean_or_a_list_of_patterns() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::new();
+    let task = fixture.block(
+        "run(\"p\")\nrun(\"p\", sockets = False)\nrun(\"p\", sockets = True)\nrun(\"p\", sockets \
+         = [])\nrun(\"p\", sockets = [\"/run/user/*/ssh-agent.socket\", \"@kizz*\", \
+         \"/tmp/**\"])\nrun(\"p\", sockets = (\"/var/run/nscd/socket\",))\n",
+    )?;
+    let (result, _) = run(task, &executor)?;
+    result?;
+    let pattern = |text: &str| SocketPattern::parse(text);
+    let steps = executor.steps();
+    let program = hash(fixture.block("run(\"p\")\n"))?;
+    let first = steps.first().ok_or("no step")?;
+    let key = kizz_core::step_key(program, first, 0)?;
+    for step in &steps {
+        assert_eq!(kizz_core::step_key(program, step, 0)?, key);
+    }
+    let policies: Vec<SocketsPolicy> = steps.into_iter().map(|step| step.sockets).collect();
+    assert_eq!(policies, [
+        SocketsPolicy::Deny,
+        SocketsPolicy::Deny,
+        SocketsPolicy::AllowAll,
+        SocketsPolicy::Patterns(vec![]),
+        SocketsPolicy::Patterns(vec![
+            pattern("/run/user/*/ssh-agent.socket")?,
+            pattern("@kizz*")?,
+            pattern("/tmp/**")?,
+        ]),
+        SocketsPolicy::Patterns(vec![pattern("/var/run/nscd/socket")?]),
+    ]);
+    Ok(())
+}
+
+/// A `sockets` value of another type, an element that is not a string, and an
+/// invalid pattern fail the task at evaluation with the file, the line and the
+/// pattern, before any step runs.
+#[test]
+fn an_invalid_sockets_value_fails_the_task_with_its_location() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        (
+            "x = 1\nrun(\"p\", sockets = 1)\n",
+            "run(): sockets must be True, False, or a list or tuple of patterns, not int",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = \"/tmp/x\")\n",
+            "run(): sockets must be True, False, or a list or tuple of patterns, not string",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"/a\", 2])\n",
+            "run(): sockets pattern 2 is of type int, not a string",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"relative\"])\n",
+            "run(): sockets pattern \"relative\": a pattern must be an absolute path",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"\"])\n",
+            "run(): sockets pattern \"\": the pattern is empty",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = (\"@\",))\n",
+            "run(): sockets pattern \"@\": an abstract socket pattern needs a name after `@`",
+        ),
+        (
+            "x = 1\nrun(\"p\", sockets = [\"/tmp/[ab\"])\n",
+            "run(): sockets pattern \"/tmp/[ab\": ",
+        ),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+        // The call is on the second line of the block, line 5 of `kizz.md`.
+        assert!(message.contains("kizz.md:5"), "the location in {message}");
+        assert_eq!(executor.steps(), []);
+    }
+    Ok(())
+}
+
 /// The result has `stdout` and `stderr` only with `split`, `output` only with
 /// `merged`, and `cached`; output is decoded as UTF-8 with invalid bytes replaced.
 #[test]
@@ -645,6 +999,87 @@ fn result_attributes_follow_the_capture_mode() -> TestResult {
         "build-it: False False True False".to_owned(),
         format!("build-it: ok {invalid}|warn|"),
     ]);
+    Ok(())
+}
+
+/// The raw captured output is `stdout_bytes` and `stderr_bytes` with `split` and
+/// `output_bytes` with `merged`, of the type `bytes`, unchanged where it is not
+/// UTF-8, from a run and from the cache alike; `dir()`, `hasattr` and `getattr`
+/// know them, a name of the other mode is an error, and `str()`, equality and
+/// `json.encode` stay as they were without them.
+#[test]
+fn bytes_attributes_hold_the_raw_output() -> TestResult {
+    let fixture = Fixture::new()?;
+    let executor = FakeExecutor::scripted(|step| {
+        let mut outcome = outcome(
+            Termination::Exited(0),
+            step.capture,
+            b"ok \xff\xfe\n",
+            b"\x00\xc3",
+        );
+        outcome.cached = step.argv.first().is_some_and(|program| program == "cached");
+        Ok(outcome)
+    });
+    let task = fixture.block(
+        "for program in [\"cached\", \"fresh\"]:\n    s = run(program)\n    print(dir(s), \
+         hasattr(s, \"stdout_bytes\"), hasattr(s, \"stderr_bytes\"), hasattr(s, \
+         \"output_bytes\"))\n    print(type(s.stdout_bytes), s.stdout_bytes == b\"ok \\xff\\xfe\\n\", \
+         getattr(s, \"stderr_bytes\") == b\"\\x00\\xc3\", s.cached)\n    print(str(s))\n    \
+         print(json.encode(s))\n    m = run(program, capture = \"merged\")\n    print(dir(m), \
+         hasattr(m, \"stdout_bytes\"), hasattr(m, \"output_bytes\"))\n    \
+         print(type(m.output_bytes), m.output_bytes == b\"ok \\xff\\xfe\\n\\x00\\xc3\")\n    \
+         print(json.encode(m))\nprint(run(\"fresh\") == run(\"fresh\"))\n",
+    )?;
+    let (result, printed) = run(task, &executor)?;
+    result?;
+    let ok = format!(
+        "ok {}\\n",
+        char::REPLACEMENT_CHARACTER.to_string().repeat(2)
+    );
+    let err = format!("\\u0000{}", char::REPLACEMENT_CHARACTER);
+    let err_debug = format!("\\0{}", char::REPLACEMENT_CHARACTER);
+    let mut expected = Vec::new();
+    for cached in [true, false] {
+        let flag = if cached { "True" } else { "False" };
+        let json = if cached { "true" } else { "false" };
+        expected.extend([
+            "build-it: [\"cached\", \"rc\", \"signal\", \"stderr\", \"stderr_bytes\", \"stdout\", \
+             \"stdout_bytes\"] True True False"
+                .to_owned(),
+            format!("build-it: bytes True True {flag}"),
+            format!(
+                "build-it: run_result(rc=0, signal=None, stdout=\"{ok}\", stderr=\"{err_debug}\", \
+                 cached={flag})"
+            ),
+            format!(
+                "build-it: {{\"rc\":0,\"signal\":null,\"stdout\":\"{ok}\",\"stderr\":\"{err}\",\
+                 \"cached\":{json}}}"
+            ),
+            "build-it: [\"cached\", \"output\", \"output_bytes\", \"rc\", \"signal\"] False True"
+                .to_owned(),
+            "build-it: bytes True".to_owned(),
+            format!(
+                "build-it: {{\"rc\":0,\"signal\":null,\"output\":\"{ok}{err}\",\"cached\":{json}}}"
+            ),
+        ]);
+    }
+    expected.push("build-it: True".to_owned());
+    assert_eq!(printed, expected);
+
+    for (source, name) in [
+        ("s = run(\"fresh\")\nx = s.output_bytes\n", "output_bytes"),
+        (
+            "m = run(\"fresh\", capture = \"merged\")\nx = m.stdout_bytes\n",
+            "stdout_bytes",
+        ),
+        (
+            "m = run(\"fresh\", capture = \"merged\")\nx = m.stderr_bytes\n",
+            "stderr_bytes",
+        ),
+    ] {
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(name), "{name} in {message}");
+    }
     Ok(())
 }
 
@@ -1046,8 +1481,8 @@ fn ignored_non_zero_exits_and_signals_are_unchecked() -> TestResult {
 }
 
 /// Reading `rc`, `signal`, `getattr(result, "rc")` or `getattr(result, "signal")`
-/// checks a result; reading only `stdout`, `stderr`, `output` or `cached`, asking
-/// `hasattr`, listing `dir()`, or printing the result does not.
+/// checks a result; reading only `stdout`, `stderr`, `output` or `cached`, or
+/// their bytes, asking `hasattr`, listing `dir()`, or printing the result does not.
 #[test]
 fn reading_rc_or_signal_checks_and_reading_output_does_not() -> TestResult {
     let fixture = Fixture::new()?;
@@ -1057,21 +1492,28 @@ fn reading_rc_or_signal_checks_and_reading_output_does_not() -> TestResult {
          getattr(c, \"rc\"), getattr(d, \"signal\")]\nprint(read)\ne = run(\"fails\", \
          \"stdout\")\nprint(e.stdout.strip(), e.stderr.strip(), e.cached, hasattr(e, \"rc\"), \
          hasattr(e, \"signal\"), dir(e))\nprint(str(e).startswith(\"run_result(\"))\nf = \
-         run(\"fails\", \"merged\", capture = \"merged\")\nprint(f.output.strip())\n",
+         run(\"fails\", \"merged\", capture = \"merged\")\nprint(f.output.strip())\ng = \
+         run(\"fails\", \"bytes\")\nprint(len(g.stdout_bytes), len(getattr(g, \
+         \"stderr_bytes\")))\nh = run(\"fails\", \"merged-bytes\", capture = \
+         \"merged\")\nprint(len(h.output_bytes))\n",
     )?;
     let (run, printed) = run_whole(task, &exits())?;
     run.result.clone()?;
     assert_eq!(printed, [
         "build-it: [3, 9, 3, 9]",
         "build-it: out err False True True [\"cached\", \"rc\", \"signal\", \"stderr\", \
-         \"stdout\"]",
+         \"stderr_bytes\", \"stdout\", \"stdout_bytes\"]",
         "build-it: True",
         "build-it: out",
         "build-it: err",
+        "build-it: 4 4",
+        "build-it: 8",
     ]);
     assert_eq!(unchecked(&run), [
         (4, "fails stdout".to_owned(), Termination::Exited(3)),
         (5, "fails merged".to_owned(), Termination::Exited(3)),
+        (6, "fails bytes".to_owned(), Termination::Exited(3)),
+        (7, "fails merged-bytes".to_owned(), Termination::Exited(3)),
     ]);
     Ok(())
 }
@@ -1633,5 +2075,113 @@ fn gethostname_returns_local_hostname() -> TestResult {
     let (result, printed) = run(task, &FakeExecutor::new())?;
     result?;
     assert_eq!(printed, vec![format!("build-it: {expected} {expected}")]);
+    Ok(())
+}
+
+/// `fs.file()` gives a value of the type `file` whose `path`, `str()` and `repr()`
+/// show the path as written; two files are equal when their paths are, and a file
+/// is a dict key.
+#[test]
+fn fs_file_is_a_file_value() -> TestResult {
+    let fixture = Fixture::new()?;
+    let task = fixture.block(
+        "a = fs.file(\"dir/a.txt\")\nprint(type(a), a.path, str(a), repr(a))\nprint(a == \
+         fs.file(\"dir/a.txt\"), a == fs.file(\"b\"), a == \"dir/a.txt\")\nkeys = {a: 1, \
+         fs.file(\"b\"): 2}\nprint(keys[fs.file(\"dir/a.txt\")], keys[fs.file(\"b\")], \
+         len(keys), dir(a))\nprint(json.encode([a]))\n",
+    )?;
+    let (result, printed) = run(task, &FakeExecutor::new())?;
+    result?;
+    assert_eq!(printed, [
+        "build-it: file dir/a.txt dir/a.txt fs.file(\"dir/a.txt\")",
+        "build-it: True False False",
+        "build-it: 1 2 2 [\"path\"]",
+        "build-it: [\"dir/a.txt\"]",
+    ]);
+    Ok(())
+}
+
+/// `fs.file()` with no argument, two arguments or a path that is neither a string
+/// nor a `file` fails the task with a message that names `fs.file()`.
+#[test]
+fn invalid_fs_file_calls_fail_the_task() -> TestResult {
+    let fixture = Fixture::new()?;
+    for (source, expected) in [
+        ("fs.file()\n", "fs.file() takes one path, not 0 arguments"),
+        (
+            "fs.file(\"a\", \"b\")\n",
+            "fs.file() takes one path, not 2 arguments",
+        ),
+        (
+            "fs.file(1)\n",
+            "fs.file(): path must be a string or a file, not int",
+        ),
+    ] {
+        let message = program_message(run(fixture.block(source)?, &FakeExecutor::new())?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+    Ok(())
+}
+
+/// `fs.file()` works in a module while it loads, and a file whose path does not
+/// exist is created without recording any access.
+#[test]
+fn fs_file_works_in_modules_and_records_no_access() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("lib.star", "INPUT = fs.file(\"input.txt\")\n")?;
+    let task = fixture.block("load(\"lib.star\", \"INPUT\")\nprint(INPUT.path)\n")?;
+    let (result, printed) = run(task, &FakeExecutor::new())?;
+    result?;
+    assert_eq!(printed, ["build-it: input.txt"]);
+
+    let task = fixture.block("print(fs.file(\"missing\"))\n")?;
+    let printed = Printed::default();
+    let load = TaskProgram::load(task, &printed);
+    assert!(load.accesses.is_empty(), "{:?}", load.accesses);
+    let run = load
+        .program?
+        .run(&BTreeMap::new(), &FakeExecutor::new(), &printed);
+    run.result?;
+    assert_eq!(printed.lines(), ["build-it: missing"]);
+    assert!(run.accesses.is_empty(), "{:?}", run.accesses);
+    Ok(())
+}
+
+/// `run(cwd=...)` takes a `file` as it takes the equal path string: the same step
+/// specification and the same step key. Another type names `run()` and says "a
+/// string or a file", and a `file` among the arguments of `run()` stays an error.
+#[test]
+fn run_cwd_accepts_a_file() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut specs = Vec::new();
+    for cwd in ["\"sub/dir\"", "fs.file(\"sub/dir\")"] {
+        let executor = FakeExecutor::new();
+        let source = format!("run(\"tool\", \"one\", cwd = {cwd})\n");
+        let (result, _) = run(fixture.block(&source)?, &executor)?;
+        result?;
+        let [spec] = <[StepSpec; 1]>::try_from(executor.steps())
+            .map_err(|steps| format!("one step, not {steps:?}"))?;
+        specs.push(spec);
+    }
+    let [text, file] = <[StepSpec; 2]>::try_from(specs).map_err(|_| "two specifications")?;
+    assert_eq!(text, file);
+    let program = ProgramHash::from_bytes([1; 32]);
+    assert_eq!(
+        kizz_core::step_key(program, &text, 0)?,
+        kizz_core::step_key(program, &file, 0)?
+    );
+
+    for (source, expected) in [
+        (
+            "run(\"tool\", cwd = 1)\n",
+            "run(): cwd must be a string or a file, not int",
+        ),
+        ("run(\"tool\", fs.file(\"a\"))\n", "file"),
+    ] {
+        let executor = FakeExecutor::new();
+        let message = program_message(run(fixture.block(source)?, &executor)?.0)?;
+        assert!(message.contains(expected), "{expected:?} in {message}");
+        assert!(executor.steps().is_empty(), "{source}");
+    }
     Ok(())
 }

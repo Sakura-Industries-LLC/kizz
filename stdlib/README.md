@@ -7,6 +7,7 @@ keeping kizz itself free of built-in knowledge of specific services, languages, 
 
 * `service/` — helpers for external services (for example, `service/github.star`).
 * `language/` — helpers for languages and toolchains (for example, `language/rust.star` and `language/python.star`).
+* `os/` — helpers for operating systems (for example, `os/linux.star`).
 
 ## Loading a module
 
@@ -44,6 +45,8 @@ The documentation site builds the **Standard library appendix** directly from th
   `cargo_doc`, `cargo_rustdoc`, `cargo_deny`).
 * [language/python.star](language/python.star) — Python bytecode ignore patterns (`PYTHON_IGNORES`), isolated script execution
   (`uv_run`), and `pyproject.toml` version lookup (`pyproject_version`).
+* [os/linux.star](os/linux.star) — Unix socket patterns
+  for the `sockets` option of `run()`: the system's name resolvers (`resolver_sockets`) and the SSH agent (`ssh_agent_sockets`).
 
 Run `kizz build docs` to generate the full HTML appendix under `docs/public/stdlib/`.
 

@@ -38,7 +38,8 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, NetworkAccess, Outcome, Process,
-    ProcessTree, Program, RunRequest, RunResult, StdioEcho, Termination, TraceError, Tracer,
+    ProcessTree, Program, RunRequest, RunResult, SocketAccess, Stdin, StdioEcho, Termination,
+    TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -105,7 +106,7 @@ fn request(
         args: args.to_vec(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
         cwd: AbsolutePath::new(cwd)?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: true,
@@ -113,6 +114,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

@@ -26,7 +26,7 @@ use std::{
             fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
 };
 
@@ -767,6 +767,92 @@ pub(crate) fn copy_descriptor(
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
+/// The `struct open_how` of `openat2`.
+#[repr(C)]
+struct OpenHow {
+    /// The flags of `open`.
+    flags: u64,
+    /// The mode of a created file; 0 here.
+    mode: u64,
+    /// The `RESOLVE_*` flags.
+    resolve: u64,
+}
+
+/// The `RESOLVE_NO_MAGICLINKS` flag of `openat2`: no step of the lookup goes
+/// through a magic link of `/proc`.
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+/// The `RESOLVE_IN_ROOT` flag of `openat2`: the directory descriptor is the root
+/// of the lookup, for `..` and for absolute symbolic links alike.
+const RESOLVE_IN_ROOT: u64 = 0x10;
+/// The most attempts of one `openat2` that a race with a rename or a mount
+/// fails with `EAGAIN`.
+const RACE_ATTEMPTS: usize = 16;
+
+/// The path that `path` reaches inside the root directory `root`: `path` looked
+/// up with `openat2` and `RESOLVE_IN_ROOT` on `root`, so that `..` never leaves
+/// it and an absolute symbolic link starts at it, with every symbolic link
+/// followed, the final component included, and opened with `O_PATH`; then the
+/// path of the opened file, as `/proc/self/fd` names it, made relative to
+/// `root_path`, the path of `root` as this process sees it. A lookup that a
+/// rename or a mount races with is made again, a few times.
+///
+/// # Errors
+///
+/// The error of `openat2`, such as `ENOENT` for a missing component, `EACCES`
+/// for a directory that cannot be searched or `ELOOP` for a loop of links; the
+/// error of the link of the descriptor; or `EXDEV` for a file outside
+/// `root_path`.
+pub(crate) fn reached_in_root(
+    root: &OwnedFd,
+    root_path: &Path,
+    path: &Path,
+) -> io::Result<PathBuf> {
+    let inside = path.strip_prefix("/").unwrap_or(path);
+    let inside = if inside.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        inside
+    };
+    let name = CString::new(inside.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let how = OpenHow {
+        flags: u64::try_from(libc::O_PATH | libc::O_CLOEXEC).unwrap_or_default(),
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    };
+    let mut attempts: usize = 0;
+    let fd = loop {
+        attempts = attempts.saturating_add(1);
+        // SAFETY: `name` is a C string and `how` a `struct open_how` of the size
+        // given, both alive for the call, which only reads them.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                root.as_raw_fd(),
+                name.as_ptr(),
+                &raw const how,
+                mem::size_of::<OpenHow>(),
+            )
+        };
+        let fd = c_int::try_from(ret)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        match check(fd) {
+            Ok(fd) => break fd,
+            Err(error)
+                if error.raw_os_error() == Some(libc::EAGAIN) && attempts < RACE_ATTEMPTS => {},
+            Err(error) => return Err(error),
+        }
+    };
+    // SAFETY: a successful `openat2` returned a new descriptor that nothing else
+    // owns.
+    let opened = unsafe { OwnedFd::from_raw_fd(fd) };
+    let reached = fs::read_link(format!("/proc/self/fd/{}", opened.as_raw_fd()))?;
+    let relative = reached
+        .strip_prefix(root_path)
+        .map_err(|_| io::Error::from_raw_os_error(libc::EXDEV))?;
+    Ok(Path::new("/").join(relative))
+}
+
 /// Whether `copy` refers to the same object as the descriptor `fd` of the thread
 /// `tid`, as its link `/proc/<tid>/fd/<fd>` names it: the same device and inode.
 ///
@@ -798,6 +884,38 @@ pub(crate) fn same_object(
 /// socket.
 pub(crate) fn socket_protocol(socket: &OwnedFd) -> io::Result<c_int> {
     socket_option(socket, libc::SO_PROTOCOL)
+}
+
+/// The bytes of the local address of the socket `socket`, as `getsockname`
+/// gives them, as long as the kernel says they are: for a Unix socket, the path
+/// or abstract name that it is bound to.
+///
+/// # Errors
+///
+/// The error of `getsockname`, such as `ENOTSOCK` for a descriptor that is not
+/// a socket.
+pub(crate) fn local_name(socket: &OwnedFd) -> io::Result<Vec<u8>> {
+    // SAFETY: `sockaddr_storage` is plain data, for which zeros are valid.
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let capacity = mem::size_of_val(&storage);
+    let mut length = libc::socklen_t::try_from(capacity)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: `storage` is writable memory of `length` bytes, and `length` is
+    // writable too.
+    check(unsafe {
+        libc::getsockname(
+            socket.as_raw_fd(),
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut length,
+        )
+    })?;
+    let length = usize::try_from(length)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .min(capacity);
+    // SAFETY: `storage` is `capacity` initialized bytes, and `length` is at most
+    // that.
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const storage).cast::<u8>(), length) };
+    Ok(bytes.to_vec())
 }
 
 /// The `int` value of the option `option` at the level `SOL_SOCKET` of the
@@ -1016,6 +1134,15 @@ pub(crate) fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
     let duplicate = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) })?;
     // SAFETY: `fcntl` returned a new descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
+/// Clear `O_NONBLOCK` on the open file of `fd`.
+pub(crate) fn set_blocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: `fd` is an open descriptor, and `F_GETFL` only reads its flags.
+    let flags = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) })?;
+    // SAFETY: `fd` is an open descriptor, and `F_SETFL` only changes its flags.
+    check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) })?;
+    Ok(())
 }
 
 /// How many times a read of extended attributes is tried when they grow between
@@ -1752,6 +1879,34 @@ mod tests {
         assert_eq!(
             peer_address(&never).unwrap_err().raw_os_error(),
             Some(libc::ENOTCONN)
+        );
+    }
+
+    /// `local_name` gives the `struct sockaddr_un` of a bound Unix socket, with
+    /// its path, as the kernel holds it; the family alone for an unbound Unix
+    /// socket; and fails with `ENOTSOCK` for a descriptor that is not a socket,
+    /// which the tracer then cannot confirm and does not record.
+    #[test]
+    fn the_local_name_of_a_socket_is_read_and_a_file_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let bound = OwnedFd::from(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
+        let name = local_name(&bound).unwrap();
+        let mut expected = u16::try_from(libc::AF_UNIX).unwrap().to_ne_bytes().to_vec();
+        expected.extend(path.as_os_str().as_bytes());
+        expected.push(0);
+        assert_eq!(name, expected);
+
+        let unbound = OwnedFd::from(std::os::unix::net::UnixDatagram::unbound().unwrap());
+        assert_eq!(
+            local_name(&unbound).unwrap(),
+            u16::try_from(libc::AF_UNIX).unwrap().to_ne_bytes()
+        );
+
+        let file = OwnedFd::from(fs::File::create(dir.path().join("file")).unwrap());
+        assert_eq!(
+            local_name(&file).unwrap_err().raw_os_error(),
+            Some(libc::ENOTSOCK)
         );
     }
 }

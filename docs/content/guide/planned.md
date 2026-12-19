@@ -37,3 +37,10 @@ Today kizz traces commands only on Linux on x86_64.
 
 Planned: a loud warning for each `kizz.md` that Git might ignore, which a fresh checkout would lack.
 Today discovery uses every `kizz.md` that it finds, including those that Git ignores, without a warning.
+
+## A process() builder
+
+Planned, once a need appears: a `process()` builder that chains pending commands with `add()`, connects them with real pipes,
+and runs them with `process.run([...])`.
+Today each `run()` is one command: chain steps through files or [`stdin`](@/reference/starlark.md#stdin),
+as [Prefer steps to inline shell scripts](@/guide/recommended-usage.md#prefer-steps-to-inline-shell-scripts) describes.

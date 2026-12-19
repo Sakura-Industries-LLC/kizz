@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Build the workspace Rust API reference and the Starlark standard library appendix for Zola."""
+"""Build the workspace Rust API reference, the Starlark standard library appendix and the agent skill page for Zola."""
 
 load("common.star", "allow", "task_env")
 load("../stdlib/language/python.star", "PYTHON_IGNORES")
@@ -48,6 +48,20 @@ def build_stdlib_docs():
         "build/gen_stdlib_docs.py",
         ignore=PYTHON_IGNORES,
         always=not fs.exists("docs/content/stdlib/_index.md"),
+        stream=True,
+        expect=[0],
+    )
+
+
+def build_skill_docs():
+    """Generate the agent skill page `docs/content/skill/_index.md` from `crates/kizz/skill/SKILL.md`."""
+    task_env("PATH")
+    run(
+        "python3",
+        "-I",
+        "build/gen_skill_docs.py",
+        ignore=PYTHON_IGNORES,
+        always=not fs.exists("docs/content/skill/_index.md"),
         stream=True,
         expect=[0],
     )

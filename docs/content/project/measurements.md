@@ -80,14 +80,16 @@ run("cargo", "build", "--offline", expect = [0])
 
 ```starlark build-timed
 env.inherit("PATH")
-run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time make", expect = [0], stream = True)
+run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time make", expect = [0], stream = True,
+    inline_shell_reason = "bash's time builtin measures the build inside the trace")
 ```
 
 ## Build the Rust binding, timed inside the trace
 
 ```starlark rust-timed
 env.inherit("PATH", "HOME")
-run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time cargo build --offline", expect = [0], stream = True)
+run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time cargo build --offline", expect = [0], stream = True,
+    inline_shell_reason = "bash's time builtin measures the build inside the trace")
 ```
 ````
 
@@ -113,7 +115,8 @@ env.inherit("PATH", "HOME")
 env.set("GOCACHE", env.caller("MEASURE_GOCACHE"))
 env.set("GOPROXY", "off")
 env.set("GOTOOLCHAIN", "local")
-run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time go build ./...", expect = [0], stream = True)
+run("bash", "-c", "TIMEFORMAT='inner %R %U %S'; time go build ./...", expect = [0], stream = True,
+    inline_shell_reason = "bash's time builtin measures the build inside the trace")
 ```
 ````
 

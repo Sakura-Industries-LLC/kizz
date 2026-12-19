@@ -24,6 +24,7 @@ mod resolvers;
 mod run;
 mod session;
 mod signals;
+mod skill;
 mod ui;
 mod why;
 

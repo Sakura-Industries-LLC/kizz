@@ -48,7 +48,7 @@ use kizz_core::{
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CapturedOutput, Connection, EchoSink,
     ExtendedAttributes, FirstReads, IncompleteReason, MachineState, Outcome, ProcessTree,
-    RunRequest, RunResult, Termination, TraceError, Tracer, unnamed_error,
+    RunRequest, RunResult, SocketAccess, Termination, TraceError, Tracer, unnamed_error,
 };
 use serde_json::Value;
 
@@ -296,13 +296,34 @@ fn the_program_runs_with_the_caller_s_environment_and_directory() -> TestResult 
     assert_eq!(sent.env, given.env);
     assert_eq!(sent.cwd, root);
     assert!(sent.terminal && sent.tree && !sent.echo);
-    assert_eq!(sent.stdin, None);
+    assert_eq!(sent.stdin, kizz_trace::Stdin::Null);
     let command = executed.report.commands.first().ok_or("no command")?;
     assert_eq!(command.program, Some(root.join("bin/tool")));
     assert_eq!(command.argv, given.args);
     assert_eq!(command.cwd, root);
     assert_eq!(command.complete(), Some(true));
     assert!(executed.report.complete());
+    Ok(())
+}
+
+/// Q1: the request's refused sockets, a stand-in path here, reach the tracer
+/// unchanged, with every other Unix socket allowed, so that the tracer refuses
+/// only them and records every other socket.
+#[test]
+fn the_refused_sockets_reach_the_tracer_with_every_other_socket_allowed() -> TestResult {
+    let (_dir, root) = programs()?;
+    let tracer = ending(Termination::Exited(0), Reported::default());
+    let mut given = request(&root, &["tool"], Some(&["bin"]));
+    let stand_in = root.join("resolver.sock");
+    given.refused_sockets = BTreeSet::from([stand_in]);
+    let executed = run(&tracer, given.clone());
+    assert_eq!(executed.outcome, CommandOutcome::Exited(0));
+    let [sent]: [RunRequest; 1] = tracer
+        .requests()
+        .try_into()
+        .map_err(|_| "expected one request")?;
+    assert_eq!(sent.refused_sockets, given.refused_sockets);
+    assert!(matches!(sent.sockets, SocketAccess::AllowAll));
     Ok(())
 }
 

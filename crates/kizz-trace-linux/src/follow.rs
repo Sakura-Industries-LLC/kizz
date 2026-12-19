@@ -202,10 +202,13 @@
 //! destination, the program and the process, and with the process tree
 //! attributes it to the program; then it sets the [`Escalation`] flag and kills
 //! the tree at once, as after a cancellation's grace period, so the run's
-//! termination is what the kill produced. A Unix socket destination is only
-//! recorded and denies nothing, except that a `connect` to one of the request's
-//! refused sockets ([`RunRequest::refused_sockets`]) is refused softly, in every
-//! mode, and recorded as no connection; `bind` names no destination. A non-native
+//! termination is what the kill produced. A Unix socket destination is not
+//! governed by [`NetworkAccess`]; it falls under the request's
+//! [`SocketAccess`] instead (see "Unix sockets" below), except that a
+//! `connect` to one of the request's refused sockets
+//! ([`RunRequest::refused_sockets`], which only `kizz execute` fills) is
+//! refused softly first, in every mode, and recorded as no connection; `bind`
+//! names no destination. A non-native
 //! network call, through the 32-bit `int 0x80` interface or x32, whose
 //! destination the loop does not read, is denied the same way in both modes,
 //! with no protocol and no destination: the denial says that they are unknown
@@ -291,6 +294,96 @@
 //! so a connected socket's receives, which name no source or the peer that the
 //! program connected to, are untouched unless that peer is an endpoint.
 //!
+//! # Unix sockets
+//!
+//! The request's [`SocketAccess`] says which Unix sockets the tree may connect
+//! and send to, in every [`NetworkAccess`] mode ([`Tree::check_sockets`]). With
+//! [`SocketAccess::AllowAll`] the loop only records the connections, reads no
+//! record and examines no file. With [`SocketAccess::Deny`] and
+//! [`SocketAccess::Allow`], at the seccomp stop of a `connect`, `sendto`,
+//! `sendmsg` or `sendmmsg`, after the check of the refused sockets and before
+//! every IPv4 and IPv6 check, each Unix destination of the call
+//! ([`decode::Call::connections`]), by its normalized absolute path or its
+//! abstract name, must be one of the tree's own sockets, or one that the access
+//! allows ([`SocketAccess::allows`]). Otherwise the whole call is refused softly
+//! as [`RefusalKind::UnixSocket`]: skipped with `ECONNREFUSED`, without a
+//! denial or a kill, noted in the outcome's refusals, and recorded as no
+//! connection; for `sendmmsg`, one such message refuses the whole call. The
+//! decision comes before the call, so a `connect` to a path where nothing
+//! listens, or nothing exists, is refused the same way. An allowed call runs
+//! and its connections are recorded as before.
+//!
+//! With [`SocketAccess::Allow`], a pattern list, the access judges the path
+//! that the kernel will reach, never the path as the command gave it: before
+//! asking about a destination by path that is not one of the tree's own, the
+//! loop opens the path with `openat2`, `O_PATH` and `RESOLVE_IN_ROOT` on the
+//! thread's root, `/proc/<tid>/root`, so that every `..` and every symbolic
+//! link is resolved, the final component included, an absolute link starts at
+//! that root, never at the loop's own, and `..` never leaves it; then reads the
+//! opened file's path from `/proc/self/fd` and makes it relative to the root
+//! ([`reached_socket`]). A relative destination is absolute already, joined to
+//! the thread's working directory as the call was decoded. A path that cannot
+//! be resolved, such as a missing component, a directory that cannot be
+//! searched, a loop of links or a thread that is gone, is refused softly like
+//! one that the access does not allow, never matched as given. The
+//! destination keeps the path as given, and carries the resolved one when the
+//! two differ ([`Connection::UnixPath`]), in the refusal and in the
+//! connections of a call that runs. No path is resolved with
+//! [`SocketAccess::Deny`], which allows nothing but the tree's own, for an
+//! abstract name, or for `bind`. A link or a directory swapped between the
+//! resolution and the kernel's own lookup lets the call reach another socket.
+//!
+//! A destination that could not be
+//! read is not judged here: [`NetworkAccess`] decides it, as above; a relative
+//! path whose working directory cannot be read, or names no path, counts as
+//! such a destination. `bind`, `listen`, `accept` and `socketpair` are never
+//! refused. When the loop cannot write the registers to skip a refused call,
+//! the call is denied as [`DenialReason::UninspectableSocket`] and the tree is
+//! killed, in every network mode ([`Tree::refuse`]), so a refusal never lets
+//! the call run.
+//!
+//! The tree's own sockets: at the exit of a `bind` that returned 0 in any
+//! process of the tree ([`decode::Call::bound`]), the loop asks the kernel
+//! which name the socket has, with `getsockname` on a copy of the call's
+//! socket that `pidfd_getfd` makes, and records the socket only when that name
+//! is the one that the call gave at its entry ([`decode::Call::bound_as`]):
+//! a name that another thread wrote over the address in between is not
+//! recorded. A record lasts for the rest of the run, also after the process
+//! that bound the socket ended: an abstract name by its bytes, with the device
+//! and inode numbers of the binding thread's network namespace,
+//! `/proc/<tid>/ns/net`, since each network namespace has abstract names of
+//! its own; and a path with the device and inode numbers of the socket file,
+//! read with `lstat` through the root of the calling thread, `/proc/<tid>/root`,
+//! so as the calling process sees the path and without following a final
+//! symbolic link, and only when the file is a socket. A later `bind` of the
+//! same path replaces its entry, and one that cannot be confirmed, or whose
+//! file cannot be read or is not a socket, removes it. A destination is the
+//! tree's own when its abstract name is recorded for the network namespace
+//! that the connecting thread is in, or when its path is recorded and still
+//! names, as the calling thread sees it, a socket file with the recorded
+//! numbers; a path that is gone, that is no socket, or that another process
+//! bound again, with another inode, and a namespace that cannot be read, are
+//! judged by the access like any other. Only a destination whose path or
+//! abstract name is recorded makes the loop examine a file.
+//!
+//! Limits: the file can be replaced between the check and the kernel's own
+//! lookup; the loop does not confirm that the file it reads at the exit of a
+//! `bind` is the bound socket's, so another socket file hard-linked or renamed
+//! over the path between the kernel's `bind` and that exit stop, or a relative
+//! `bind` whose thread's working directory another thread changed in between,
+//! records that file; an inode number can be used again after the tree's
+//! socket is closed and its file removed; an abstract name stays the tree's
+//! own for the rest of the run, also after the tree closed its socket; a
+//! `bind` without a name, for which the kernel picks an abstract name, and a
+//! socket inherited already bound are not recorded. As for IPv4 and IPv6
+//! sends, another thread can rewrite a destination between the check and the
+//! kernel's copy of it, and a Unix `connect` has no check of its peer
+//! afterwards. Under [`NetworkAccess::AllowAll`], a socket call through the
+//! 32-bit `int 0x80` or the x32 interface, which the loop only marks as an
+//! incomplete trace, and a tracked call whose registers or destination cannot
+//! be read, run without a Unix socket check; under the other modes they are
+//! denied, as above.
+//!
 //! # The process tree
 //!
 //! When the request asks for the process tree, the loop also keeps the
@@ -329,9 +422,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map, btree_set},
     ffi::OsString,
-    io, mem,
+    fs, io, mem,
     net::SocketAddr,
-    os::fd::OwnedFd,
+    os::{
+        fd::OwnedFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -340,9 +437,10 @@ use std::{
 };
 
 use kizz_trace::{
-    AbsolutePath, Accesses, AllowMatch, BeforeWrite, CallKind, Connection, DenialReason,
-    DnsRedirect, FirstReads, IncompleteReason, LiveAllowList, NetworkAccess, NetworkDenial,
-    ProcessTree, Protocol, RefusalKind, RunRequest, SoftRefusal, Termination,
+    AbsolutePath, AccessKind, Accesses, AllowMatch, BeforeWrite, CallKind, Connection,
+    DenialReason, DnsRedirect, FileMetadata, FirstReads, IncompleteReason, LiveAllowList,
+    NetworkAccess, NetworkDenial, ProcessTree, Protocol, RefusalKind, RunRequest, SocketAccess,
+    SoftRefusal, Termination,
 };
 use libc::{c_int, c_long, c_ulong, pid_t};
 
@@ -857,8 +955,20 @@ struct Tree<'a> {
     /// original server, or `None` when the request redirects nothing.
     dns: Option<Arc<dyn DnsRedirect>>,
     /// The absolute paths of the Unix sockets to which the loop refuses a
-    /// `connect` softly, in every mode ([`RefusalKind::ResolverSocket`]).
+    /// `connect` softly, in every mode ([`RefusalKind::ResolverSocket`]); only
+    /// the requests of `kizz execute` hold any.
     refused_sockets: BTreeSet<AbsolutePath>,
+    /// Which Unix sockets the tree may connect and send to.
+    sockets: SocketAccess,
+    /// The Unix socket paths that a process of the tree bound, with the device
+    /// and inode numbers of the socket file at the `bind` (see "Unix
+    /// sockets").
+    own_paths: BTreeMap<AbsolutePath, (u64, u64)>,
+    /// The abstract names of the Unix sockets that a process of the tree bound,
+    /// each with the device and inode numbers of the network namespace that the
+    /// binding thread was in, since each network namespace has its own abstract
+    /// names.
+    own_names: BTreeSet<((u64, u64), Vec<u8>)>,
     /// The original server of each DNS endpoint that [`Tree::dns`] gave, by the
     /// protocol and the endpoint's address: a call to that address counts as
     /// redirected, and its connection names the server.
@@ -1070,6 +1180,9 @@ impl<'a> Tree<'a> {
             network: NetworkAccess::AllowAll,
             dns: None,
             refused_sockets: BTreeSet::new(),
+            sockets: SocketAccess::AllowAll,
+            own_paths: BTreeMap::new(),
+            own_names: BTreeSet::new(),
             endpoints: BTreeMap::new(),
             patches: Patches::default(),
             handles: BTreeMap::new(),
@@ -1210,6 +1323,7 @@ impl<'a> Tree<'a> {
             processes.connect(caller, connections.iter().cloned());
         }
         self.outcome.connections.extend(connections);
+        self.note_bound(pid, &call, result);
         let observations = match (self.processes.as_mut(), caller) {
             (Some(processes), Some(caller)) => processes.observations(caller),
             _ => None,
@@ -1765,7 +1879,11 @@ impl<'a> Tree<'a> {
     /// Before all of this, in every mode, a call that names a socket address
     /// that overlaps a patch in flight without being it is refused softly (see
     /// [`Tree::check_overlap`]), so that the policy never judges bytes that the
-    /// loop wrote, and no patch of the call is made.
+    /// loop wrote, and no patch of the call is made; then a `connect` to one of
+    /// the request's refused sockets (see [`Tree::check_resolver_socket`]), and
+    /// a call to a Unix socket that the request's [`SocketAccess`] does not
+    /// allow and that is not the tree's own (see [`Tree::check_sockets`]), are
+    /// refused softly.
     fn check_network(
         &mut self,
         pid: pid_t,
@@ -1774,6 +1892,7 @@ impl<'a> Tree<'a> {
     ) -> Result<Checked, Denied> {
         self.check_overlap(pid, registers, call)?;
         self.check_resolver_socket(pid, registers, call)?;
+        self.check_sockets(pid, registers, call)?;
         let first = call.destinations().next();
         let unread = call.unread_destination().is_some();
         let unspecified = call.unspecified_family();
@@ -1957,7 +2076,8 @@ impl<'a> Tree<'a> {
     /// refused sockets, in every mode, with [`RefusalKind::ResolverSocket`]
     /// (see [`Tree::refuse`]): the call is skipped with `ECONNREFUSED`, nothing
     /// is killed, and no connection is recorded. Return `Err` for a refused
-    /// call. A request with no refused socket makes this check nothing.
+    /// call. A request with no refused socket, as every request of a build and
+    /// of `kizz run` is, makes this check nothing.
     fn check_resolver_socket(
         &mut self,
         pid: pid_t,
@@ -1968,7 +2088,7 @@ impl<'a> Tree<'a> {
             return Ok(());
         }
         let refused = call.connections(None).into_iter().find(|connection| {
-            matches!(connection, Connection::UnixPath(path) if self.refused_sockets.contains(path))
+            matches!(connection, Connection::UnixPath(path, _) if self.refused_sockets.contains(path))
         });
         let Some(target) = refused else {
             return Ok(());
@@ -1976,6 +2096,151 @@ impl<'a> Tree<'a> {
         let name = call.name();
         self.refuse(pid, registers, name, RefusalKind::ResolverSocket, target);
         Err(Denied)
+    }
+
+    /// Refuse softly the `connect`, `sendto`, `sendmsg` or `sendmmsg` `call`
+    /// that the thread `pid` is entering, with the `registers` that the loop
+    /// read at its seccomp stop, when one of its Unix destinations, by path or
+    /// abstract name, is neither one of the tree's own sockets (see
+    /// [`Tree::own_socket`]) nor allowed by the request's [`SocketAccess`], in
+    /// every network mode, with [`RefusalKind::UnixSocket`] and that
+    /// destination (see [`Tree::refuse`]): the call is skipped with
+    /// `ECONNREFUSED`, nothing is denied or killed, and no connection is
+    /// recorded. For `sendmmsg`, one such message refuses the whole call.
+    /// Return `Err` for a refused call. With [`SocketAccess::AllowAll`] this
+    /// check is nothing and makes no system call.
+    ///
+    /// With [`SocketAccess::Allow`], a destination by path that is not one of
+    /// the tree's own is resolved first to the path that the kernel will reach
+    /// (see [`reached_socket`]), and the policy judges that path alone, never the
+    /// path as given. A path that cannot be resolved, such as a missing one, a
+    /// loop of links or that of a thread that is gone, is refused, and never
+    /// matched as given. The destination keeps the path as given, and carries
+    /// the resolved one when the two differ, in the refusal and, for a call
+    /// that runs, in its connections. No path is resolved with
+    /// [`SocketAccess::Deny`], for an abstract name, or for `bind`.
+    fn check_sockets(
+        &mut self,
+        pid: pid_t,
+        registers: libc::user_regs_struct,
+        call: &mut decode::Call,
+    ) -> Result<(), Denied> {
+        if matches!(self.sockets, SocketAccess::AllowAll)
+            || !matches!(call.name(), "connect" | "sendto" | "sendmsg" | "sendmmsg")
+        {
+            return Ok(());
+        }
+        let listed = matches!(self.sockets, SocketAccess::Allow(_));
+        let mut resolved = Vec::new();
+        let mut refused = None;
+        for connection in call.connections(None) {
+            if matches!(connection, Connection::Ip(..)) || self.own_socket(pid, &connection) {
+                continue;
+            }
+            let (allowed, target) = match connection {
+                Connection::UnixPath(given, _) if listed => {
+                    match reached_socket(pid, &given) {
+                        Ok(reached) => {
+                            let allowed = self
+                                .sockets
+                                .allows(&Connection::UnixPath(reached.clone(), None));
+                            let reached = (reached != given).then_some(reached);
+                            if let Some(reached) = &reached {
+                                resolved.push((given.clone(), reached.clone()));
+                            }
+                            (allowed, Connection::UnixPath(given, reached))
+                        },
+                        Err(_) => (false, Connection::UnixPath(given, None)),
+                    }
+                },
+                other => (self.sockets.allows(&other), other),
+            };
+            if !allowed {
+                refused = Some(target);
+                break;
+            }
+        }
+        if let Some(target) = refused {
+            let name = call.name();
+            self.refuse(pid, registers, name, RefusalKind::UnixSocket, target);
+            return Err(Denied);
+        }
+        for (given, reached) in &resolved {
+            call.resolved_as(given, reached);
+        }
+        Ok(())
+    }
+
+    /// Whether the Unix socket `socket` is one of the tree's own, as the thread
+    /// `pid` sees it: an abstract name that a process of the tree bound in the
+    /// network namespace that the thread is in now, or a path that one bound
+    /// and that still names a socket file with the device and inode numbers
+    /// that the loop recorded at the `bind`. A namespace or file that cannot be
+    /// read makes nothing the tree's own. Only a recorded path, or a recorded
+    /// abstract name, makes a system call.
+    fn own_socket(
+        &self,
+        pid: pid_t,
+        socket: &Connection,
+    ) -> bool {
+        match socket {
+            Connection::UnixAbstract(name) => {
+                own_abstract(&self.own_names, name, || network_namespace(pid))
+            },
+            Connection::UnixPath(path, _) => {
+                self.own_paths.get(path).is_some_and(|recorded| {
+                    socket_file(pid, path).is_ok_and(|identity| identity == *recorded)
+                })
+            },
+            Connection::Ip(..) => false,
+        }
+    }
+
+    /// Record the Unix socket that `call` of the thread `pid` bound, when it is
+    /// a `bind` that returned 0 (`result`), as one of the tree's own (see
+    /// [`Tree::own_socket`]), once the kernel confirms the name: the loop copies
+    /// the call's socket with `pidfd_getfd` ([`Tree::inspect`]) and records only
+    /// when `getsockname` of the copy gives the name that the call gave at its
+    /// entry ([`decode::Call::bound_as`]), so a name that another thread wrote
+    /// over the address after the loop read it is not recorded. An abstract
+    /// name is recorded with the network namespace of the thread; a path with
+    /// the device and inode numbers of its file, as the thread sees it, which
+    /// must be a socket, in place of an earlier entry. Whatever cannot be
+    /// confirmed or read records nothing, and a path loses its earlier entry.
+    /// With [`SocketAccess::AllowAll`] nothing is recorded or read.
+    fn note_bound(
+        &mut self,
+        pid: pid_t,
+        call: &decode::Call,
+        result: Option<i64>,
+    ) {
+        if matches!(self.sockets, SocketAccess::AllowAll) {
+            return;
+        }
+        let Some(bound) = call.bound(result).cloned() else {
+            return;
+        };
+        let confirmed = self
+            .inspect(pid, call.bound_socket())
+            .is_ok_and(|(copy, _)| sys::local_name(&copy).is_ok_and(|name| call.bound_as(&name)));
+        match bound {
+            Connection::UnixAbstract(name) => {
+                if confirmed && let Ok(namespace) = network_namespace(pid) {
+                    self.own_names.insert((namespace, name));
+                }
+            },
+            Connection::UnixPath(path, _) => {
+                match socket_file(pid, &path) {
+                    Ok(identity) if confirmed => {
+                        self.own_paths.insert(path, identity);
+                    },
+                    _ => {
+                        self.own_paths.remove(&path);
+                    },
+                }
+            },
+            Connection::Ip(..) => {},
+        }
     }
 
     /// Whether a receive call waits for its exit, so that the loop can rewrite
@@ -2374,9 +2639,13 @@ impl<'a> Tree<'a> {
     /// moves to its next server; note the refusal in the outcome, and with the
     /// process tree also attribute it to the program that the thread's process
     /// runs. Nothing is denied and nothing is killed, unless the registers
-    /// cannot be written, which would let the call run: in
-    /// [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`] the call is then
-    /// denied as [`DenialReason::UninspectableSocket`] (see [`Tree::report`]).
+    /// cannot be written, which would let the call run: the call is then
+    /// denied as [`DenialReason::UninspectableSocket`] (see [`Tree::report`]),
+    /// so that the loop kills the thread at this stop, in
+    /// [`NetworkAccess::Deny`] and [`NetworkAccess::Allow`], and for a
+    /// [`RefusalKind::UnixSocket`], which only a request whose `sockets` is not
+    /// [`SocketAccess::AllowAll`] makes, in every network mode: a decided
+    /// refusal never fails open.
     fn refuse(
         &mut self,
         pid: pid_t,
@@ -2386,10 +2655,10 @@ impl<'a> Tree<'a> {
         target: Connection,
     ) {
         if let Err(error) = skip(pid, registers, libc::ECONNREFUSED) {
-            if self.checks() {
+            if refusal_fails_closed(self.checks(), kind) {
                 let (protocol, destination) = match &target {
                     Connection::Ip(destination, protocol) => (*protocol, Some(*destination)),
-                    Connection::UnixPath(_) | Connection::UnixAbstract(_) => (None, None),
+                    Connection::UnixPath(..) | Connection::UnixAbstract(_) => (None, None),
                 };
                 let detail = format!("could not refuse the call softly: {error}");
                 let reason = DenialReason::UninspectableSocket { detail };
@@ -3006,11 +3275,110 @@ fn in_family(
     }
 }
 
-/// Follow the tree whose first process is `root` until all of it has exited, and
-/// with `tree`, the request that the first process runs, keep its process tree;
-/// check the tree's IPv4 and IPv6 network calls as `network` says, and with
-/// `dns`, redirect its `connect`, `sendto`, `sendmsg` and `sendmmsg` calls to
-/// port 53 to the DNS endpoints that it gives.
+/// Whether a refusal of `kind` that the loop cannot apply, because it cannot
+/// write the registers to skip the call, is denied (see [`Tree::refuse`]): in a
+/// network mode that `checks`, and for a [`RefusalKind::UnixSocket`] in every
+/// mode, so that a refusal of the request's `sockets` never lets the call run.
+const fn refusal_fails_closed(
+    checks: bool,
+    kind: RefusalKind,
+) -> bool {
+    checks || matches!(kind, RefusalKind::UnixSocket)
+}
+
+/// Whether the abstract Unix socket `name` is one of the tree's own, by the
+/// records `names` of the abstract names that the tree bound, each with its
+/// network namespace: when one is recorded for the network namespace of the
+/// connecting thread, which `namespace` reads, and only then. An unreadable
+/// namespace is not the tree's own, and `namespace` is not called when no
+/// record has the name.
+fn own_abstract(
+    names: &BTreeSet<((u64, u64), Vec<u8>)>,
+    name: &[u8],
+    namespace: impl FnOnce() -> io::Result<(u64, u64)>,
+) -> bool {
+    names.iter().any(|(_, recorded)| recorded == name)
+        && namespace().is_ok_and(|namespace| names.contains(&(namespace, name.to_vec())))
+}
+
+/// The device and inode numbers of the socket file at the Unix socket path
+/// `path`, as the thread `pid` sees it: read with `lstat` through the thread's
+/// root, `/proc/<pid>/root`, so without following a final symbolic link.
+///
+/// # Errors
+///
+/// The error of `lstat`, such as `ENOENT` for a path that names nothing, or
+/// `ENOTSOCK` for a file that is not a socket, such as a symbolic link, which
+/// the kernel would follow to another file.
+fn socket_file(
+    pid: pid_t,
+    path: &AbsolutePath,
+) -> io::Result<(u64, u64)> {
+    let inside = path
+        .as_path()
+        .strip_prefix("/")
+        .unwrap_or_else(|_| path.as_path());
+    let seen = Path::new("/proc")
+        .join(pid.to_string())
+        .join("root")
+        .join(inside);
+    let metadata = fs::symlink_metadata(seen)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSOCK));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The path that the Unix socket path `path` reaches as the thread `pid` sees
+/// it, which the kernel would connect to: looked up within the thread's root,
+/// `/proc/<pid>/root`, with every `..` and every symbolic link resolved, the
+/// final component included, and an absolute link read against that root, not
+/// against the loop's own (see [`sys::reached_in_root`]). The result is the path
+/// inside the thread's root. A relative path of the call is absolute already,
+/// joined to the thread's working directory as the call was decoded.
+///
+/// # Errors
+///
+/// The error of opening or reading the thread's root, such as `ENOENT` for a
+/// thread that has ended, or of the lookup, such as `ENOENT` for a missing
+/// component, `EACCES` for a directory that cannot be searched or `ELOOP` for
+/// a loop of links.
+fn reached_socket(
+    pid: pid_t,
+    path: &AbsolutePath,
+) -> io::Result<AbsolutePath> {
+    let link = Path::new("/proc").join(pid.to_string()).join("root");
+    let root = OwnedFd::from(fs::File::open(&link)?);
+    let root_path = fs::read_link(&link)?;
+    let reached = sys::reached_in_root(&root, &root_path, path.as_path())?;
+    AbsolutePath::new(reached)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+/// The device and inode numbers of the network namespace of the thread `pid`,
+/// read with `stat` of `/proc/<pid>/ns/net`, which names the namespace's file.
+///
+/// # Errors
+///
+/// The error of `stat`, such as `ENOENT` for a thread that has ended.
+fn network_namespace(pid: pid_t) -> io::Result<(u64, u64)> {
+    let metadata = fs::metadata(
+        Path::new("/proc")
+            .join(pid.to_string())
+            .join("ns")
+            .join("net"),
+    )?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Follow the tree whose first process is `root`, which runs `request`, until
+/// all of it has exited, and when the request asks for it, keep its process
+/// tree; check the tree's IPv4 and IPv6 network calls as the request's
+/// `network` says, and its Unix socket calls as its `sockets` says, and with
+/// its `dns`, redirect its `connect`, `sendto`, `sendmsg` and `sendmmsg` calls
+/// to port 53 to the DNS endpoints that it gives. `stdin_file`, the path of the
+/// request's `stdin` file with its metadata when the tracer opened it, is
+/// recorded as read, with that first-read state, before anything the tree does.
 ///
 /// `root` must be a resumed tracee, and the only child, of the calling thread.
 /// Until `escalation` is set, the loop follows the tree in full, also during the
@@ -3027,16 +3395,22 @@ pub(crate) fn follow(
     root: pid_t,
     live: &LiveProcesses,
     escalation: &Escalation,
-    tree: Option<&RunRequest>,
-    network: &NetworkAccess,
-    dns: Option<Arc<dyn DnsRedirect>>,
-    refused_sockets: BTreeSet<AbsolutePath>,
+    request: &RunRequest,
+    stdin_file: Option<(AbsolutePath, FileMetadata)>,
 ) -> io::Result<Outcome> {
     let mut followed = Tree::new(root, live, escalation)?;
-    followed.network = network.clone();
-    followed.dns = dns;
-    followed.refused_sockets = refused_sockets;
-    if let Some(request) = tree {
+    followed.network.clone_from(&request.network);
+    followed.dns.clone_from(&request.dns);
+    followed
+        .refused_sockets
+        .clone_from(&request.refused_sockets);
+    followed.sockets.clone_from(&request.sockets);
+    if let Some((path, metadata)) = stdin_file {
+        let outcome = &mut followed.outcome;
+        outcome.first_reads.note(&path, metadata, &outcome.accesses);
+        outcome.accesses.record(path, AccessKind::Read);
+    }
+    if request.tree {
         followed.keep_processes(request);
     }
     followed.run()?;
@@ -3102,7 +3476,8 @@ mod tests {
     };
 
     use kizz_trace::{
-        AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, RunRequest,
+        AbsolutePath, Cancellation, CaptureMode, EchoSink, NetworkAccess, RunRequest, SocketAccess,
+        Stdin,
     };
     use libc::c_long;
 
@@ -3304,7 +3679,7 @@ mod tests {
             args: args.iter().map(OsString::from).collect(),
             env: BTreeMap::from([(OsString::from(HELPER_VARIABLE), OsString::from(mode))]),
             cwd: AbsolutePath::new("/").unwrap(),
-            stdin: None,
+            stdin: Stdin::Null,
             capture: CaptureMode::Split,
             echo: false,
             tree: false,
@@ -3312,6 +3687,7 @@ mod tests {
             network: NetworkAccess::AllowAll,
             dns: None,
             refused_sockets: BTreeSet::new(),
+            sockets: SocketAccess::AllowAll,
         }
     }
 
@@ -3432,7 +3808,7 @@ mod tests {
     /// whose write end the test holds as [`Traced::gate`].
     fn trace_gated_helper(mode: &str) -> Traced {
         let mut request = helper(mode);
-        request.stdin = Some(Vec::new());
+        request.stdin = Stdin::Bytes(Vec::new());
         trace(&request)
     }
 
@@ -3440,7 +3816,7 @@ mod tests {
     fn trace(request: &RunRequest) -> Traced {
         let program = Program::prepare(request).unwrap();
         let filter = filter::program().unwrap();
-        let (child_stdio, tracer_stdio) = capture::pipes(request).unwrap();
+        let (child_stdio, tracer_stdio) = capture::pipes(request, None).unwrap();
         let (report, report_write) = sys::pipe().unwrap();
         let started = spawn::start(
             request,
@@ -4580,7 +4956,7 @@ mod tests {
         thread::spawn(move || {
             let program = Program::prepare(&request).unwrap();
             let filter = filter::program().unwrap();
-            let (child_stdio, tracer_stdio) = capture::pipes(&request).unwrap();
+            let (child_stdio, tracer_stdio) = capture::pipes(&request, None).unwrap();
             let (report, report_write) = sys::pipe().unwrap();
             let live = LiveProcesses::default();
             let cancel = Cancellation::new();
@@ -4589,6 +4965,7 @@ mod tests {
                 program: &program,
                 filter: &filter,
                 stdio: child_stdio,
+                stdin_file: None,
                 report: report_write,
             };
             let (release, released) = mpsc::channel::<()>();
@@ -4937,5 +5314,88 @@ mod tests {
         registers.r8 = 0;
         assert_eq!(named_ranges("sendto", &registers, &thread), []);
         assert_eq!(named_ranges("openat", &registers, &thread), []);
+    }
+
+    /// The ID of this process, as a thread ID whose `/proc` entries it can read.
+    fn this_process() -> pid_t {
+        pid_t::try_from(std::process::id()).unwrap()
+    }
+
+    /// `socket_file` gives the numbers of a socket file, and fails for a
+    /// regular file, a symbolic link to a socket, which it does not follow, and
+    /// a path that names nothing: none of them can be recorded or matched as
+    /// one of the tree's own sockets.
+    #[test]
+    fn only_a_socket_file_is_a_socket_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let regular = dir.path().join("regular");
+        fs::write(&regular, b"").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let pid = this_process();
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+        let path = |name: &Path| AbsolutePath::new(name).unwrap();
+        assert_eq!(
+            socket_file(pid, &path(&socket)).unwrap(),
+            (metadata.dev(), metadata.ino())
+        );
+        for not_socket in [&regular, &link] {
+            assert_eq!(
+                socket_file(pid, &path(not_socket))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENOTSOCK),
+                "{}",
+                not_socket.display()
+            );
+        }
+        assert_eq!(
+            socket_file(pid, &path(&dir.path().join("missing")))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
+    }
+
+    /// `network_namespace` gives the numbers of the thread's network
+    /// namespace file.
+    #[test]
+    fn the_network_namespace_of_a_thread_is_read() {
+        let metadata = fs::metadata("/proc/self/ns/net").unwrap();
+        assert_eq!(
+            network_namespace(this_process()).unwrap(),
+            (metadata.dev(), metadata.ino())
+        );
+    }
+
+    /// An abstract name is the tree's own only in the network namespace in
+    /// which the tree bound it: not in another namespace, not when the
+    /// connecting thread's namespace cannot be read, and the namespace is not
+    /// read for a name that the tree never bound.
+    #[test]
+    fn an_own_abstract_name_is_keyed_by_its_network_namespace() {
+        let names = BTreeSet::from([((1, 2), b"own".to_vec())]);
+        assert!(own_abstract(&names, b"own", || Ok((1, 2))));
+        assert!(!own_abstract(&names, b"own", || Ok((1, 3))));
+        assert!(!own_abstract(&names, b"own", || {
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }));
+        assert!(!own_abstract(&names, b"other", || {
+            panic!("the namespace of a name that was never bound is read")
+        }));
+    }
+
+    /// A refusal that cannot be applied is denied in a network mode that
+    /// checks, and a Unix socket refusal in every mode; another refusal under
+    /// `AllowAll` network lets the call run, as before.
+    #[test]
+    fn a_unix_socket_refusal_fails_closed_in_every_network_mode() {
+        for checks in [false, true] {
+            assert!(refusal_fails_closed(checks, RefusalKind::UnixSocket));
+        }
+        assert!(refusal_fails_closed(true, RefusalKind::ResolverSocket));
+        assert!(!refusal_fails_closed(false, RefusalKind::ResolverSocket));
     }
 }

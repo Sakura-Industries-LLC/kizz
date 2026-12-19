@@ -81,7 +81,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// A command that waits until the file `go` exists, after creating the file
 /// `started`.
 const HOLD: &str = "run(\"sh\", \"-c\", \": > started; i=0; while [ ! -e go ] && [ $i -lt 600 \
-                    ]; do sleep 0.1; i=$((i + 1)); done\")";
+                    ]; do sleep 0.1; i=$((i + 1)); done\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")";
 
 /// What one run of `kizz` produced.
 #[derive(Debug)]
@@ -661,7 +661,7 @@ fn clean_removes_a_deleted_projects_entries_and_keeps_the_others() -> TestResult
     for dir in ["one", "two"] {
         project.kizz_md(dir, &[
             ("Use", "run(\"cat\", \"out.txt\")"),
-            ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+            ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")"),
         ])?;
         project.build(dir)?;
     }
@@ -803,11 +803,11 @@ fn reset_in_a_directory_removes_only_its_tasks_entries_after_confirmation() -> T
     project.kizz_md("", &[("Top", "run(\"cat\", \"sub/sub.txt\")")])?;
     project.kizz_md("sub", &[(
         "Sub",
-        "run(\"sh\", \"-c\", \"echo sub > sub.txt\")",
+        "run(\"sh\", \"-c\", \"echo sub > sub.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.kizz_md("other", &[(
         "Other",
-        "run(\"sh\", \"-c\", \"echo other > other.txt\")",
+        "run(\"sh\", \"-c\", \"echo other > other.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let sub = project.path("sub");
@@ -847,7 +847,7 @@ fn declining_changes_nothing_and_reset_all_empties_the_cache_after_confirmation(
     let project = Project::new()?;
     project.kizz_md("", &[
         ("Use", "run(\"cat\", \"out.txt\")"),
-        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\")"),
+        ("Make", "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")"),
     ])?;
     project.build("")?;
     let before = project.entries()?;
@@ -908,8 +908,8 @@ fn declining_changes_nothing_and_reset_all_empties_the_cache_after_confirmation(
 fn clean_never_asks_and_yes_skips_the_question() -> TestResult {
     let project = Project::new()?;
     project.write("a/in.txt", "a")?;
-    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"cat in.txt > a.txt\")")])?;
-    project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\")")])?;
+    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"cat in.txt > a.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")")])?;
+    project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")")])?;
     project.build("")?;
     fs::remove_file(project.path("a/in.txt"))?;
     let before = project.entries()?;
@@ -950,11 +950,11 @@ fn without_a_terminal_a_reset_refuses_unless_yes_is_given() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Top",
-        "run(\"sh\", \"-c\", \"echo top > top.txt\")",
+        "run(\"sh\", \"-c\", \"echo top > top.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.kizz_md("sub", &[(
         "Sub",
-        "run(\"sh\", \"-c\", \"echo sub > sub.txt\")",
+        "run(\"sh\", \"-c\", \"echo sub > sub.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let sub = project.path("sub");
@@ -990,7 +990,7 @@ fn reset_all_empties_a_cache_with_another_schema_version() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let before = project.entries()?;
@@ -1079,7 +1079,7 @@ fn reset_all_leaves_no_fetch_directory() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let before = project.entries()?;
@@ -1227,7 +1227,7 @@ fn a_cache_of_another_identity_is_refused_until_reset_all() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("sub", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("sub")?;
     let before = project.entries()?;
@@ -1328,7 +1328,7 @@ fn a_cache_without_an_identity_is_refused_until_reset_all() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("sub", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("sub")?;
     let before = project.entries()?;
@@ -1405,7 +1405,7 @@ fn a_kizz_with_another_umask_is_refused_the_cache() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let stored = Store::inventory(project.cache.path())?
@@ -1618,7 +1618,7 @@ impl<'p> Owned<'p> {
         );
         let block = |cwd: &Path, version: &str| {
             format!(
-                "run(\"sh\", \"-c\", \"cat in.txt && echo {version}\", cwd = \"{}\")",
+                "run(\"sh\", \"-c\", \"cat in.txt && echo {version}\", cwd = \"{}\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
                 cwd.display()
             )
         };
@@ -1884,7 +1884,7 @@ fn destinations(project: &Project) -> TestResult<Vec<PathBuf>> {
 fn mirrored_project(project: &Project) -> TestResult<PathBuf> {
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let docs = put_mirror(project, "docs", &MIRROR_FILES, &MIRROR_DIRS)?;
@@ -2002,7 +2002,7 @@ fn remove_mirrors_refuses_a_record_with_rejected_paths() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let docs = project.path("docs");
@@ -2196,9 +2196,9 @@ fn on_a_terminal_the_question_says_the_mirrored_files_stay_untracked() -> TestRe
 #[test]
 fn a_mirror_option_without_a_mirror_changes_nothing() -> TestResult {
     let project = Project::new()?;
-    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"echo a > a.txt\")")])?;
-    project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\")")])?;
-    project.kizz_md("c", &[("C", "run(\"sh\", \"-c\", \"echo c > c.txt\")")])?;
+    project.kizz_md("a", &[("A", "run(\"sh\", \"-c\", \"echo a > a.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")")])?;
+    project.kizz_md("b", &[("B", "run(\"sh\", \"-c\", \"echo b > b.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")")])?;
+    project.kizz_md("c", &[("C", "run(\"sh\", \"-c\", \"echo c > c.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")")])?;
     project.build("")?;
     let files = project.files()?;
     let plain = project.run("a", &["cache", "reset", "--yes"])?;
@@ -2513,11 +2513,11 @@ fn a_write_to_the_terminal_makes_no_last_writer_and_no_order() -> TestResult {
     project.kizz_md("", &[
         (
             "One",
-            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo one > one.txt\")",
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo one > one.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
         ),
         (
             "Two",
-            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo two > two.txt\")",
+            "run(\"bash\", \"-c\", \"exec 3<>/dev/tty; echo two > two.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
         ),
     ])?;
     let mut command = project.command("", &["build", "ci"]);
@@ -2649,7 +2649,7 @@ fn cache_commands_delete_an_orphaned_clone_without_merging_it() -> TestResult {
         let project = Project::new()?;
         project.kizz_md("main", &[(
             "Make",
-            "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+            "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
         )])?;
         project.kizz_md("other", &[("Other", "run(\"true\")")])?;
         project.build("main")?;
@@ -2689,7 +2689,7 @@ fn clean_and_path_resets_compact_and_leave_no_marker() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("main", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.write("empty/note.txt", "nothing\n")?;
     project.build("main")?;
@@ -2729,7 +2729,7 @@ fn a_build_started_during_a_clean_waits_for_it() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     let cache = project.cache.path();
     let clones = ClonesLock::exclusive(cache, LockOptions::default(), |_| {})?;
@@ -2853,7 +2853,7 @@ fn optimize_compacts_and_the_next_build_is_cached() -> TestResult {
     for dir in ["a", "b", "gone", "late"] {
         project.kizz_md(dir, &[(
             "Make",
-            "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+            "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
         )])?;
     }
     for dir in ["a", "b", "gone"] {
@@ -2901,7 +2901,7 @@ fn optimize_waits_for_the_cache_lock() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.build("")?;
     let cache = project.cache.path();
@@ -2950,7 +2950,7 @@ fn optimize_merges_an_orphaned_clone_and_deletes_it() -> TestResult {
     let project = Project::new()?;
     project.kizz_md("main", &[(
         "Make",
-        "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"cache test: a shell script stands in for a build tool\")",
     )])?;
     project.kizz_md("other", &[("Other", "run(\"true\")")])?;
     project.build("main")?;

@@ -36,10 +36,11 @@
 //! lines of their own: the portable core and the Linux section connect and send to
 //! Unix sockets under their output directories and, through UDP sockets, to
 //! loopback addresses on fixed ports, one for each call. The step sets
-//! `network = True`, which allows those IP calls, records them, and warns about
-//! none. The end-to-end test compares the record's connections with those for its
-//! platform exactly, and the build, run with `--verbose`, must print no warning
-//! of their kind. Each call that connects has a connection line of its own, made
+//! `network = True`, which allows those IP calls, and `sockets = True`, which lets
+//! the Unix socket calls through, missing sockets included, and both record them.
+//! The end-to-end test compares the record's connections with those for its
+//! platform exactly, and the build, run with `--verbose`, must refuse none of them
+//! softly. Each call that connects has a connection line of its own, made
 //! through `syscall()`.
 //!
 //! Another end-to-end test builds `coverage-changes` in its own copy, after
@@ -161,7 +162,8 @@ use kizz_store::{
 };
 use kizz_trace::{
     AbsolutePath, AccessKind, Cancellation, CaptureMode, CapturedOutput, IncompleteReason,
-    NetworkAccess, ProcessTree, Program, RunRequest, RunResult, StdioEcho, Termination, Tracer,
+    NetworkAccess, ProcessTree, Program, RunRequest, RunResult, SocketAccess, StdioEcho,
+    Termination, Tracer,
 };
 use kizz_trace_linux::{LinuxTracer, TRACKED_SYSTEM_CALLS, UNTRACEABLE_SYSTEM_CALLS};
 use libc::c_long;
@@ -1055,7 +1057,7 @@ fn connection_text(
     dir: &Path,
 ) -> String {
     match connection {
-        Connection::UnixPath { path } => {
+        Connection::UnixPath { path, .. } => {
             format!("unix:{}", path.strip_prefix(dir).unwrap_or(path).display())
         },
         Connection::UnixAbstract { name } => format!("abstract:{}", name.escape_ascii()),
@@ -2063,17 +2065,16 @@ fn the_tracer_records_every_access_of_the_coverage_program() -> TestResult {
     if run.status != Some(0) {
         problems.push("kizz build coverage-test failed".to_owned());
     }
-    // The step sets `network = True`, so its connections, IP and Unix socket alike,
-    // are recorded and warn about nothing.
-    let warned = run
+    // The step sets `network = True` and `sockets = True`, so its connections, IP and
+    // Unix socket alike, are recorded and none is refused.
+    let refused = run
         .stdout
         .lines()
-        .filter(|line| line.starts_with("warning: ") && line.contains("network or socket"))
+        .filter(|line| line.contains("refused softly: "))
         .count();
-    if warned != 0 {
+    if refused != 0 {
         problems.push(format!(
-            "kizz build coverage-test printed {warned} connection warnings, where none is \
-             expected"
+            "kizz build coverage-test refused {refused} calls softly, where none is expected"
         ));
     }
     runs.push(run);
@@ -3065,7 +3066,7 @@ fn coverage_request(
         args,
         env: BTreeMap::new(),
         cwd: AbsolutePath::new(copy)?,
-        stdin: None,
+        stdin: kizz_trace::Stdin::Null,
         capture: CaptureMode::Merged,
         echo: false,
         tree: true,
@@ -3073,6 +3074,7 @@ fn coverage_request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 
@@ -4172,9 +4174,11 @@ fn recorded_connections_are_compared_with_the_expected_ones() {
         },
         Connection::UnixPath {
             path: PathBuf::from("/t/out/s"),
+            resolved: None,
         },
         Connection::UnixPath {
             path: PathBuf::from("/run/s"),
+            resolved: None,
         },
         Connection::UnixAbstract {
             name: b"k\0".to_vec(),
@@ -4710,6 +4714,9 @@ fn incomplete_step(
             expect: None,
             occurrence: 0,
             machine: Vec::new(),
+            stdin_bytes: None,
+            stdin_file: None,
+            inline_shell_reason: None,
         },
         program: None,
         observations: Vec::new(),
@@ -4736,6 +4743,7 @@ fn incomplete_step(
         cumulative_run_time: 0,
         total_hits: 0,
         lookups: None,
+        refused_sockets: None,
     }
 }
 

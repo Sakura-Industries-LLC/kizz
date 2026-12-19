@@ -12,7 +12,10 @@
 //! 2. the absolute working directory;
 //! 3. the arguments;
 //! 4. the environment passed to the process;
-//! 5. the `stdin` content;
+//! 5. the `stdin`: null for none, a CBOR text string for text, a CBOR byte string for
+//!    bytes, and for a file a two-element array of its kind, the text `file`, and its
+//!    absolute path as a byte string: the file's content is not in the key, because the
+//!    command's read of it is an input that the cache check compares;
 //! 6. the capture mode;
 //! 7. the ignore patterns;
 //! 8. the `track` patterns;
@@ -25,11 +28,13 @@
 //!
 //! The encoding is deterministic: one definite-length array of the thirteen values,
 //! definite lengths throughout, and the environment as a map sorted by name. So the
-//! same step always produces the same key. `always`, `stream`, `expect`, and `network`
-//! are not in the key, because they change what kizz does with a step, not what the
-//! command does: `network=False`, `network=True` and every list of rules give the
-//! same key, and no rule is hashed. `timestamps` is in the key, because a record made
-//! without it keeps the timestamps of its latest cache hit. The `machine` names are in
+//! same step always produces the same key. `always`, `stream`, `expect`, `network`
+//! and `sockets` are not in the key, because they change what kizz does with a step,
+//! not what the command does: `network=False`, `network=True` and every list of rules
+//! give the same key, and no rule is hashed; so do `sockets=False`, `sockets=True`
+//! and every list of socket patterns, and no pattern is hashed. `timestamps` is in
+//! the key, because a record made without it keeps the timestamps of its latest
+//! cache hit. The `machine` names are in
 //! the key, like the `track` patterns, because they decide what the cache check
 //! compares. `interactive` is in the key, because a record of an interactive run
 //! stores empty output: without the flag, a command that loses `interactive = True`
@@ -41,14 +46,22 @@ use kizz_store::StepKey;
 use kizz_trace::CaptureMode;
 use minicbor::{Encoder, encode};
 
-use crate::{runtime::ProgramHash, step::StepSpec};
+use crate::{
+    runtime::ProgramHash,
+    step::{StepSpec, StepStdin},
+};
 
 /// The context string from which step keys are derived. A change to the values in
-/// the key or to their encoding changes the version at its end.
+/// the key or to their encoding changes the version at its end. The encodings of
+/// `stdin` bytes and files were added without a change of version, because no
+/// earlier key encodes a byte string or an array there.
 pub const STEP_KEY_CONTEXT: &str = "kizz step key, version 6";
 
 /// The number of values in the key's encoding.
 const KEY_VALUES: u64 = 13;
+
+/// The kind of a `stdin` file in the key, the first element of its array.
+const STDIN_FILE_KIND: &str = "file";
 
 /// A step whose key values could not be encoded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -104,8 +117,14 @@ fn encode_identity(
         e.str(name)?.str(value)?;
     }
     match &spec.stdin {
-        Some(text) => e.str(text)?,
-        None => e.null()?,
+        StepStdin::None => e.null()?,
+        StepStdin::Text(text) => e.str(text)?,
+        StepStdin::Bytes(bytes) => e.bytes(bytes)?,
+        StepStdin::File(path) => {
+            e.array(2)?
+                .str(STDIN_FILE_KIND)?
+                .bytes(path.as_path().as_os_str().as_bytes())?
+        },
     };
     e.u8(capture_code(spec.capture))?;
     strings(&mut e, &spec.ignore)?;
@@ -202,13 +221,16 @@ mod tests {
     use kizz_trace::AbsolutePath;
 
     use super::*;
-    use crate::network::{NetworkPolicy, NetworkRule};
+    use crate::{
+        network::{NetworkPolicy, NetworkRule},
+        sockets::{SocketPattern, SocketsPolicy},
+    };
 
     /// A step that runs `echo hi` in `/work`.
     fn spec() -> StepSpec {
         StepSpec {
             argv: vec!["echo".to_owned(), "hi".to_owned()],
-            stdin: None,
+            stdin: StepStdin::None,
             env: BTreeMap::new(),
             cwd: AbsolutePath::new("/work").unwrap(),
             capture: CaptureMode::Split,
@@ -217,11 +239,13 @@ mod tests {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         }
     }
 
@@ -306,6 +330,42 @@ mod tests {
         }
     }
 
+    /// Two steps that differ only in `inline_shell_reason` have the same key, and
+    /// a step with a reason has the key of the step without one.
+    #[test]
+    fn the_inline_shell_reason_is_not_in_the_key() {
+        let program = ProgramHash::from_bytes([8; 32]);
+        let key = step_key(program, &spec(), 0).unwrap();
+        for reason in [
+            "the first reason, long enough",
+            "another reason, long enough",
+        ] {
+            let mut step = spec();
+            step.inline_shell_reason = Some(reason.to_owned());
+            assert_eq!(step_key(program, &step, 0).unwrap(), key);
+        }
+    }
+
+    /// `sockets=False`, `sockets=True` and two different lists of patterns give the
+    /// same key.
+    #[test]
+    fn the_sockets_policy_is_not_in_the_key() {
+        let program = ProgramHash::from_bytes([6; 32]);
+        let key = step_key(program, &spec(), 0).unwrap();
+        for sockets in [
+            SocketsPolicy::AllowAll,
+            SocketsPolicy::Patterns(Vec::new()),
+            SocketsPolicy::Patterns(vec![
+                SocketPattern::parse("/run/user/*/ssh-agent.socket").unwrap(),
+            ]),
+            SocketsPolicy::Patterns(vec![SocketPattern::parse("@kizz").unwrap()]),
+        ] {
+            let mut step = spec();
+            step.sockets = sockets;
+            assert_eq!(step_key(program, &step, 0).unwrap(), key);
+        }
+    }
+
     #[test]
     fn occurrences_count_identical_commands_only() {
         let program = ProgramHash::from_bytes([1; 32]);
@@ -319,5 +379,78 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first, step_key(program, &spec(), 0).unwrap());
         assert_eq!(second, step_key(program, &spec(), 1).unwrap());
+    }
+
+    /// A text `stdin` is encoded as a CBOR text string, exactly as kizz at
+    /// `a88c468` encoded it, so its keys stay; bytes are a byte string and a file
+    /// the array of its kind and path.
+    #[test]
+    fn each_stdin_kind_has_its_documented_encoding() {
+        let program = ProgramHash::from_bytes([8; 32]);
+        let none = encode_identity(program, &spec()).unwrap();
+        let encoded = |stdin: StepStdin| {
+            let mut step = spec();
+            step.stdin = stdin;
+            encode_identity(program, &step).unwrap()
+        };
+        // The prefix up to the `stdin` value: the array header (3 bytes), the
+        // program hash (32), the working directory (6), the arguments (9) and the
+        // empty environment (1).
+        let prefix = 51;
+        let suffix = &none[52..];
+        assert_eq!(none[prefix], 0xF6);
+        let expect = |stdin: &[u8]| {
+            let mut bytes = none[..prefix].to_vec();
+            bytes.extend_from_slice(stdin);
+            bytes.extend_from_slice(suffix);
+            bytes
+        };
+        assert_eq!(encoded(StepStdin::Text("in".to_owned())), expect(b"\x62in"));
+        assert_eq!(encoded(StepStdin::Bytes(b"in".to_vec())), expect(b"\x42in"));
+        assert_eq!(
+            encoded(StepStdin::File(AbsolutePath::new("/w/in").unwrap())),
+            expect(b"\x82\x64file\x45/w/in")
+        );
+    }
+
+    /// The text `"a"` keeps the key that kizz at `a88c468` gave it: the
+    /// derivation of the encoding with the text string, under version 6.
+    #[test]
+    fn a_text_stdin_keeps_its_key() {
+        let program = ProgramHash::from_bytes([4; 32]);
+        let mut step = spec();
+        step.stdin = StepStdin::Text("a".to_owned());
+        let mut expected = vec![0x8D, 0x58, 0x20];
+        expected.extend_from_slice(&[4; 32]);
+        expected.extend_from_slice(b"\x45/work\x82\x64echo\x62hi\xA0\x61a");
+        expected.extend_from_slice(&[0x00, 0x80, 0x80, 0xF4, 0x80, 0xF4, 0xF4, 0x00]);
+        assert_eq!(
+            step_key(program, &step, 0).unwrap(),
+            StepKey(blake3::derive_key(STEP_KEY_CONTEXT, &expected))
+        );
+    }
+
+    /// Text `"a"`, bytes `b"a"` and a file named `a` give three different keys,
+    /// and two files with the same path give the same key, whatever they hold.
+    #[test]
+    fn the_stdin_kinds_give_different_keys_and_a_file_is_keyed_by_its_path() {
+        let program = ProgramHash::from_bytes([2; 32]);
+        let key = |stdin: StepStdin| {
+            let mut step = spec();
+            step.stdin = stdin;
+            step_key(program, &step, 0).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = AbsolutePath::new(dir.path().join("a")).unwrap();
+        std::fs::write(path.as_path(), "one").unwrap();
+        let text = key(StepStdin::Text("a".to_owned()));
+        let bytes = key(StepStdin::Bytes(b"a".to_vec()));
+        let file = key(StepStdin::File(path.clone()));
+        assert_ne!(text, bytes);
+        assert_ne!(text, file);
+        assert_ne!(bytes, file);
+        std::fs::write(path.as_path(), "two, longer").unwrap();
+        assert_eq!(key(StepStdin::File(path)), file);
+        assert_ne!(key(StepStdin::None), text);
     }
 }

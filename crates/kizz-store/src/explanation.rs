@@ -211,6 +211,25 @@ pub struct EnvChange {
     pub new: Option<String>,
 }
 
+/// A `stdin` that is neither text nor `/dev/null`, as an explanation names it.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub enum StdinSource {
+    /// Bytes, named by their length.
+    #[n(0)]
+    Bytes {
+        /// How many bytes.
+        #[n(0)]
+        len: u64,
+    },
+    /// A file, named by its absolute path.
+    #[n(1)]
+    File {
+        /// The absolute path.
+        #[cbor(n(0), with = "path_bytes")]
+        path: PathBuf,
+    },
+}
+
 /// One reason a step ran.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum Reason {
@@ -256,15 +275,24 @@ pub enum Reason {
         #[cbor(n(1), with = "path_bytes")]
         new: PathBuf,
     },
-    /// The `stdin` text changed.
+    /// The `stdin` changed: its text, or its kind, the length of its bytes or the
+    /// path of its file.
     #[n(5)]
     StdinChanged {
-        /// The old text, or `None` for `/dev/null`.
+        /// The old text, or `None` for `/dev/null`, bytes or a file.
         #[n(0)]
         old: Option<String>,
-        /// The new text, or `None` for `/dev/null`.
+        /// The new text, or `None` for `/dev/null`, bytes or a file.
         #[n(1)]
         new: Option<String>,
+        /// The old bytes or file, or `None` for text, `/dev/null`, and in an
+        /// explanation written before the field existed.
+        #[n(2)]
+        old_source: Option<StdinSource>,
+        /// The new bytes or file, or `None` for text, `/dev/null`, and in an
+        /// explanation written before the field existed.
+        #[n(3)]
+        new_source: Option<StdinSource>,
     },
     /// The capture mode changed.
     #[n(6)]
@@ -598,6 +626,8 @@ mod tests {
             Reason::StdinChanged {
                 old: None,
                 new: Some("x".to_owned()),
+                old_source: None,
+                new_source: None,
             },
             Reason::CaptureChanged {
                 old: Capture::Split,
@@ -752,5 +782,73 @@ mod tests {
         let verdict = Verdict::Ran(explanation);
         let bytes = minicbor::to_vec(&verdict).unwrap();
         assert_eq!(minicbor::decode::<Verdict>(&bytes).unwrap(), verdict);
+    }
+
+    /// A copy of the `stdin` reason as kizz at `a88c468` wrote it, with the text
+    /// only, for the test that such an explanation still decodes.
+    #[derive(Encode)]
+    enum ReasonAtA88c468 {
+        #[n(5)]
+        StdinChanged {
+            #[n(0)]
+            old: Option<String>,
+            #[n(1)]
+            new: Option<String>,
+        },
+    }
+
+    /// A `stdin` reason written before the kinds existed decodes with no source on
+    /// either side, and encodes to the same bytes again.
+    #[test]
+    fn a_stdin_reason_without_the_kinds_decodes() {
+        let earlier = ReasonAtA88c468::StdinChanged {
+            old: Some("a".to_owned()),
+            new: None,
+        };
+        let bytes = minicbor::to_vec(&earlier).unwrap();
+        let decoded = minicbor::decode::<Reason>(&bytes).unwrap();
+        assert_eq!(decoded, Reason::StdinChanged {
+            old: Some("a".to_owned()),
+            new: None,
+            old_source: None,
+            new_source: None,
+        });
+        assert_eq!(minicbor::to_vec(&decoded).unwrap(), bytes);
+    }
+
+    /// `stdin` reasons with a file and with bytes round-trip, and differ from the
+    /// reason with text only.
+    #[test]
+    fn stdin_reasons_with_a_file_or_bytes_round_trip() {
+        let text = Reason::StdinChanged {
+            old: None,
+            new: Some("x".to_owned()),
+            old_source: None,
+            new_source: None,
+        };
+        let file = Reason::StdinChanged {
+            old: Some("x".to_owned()),
+            new: None,
+            old_source: None,
+            new_source: Some(StdinSource::File {
+                path: PathBuf::from("/w/in\u{e9}.txt"),
+            }),
+        };
+        let bytes = Reason::StdinChanged {
+            old: None,
+            new: None,
+            old_source: Some(StdinSource::Bytes { len: 3 }),
+            new_source: None,
+        };
+        let encoded: Vec<Vec<u8>> = [&text, &file, &bytes]
+            .into_iter()
+            .map(|reason| minicbor::to_vec(reason).unwrap())
+            .collect();
+        assert_ne!(encoded[0], encoded[1]);
+        assert_ne!(encoded[0], encoded[2]);
+        assert_ne!(encoded[1], encoded[2]);
+        for (reason, bytes) in [text, file, bytes].into_iter().zip(encoded) {
+            assert_eq!(minicbor::decode::<Reason>(&bytes).unwrap(), reason);
+        }
     }
 }

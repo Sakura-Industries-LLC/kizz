@@ -34,9 +34,9 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, NoPathError, PathPatterns, PrintSink, ProgramHash, StepDecision,
-    StepError, StepEvents, StepExecutor, StepOutcome, StepSpec, TaskInfo, TaskProgram, WorkerPool,
-    find_program, parse_tasks, step_key,
+    Engine, NetworkPolicy, NoPathError, PathPatterns, PrintSink, ProgramHash, SocketsPolicy,
+    StepDecision, StepError, StepEvents, StepExecutor, StepOutcome, StepSpec, TaskInfo,
+    TaskProgram, WorkerPool, find_program, parse_tasks, step_key,
 };
 use kizz_store::{
     AccessBits, Capture, ContentHash, EntryKind, FileMeta, Listing, MAX_LISTED_NAMES, Observation,
@@ -299,7 +299,7 @@ impl Fixture {
     ) -> StepSpec {
         StepSpec {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: [(
                 "PATH".to_owned(),
                 self.path("bin").to_string_lossy().into_owned(),
@@ -312,11 +312,13 @@ impl Fixture {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         }
     }
 }
@@ -468,11 +470,17 @@ fn step_keys_cover_exactly_the_listed_values() -> TestResult {
         .insert("PATH".to_owned(), "/elsewhere".to_owned());
     changed.insert("changed variable", key(PROGRAM, &variant, 0));
     let mut variant = base.clone();
-    variant.stdin = Some(String::new());
+    variant.stdin = kizz_core::StepStdin::Text(String::new());
     changed.insert("empty stdin", key(PROGRAM, &variant, 0));
     let mut variant = base.clone();
-    variant.stdin = Some("input".to_owned());
+    variant.stdin = kizz_core::StepStdin::Text("input".to_owned());
     changed.insert("stdin", key(PROGRAM, &variant, 0));
+    let mut variant = base.clone();
+    variant.stdin = kizz_core::StepStdin::Bytes(b"input".to_vec());
+    changed.insert("stdin bytes", key(PROGRAM, &variant, 0));
+    let mut variant = base.clone();
+    variant.stdin = kizz_core::StepStdin::File(base.cwd.join("input"));
+    changed.insert("stdin file", key(PROGRAM, &variant, 0));
     let mut variant = base.clone();
     variant.capture = CaptureMode::Merged;
     changed.insert("capture mode", key(PROGRAM, &variant, 0));
@@ -1404,7 +1412,7 @@ fn a_step_record_read_back_holds_every_field() -> TestResult {
         Ok(result)
     });
     let mut step = fixture.step(&["tool", "--flag"]);
-    step.stdin = Some("feed".to_owned());
+    step.stdin = kizz_core::StepStdin::Text("feed".to_owned());
     step.env.insert("MODE".to_owned(), "x".to_owned());
     step.capture = CaptureMode::Merged;
     step.stream = true;
@@ -1430,7 +1438,7 @@ fn a_step_record_read_back_holds_every_field() -> TestResult {
     };
     let after = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let request = tracer.requests().pop().ok_or("no request")?;
-    assert_eq!(request.stdin.as_deref(), Some(&b"feed"[..]));
+    assert_eq!(request.stdin.bytes(), Some(&b"feed"[..]));
     // A build echoes nothing live, whatever `stream` says.
     assert!(!request.echo);
 

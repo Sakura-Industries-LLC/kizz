@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "kizz"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bpaf",
  "build-info",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "kizz-core"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "allocative",
  "blake3",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "kizz-store"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "blake3",
  "kizz-fetch",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "kizz-trace"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "blake3",
  "dashmap",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "kizz-trace-linux"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "kizz-threads",
  "kizz-trace",

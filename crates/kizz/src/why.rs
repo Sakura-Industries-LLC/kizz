@@ -9,7 +9,10 @@
 //! counts, each step's untracked `/proc` and `/sys` accesses and how many accesses
 //! it ignored, and each task's fetches, remote modules included, with how kizz
 //! decided each. A task that only fetched, with no command, is shown too;
-//! `--cached` still selects tasks by their commands.
+//! `--cached` still selects tasks by their commands. `--inline-shell-reasons`
+//! lists instead the steps of the selected tasks whose `run()` gave an
+//! `inline_shell_reason`, with the task, the step number, the command and the
+//! reason, sorted by file and line.
 //!
 //! It reads the cache under the cache lock, as the cache commands do, so it waits
 //! for a running build and says what it is waiting for. Environment values are
@@ -102,7 +105,9 @@ fn listed(lines: &[u32]) -> String {
 /// relative to the current directory, or under the current directory without it,
 /// or for the one task that `<kizz.md>:<line>` selects, filtering by task cache
 /// status when `cached` is set and showing environment values and the whole
-/// output of every step when `verbose` is set. Return the exit status.
+/// output of every step when `verbose` is set. With `inline_shell_reasons`, print
+/// instead the steps of those tasks that gave an `inline_shell_reason`, with
+/// their reasons. Return the exit status.
 ///
 /// A malformed `<kizz.md>:<line>`, a line on which no recorded task of the file
 /// opens, and a cache that cannot be located, locked, opened, or read exit with
@@ -110,6 +115,7 @@ fn listed(lines: &[u32]) -> String {
 pub(crate) fn run(
     path: Option<&Path>,
     cached: Option<bool>,
+    inline_shell_reasons: bool,
     verbose: bool,
 ) -> ExitCode {
     let cwd = match env::current_dir() {
@@ -156,16 +162,20 @@ pub(crate) fn run(
             !task.steps.is_empty() && fully_cached == cached
         });
     }
-    ui::print_text(&render.why(&report));
-    let warnings: Vec<String> = report
-        .warnings()
-        .iter()
-        .map(|warning| render.repeated(warning))
-        .collect();
-    for warning in &warnings {
-        ui::print_warning(warning);
+    if inline_shell_reasons {
+        ui::print_text(&render.inline_shell_reasons(&report));
+    } else {
+        ui::print_text(&render.why(&report));
+        let warnings: Vec<String> = report
+            .warnings()
+            .iter()
+            .map(|warning| render.repeated(warning))
+            .collect();
+        for warning in &warnings {
+            ui::print_warning(warning);
+        }
+        ui::print_warning_summary(&warnings);
     }
-    ui::print_warning_summary(&warnings);
     if let Err(error) = store.close() {
         return failure(&error.to_string());
     }

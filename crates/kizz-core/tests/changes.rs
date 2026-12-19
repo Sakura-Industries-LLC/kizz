@@ -49,8 +49,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, ProgramHash, Render, StepDecision, StepExecutor as _, StepSpec,
-    WorkerPool, step_key,
+    Engine, NetworkPolicy, ProgramHash, Render, SocketsPolicy, StepDecision, StepExecutor as _,
+    StepSpec, WorkerPool, step_key,
 };
 use kizz_store::{
     Change, ChangedRead, NotCachedReason, RunReason, StepKey, StepRecord, Store, Verdict,
@@ -267,7 +267,7 @@ impl Fixture {
     ) -> TestResult<StepSpec> {
         Ok(StepSpec {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: [(
                 "PATH".to_owned(),
                 self.path("bin").to_string_lossy().into_owned(),
@@ -280,11 +280,13 @@ impl Fixture {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: ignore.iter().map(|&pattern| pattern.to_owned()).collect(),
             track: Vec::new(),
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         })
     }
 

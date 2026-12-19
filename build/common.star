@@ -139,16 +139,36 @@ def allow(*rules):
     return result + proxy_rules()
 
 
+def which(tool):
+    """Return the first `dir/tool` in a directory of `PATH` that is an executable regular file, or `None`.
+
+    Walks `PATH` with `fs.executable()` instead of running `sh -c 'command -v'`, so no shell starts. Like
+    `command -v`, it skips a candidate that is a directory or a file without an execute bit and goes on to the next
+    directory. Unlike `command -v`, it skips empty `PATH` entries instead of reading them as the current directory.
+    """
+    for directory in env.get("PATH", "").split(":"):
+        if directory:
+            candidate = directory + "/" + tool
+            if fs.executable(candidate):
+                return candidate
+    return None
+
+
 def mise_tool(tool):
-    """Use a suitable executable on PATH, or resolve the pinned mise install offline."""
+    """Use a suitable executable on PATH, or resolve the pinned mise install offline.
+
+    The executable on `PATH` comes from `which()`, a lookup through `fs.executable()`,
+    rather than a shell's `command -v`: kizz's own build starts no inline shell. It wins when its `--version` run
+    succeeds and reports at least the version pinned in `mise.toml`; when `which()` finds none, or the one it
+    finds is older or reports no version, the pinned mise install is used.
+    """
     pin = run("mise", "config", "get", "--file", "mise.toml", "tools." + tool, expect=[0]).stdout.strip()
     minimum = version_parts(pin)
     if minimum == None:
         fail("Expected an exact stable version for {} in mise.toml, got {}".format(tool, pin))
 
-    found = run("sh", "-c", 'command -v "$1"', "sh", tool)
-    if found.rc == 0:
-        executable = found.stdout.strip()
+    executable = which(tool)
+    if executable != None:
         version = run(executable, "--version")
         installed = None
         for word in version.stdout.split():

@@ -13,5 +13,5 @@ workspace = true
 
 [dependencies]
 kizz-threads = { path = "../kizz-threads", version = "0.0.1" }
-kizz-trace = { path = "../kizz-trace", version = "0.0.4" }
+kizz-trace = { path = "../kizz-trace", version = "0.0.5" }
 thiserror = "2.0.21"

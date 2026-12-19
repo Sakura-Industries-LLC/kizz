@@ -632,7 +632,7 @@ fn offline_does_not_block_the_network_of_commands() -> TestResult {
     let port = server.port;
     fixture.kizz_md(&one_task(&format!(
         r#"fetch("{file}", "in/", ttl=0)
-run("bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET /command HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3", network = True, always = True, expect = [0])"#
+run("bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/{port}; printf 'GET /command HTTP/1.0\\r\\n\\r\\n' >&3; cat <&3", network = True, always = True, expect = [0], inline_shell_reason = "offline test: the shell script is the step under test or the simplest stand-in for one")"#
     )))?;
     let (status, output) = fixture.build(&["build", "ci"])?;
     assert_eq!(status, Some(0), "{output}");

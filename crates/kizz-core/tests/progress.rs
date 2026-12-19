@@ -97,6 +97,7 @@ fn step(
         denied: false,
         lookups: None,
         refusals: BTreeSet::new(),
+        inline_shell_reason: None,
     }
 }
 
@@ -217,6 +218,8 @@ fn options() -> Vec<(Reason, &'static str)> {
             Reason::StdinChanged {
                 old: None,
                 new: Some("x".to_owned()),
+                old_source: None,
+                new_source: None,
             },
             "stdin",
         ),
@@ -2083,6 +2086,19 @@ fn the_lookup_lines_of_a_step_name_each_name_then_the_overflow_then_the_refusals
         "refused softly: ip TCP 192.0.2.1:853: encrypted DNS",
     ]);
     assert_eq!(progress::lookup_lines(&decision), all);
+    decision.verdict = Verdict::Cached;
+    assert_eq!(progress::lookup_lines(&decision), Vec::<String>::new());
+}
+
+/// A step that ran with an `inline_shell_reason` has the reason line first, before
+/// its lookups; a step from the cache has none.
+#[test]
+fn the_inline_shell_reason_comes_first_under_a_step_that_ran() {
+    let mut decision = step(0, "sh -c x", ran(vec![Reason::NeverRun]), Some(ms(1)), None);
+    decision.inline_shell_reason = Some("the reason, at least twenty".to_owned());
+    assert_eq!(progress::lookup_lines(&decision), [
+        "inline shell reason: the reason, at least twenty"
+    ]);
     decision.verdict = Verdict::Cached;
     assert_eq!(progress::lookup_lines(&decision), Vec::<String>::new());
 }

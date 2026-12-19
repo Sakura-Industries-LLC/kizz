@@ -32,7 +32,9 @@
 //! * `connect-interrupted` does the same after it requests cancellation, as an interrupt
 //!   at the same moment would, and `connect-if:PATH` does the same as `connect` only when
 //!   the file exists;
-//! * `unix` connects to the Unix socket `/run/fake.sock`, which is only recorded;
+//! * `unix` connects to the Unix socket `/run/fake.sock`: as the Linux tracer does, it is
+//!   recorded when the request's [`kizz_trace::SocketAccess`] allows it, and otherwise
+//!   refused softly, with no connection;
 //!
 //! and any other argument does nothing. Relative paths are relative to the
 //! command's working directory, the task directory. As the Linux tracer does, the
@@ -75,7 +77,8 @@ use kizz_store::{
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, BeforeWrite, Cancellation, CapturedOutput, Connection,
     DenialReason, EchoSink, FirstReads, MachineState, Memory, NetworkAccess, NetworkDenial,
-    OutputStream, ProcessTree, RunRequest, RunResult, Termination, TraceError, Tracer,
+    OutputStream, ProcessTree, RefusalKind, RunRequest, RunResult, SoftRefusal, Termination,
+    TraceError, Tracer,
 };
 use tempfile::TempDir;
 
@@ -111,6 +114,7 @@ fn script(
     let mut termination = Termination::Exited(0);
     let mut connections = BTreeSet::new();
     let mut denial = None;
+    let mut refusals = BTreeSet::new();
     // `before` is the state of the path before a write, read before the write.
     let mut record =
         |path: PathBuf, kind: AccessKind, before: Option<BeforeWrite>| -> Result<(), TraceError> {
@@ -199,9 +203,18 @@ fn script(
                 connections.insert(Connection::Ip(destination, None));
             },
             "unix" => {
-                let socket =
-                    AbsolutePath::new("/run/fake.sock").map_err(|error| tracer_failure(&error))?;
-                connections.insert(Connection::UnixPath(socket));
+                let socket = Connection::UnixPath(
+                    AbsolutePath::new("/run/fake.sock").map_err(|error| tracer_failure(&error))?,
+                    None,
+                );
+                if request.sockets.allows(&socket) {
+                    connections.insert(socket);
+                } else {
+                    refusals.insert(SoftRefusal {
+                        kind: RefusalKind::UnixSocket,
+                        target: socket,
+                    });
+                }
             },
             _ => {},
         }
@@ -218,7 +231,7 @@ fn script(
         unknown_system_calls: BTreeSet::new(),
         connections,
         denial,
-        refusals: BTreeSet::new(),
+        refusals,
     })
 }
 
@@ -229,6 +242,9 @@ fn script(
 struct FakeTracer {
     /// The argument vector of every run so far, joined with spaces.
     runs: Mutex<Vec<String>>,
+    /// The argument vector of every run so far that had a call refused softly,
+    /// joined with spaces.
+    refused: Mutex<Vec<String>>,
     /// The number of machine queries so far.
     machine_queries: AtomicU64,
 }
@@ -240,6 +256,18 @@ impl FakeTracer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The argument vector of every run so far that had a call refused softly,
+    /// joined with spaces, sorted.
+    fn refused(&self) -> Vec<String> {
+        let mut refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        refused.sort();
+        refused
     }
 }
 
@@ -259,7 +287,14 @@ impl Tracer for FakeTracer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(command.join(" "));
-        script(request, cancel)
+        let result = script(request, cancel)?;
+        if !result.refusals.is_empty() {
+            self.refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(command.join(" "));
+        }
+        Ok(result)
     }
 
     /// The tests of builds read no extended attributes, so there are none.
@@ -3096,73 +3131,70 @@ fn a_step_with_rules_is_denied_like_network_false() -> TestResult {
     Ok(())
 }
 
-/// Build the tasks of target `ci` of `fixture` once with `tracer`, and return the
-/// report with the runs that the engine kept for the connection warning.
-fn build_connections(
+/// Build target `ci` of `fixture` with `tracer`, and return the report with the
+/// number of connections that the step records list.
+fn build_sockets(
     fixture: &Fixture,
     tracer: &FakeTracer,
-) -> TestResult<(BuildReport, Vec<kizz_core::StepConnections>)> {
-    let tasks = fixture.tasks()?;
-    let caller: BTreeMap<String, String> = [(
-        "PATH".to_owned(),
-        fixture.path("bin").to_string_lossy().into_owned(),
-    )]
-    .into();
-    let store = fixture.store()?;
-    let engine = Engine::new(
-        tracer,
-        &store,
-        &NoEcho,
-        Cancellation::new(),
-        None,
-        &WorkerPool::new()?,
-    );
-    let report = build(
-        &engine,
-        &tasks,
-        &[],
-        None,
-        &caller,
-        &NoPrint,
-        &Events::default(),
-    )?;
-    let connections = engine.connections()?;
-    drop(engine);
-    store.close()?;
-    Ok((report, connections))
-}
-
-/// A Unix socket connection of a step without `network` still warns, and its
-/// result is still cached; with `network=True`, an IP connection is allowed,
-/// recorded and warns about nothing.
-#[test]
-fn only_unix_socket_connections_warn() -> TestResult {
-    let fixture = Fixture::new()?;
-    fixture.kizz("", &[
-        ("Unix", "run(\"tool\", \"unix\")"),
-        ("Net", "run(\"tool\", \"connect\", network = True)"),
-    ])?;
-    let tracer = FakeTracer::default();
-    let (report, connections) = build_connections(&fixture, &tracer)?;
-    assert_eq!(report.outcome, BuildOutcome::Succeeded);
-    let [made] = connections.as_slice() else {
-        return Err(format!("{connections:?}").into());
-    };
-    assert!(made.cached);
-    assert_eq!(made.connections, [kizz_store::Connection::UnixPath {
-        path: PathBuf::from("/run/fake.sock"),
-    }]);
-    let recorded: usize = step_records(&fixture)?
+) -> TestResult<(BuildReport, usize)> {
+    let report = fixture.build(tracer)?.report;
+    let recorded: usize = step_records(fixture)?
         .iter()
         .map(|record| record.connections.len())
         .sum();
-    assert_eq!(recorded, 2);
+    Ok((report, recorded))
+}
 
-    // Both results were cached: the next build runs nothing.
+/// Each traced step runs under its own `sockets`: a step without it, and a step
+/// with only `network=True`, have their Unix socket connection refused softly,
+/// so their records list none; a step whose list matches the socket, and a step
+/// with `sockets=True`, connect and their records list it. Every result is
+/// cached, and the next build runs nothing.
+#[test]
+fn each_step_runs_under_its_own_sockets_policy() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.kizz("", &[
+        ("Unset", "run(\"tool\", \"unix\")"),
+        (
+            "Network",
+            "run(\"tool\", \"unix\", \"network\", network = True)",
+        ),
+        (
+            "Listed",
+            "run(\"tool\", \"unix\", \"listed\", sockets = [\"/run/*.sock\"])",
+        ),
+        (
+            "Other",
+            "run(\"tool\", \"unix\", \"other\", sockets = [\"/tmp/*.sock\"])",
+        ),
+        ("All", "run(\"tool\", \"unix\", \"all\", sockets = True)"),
+    ])?;
+    let tracer = FakeTracer::default();
+    let (report, recorded) = build_sockets(&fixture, &tracer)?;
+    assert_eq!(report.outcome, BuildOutcome::Succeeded);
+    assert_eq!(
+        tracer.refused(),
+        lines(&["tool unix", "tool unix network", "tool unix other",])
+    );
+    assert_eq!(recorded, 2);
+    let records = step_records(&fixture)?;
+    assert!(
+        records.iter().all(|record| {
+            record.connections.iter().all(|connection| {
+                *connection
+                    == kizz_store::Connection::UnixPath {
+                        path: PathBuf::from("/run/fake.sock"),
+                        resolved: None,
+                    }
+            })
+        }),
+        "{records:?}"
+    );
+
+    // Every result was cached: the next build runs nothing.
     let before = tracer.runs().len();
-    let (again, connections) = build_connections(&fixture, &tracer)?;
+    let (again, _) = build_sockets(&fixture, &tracer)?;
     assert_eq!(again.outcome, BuildOutcome::Succeeded);
     assert_eq!(tracer.runs().len(), before);
-    assert_eq!(connections, Vec::new());
     Ok(())
 }

@@ -92,13 +92,13 @@ pub const DECIDE_PATIENCE: Duration = WARM_TIMEOUT;
 /// forward, alias, hint or grant; it applies only where the record is written.
 pub const MAX_LOOKED_UP_NAMES: usize = 1024;
 
-/// The varlink socket of `systemd-resolved`, through which glibc's
-/// `nss-resolve` looks names up outside DNS, under `/run`.
-pub const NSS_RESOLVE_SOCKETS: [&str; 1] = ["/run/systemd/resolve/io.systemd.Resolve"];
-
-/// The socket of `nscd`, through which glibc's `nscd` client looks names up
-/// outside DNS, under `/run`.
-pub const NSCD_SOCKETS: [&str; 1] = ["/run/nscd/socket"];
+/// The sockets through which glibc looks names up outside DNS, under `/run`:
+/// the varlink socket of `systemd-resolved`, which `nss-resolve` uses, and the
+/// socket of `nscd`.
+pub const RESOLVER_SOCKETS: [&str; 2] = [
+    "/run/systemd/resolve/io.systemd.Resolve",
+    "/run/nscd/socket",
+];
 
 /// The other spelling of `/run`, which is a link to it on most systems. It is
 /// written in two pieces so that the documentation test's scan of environment
@@ -106,23 +106,18 @@ pub const NSCD_SOCKETS: [&str; 1] = ["/run/nscd/socket"];
 /// take it for one.
 const RUN_OTHER_SPELLING: &str = concat!("/v", "ar/run");
 
-/// The Unix sockets to which the tracer refuses a `connect` softly, in every
-/// mode, for each traced command: those of `systemd-resolved`
-/// ([`NSS_RESOLVE_SOCKETS`]) unless `allow_nss_resolve`, and those of `nscd`
-/// ([`NSCD_SOCKETS`]) unless `allow_nscd`, each under `/run` and under the
-/// other spelling of `/run`, since the tracer compares the recorded path.
-/// glibc then finds `nss-resolve` and `nscd` unavailable and falls back to
-/// `files` and `dns`, whose DNS calls are redirected. The set is never stored
-/// or hashed into a step key or the cache check.
+/// The Unix sockets to which the tracer refuses a `connect` softly under `kizz
+/// execute`, and only there: those of [`RESOLVER_SOCKETS`], each under `/run`
+/// and under the other spelling of `/run`, since the tracer compares the
+/// recorded path. glibc then finds `nss-resolve` and `nscd` unavailable and
+/// falls back to `files` and `dns`, whose DNS calls are redirected. No variable
+/// changes the set, and it is never stored or hashed into a step key or the
+/// cache check. A build refuses these sockets like any other Unix socket, under
+/// its step's `sockets` policy.
 #[must_use]
-pub fn resolver_sockets(
-    allow_nss_resolve: bool,
-    allow_nscd: bool,
-) -> BTreeSet<AbsolutePath> {
-    let nss_resolve = NSS_RESOLVE_SOCKETS.iter().filter(|_| !allow_nss_resolve);
-    let nscd = NSCD_SOCKETS.iter().filter(|_| !allow_nscd);
-    nss_resolve
-        .chain(nscd)
+pub fn resolver_sockets() -> BTreeSet<AbsolutePath> {
+    RESOLVER_SOCKETS
+        .iter()
         .flat_map(|path| {
             let other = path
                 .strip_prefix("/run")

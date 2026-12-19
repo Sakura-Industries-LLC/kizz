@@ -88,7 +88,7 @@ use kizz_trace::{
 use starlark::{
     PrintHandler,
     any::ProvidesStaticType,
-    collections::SmallMap,
+    collections::{SmallMap, StarlarkHasher},
     docs::{DocFunction, DocItem, DocMember},
     environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module},
     eval::{Evaluator, FileLoader},
@@ -100,11 +100,13 @@ use starlark::{
     syntax::{AstModule, Dialect},
     values::{
         AllocValue, Heap, StarlarkValue, UnpackValue, Value, ValueIdentity, ValueLike,
+        bytes::StarlarkBytes,
         dict::{Dict, DictRef, UnpackDictEntries},
         list::ListRef,
         list_or_tuple::UnpackListOrTuple,
         none::{NoneOr, NoneType},
         starlark_value,
+        string::StarlarkStr,
         structs::AllocStruct,
         tuple::{TupleRef, UnpackTuple},
     },
@@ -119,7 +121,9 @@ use crate::{
     files::{AccessOutcomes, FileChanges, FileError, Files, StoredFile},
     mirror::{self, TreeMatch},
     network::{NetworkPolicy, NetworkRule, RuleError},
-    step::{StepError, StepExecutor, StepOutcome, StepSpec},
+    shell::{self, InlineShell},
+    sockets::{SocketPattern, SocketPatternError, SocketsPolicy},
+    step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin},
     tasks::Task,
 };
 
@@ -630,6 +634,61 @@ fn network_policy(value: Option<Value<'_>>) -> Result<NetworkPolicy, RunError> {
     Ok(NetworkPolicy::Rules(rules))
 }
 
+/// The Unix socket policy that `run()`'s `sockets` argument gives: `False` or no
+/// argument denies, `True` allows all, and a list or tuple of strings is a list of
+/// patterns, each parsed by [`SocketPattern::parse`]; an empty list is valid.
+///
+/// # Errors
+///
+/// Returns [`RunError::SocketsType`] for a value of another type,
+/// [`RunError::SocketsElement`] for an element that is not a string, and
+/// [`RunError::SocketsPattern`] for an invalid pattern.
+fn sockets_policy(value: Option<Value<'_>>) -> Result<SocketsPolicy, RunError> {
+    let Some(value) = value else {
+        return Ok(SocketsPolicy::Deny);
+    };
+    if let Some(allow) = value.unpack_bool() {
+        return Ok(if allow {
+            SocketsPolicy::AllowAll
+        } else {
+            SocketsPolicy::Deny
+        });
+    }
+    let Some((items, _)) = list_or_tuple_items(value) else {
+        return Err(RunError::SocketsType(value.get_type()));
+    };
+    let mut patterns = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(text) = item.unpack_str() else {
+            return Err(RunError::SocketsElement {
+                position: index.saturating_add(1),
+                kind: item.get_type(),
+            });
+        };
+        patterns.push(SocketPattern::parse(text)?);
+    }
+    Ok(SocketsPolicy::Patterns(patterns))
+}
+
+/// The fewest characters, Unicode scalar values after trimming white space, that
+/// `run(inline_shell_reason=...)` accepts.
+const MIN_INLINE_SHELL_REASON: usize = 20;
+
+/// The reason that `run()`'s `inline_shell_reason` argument gives, trimmed.
+///
+/// # Errors
+///
+/// Returns [`RunError::InlineShellReasonTooShort`] for a reason shorter than
+/// [`MIN_INLINE_SHELL_REASON`] characters after trimming.
+fn inline_shell_reason_text(reason: &str) -> Result<String, RunError> {
+    let trimmed = reason.trim();
+    let length = trimmed.chars().count();
+    if length < MIN_INLINE_SHELL_REASON {
+        return Err(RunError::InlineShellReasonTooShort(length));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Errors that `run()`, the `env` and `fs` functions, and module loading raise
 /// inside Starlark.
 #[derive(Debug, thiserror::Error)]
@@ -694,6 +753,20 @@ enum RunError {
     /// A `network` rule is invalid.
     #[error("run(): {0}")]
     NetworkRule(#[from] RuleError),
+    /// `sockets` was neither a boolean nor a list or tuple.
+    #[error("run(): sockets must be True, False, or a list or tuple of patterns, not {0}")]
+    SocketsType(&'static str),
+    /// An element of a `sockets` list or tuple was not a string.
+    #[error("run(): sockets pattern {position} is of type {kind}, not a string")]
+    SocketsElement {
+        /// The element's position, from 1.
+        position: usize,
+        /// The element's type, as Starlark's `type()` names it.
+        kind: &'static str,
+    },
+    /// A `sockets` pattern is invalid.
+    #[error("run(): {0}")]
+    SocketsPattern(#[from] SocketPatternError),
     /// `interactive=True` in a task that is not marked `interactive=true`.
     #[error(
         "run(): interactive=True is allowed only in a task marked `interactive=true`, and the \
@@ -706,6 +779,22 @@ enum RunError {
          the terminal"
     )]
     InteractiveStdin,
+    /// `inline_shell_reason` was shorter than [`MIN_INLINE_SHELL_REASON`]
+    /// characters after trimming.
+    #[error(
+        "run(): inline_shell_reason must be at least {min} characters long after trimming white \
+         space, and it has {0}",
+        min = MIN_INLINE_SHELL_REASON
+    )]
+    InlineShellReasonTooShort(usize),
+    /// A shell runs an inline script, and the call gave no `inline_shell_reason`.
+    #[error(
+        "run(): this call runs {0} and gives no inline_shell_reason. {advice} {url}. {reason}",
+        advice = shell::INLINE_SHELL_ADVICE,
+        url = shell::INLINE_SHELL_URL,
+        reason = shell::INLINE_SHELL_REASON_ADVICE
+    )]
+    InlineShell(InlineShell),
     /// The executor could not run the step.
     #[error("run(): {0}")]
     Step(#[from] StepError),
@@ -771,6 +860,26 @@ enum RunError {
     /// because a result exists only while its program runs.
     #[error("a fetch() result exists only while its program runs, so it cannot be stored")]
     FetchResultNotStored,
+    /// `fs.file()` was not given exactly one argument.
+    #[error("fs.file() takes one path, not {0} arguments")]
+    FileArguments(usize),
+    /// A path-taking parameter was given neither a string nor a `file`.
+    #[error("{call}: {parameter} must be a string or a file, not {kind}")]
+    PathType {
+        /// The function, such as `fs.read()`.
+        call: &'static str,
+        /// The parameter, such as `path`.
+        parameter: &'static str,
+        /// The Starlark type of the value given.
+        kind: String,
+    },
+    /// A `file` value was to be stored as a frozen value, which never happens,
+    /// because a `file` exists only while its program runs.
+    #[error("a file value exists only while its program runs, so it cannot be stored")]
+    FileNotStored,
+    /// `stdin` was given a value that is no string, bytes or `file`.
+    #[error("run(): stdin must be a string, bytes or a file, not {0}")]
+    StdinType(String),
 }
 
 /// The state of the task whose program is being evaluated, reached by `run()`
@@ -1739,6 +1848,162 @@ impl<'v> StarlarkValue<'v> for FetchResult {
     }
 }
 
+/// The value `fs.file()` returns, of the Starlark type `file`: a path relative to
+/// the task directory, as written. Creating one records no access, and the path
+/// need not exist.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, ProvidesStaticType, Allocative)]
+struct FileValue {
+    /// The path, as the program wrote it.
+    path: String,
+}
+
+/// `str()` gives the path.
+impl fmt::Display for FileValue {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str(&self.path)
+    }
+}
+
+impl<'v> AllocValue<'v> for FileValue {
+    fn alloc_value(
+        self,
+        heap: Heap<'v>,
+    ) -> Value<'v> {
+        heap.alloc_simple(self)
+    }
+}
+
+/// The JSON encoding of `json.encode` and `fs.write_json`: the path, a string.
+impl serde::Serialize for FileValue {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.path)
+    }
+}
+
+/// A `file` exists only while its program runs and is never stored as a frozen
+/// value, so this storage, which is not JSON, refuses it.
+impl StarlarkSerialize for FileValue {
+    fn starlark_serialize(
+        &self,
+        _ctx: &mut dyn StarlarkSerializeContext,
+    ) -> starlark::Result<()> {
+        Err(starlark::Error::new_other(RunError::FileNotStored))
+    }
+}
+
+/// A `file` is never stored, so it is never read back from storage either.
+impl StarlarkDeserialize for FileValue {
+    fn starlark_deserialize(
+        _ctx: &mut dyn StarlarkDeserializeContext<'_>
+    ) -> starlark::Result<Self> {
+        Err(starlark::Error::new_other(RunError::FileNotStored))
+    }
+}
+
+#[starlark_value(type = "file")]
+impl<'v> StarlarkValue<'v> for FileValue {
+    fn collect_repr(
+        &self,
+        collector: &mut String,
+    ) {
+        collector.push_str("fs.file(");
+        collector.push_str(&StarlarkStr::repr(&self.path));
+        collector.push(')');
+    }
+
+    fn collect_str(
+        &self,
+        collector: &mut String,
+    ) {
+        collector.push_str(&self.path);
+    }
+
+    fn get_attr(
+        &self,
+        attribute: &str,
+        heap: Heap<'v>,
+    ) -> Option<Value<'v>> {
+        (attribute == "path").then(|| heap.alloc(self.path.as_str()))
+    }
+
+    fn has_attr(
+        &self,
+        attribute: &str,
+        _heap: Heap<'v>,
+    ) -> bool {
+        attribute == "path"
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        vec!["path".to_owned()]
+    }
+
+    fn equals(
+        &self,
+        other: Value<'v>,
+    ) -> starlark::Result<bool> {
+        Ok(other
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other))
+    }
+
+    fn write_hash(
+        &self,
+        hasher: &mut StarlarkHasher,
+    ) -> starlark::Result<()> {
+        std::hash::Hash::hash(&self.path, hasher);
+        Ok(())
+    }
+}
+
+/// The path that `value` gives to the parameter `parameter` of `call`: a string as
+/// it is, or the path of a `file`, so that a `file` behaves exactly as its path
+/// string does. Any other value is an error that names `call`.
+fn path_value<'v>(
+    call: &'static str,
+    parameter: &'static str,
+    value: Value<'v>,
+) -> starlark::Result<&'v str> {
+    if let Some(path) = value.unpack_str() {
+        return Ok(path);
+    }
+    if let Some(file) = value.downcast_ref::<FileValue>() {
+        return Ok(file.path.as_str());
+    }
+    Err(starlark::Error::new_other(RunError::PathType {
+        call,
+        parameter,
+        kind: value.get_type().to_owned(),
+    }))
+}
+
+/// The `stdin` that `value` gives to `run()`: a string as text, bytes unchanged,
+/// or a `file` resolved against the task directory `dir`. Any other value is an
+/// error that names the accepted kinds.
+fn step_stdin(
+    value: Value<'_>,
+    dir: &AbsolutePath,
+) -> starlark::Result<StepStdin> {
+    if let Some(text) = value.unpack_str() {
+        return Ok(StepStdin::Text(text.to_owned()));
+    }
+    if let Some(bytes) = value.downcast_ref::<StarlarkBytes>() {
+        return Ok(StepStdin::Bytes(bytes.as_bytes().to_vec()));
+    }
+    if let Some(file) = value.downcast_ref::<FileValue>() {
+        return Ok(StepStdin::File(dir.join(&file.path)));
+    }
+    Err(starlark::Error::new_other(RunError::StdinType(
+        value.get_type().to_owned(),
+    )))
+}
+
 /// Check that `name` and `value` can be a variable of an environment: a name that
 /// is not empty and holds no `=`, and neither holding a NUL character.
 fn check_variable(
@@ -1956,6 +2221,12 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     /// With `interactive = True`, allowed only in a task marked `interactive=true`,
     /// the command gets the terminal, and nothing of its output is captured. Every
     /// command of a task marked `interactive=true` is untraced and never cached.
+    /// `stdin` is text, bytes, or a `file` that kizz opens as the command's
+    /// standard input and records as an input that the command read.
+    /// `inline_shell_reason` says why a shell runs an inline script; it is at
+    /// least 20 characters after trimming, stored with the step, and not part of
+    /// the step key. A shell given an inline script without it fails the task
+    /// before anything runs; on any other call it is accepted and not stored.
     #[expect(
         clippy::too_many_arguments,
         reason = "run() takes every parameter that \"Running commands\" lists, as Starlark \
@@ -1963,17 +2234,18 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     )]
     fn run<'v>(
         #[starlark(args)] argv: UnpackTuple<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] stdin: NoneOr<&str>,
+        #[starlark(require = named, default = NoneOr::None)] stdin: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] env: NoneOr<
             UnpackDictEntries<&str, NoneOr<&str>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] cwd: NoneOr<&str>,
+        #[starlark(require = named, default = NoneOr::None)] cwd: NoneOr<Value<'v>>,
         #[starlark(require = named, default = "split")] capture: &str,
         #[starlark(require = named, default = false)] stream: bool,
         #[starlark(require = named, default = false)] interactive: bool,
         #[starlark(require = named, default = false)] always: bool,
         #[starlark(require = named, default = false)] untraced: bool,
         #[starlark(require = named)] network: Option<Value<'v>>,
+        #[starlark(require = named)] sockets: Option<Value<'v>>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         ignore: UnpackListOrTuple<String>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
@@ -1982,6 +2254,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         machine: UnpackListOrTuple<String>,
         #[starlark(require = named, default = NoneOr::None)] expect: NoneOr<UnpackListOrTuple<i32>>,
+        #[starlark(require = named, default = NoneOr::None)] inline_shell_reason: NoneOr<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let Some(state) = eval
@@ -2001,6 +2274,14 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             }
         }
         let argv = expand_arguments(&argv.items).map_err(starlark::Error::new_other)?;
+        let cwd = match cwd {
+            NoneOr::None => None,
+            NoneOr::Other(cwd) => Some(path_value("run()", "cwd", cwd)?),
+        };
+        let stdin = match stdin {
+            NoneOr::None => StepStdin::None,
+            NoneOr::Other(value) => step_stdin(value, &state.task.dir)?,
+        };
         if argv.is_empty() {
             return Err(starlark::Error::new_other(RunError::NoProgram));
         }
@@ -2025,6 +2306,21 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         machine.sort();
         machine.dedup();
         let network = network_policy(network).map_err(starlark::Error::new_other)?;
+        let sockets = sockets_policy(sockets).map_err(starlark::Error::new_other)?;
+        let inline_shell_reason = inline_shell_reason
+            .into_option()
+            .map(inline_shell_reason_text)
+            .transpose()
+            .map_err(starlark::Error::new_other)?;
+        // The inline-shell check (Q18, Q19): a shell given an inline script needs a
+        // reason; a reason on any other call is accepted and not kept.
+        let inline_shell_reason = match shell::inline_shell(&argv, &stdin) {
+            Some(found) if inline_shell_reason.is_none() => {
+                return Err(starlark::Error::new_other(RunError::InlineShell(found)));
+            },
+            Some(_) => inline_shell_reason,
+            None => None,
+        };
         let mut step_env = cells::cloned(&state.env);
         if let NoneOr::Other(entries) = env {
             for (name, value) in entries.entries {
@@ -2040,11 +2336,9 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         }
         let step = StepSpec {
             argv,
-            stdin: stdin.into_option().map(str::to_owned),
+            stdin,
             env: step_env,
-            cwd: cwd
-                .into_option()
-                .map_or_else(|| state.task.dir.clone(), |cwd| state.task.dir.join(cwd)),
+            cwd: cwd.map_or_else(|| state.task.dir.clone(), |cwd| state.task.dir.join(cwd)),
             capture,
             stream,
             always,
@@ -2053,11 +2347,13 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
             untraced: untraced || state.task.interactive,
             interactive,
             network,
+            sockets,
             ignore: ignore.items,
             track: track.items,
             timestamps,
             machine,
             expect: expect.into_option().map(|codes| codes.items),
+            inline_shell_reason,
         };
         let position = state.started.get();
         state.started.set(position.saturating_add(1));
@@ -2118,7 +2414,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
     )]
     fn fetch<'v>(
         url: &str,
-        to: &str,
+        to: Value<'v>,
         #[starlark(require = named)] ttl: Option<Value<'v>>,
         #[starlark(require = named, default = "fail")] on_failure: &str,
         #[starlark(require = named, default = NoneOr::None)] sha256: NoneOr<&str>,
@@ -2127,6 +2423,7 @@ fn kizz_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] vendor: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let to = path_value("fetch()", "to", to)?;
         let started = Instant::now();
         let fetched = fetch_file(eval, url, to, FetchArguments {
             ttl,
@@ -2160,16 +2457,37 @@ enum ResultOutput {
     },
 }
 
+/// The captured output of a `run()` result as the raw bytes, in the shape of its
+/// capture mode, for the attributes `stdout_bytes` and `stderr_bytes` or
+/// `output_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Allocative)]
+enum ResultBytes {
+    /// With `capture = "split"`: standard output and standard error apart.
+    Split {
+        /// Standard output.
+        stdout: Vec<u8>,
+        /// Standard error.
+        stderr: Vec<u8>,
+    },
+    /// With `capture = "merged"`: both streams in the order they were written.
+    Merged {
+        /// Both streams.
+        output: Vec<u8>,
+    },
+}
+
 /// The value `run()` returns, of the Starlark type `run_result`: the attributes
 /// `rc`, `signal`, `stdout` and `stderr` or `output` for the capture mode, and
 /// `cached`, with the values a struct of them had, so `dir()`, `hasattr` and
-/// `getattr` work as for that struct.
+/// `getattr` work as for that struct, and besides them the raw captured bytes as
+/// `stdout_bytes` and `stderr_bytes` or `output_bytes`, which `str()`, equality
+/// and the JSON encoding leave out.
 ///
 /// The value notes when the program checks it: reads `rc` or `signal`, as an
 /// attribute or with `getattr`, or encodes the value with `json.encode` or
 /// `fs.write_json`, also inside an encoded list or dict ("Exit codes and
-/// failure"); `hasattr`, `dir()`, printing the value, and reading the output or
-/// `cached` do not.
+/// failure"); `hasattr`, `dir()`, printing the value, and reading the output,
+/// as text or as bytes, or `cached` do not.
 #[derive(Debug, ProvidesStaticType, Allocative)]
 struct RunResult {
     /// The exit code, or `None` when a signal killed the command.
@@ -2178,6 +2496,8 @@ struct RunResult {
     signal: Option<i32>,
     /// The captured output.
     output: ResultOutput,
+    /// The captured output as the raw bytes.
+    bytes: ResultBytes,
     /// Whether the result came from the cache.
     cached: bool,
     /// Set once the program reads `rc` or `signal` or encodes the value; shared with
@@ -2205,6 +2525,19 @@ impl RunResult {
                     }
                 },
             },
+            bytes: match &outcome.output {
+                CapturedOutput::Split { stdout, stderr } => {
+                    ResultBytes::Split {
+                        stdout: stdout.clone(),
+                        stderr: stderr.clone(),
+                    }
+                },
+                CapturedOutput::Merged { output } => {
+                    ResultBytes::Merged {
+                        output: output.clone(),
+                    }
+                },
+            },
             cached: outcome.cached,
             checked: Arc::new(AtomicBool::new(false)),
         }
@@ -2220,36 +2553,64 @@ impl RunResult {
         }
     }
 
+    /// The names of the attributes of the raw output for the capture mode:
+    /// [`SPLIT_RESULT_BYTES_ATTRIBUTES`] or [`MERGED_RESULT_BYTES_ATTRIBUTES`].
+    /// They follow [`Self::attributes`] in `dir()` and are not in the JSON encoding.
+    const fn bytes_attributes(&self) -> &'static [&'static str] {
+        match self.output {
+            ResultOutput::Split { .. } => SPLIT_RESULT_BYTES_ATTRIBUTES,
+            ResultOutput::Merged { .. } => MERGED_RESULT_BYTES_ATTRIBUTES,
+        }
+    }
+
+    /// Whether the result has the attribute `name` in its capture mode.
+    fn has(
+        &self,
+        name: &str,
+    ) -> bool {
+        self.attributes().contains(&name) || self.bytes_attributes().contains(&name)
+    }
+
     /// The value of the attribute `name`, or `None` for a name that
-    /// [`Self::attributes`] lacks: the constants decide which attributes a result
-    /// has, for `get_attr` and for the JSON encoding alike. Reading `rc` or `signal`
-    /// checks the result.
+    /// [`Self::attributes`] and [`Self::bytes_attributes`] lack: the constants
+    /// decide which attributes a result has, for `get_attr` and for the JSON
+    /// encoding alike. Reading `rc` or `signal` checks the result.
     fn attribute(
         &self,
         name: &str,
     ) -> Option<AttributeValue<'_>> {
-        if !self.attributes().contains(&name) {
+        if !self.has(name) {
             return None;
         }
-        match (name, &self.output) {
-            ("rc", _) => {
+        match (name, &self.output, &self.bytes) {
+            ("rc", ..) => {
                 self.checked.store(true, Ordering::Relaxed);
                 Some(AttributeValue::Int(self.rc))
             },
-            ("signal", _) => {
+            ("signal", ..) => {
                 self.checked.store(true, Ordering::Relaxed);
                 Some(AttributeValue::Int(self.signal))
             },
-            ("stdout", ResultOutput::Split { stdout, .. }) => Some(AttributeValue::Text(stdout)),
-            ("stderr", ResultOutput::Split { stderr, .. }) => Some(AttributeValue::Text(stderr)),
-            ("output", ResultOutput::Merged { output }) => Some(AttributeValue::Text(output)),
-            ("cached", _) => Some(AttributeValue::Bool(self.cached)),
+            ("stdout", ResultOutput::Split { stdout, .. }, _) => Some(AttributeValue::Text(stdout)),
+            ("stderr", ResultOutput::Split { stderr, .. }, _) => Some(AttributeValue::Text(stderr)),
+            ("output", ResultOutput::Merged { output }, _) => Some(AttributeValue::Text(output)),
+            ("stdout_bytes", _, ResultBytes::Split { stdout, .. }) => {
+                Some(AttributeValue::Bytes(stdout))
+            },
+            ("stderr_bytes", _, ResultBytes::Split { stderr, .. }) => {
+                Some(AttributeValue::Bytes(stderr))
+            },
+            ("output_bytes", _, ResultBytes::Merged { output }) => {
+                Some(AttributeValue::Bytes(output))
+            },
+            ("cached", ..) => Some(AttributeValue::Bool(self.cached)),
             _ => None,
         }
     }
 
     /// Whether `other` has the same exit status, output and `cached`, whether or
-    /// not either was checked.
+    /// not either was checked. The text of the output decides; the raw bytes are
+    /// not compared.
     fn same_values(
         &self,
         other: &Self,
@@ -2303,6 +2664,8 @@ enum AttributeValue<'a> {
     Int(Option<i32>),
     /// A string, such as `stdout`.
     Text(&'a str),
+    /// Bytes, such as `stdout_bytes`.
+    Bytes(&'a [u8]),
     /// A boolean, such as `cached`.
     Bool(bool),
 }
@@ -2327,7 +2690,7 @@ impl serde::Serialize for RunResult {
                 Some(AttributeValue::Int(value)) => map.serialize_entry(name, &value)?,
                 Some(AttributeValue::Text(value)) => map.serialize_entry(name, value)?,
                 Some(AttributeValue::Bool(value)) => map.serialize_entry(name, &value)?,
-                None => {
+                Some(AttributeValue::Bytes(_)) | None => {
                     return Err(S::Error::custom(format!(
                         "the run() result has no value for its attribute {name}"
                     )));
@@ -2371,6 +2734,7 @@ impl<'v> StarlarkValue<'v> for RunResult {
                     value.map_or_else(Value::new_none, |value| heap.alloc(value))
                 },
                 AttributeValue::Text(value) => heap.alloc(value),
+                AttributeValue::Bytes(value) => heap.alloc(value),
                 AttributeValue::Bool(value) => Value::new_bool(value),
             }
         })
@@ -2381,12 +2745,13 @@ impl<'v> StarlarkValue<'v> for RunResult {
         attribute: &str,
         _heap: Heap<'v>,
     ) -> bool {
-        self.attributes().contains(&attribute)
+        self.has(attribute)
     }
 
     fn dir_attr(&self) -> Vec<String> {
         self.attributes()
             .iter()
+            .chain(self.bytes_attributes())
             .map(|&name| name.to_owned())
             .collect()
     }
@@ -2444,12 +2809,13 @@ fn env_functions(builder: &mut GlobalsBuilder) {
     /// recorded as a dependency of the task; with `required = False`, a missing
     /// file means only the defaults apply.
     fn load_file<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         #[starlark(default = UnpackDictEntries::default())] defaults: UnpackDictEntries<&str, &str>,
         #[starlark(default = true)] required: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let call = "env.load_file()";
+        let path = path_value(call, "path", path)?;
         let vars = with_task(eval, call, |state| {
             let mut vars = BTreeMap::new();
             for (name, value) in defaults.entries {
@@ -2480,9 +2846,10 @@ fn env_functions(builder: &mut GlobalsBuilder) {
     /// Read the dotenv file at `path` into a dict, without changing the task
     /// environment.
     fn read<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let path = path_value("env.read()", "path", path)?;
         let vars = with_files(eval, "env.read()", |files| {
             require_dotenv(files, "env.read()", path)
         })?;
@@ -2575,10 +2942,11 @@ fn env_functions(builder: &mut GlobalsBuilder) {
 fn fs_functions(builder: &mut GlobalsBuilder) {
     /// The text of the file at `path`, with bytes that are not valid UTF-8
     /// replaced.
-    fn read(
-        #[starlark(require = pos)] path: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+    fn read<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<String> {
+        let path = path_value("fs.read()", "path", path)?;
         with_files(eval, "fs.read()", |files| {
             files.read_text(path).map_err(|error| {
                 RunError::File {
@@ -2591,11 +2959,12 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
 
     /// Write `text` to the file at `path`, creating parent directories, unless the
     /// file already holds exactly `text`.
-    fn write(
-        #[starlark(require = pos)] path: &str,
+    fn write<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
         #[starlark(require = pos)] text: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
+        let path = path_value("fs.write()", "path", path)?;
         with_files(eval, "fs.write()", |files| {
             files
                 .write_bytes(path, text.as_bytes())
@@ -2611,9 +2980,10 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
 
     /// The JSON value in the file at `path`, as a Starlark value.
     fn read_json<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let path = path_value("fs.read_json()", "path", path)?;
         let value = with_files(eval, "fs.read_json()", |files| {
             files.read_json(path).map_err(|error| {
                 RunError::File {
@@ -2629,11 +2999,12 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
     /// `indent` spaces per level, and a trailing newline, unless the file already
     /// holds exactly that text.
     fn write_json<'v>(
-        #[starlark(require = pos)] path: &str,
+        #[starlark(require = pos)] path: Value<'v>,
         #[starlark(require = pos)] value: Value<'v>,
         #[starlark(default = 2)] indent: i32,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
+        let path = path_value("fs.write_json()", "path", path)?;
         let indent = usize::try_from(indent)
             .map_err(|_| starlark::Error::new_other(RunError::Indent(indent)))?;
         let json = value
@@ -2653,18 +3024,30 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
     }
 
     /// Whether `path` exists, following symbolic links.
-    fn exists(
-        #[starlark(require = pos)] path: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+    fn exists<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<bool> {
+        let path = path_value("fs.exists()", "path", path)?;
         with_files(eval, "fs.exists()", |files| Ok(files.exists(path)))
     }
 
+    /// Whether `path`, following symbolic links, is a regular file that may be
+    /// executed.
+    fn executable<'v>(
+        #[starlark(require = pos)] path: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<bool> {
+        let path = path_value("fs.executable()", "path", path)?;
+        with_files(eval, "fs.executable()", |files| Ok(files.executable(path)))
+    }
+
     /// The names of the entries of the directory at `path`, sorted.
-    fn list(
-        #[starlark(require = pos, default = ".")] path: &str,
-        eval: &mut Evaluator<'_, '_, '_>,
+    fn list<'v>(
+        #[starlark(require = pos)] path: Option<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Vec<String>> {
+        let path = path.map_or(Ok("."), |path| path_value("fs.list()", "path", path))?;
         with_files(eval, "fs.list()", |files| {
             files.list(path).map_err(|error| {
                 RunError::File {
@@ -2688,6 +3071,23 @@ fn fs_functions(builder: &mut GlobalsBuilder) {
                 }
             })
         })
+    }
+
+    /// A `file` value for `path`, a string or a `file`, relative to the task
+    /// directory. It records no access, and the path need not exist.
+    fn file<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let [path] = args.items.as_slice() else {
+            return Err(starlark::Error::new_other(RunError::FileArguments(
+                args.items.len(),
+            )));
+        };
+        let path = path_value("fs.file()", "path", *path)?;
+        Ok(eval.heap().alloc(FileValue {
+            path: path.to_owned(),
+        }))
     }
 }
 
@@ -2761,6 +3161,16 @@ pub const SPLIT_RESULT_ATTRIBUTES: &[&str] = &["rc", "signal", "stdout", "stderr
 /// The attributes of a `run()` result with `capture = "merged"`, in the order the
 /// struct that `run()` returned before had them.
 pub const MERGED_RESULT_ATTRIBUTES: &[&str] = &["rc", "signal", "output", "cached"];
+
+/// The attributes of a `run()` result with `capture = "split"` that hold the raw
+/// captured bytes; they follow [`SPLIT_RESULT_ATTRIBUTES`] in `dir()` and are not
+/// in the JSON encoding.
+pub const SPLIT_RESULT_BYTES_ATTRIBUTES: &[&str] = &["stdout_bytes", "stderr_bytes"];
+
+/// The attributes of a `run()` result with `capture = "merged"` that hold the raw
+/// captured bytes; they follow [`MERGED_RESULT_ATTRIBUTES`] in `dir()` and are not
+/// in the JSON encoding.
+pub const MERGED_RESULT_BYTES_ATTRIBUTES: &[&str] = &["output_bytes"];
 
 /// What a name that task programs use is, which decides how documentation writes
 /// it: a function with `()`, such as `run()`, and a module or a value without, such
@@ -2890,6 +3300,8 @@ pub fn program_names() -> ProgramNames {
     for attribute in SPLIT_RESULT_ATTRIBUTES
         .iter()
         .chain(MERGED_RESULT_ATTRIBUTES)
+        .chain(SPLIT_RESULT_BYTES_ATTRIBUTES)
+        .chain(MERGED_RESULT_BYTES_ATTRIBUTES)
     {
         if !names
             .result_attributes
@@ -4252,8 +4664,9 @@ mod names_tests {
     use starlark::values::{Heap, StarlarkValue as _};
 
     use super::{
-        MERGED_RESULT_ATTRIBUTES, PrintSink, ProgramName, ProgramNames, RunResult,
-        SPLIT_RESULT_ATTRIBUTES, TaskInfo, TaskProgram, program_names,
+        MERGED_RESULT_ATTRIBUTES, MERGED_RESULT_BYTES_ATTRIBUTES, PrintSink, ProgramName,
+        ProgramNames, RunResult, SPLIT_RESULT_ATTRIBUTES, SPLIT_RESULT_BYTES_ATTRIBUTES, TaskInfo,
+        TaskProgram, program_names,
     };
     use crate::step::{StepError, StepExecutor, StepOutcome, StepSpec};
 
@@ -4364,8 +4777,8 @@ mod names_tests {
             members_of(&names, "fs"),
             members_of(&names, "json"),
             members_of(&names, "task"),
-            sorted(SPLIT_RESULT_ATTRIBUTES),
-            sorted(MERGED_RESULT_ATTRIBUTES),
+            sorted(&[SPLIT_RESULT_ATTRIBUTES, SPLIT_RESULT_BYTES_ATTRIBUTES].concat()),
+            sorted(&[MERGED_RESULT_ATTRIBUTES, MERGED_RESULT_BYTES_ATTRIBUTES].concat()),
         ]);
         let globals: Vec<String> = names.globals.iter().map(ProgramName::written).collect();
         assert_eq!(globals, [
@@ -4381,6 +4794,7 @@ mod names_tests {
         let members: Vec<String> = names.members.iter().map(ProgramName::written).collect();
         assert!(members.contains(&"env.inherit()".to_owned()), "{members:?}");
         assert!(members.contains(&"task.args".to_owned()), "{members:?}");
+        assert!(members.contains(&"fs.file()".to_owned()), "{members:?}");
         assert_eq!(names.run_parameters, [
             "argv",
             "stdin",
@@ -4392,14 +4806,24 @@ mod names_tests {
             "always",
             "untraced",
             "network",
+            "sockets",
             "ignore",
             "track",
             "timestamps",
             "machine",
             "expect",
+            "inline_shell_reason",
         ]);
         assert_eq!(names.result_attributes, [
-            "rc", "signal", "stdout", "stderr", "cached", "output"
+            "rc",
+            "signal",
+            "stdout",
+            "stderr",
+            "cached",
+            "output",
+            "stdout_bytes",
+            "stderr_bytes",
+            "output_bytes",
         ]);
         assert_eq!(names.fetch_parameters, [
             "url",
@@ -4457,8 +4881,10 @@ mod names_tests {
 
     /// The attribute constants decide which attributes a `run()` result has: in
     /// each capture mode, `get_attr` and `has_attr` answer every name of the mode's
-    /// constant and no other, the other mode's names and unknown names included, and
-    /// the JSON encoding writes exactly the constant's names, in its order.
+    /// constants, the text ones and the bytes ones, and no other, the other mode's
+    /// names and unknown names included; `dir()` lists the text names, then the
+    /// bytes names; and the JSON encoding writes exactly the text constant's names,
+    /// in its order.
     #[test]
     fn the_attribute_constants_decide_what_a_result_has() {
         let modes = [
@@ -4468,21 +4894,25 @@ mod names_tests {
                     stderr: b"err".to_vec(),
                 },
                 SPLIT_RESULT_ATTRIBUTES,
+                SPLIT_RESULT_BYTES_ATTRIBUTES,
             ),
             (
                 CapturedOutput::Merged {
                     output: b"both".to_vec(),
                 },
                 MERGED_RESULT_ATTRIBUTES,
+                MERGED_RESULT_BYTES_ATTRIBUTES,
             ),
         ];
         let mut names: Vec<&str> = SPLIT_RESULT_ATTRIBUTES
             .iter()
             .chain(MERGED_RESULT_ATTRIBUTES)
+            .chain(SPLIT_RESULT_BYTES_ATTRIBUTES)
+            .chain(MERGED_RESULT_BYTES_ATTRIBUTES)
             .copied()
             .collect();
-        names.extend(["duration", "checked", "RC", ""]);
-        for (output, attributes) in modes {
+        names.extend(["duration", "checked", "RC", "", "bytes", "stdout_text"]);
+        for (output, attributes, bytes_attributes) in modes {
             let result = RunResult::new(&StepOutcome {
                 termination: Termination::Exited(3),
                 output,
@@ -4490,7 +4920,7 @@ mod names_tests {
             });
             Heap::temp(|heap| {
                 for &name in &names {
-                    let listed = attributes.contains(&name);
+                    let listed = attributes.contains(&name) || bytes_attributes.contains(&name);
                     assert_eq!(
                         result.get_attr(name, heap).is_some(),
                         listed,
@@ -4503,9 +4933,70 @@ mod names_tests {
                     );
                 }
             });
+            assert_eq!(result.dir_attr(), [attributes, bytes_attributes].concat());
             let encoded = serde_json::to_string(&result).unwrap();
             let keys: Keys = serde_json::from_str(&encoded).unwrap();
             assert_eq!(keys.keys, attributes, "{encoded}");
         }
+    }
+
+    /// Reading a bytes attribute gives the raw captured bytes, also when they are
+    /// not UTF-8, and does not check the result, while the text attribute, `str()`
+    /// and equality stay as they were.
+    #[test]
+    fn the_bytes_attributes_hold_the_raw_output_and_check_nothing() {
+        use std::sync::atomic::Ordering;
+
+        use starlark::values::{ValueLike as _, bytes::StarlarkBytes};
+
+        let raw = vec![0xFF, 0x00, b'a', 0xFE];
+        let split = RunResult::new(&StepOutcome {
+            termination: Termination::Exited(1),
+            output: CapturedOutput::Split {
+                stdout: raw.clone(),
+                stderr: vec![0xC3],
+            },
+            cached: false,
+        });
+        let merged = RunResult::new(&StepOutcome {
+            termination: Termination::Exited(1),
+            output: CapturedOutput::Merged {
+                output: raw.clone(),
+            },
+            cached: false,
+        });
+        Heap::temp(|heap| {
+            for (result, name, expected) in [
+                (&split, "stdout_bytes", raw.as_slice()),
+                (&split, "stderr_bytes", &[0xC3][..]),
+                (&merged, "output_bytes", raw.as_slice()),
+            ] {
+                let value = result.get_attr(name, heap).unwrap();
+                assert_eq!(value.get_type(), "bytes", "{name}");
+                assert_eq!(
+                    value.downcast_ref::<StarlarkBytes>().unwrap().as_bytes(),
+                    expected,
+                    "{name}"
+                );
+                assert!(!result.checked.load(Ordering::Relaxed), "{name}");
+            }
+        });
+        let invalid = char::REPLACEMENT_CHARACTER;
+        assert_eq!(
+            split.to_string(),
+            format!(
+                "run_result(rc=1, signal=None, stdout=\"{invalid}\\0a{invalid}\", \
+                 stderr=\"{invalid}\", cached=False)"
+            )
+        );
+        let other = RunResult::new(&StepOutcome {
+            termination: Termination::Exited(1),
+            output: CapturedOutput::Split {
+                stdout: vec![0xFE, 0x00, b'a', 0xFF],
+                stderr: vec![0xC4],
+            },
+            cached: false,
+        });
+        assert!(split.same_values(&other), "the text decides equality");
     }
 }

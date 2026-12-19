@@ -8,6 +8,7 @@
 //! its last restore, its runs and hits and its cumulative and average run time),
 //! each step's untracked `/proc` and `/sys` accesses, its connections to the
 //! network and to Unix sockets, each with the names that answered its address,
+//! the Unix sockets that its command was refused under its `sockets` policy,
 //! the names that its command looked up through its intercepted DNS, the system calls it
 //! made that the tracer does not know, the recorded machine state of the parts it names,
 //! or of every part with `--verbose`, and how many accesses it ignored; and each task's
@@ -29,9 +30,10 @@ use std::{
 };
 
 use kizz_store::{
-    AccessBits, BuildId, Connection, LookupsRecord, MachinePart, MachineStateRecord, NameLookup,
-    PathState, RecordedOutput, StepExit, StepKey, StepPosition, StepRecord, Store, StoreError,
-    TaskId, TaskLabel, TaskRecord, Verdict, path_prefix, time_text,
+    AccessBits, BuildId, Connection, LookupsRecord, MAX_REFUSED_SOCKETS, MachinePart,
+    MachineStateRecord, NameLookup, PathState, RecordedOutput, RefusedSocketsRecord, StepExit,
+    StepKey, StepPosition, StepRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Verdict,
+    path_prefix, time_text,
 };
 
 use crate::{
@@ -156,6 +158,10 @@ pub struct WhyStep {
     /// The connections that the step's command made to IPv4 or IPv6 addresses or to
     /// Unix sockets, sorted, as its record lists them.
     pub connections: Vec<Connection>,
+    /// The Unix sockets that the step's command was refused softly under its
+    /// `sockets` policy, as its record keeps them, or `None` when it was refused
+    /// none, the record predates them, or the step record is gone.
+    pub refused_sockets: Option<RefusedSocketsRecord>,
     /// The names that the step's command looked up through its intercepted DNS,
     /// as its record keeps them, or `None` when it looked nothing up, the record
     /// predates them, or the step record is gone.
@@ -178,6 +184,10 @@ pub struct WhyStep {
     /// it had the terminal, so no output of it is stored; false when the step
     /// record is gone.
     pub interactive: bool,
+    /// The reason that `run(inline_shell_reason=...)` gave, as the step record
+    /// keeps it, or `None` when it gave none, the record predates the field, or
+    /// the step record is gone.
+    pub inline_shell_reason: Option<String>,
     /// The step metadata of the step record, or `None` when it is gone.
     pub metadata: Option<StepMetadata>,
 }
@@ -568,6 +578,7 @@ fn step(
             ignored: 0,
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
+            refused_sockets: None,
             lookups: None,
             machine_names: Vec::new(),
             machine: MachineStateRecord::default(),
@@ -575,6 +586,7 @@ fn step(
             output: None,
             rewritten: Vec::new(),
             interactive: false,
+            inline_shell_reason: None,
             metadata: None,
         };
     };
@@ -596,21 +608,47 @@ fn step(
         ignored: record.ignored,
         unknown_system_calls: record.unknown_system_calls,
         connections: record.connections,
+        refused_sockets: record.refused_sockets,
         lookups: record.lookups,
         machine_names: record.spec.machine,
         machine: record.machine,
         exit: Some(record.exit),
         output: Some(record.output),
         interactive: record.spec.interactive,
+        inline_shell_reason: record.spec.inline_shell_reason,
     }
+}
+
+/// The first lines of a step in the report of `kizz why`: `step N:` with its
+/// command, then its `inline_shell_reason` when it gave one, how it ended and its
+/// metadata, each when the record holds it.
+fn step_head(step: &WhyStep) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  step {}: `{}`",
+        step.position.saturating_add(1),
+        step.command()
+    )];
+    lines.extend(
+        step.inline_shell_reason
+            .as_ref()
+            .map(|reason| format!("    inline shell reason: {reason}")),
+    );
+    lines.extend(step.exit.map(|exit| format!("    {}", exit_text(exit))));
+    lines.extend(
+        step.metadata
+            .map(|metadata| format!("    {}", metadata.text())),
+    );
+    lines
 }
 
 impl Render {
     /// The report of `kizz why` as text: each task with its targets, and each step
-    /// with its command, how it ended, its metadata on one line, its full reasons,
+    /// with its command, its `inline_shell_reason` when it gave one, how it ended,
+    /// its metadata on one line, its full reasons,
     /// its untracked `/proc` and `/sys` accesses, on a line of their own its
-    /// connections, or that it made none, the names that its command looked
-    /// up, or that it looked none up, and the system calls it made that the
+    /// connections, or that it made none, the Unix sockets that its command was
+    /// refused, when there are any, each with how to allow it, the names that its command
+    /// looked up, or that it looked none up, and the system calls it made that the
     /// tracer does not know, when there are
     /// any, the recorded machine state of each part it names, or with `--verbose` of
     /// every part, one line for each, how many accesses it ignored, and its stored
@@ -658,16 +696,7 @@ impl Render {
                 lines.push("  no commands ran".to_owned());
             }
             for step in &task.steps {
-                lines.push(format!(
-                    "  step {}: `{}`",
-                    step.position.saturating_add(1),
-                    step.command()
-                ));
-                lines.extend(step.exit.map(|exit| format!("    {}", exit_text(exit))));
-                lines.extend(
-                    step.metadata
-                        .map(|metadata| format!("    {}", metadata.text())),
-                );
+                lines.extend(step_head(step));
                 lines.extend(
                     self.verdict_detail(&step.verdict, &step.rewritten, None)
                         .into_iter()
@@ -677,6 +706,7 @@ impl Render {
                     self.untracked(&step.untracked)
                         .into_iter()
                         .chain(self.connections(&step.connections, step.lookups.as_ref()))
+                        .chain(self.refused_sockets(step.refused_sockets.as_ref()))
                         .chain(looked_up_lines(step.lookups.as_ref()))
                         .map(|line| format!("    {line}")),
                 );
@@ -717,6 +747,75 @@ impl Render {
                         .map(|line| format!("    {line}")),
                 );
             }
+        }
+        lines.push(String::new());
+        lines.join("\n")
+    }
+
+    /// The listing of `kizz why --inline-shell-reasons`: for the tasks of the
+    /// report, each step whose `run()` gave an `inline_shell_reason`, sorted by
+    /// `kizz.md` path, then by the task's line and the step number, as a line with
+    /// the task, its name, the step number and the command, such as
+    /// ``kizz.md:3 (Build), task `build`, step 2: `sh -c 'a | b'` ``, followed by
+    /// the indented line `reason: <text>`; or one line that says that no step gave
+    /// a reason, or that no build has recorded a task under the path.
+    #[must_use]
+    pub fn inline_shell_reasons(
+        &self,
+        report: &WhyReport,
+    ) -> String {
+        let path = match report.line {
+            Some(line) => format!("`{}:{line}`", self.path(&report.path)),
+            None => format!("`{}`", self.path(&report.path)),
+        };
+        if report.build.is_none() {
+            return format!("No build has recorded a task under {path}.\n");
+        }
+        let mut entries: Vec<(&WhyTask, &WhyStep, &str)> = report
+            .tasks
+            .iter()
+            .flat_map(|task| {
+                task.steps.iter().filter_map(move |step| {
+                    step.inline_shell_reason
+                        .as_deref()
+                        .map(|reason| (task, step, reason))
+                })
+            })
+            .collect();
+        entries.sort_by(|(a, a_step, _), (b, b_step, _)| {
+            (&a.id.file, a.record.line, a_step.position).cmp(&(
+                &b.id.file,
+                b.record.line,
+                b_step.position,
+            ))
+        });
+        if entries.is_empty() {
+            return format!(
+                "No step of the most recent build under {path} gave an inline shell reason.\n"
+            );
+        }
+        let steps = counted(
+            u64::try_from(entries.len()).unwrap_or(u64::MAX),
+            "step",
+            "steps",
+        );
+        let mut lines = vec![
+            format!("In the most recent build under {path}, {steps} gave an inline shell reason."),
+            String::new(),
+        ];
+        for (task, step, reason) in entries {
+            let name = task
+                .record
+                .name
+                .as_deref()
+                .map_or_else(String::new, |name| format!(", task `{name}`"));
+            lines.push(format!(
+                "{}{name}, step {}: `{}`",
+                self.task(&task.label()),
+                step.position.saturating_add(1),
+                step.command()
+            ));
+            lines.push(format!("  reason: {reason}"));
         }
         lines.push(String::new());
         lines.join("\n")
@@ -772,6 +871,63 @@ impl Render {
                 .collect(),
         };
         detail_lines(&detail, None)
+    }
+
+    /// The Unix sockets that a step's command was refused, when there are any:
+    /// the reason line `sockets refused` and each socket on its own line in the
+    /// form of the connections, with the hint `add it to sockets = [...] if the
+    /// command needs it`, which names the resolved path, the one that a pattern
+    /// must match, when the tracer resolved the socket to another path; then,
+    /// past [`MAX_REFUSED_SOCKETS`], a line with the count of the rest. Nothing
+    /// for a step that was refused none.
+    fn refused_sockets(
+        &self,
+        refused: Option<&RefusedSocketsRecord>,
+    ) -> Vec<String> {
+        let Some(refused) =
+            refused.filter(|refused| !refused.sockets.is_empty() || refused.omitted != 0)
+        else {
+            return Vec::new();
+        };
+        let mut entries: Vec<Entry> = refused
+            .sockets
+            .iter()
+            .map(|socket| {
+                let text = socket.text(|path| format!("`{}`", self.path(path)));
+                let what = match socket {
+                    Connection::UnixPath {
+                        resolved: Some(resolved),
+                        ..
+                    } => format!("`{}`", resolved.display()),
+                    Connection::UnixPath { resolved: None, .. }
+                    | Connection::UnixAbstract { .. }
+                    | Connection::Ipv4 { .. }
+                    | Connection::Ipv6 { .. } => "it".to_owned(),
+                };
+                Entry::noted(
+                    text,
+                    format!("add {what} to sockets = [...] if the command needs it"),
+                )
+            })
+            .collect();
+        if refused.omitted != 0 {
+            let sockets = if refused.omitted == 1 {
+                "socket"
+            } else {
+                "sockets"
+            };
+            entries.push(Entry::plain(format!(
+                "+{} more {sockets} refused past the first {MAX_REFUSED_SOCKETS}",
+                refused.omitted
+            )));
+        }
+        detail_lines(
+            &Detail {
+                reason: "sockets refused".to_owned(),
+                entries,
+            },
+            None,
+        )
     }
 
     /// The untracked `/proc` and `/sys` accesses of a step: `none`, or the reason

@@ -47,8 +47,8 @@
 //! With `--verbose`, every warning of the kind follows its line whole, indented by
 //! two spaces. No warning is repeated after the build.
 //!
-//! The kinds, in order: unchecked non-zero exits; network or socket connections;
-//! steps with DNS lookups refused, under `network = False`;
+//! The kinds, in order: unchecked non-zero exits; steps with DNS lookups refused,
+//! under `network = False`;
 //! self-inflicted reruns, steps that re-ran in consecutive builds for the same
 //! self-inflicted reason; commands traced incompletely, such as by a system call
 //! that kizz cannot trace; files changed by something else during a run, after the
@@ -59,11 +59,9 @@
 //! gave no answer, and the other notices of fetches and remote `load()`s (a
 //! destination used unverified offline, a mirror file overwritten, a vendored file
 //! that does not match, a fragment option that took its built-in default); and
-//! remote modules whose content changed since the previous build. A connection
-//! warning, once per step and build, names each address or socket, says that kizz
-//! cannot see what came back and that the result is still cached, and that
-//! `network = True` acknowledges it. A command that rewrote its own input gets no
-//! warning, because its reason says so, and a cache hit warns about none of these.
+//! remote modules whose content changed since the previous build. A command that
+//! rewrote its own input gets no warning, because its reason says so, and a cache
+//! hit warns about none of these.
 //! A refused lookups warning, once per step and build, names the command and each
 //! name it looked up, and says that its result is still cached; a refused
 //! unlisted name under a list of rules gives no warning.
@@ -170,10 +168,10 @@ use std::{
 use kizz_core::{
     BuildEvents, BuildOutcome, BuildReport, ChangingInput, Detail, Engine, Entry, FailedTask,
     FileReason, Found, LoadError, LoadNotice, PRELOAD_FILE_NAME, Pass, PrintSink, ProgramWrite,
-    Project, Render, RunReport, StepConnections, StepDecision, StepError, StepLookupsRefused,
-    StepOutcome, TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls,
-    Unsettled, Warning, WorkerPool, build_scoped, cache_knowledge, detail_lines, identities, load,
-    order_to_write, preload,
+    Project, Render, RunReport, StepDecision, StepError, StepLookupsRefused, StepOutcome,
+    TargetExpr, TaskFailure, TaskInfo, TaskResult, UncheckedStep, UnknownCalls, Unsettled, Warning,
+    WorkerPool, build_scoped, cache_knowledge, detail_lines, identities, load, order_to_write,
+    preload,
     progress::{self, BuildCounts, LineKind},
     records::{self, BuildFacts, Record, WarningGroup},
     task_id, task_label,
@@ -540,8 +538,7 @@ fn build_selected(
     .with_cache_unknown_system_calls(options.engine.cache_unknown_syscalls)
     .with_fail_unchecked(options.engine.fail_unchecked)
     .with_offline(options.engine.offline)
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
-    .with_refused_sockets(crate::environment::refused_sockets_from_environment());
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let engine = with_resolver_set(engine, &*resolvers);
     let output = Output::new(
         Render {
@@ -849,8 +846,6 @@ fn pass_line(
 pub(crate) enum WarningKind {
     /// A non-zero exit or signal that its task program left unchecked.
     Unchecked,
-    /// A command that connected to the network or to Unix sockets.
-    Connections,
     /// A command under `network=False` whose DNS lookups kizz refused.
     LookupsRefused,
     /// A step that re-ran in consecutive builds for the same self-inflicted reason.
@@ -870,9 +865,8 @@ pub(crate) enum WarningKind {
 
 impl WarningKind {
     /// Every kind, in the order of their lines.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Unchecked,
-        Self::Connections,
         Self::LookupsRefused,
         Self::SelfInflicted,
         Self::Incomplete,
@@ -887,7 +881,6 @@ impl WarningKind {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Unchecked => "unchecked",
-            Self::Connections => "connections",
             Self::LookupsRefused => "lookups_refused",
             Self::SelfInflicted => "self_inflicted",
             Self::Incomplete => "incomplete",
@@ -914,7 +907,6 @@ impl WarningKind {
                     if one { "it" } else { "them" }
                 )
             },
-            Self::Connections => ui::count(count, "network or socket connection"),
             Self::LookupsRefused => {
                 ui::count_as(
                     count,
@@ -1104,8 +1096,6 @@ pub(crate) struct Output<'a> {
     /// The steps already warned about because their command made system calls that
     /// the tracer does not know.
     unknown_shown: Cell<BTreeSet<StepKey>>,
-    /// The steps already warned about because their command made connections.
-    connections_shown: Cell<BTreeSet<StepKey>>,
     /// The steps already warned about because their command looked names up under
     /// `network=False`.
     lookups_shown: Cell<BTreeSet<StepKey>>,
@@ -1231,7 +1221,6 @@ impl<'a> Output<'a> {
             incomplete_shown: Cell::new(BTreeSet::new()),
             changed_shown: Cell::new(BTreeSet::new()),
             unknown_shown: Cell::new(BTreeSet::new()),
-            connections_shown: Cell::new(BTreeSet::new()),
             lookups_shown: Cell::new(BTreeSet::new()),
             fetch_shown: Cell::new(0),
             notices_shown: Cell::new(0),
@@ -1295,8 +1284,7 @@ impl<'a> Output<'a> {
     }
 
     /// The warnings kept so far, for the final summary of `kizz run` without
-    /// `--quiet`, which this takes. A network or socket connection warning is
-    /// printed once and not kept, so it is not here.
+    /// `--quiet`, which this takes.
     pub(crate) fn take_warnings(&self) -> Vec<String> {
         self.warnings.take()
     }
@@ -1647,11 +1635,6 @@ impl Output<'_> {
                 self.note(WarningKind::UnknownCalls, self.unknown_calls(&calls));
             }
         }
-        for made in self.engine.connections()? {
-            if first_time(&self.connections_shown, made.key) {
-                self.note(WarningKind::Connections, self.connected(&made));
-            }
-        }
         for refused in self.engine.lookups_refused()? {
             if first_time(&self.lookups_shown, refused.key) {
                 self.note(WarningKind::LookupsRefused, self.lookups_refused(&refused));
@@ -1677,8 +1660,7 @@ impl Output<'_> {
 
     /// Take the warning `message` of the kind `kind`, which belongs to the task
     /// whose run ended last: held for the end of the build when this output holds
-    /// warnings; otherwise printed loudly at once, and kept for the final summary
-    /// unless it names connections, whose socket destinations can make it long.
+    /// warnings; otherwise printed loudly at once, and kept for the final summary.
     fn note(
         &self,
         kind: WarningKind,
@@ -1705,8 +1687,6 @@ impl Output<'_> {
                     message,
                 });
             });
-        } else if kind == WarningKind::Connections {
-            ui::print_warning(&message);
         } else {
             self.warn(message);
         }
@@ -1860,37 +1840,6 @@ impl Output<'_> {
             self.command(&calls.key),
             system_call_numbers(&calls.numbers)
         )
-    }
-
-    /// The warning for the run `made`, which connected to the network or to Unix
-    /// sockets: the command, that kizz cannot see what came back, whether its result
-    /// is still cached, and how to acknowledge it, ending with `:`; then each
-    /// address or socket on its own indented line ([`detail_lines`]).
-    fn connected(
-        &self,
-        made: &StepConnections,
-    ) -> String {
-        let outcome = if made.cached {
-            "and its result is still cached"
-        } else {
-            "and its result was not cached for another reason"
-        };
-        let detail = Detail {
-            reason: format!(
-                "{} made socket calls to {}; kizz cannot see what came back, {outcome}; set \
-                 `network = True` if this is expected",
-                self.command(&made.key),
-                plural(made.connections.len(), "target", "targets"),
-            ),
-            entries: made
-                .connections
-                .iter()
-                .map(|connection| {
-                    Entry::plain(connection.text(|path| format!("`{}`", self.render.path(path))))
-                })
-                .collect(),
-        };
-        detail_lines(&detail, None).join("\n")
     }
 
     /// The warning for the run `refused`, under `network=False`, whose command
@@ -2333,7 +2282,6 @@ mod tests {
         let pointer = "; first: kizz.md:3; details: kizz why kizz.md:3";
         assert_eq!(one, [
             format!("warning: 1 unchecked non-zero exit (--fail-unchecked fails it){pointer}"),
-            format!("warning: 1 network or socket connection{pointer}"),
             format!("warning: 1 step with DNS lookups refused{pointer}"),
             format!("warning: 1 self-inflicted rerun{pointer}"),
             format!("warning: 1 command traced incompletely{pointer}"),
@@ -2351,7 +2299,6 @@ mod tests {
             .collect();
         assert_eq!(two, [
             "warning: 2 unchecked non-zero exits (--fail-unchecked fails them)",
-            "warning: 2 network or socket connections",
             "warning: 2 steps with DNS lookups refused",
             "warning: 2 self-inflicted reruns",
             "warning: 2 commands traced incompletely",
@@ -2453,6 +2400,7 @@ mod tests {
                         denied: false,
                         lookups: None,
                         refusals: std::collections::BTreeSet::new(),
+                        inline_shell_reason: None,
                     }
                 })
                 .collect(),
@@ -2651,6 +2599,15 @@ mod tests {
                 .starts_with("could not lock the build's warnings for repeated reasons"),
             "{error}"
         );
+        // `unreadable` prints the error to standard error, which the test harness
+        // does not capture, so say first that it is expected.
+        std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"NOTICE: warnings_that_stay_locked_are_printed_once_and_fail_the_build: \
+              an error message about the build's warnings will print next; it is \
+              expected and not a failure\n",
+        )
+        .unwrap();
         assert!(locked.unreadable(&error), "the first error was not printed");
         assert!(!locked.unreadable(&error), "the error was printed again");
         // A task that finishes while the state is still locked meets the error

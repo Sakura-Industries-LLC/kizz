@@ -3,16 +3,17 @@ title = "Observing a command"
 weight = 6
 +++
 
-This page explains `kizz execute`, which runs any command under the tracer and reports what it touched.
+This page explains `kizz execute`, which traces any command outside a build and reports every path it touched.
 
 ## Overview
 
-`kizz execute` runs one program, traces its whole process tree, and writes an observation report to a file.
-It needs no `kizz.md`, no repository and no cache, and it never caches anything, so every run executes the program.
-The report says, for each path the program and its children used, how they used it and with what outcome.
-By default it is hierarchical, and lists each process with the programs it ran and the paths each program used; with `--compact`,
-it combines every process's observations into one set and lists no process.
-It is text unless `--json` is given.
+`kizz execute` runs a single program, traces its entire process tree, and writes an observation report to a file.
+It does not require a `kizz.md`, a repository, or a cache, and it never caches anything—every invocation runs the program.
+
+The report lists every path accessed by the program and its child processes, along with the access kind and outcome.
+By default, the report is hierarchical, showing each process, the programs it executed, and the paths each program touched.
+With `--compact`, kizz merges observations from all processes into one deduplicated set and omits process details.
+The output format is plain text unless you pass `--json`.
 
 ```sh
 kizz execute --output=report.txt -- make
@@ -21,22 +22,19 @@ kizz execute --compact --json --output=deps.json -- cargo build
 
 ## What it is for
 
-* Diagnosing existing build systems.
-  Trace Make, Cargo, Go or any other tool to see which files, programs and libraries its commands actually use,
-  and investigate missing dependencies, unexplained rebuilds, toolchain changes and hidden configuration inputs.
-* Investigating unexpected file-system access.
-  See what an installation script, a compiler, a development tool or any program read, wrote or looked for.
-  This is a diagnostic tool, not a sandbox: it never restricts which paths the program may use.
-* Debugging with an AI agent.
-  An agent can run a command under `kizz execute`, read the JSON report,
-  and reason about its dependencies without interpreting raw `strace` output.
-* Evaluating kizz before moving a build to it.
-  The report comes from the tracer that builds use, with the kinds of access that builds record,
-  and it needs no change to any existing build configuration.
-  A build's record of the same command can differ, because a build gives the command its task's environment,
-  looks its program up in the task's `PATH`, gives it its `stdin` text or `/dev/null` and pipes as its standard streams,
-  and leaves out the paths that the step's `ignore` patterns match.
-  You can keep using `kizz execute` alone, or adopt `kizz.md` step by step.
+* **Diagnosing existing build systems**: Trace Make, Cargo, Go, or any other tool to see which files, binaries,
+  and libraries its commands actually touch.
+  Use it to track down missing dependencies, unexpected rebuilds, toolchain differences, and hidden config inputs.
+* **Investigating unexpected file-system access**: Inspect what an install script, compiler, or CLI tool reads, writes, or probes.
+  `kizz execute` is a diagnostic tool, not a sandbox—it never restricts file-system access.
+* **Debugging with an AI agent**: An agent can run a command under `kizz execute`, read the structured JSON report,
+  and reason about its dependencies without parsing raw `strace` logs.
+* **Evaluating kizz before migrating a build**: `kizz execute` uses the exact same tracer and access kinds as `kizz build`,
+  without requiring any changes to your existing build setup.
+  Keep in mind that a `kizz build` record of the same command can still differ: a build runs the command in its task environment,
+  resolves executables using the task's `PATH`, wires `stdin` to configured text, bytes, a file, or `/dev/null`,
+  pipes stdout and stderr, and filters out paths matching the step's `ignore` patterns.
+  You can use `kizz execute` on its own or adopt `kizz.md` incrementally.
 
 ## Running a command
 
@@ -44,27 +42,29 @@ kizz execute --compact --json --output=deps.json -- cargo build
 kizz execute --output=<file> [--compact] [--json] -- <program> [arguments...]
 ```
 
-* `--output` is required, and its directory must exist before the program starts.
-  A relative path is relative to the current directory.
-* Everything after the required `--` is the program and its arguments, and the program runs directly, without a shell.
-  Use `sh -c '...'` for pipelines, redirects and other shell features.
-* A program name without `/` is looked up in your `PATH`, as `run()` looks one up in a task's.
-  Each location that the lookup checks appears in the report, as an observation of the command's first program,
-  because it is a dependency in a build.
-  Without `PATH` in your environment, a name without `/` is not found.
-* The program gets your whole environment, unchanged, and your current directory, unlike a task, which starts empty.
-* It keeps your terminal: its standard input, output and error are kizz's own, and kizz mixes nothing into them.
-  Kizz prints no banner, writes nothing to standard output, and writes to standard error only its own fatal errors.
-* Kizz waits for the whole process tree to end, then writes the report to `<file>`,
-  as [`--output`](@/reference/command-line.md#kizz-execute) says.
-  The program never sees the report.
-* The report is written whatever happened: the program exited, failed, was killed or could not start, or tracing failed.
-  If kizz itself is killed, the traced processes die with it, and no report is written.
-* Kizz never opens the cache, never takes its lock, and never creates a cache directory.
+* `--output` is required, and its parent directory must already exist before the command starts.
+  Relative paths are resolved against the current working directory.
+* Everything after the required `--` is the program and its arguments.
+  Kizz runs the program directly without a shell; use `sh -c '...'` when you need pipelines, redirects, or shell expansion.
+* If `<program>` does not contain `/`, kizz searches your `PATH` just as `run()` searches a task's `PATH`.
+  Every directory checked during the lookup is recorded in the report under the command's first program,
+  because those lookups are dependencies in a build.
+  If `PATH` is unset, a program name without `/` is not found.
+* Unlike a `kizz.md` task (which starts with an empty environment),
+  the program inherits your full environment unchanged and runs in your current working directory.
+* The program keeps your terminal: its stdin, stdout, and stderr are inherited directly from kizz.
+  Kizz does not print a banner, writes nothing to stdout, and writes to stderr only for its own fatal errors.
+* Kizz waits for the entire process tree to exit before writing the report to `<file>`
+  (see [`--output`](@/reference/command-line.md#kizz-execute)).
+  The traced program never sees the report file.
+* Kizz writes the report regardless of how the run ends—whether the program exits normally, fails, is killed by a signal,
+  fails to start, or encounters a tracer error.
+  If kizz itself is killed, the traced processes terminate with it and no report is written.
+* `kizz execute` never opens the cache, never acquires the cache lock, and never creates a cache directory.
 
 ## Reading a hierarchical report
 
-This report comes from a pipeline that `sh` runs, with `PATH` set to `/usr/bin` to keep it short:
+Here is a report for a shell pipeline, with `PATH` restricted to `/usr/bin` for brevity:
 
 ```sh
 PATH=/usr/bin kizz execute --output=report.txt -- sh -c 'cat notes.txt | wc -w'
@@ -118,40 +118,42 @@ command 1: sh -c 'cat notes.txt | wc -w'
           /usr/bin/wc: ok
 ```
 
-* The header says whether the trace is complete, then the totals: the commands, the cached commands, the processes,
-  the programs that are not inherited, the unique paths, the connections, and the paths of each access kind.
-* Each command gives its arguments, its program, its working directory, its outcome, and whether it was traced completely.
-  An incomplete trace lists each reason under its `trace:` line.
-  A command whose network call kizz denied, which only `kizz run --output` can report, since `kizz execute` checks no call,
-  gives the call on a `denied` line under its outcome.
-  Any DNS queries made by the command appear under `names looked up:` with their answers, and soft-refused bypass calls
-  (such as port 853 or resolver sockets)
+* **Header**: Shows whether the trace is complete, followed by totals
+  for commands, cached commands, processes, executed (non-inherited) programs, unique paths, connections,
+  and path counts by access kind.
+* **Command block**: Lists the command's arguments, resolved executable, working directory, outcome, and trace status.
+  If a trace is incomplete, each reason is listed under `trace:`.
+  If kizz denied a network call—which only happens under `kizz run --output`,
+  since `kizz execute` does not enforce network policies—the denied call appears on a `denied` line under `outcome:`.
+  DNS queries made by the command appear under `names looked up:` with their answers, and soft-refused bypass calls
+  (such as port 853 or resolver sockets, which `kizz execute` always refuses softly)
   appear under `refused softly:` (see [names looked up](@/reference/execute-report.md#names-looked-up) and
   [soft refusals](@/reference/execute-report.md#soft-refusals)).
-* Each process gives its number, its process ID, the process that created it, and how it ended.
-  Processes are numbered from 1 in the order they started, and process 1 is the command.
-  Each sits under the process that created it, and the threads of a process are part of it.
-* Each process lists the programs it ran, in order: one for each successful `exec`, with its path and arguments.
-  A process that a fork created first runs its creator's program, listed as `inherited` when something belongs to it.
-* Under each program, its paths are grouped by access kind: `read`, `probe`, `list`, `write`, `exec`, `xattr`,
-  and its `connections`.
-  A path appears once in each group, followed by its outcomes.
-* An outcome is `ok`, the name of the error that a failed call returned, such as `ENOENT`,
-  or `unknown` when the call never returned; an error number without a name reads as `errno` and the number.
+* **Processes**: Each process shows its sequential number
+  (starting at 1 in launch order, where process 1 is the root command), PID, parent process, and exit status.
+  Child processes are nested under their parent, and threads are grouped into their owning process.
+* **Programs**: Each process lists every program it executed in order
+  (one entry per successful `exec`, with its path and arguments).
+  A forked child initially runs its parent's program, shown as `inherited` if it records any accesses before calling `exec`.
+* **Paths and connections**: Under each program, paths are grouped by access kind
+  (`read`, `probe`, `list`, `write`, `exec`, `xattr`) alongside `connections`.
+  Each path appears once per group, followed by its observed outcomes.
+* **Outcomes**: Each outcome is `ok`, a POSIX error name (such as `ENOENT`), or `unknown` if the call never returned.
+  Unnamed error numbers are formatted as `errno` followed by the numeric code.
 
-Here `sh` looked up `cat` and `wc` in `PATH`, and kizz itself looked up `sh` before starting it,
-which is attributed to `sh`'s program.
-Each program's loader is an `exec` of the program that it started, and each program looked for `/etc/ld.so.preload`,
+In the example above, `sh` looked up `cat` and `wc` in `PATH`, while kizz looked up `sh` before launching it (attributed to `sh`).
+Each program's dynamic linker is recorded as an `exec` under that program, and each probed `/etc/ld.so.preload`,
 which does not exist.
-A successful `exec` belongs to the program that it starts, and a failed one to the program that made the call.
+A successful `exec` is attributed to the newly started program; a failed `exec` is attributed to the calling program.
 
-Every observation is reported, `/proc` and `/sys` included; the ignore patterns and other rules of builds do not apply.
-A text report escapes each backslash and control character of its strings, such as a newline in a path, which reads `\n`.
-Paths and arguments that are not valid UTF-8 appear with each invalid sequence replaced by U+FFFD.
+Every observed path is included—even `/proc` and `/sys`—because build ignore patterns do not apply to `kizz execute`.
+Text reports escape backslashes and control characters (for example, a newline in a path prints as `\n`).
+Invalid UTF-8 byte sequences in paths or arguments are replaced with `U+FFFD`.
 
 ## Reading a compact report
 
-`--compact` combines the observations of every process into one set, after the commands, with each path once:
+`--compact` merges observations from all processes into a single list after the command summary,
+showing each path once per access kind:
 
 ```sh
 PATH=/usr/bin kizz execute --compact --output=compact.txt -- sh -c 'cat notes.txt | wc -w'
@@ -186,14 +188,15 @@ exec:
   /usr/bin/wc: ok
 ```
 
-A compact report lists no process, and its observations are exactly the combined observations of the hierarchical report.
-It suits dependency inventories and other tools that need to know only what the whole command touched.
+A compact report omits individual processes and contains the exact union of observations from the hierarchical report.
+Use it for dependency inventories or tools that only care about what the command touched as a whole.
 
 ## Reading a JSON report
 
-`--json` writes the same report as JSON, for scripts, analysis tools and AI agents.
-It names its format, `kizz-execute`, and its version, 1.
-A hierarchical report has each command's `processes`, and a compact one has the top-level `observations` and `connections`.
+`--json` writes the same report as JSON for scripts, analysis tools, and AI agents.
+It identifies its format as `kizz-execute` and its schema version as `1`.
+Hierarchical JSON reports include `processes` under each command;
+compact JSON reports place `observations` and `connections` at the top level.
 
 ```sh
 PATH=/usr/bin kizz execute --compact --json --output=report.json -- wc -w notes.txt
@@ -299,21 +302,21 @@ PATH=/usr/bin kizz execute --compact --json --output=report.json -- wc -w notes.
 }
 ```
 
-A new field may appear without a new version, but a field that changes its meaning or disappears raises the version.
-The [report reference](@/reference/execute-report.md) describes every field.
+New fields may be added without bumping the version; breaking changes (removing or redefining a field) increment `version`.
+See the [report reference](@/reference/execute-report.md) for every field definition.
 
 ## Outcomes and completeness
 
-A command's outcome is one of these:
+Each command ends with one of these outcomes:
 
-* `exited`, with its exit code: `outcome: exited with 0`;
-* `signaled`, with the number of the signal that killed it: `outcome: signaled with 15`;
-* `not_found`, when the program was not found, and `not_executable`, when it was found but cannot be run;
-* `start_failed`, when the program was found but could not be started for another reason;
-* `failed`, when kizz or its tracer failed; the report then says that the trace is incomplete.
+* `exited`: exited normally with a status code (`outcome: exited with 0`).
+* `signaled`: terminated by a signal (`outcome: signaled with 15`).
+* `not_found` or `not_executable`: the executable could not be found, or was found but cannot be executed.
+* `start_failed`: the executable was found, but launching it failed for another reason.
+* `failed`: kizz or its tracer failed; the report marks the trace as incomplete.
 
-When kizz started no process, the command's tree holds one process without a process ID,
-and its program is the name that kizz looked up, with every location the lookup checked:
+If kizz could not start any process, the tree contains a single placeholder process without a PID.
+Its program entry holds the name kizz searched for, along with every `PATH` location checked:
 
 ```text
 command 1: no-such-program
@@ -327,55 +330,55 @@ command 1: no-such-program
         /usr/bin/no-such-program: ENOENT
 ```
 
-A report says whether each command was traced completely, and lists every reason that one was not:
-a system call through a non-native interface, a call that kizz cannot follow, such as a mount,
-a system call that the tracer does not know, a tracer failure, or another reason the tracer gives.
-A report never claims a complete trace when the tracer said otherwise.
+Each report states whether the trace is complete and lists every reason if it is not—such as a non-native system call interface,
+an untraceable operation like `mount`, an unknown system call, a tracer failure, or another tracer-reported gap.
+A report never claims a complete trace when the tracer reported otherwise.
 
 ## What kizz changes for the program
 
-Kizz never restricts which paths the program may use, but it starts every command that it traces, in builds and `kizz run` as well,
-with these changes:
+Kizz never restricts which paths a program can access, but every traced command
+(in `kizz execute`, `kizz build`, and `kizz run`) starts with three adjustments:
 
-* The command runs with the `no_new_privs` flag of Linux, so a set-user-ID program such as `sudo` does not gain privileges,
-  as [getting started](@/guide/getting-started.md) says.
-* `io_uring_setup` fails with `ENOSYS`, because `io_uring` operations would bypass the tracer's filter,
-  so a program that can work without `io_uring` falls back to ordinary system calls, which kizz sees.
-* The command starts with an empty signal mask and with the default action for `SIGPIPE`,
-  even when kizz was started with signals blocked or with `SIGPIPE` ignored.
+* **No new privileges**: The command runs with Linux's `no_new_privs` flag enabled,
+  so setuid programs like `sudo` cannot escalate privileges (see [getting started](@/guide/getting-started.md)).
+* **No `io_uring`**: `io_uring_setup` returns `ENOSYS`, because `io_uring` operations would bypass the tracer's filter.
+  Programs that support falling back to standard system calls continue working normally and remain fully traced.
+* **Clean signal defaults**: The command starts with an empty signal mask and the default action for `SIGPIPE`,
+  even if kizz itself was launched with blocked signals or `SIGPIPE` ignored.
 
 ## Terminals, signals and job control
 
-The program keeps your terminal, and its signals and job control differ from a run without kizz in these ways:
+The traced program keeps your terminal, with a few differences in signal handling and job control compared to running it directly:
 
-* While the program runs, kizz ignores `SIGINT` and `SIGQUIT`, as `time` does, and the program gets their default action.
-  So Ctrl-C reaches the program, and kizz waits for the tree to end and writes the report.
-* Kizz forwards a `SIGTERM` or `SIGHUP` that it receives to the program.
-  Kizz cannot tell such a signal from one sent to its whole process group, so one sent to the group arrives twice.
-* A signal other than `SIGPIPE` that was already ignored when kizz started stays ignored, for kizz and for the program.
-* Ctrl-Z stops kizz with the program, and `fg` continues both.
-  A traced process may still run after Ctrl-Z until its next traced system call or signal, where it waits for kizz.
-  A stop signal sent to a traced process alone, such as `kill -STOP`, does not keep it stopped.
+* While the program runs, kizz ignores `SIGINT` and `SIGQUIT` (just like `time`), while the program receives their default behavior.
+  Pressing Ctrl-C delivers `SIGINT` to the program; kizz waits for the process tree to exit and still writes the report.
+* Kizz forwards `SIGTERM` and `SIGHUP` to the traced program.
+  Because kizz cannot distinguish a signal sent only to kizz from one sent to the whole process group,
+  a group-wide `SIGTERM` or `SIGHUP` will be delivered twice.
+* Any signal other than `SIGPIPE` that was already ignored when kizz started remains ignored for both kizz and the program.
+* Pressing Ctrl-Z suspends both kizz and the traced program, and `fg` resumes both.
+  A traced process may continue briefly after Ctrl-Z until its next traced system call or signal, where it pauses for kizz.
+  Sending a stop signal directly to a traced process (such as `kill -STOP`) does not keep it stopped.
 
-The last limit comes from how the tracer attaches to the processes it starts, which the builds of kizz rely on too.
+That last limitation stems from how the tracer attaches to child processes, which applies to `kizz build` as well.
 
 ## Exit statuses
 
-* The program's exit code, or 128 plus the number of the signal that killed it, such as 143 for `SIGTERM`.
-* 127 when the program is not found.
-* 126 when it is found but cannot be run or started.
-* 125 when kizz itself fails after it accepted the command line: the tracer failed, or the report could not be written.
-* 2 for a command-line error, such as a missing `--output` or a missing directory for it; then nothing runs.
+* **Program status**: The program's own exit code, or `128 + signal` if killed by a signal (for example, `143` for `SIGTERM`).
+* **`127`**: The program was not found.
+* **`126`**: The program was found but could not be executed or started.
+* **`125`**: Kizz itself failed after parsing arguments (for example, a tracer error or failure to write the report).
+* **`2`**: Command-line error (such as a missing `--output` flag or a nonexistent output directory); nothing runs.
 
 ## What it does not do
 
 `kizz execute` deliberately does not:
 
 * cache command results;
-* write or change `kizz.md` files;
-* infer the dependency declarations of other build systems, or migrate a build;
-* know the meaning of any particular compiler, language or tool;
-* sandbox the program or restrict what it may access;
-* capture what the program read or wrote, only which paths and how;
-* replace `strace` as a tool for debugging individual system calls;
-* provide a graphical explorer of processes or dependencies.
+* create or modify `kizz.md` files;
+* infer dependency declarations for other build systems or migrate existing builds;
+* encode tool-specific knowledge of any compiler, language, or framework;
+* sandbox the program or restrict its file-system access;
+* capture file contents read or written—only which paths were accessed and how;
+* replace `strace` for inspecting individual system-call arguments;
+* provide a graphical UI for browsing processes or dependencies.

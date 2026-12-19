@@ -61,7 +61,8 @@ fn write_project(root: &Path) -> TestResult {
             "run(\"cat\", \"out.txt\")",
             "```\n\n# Make\n\n```starlark task-2 tags=[ci]",
             "env.inherit(\"PATH\")",
-            "run(\"sh\", \"-c\", \"echo made > out.txt\")",
+            "run(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \"thread starts test: \
+             the shell script is the simplest stand-in for a build step\")",
             "```\n",
         ]
         .join("\n"),

@@ -60,8 +60,8 @@ use kizz_resolve::{EndpointFactory, MonotonicClock};
 use kizz_store::LookupsRecord;
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, Connection, DnsRedirect, NetworkAccess, Observations,
-    Process, ProcessTree, Program, RunRequest, RunResult, SoftRefusal, StdioEcho, Termination,
-    Tracer,
+    Process, ProcessTree, Program, RunRequest, RunResult, SocketAccess, SoftRefusal, Stdin,
+    StdioEcho, Termination, Tracer,
 };
 
 use crate::{
@@ -98,7 +98,9 @@ pub struct ExecuteRequest {
     /// The caller's working directory, which is the program's.
     pub cwd: AbsolutePath,
     /// The Unix sockets of resolver services to which the tracer refuses the
-    /// command's `connect` softly ([`crate::resolver_sockets`]); never stored.
+    /// command's `connect` softly: `kizz execute` always fills it with
+    /// [`crate::resolver_sockets`], and no variable changes it. Only `kizz
+    /// execute` refuses these sockets; never stored.
     pub refused_sockets: BTreeSet<AbsolutePath>,
 }
 
@@ -218,7 +220,7 @@ pub fn execute(
                 args: args.clone(),
                 env,
                 cwd: cwd.clone(),
-                stdin: None,
+                stdin: Stdin::Null,
                 capture: CaptureMode::Split,
                 echo: false,
                 tree: true,
@@ -228,6 +230,7 @@ pub fn execute(
                     .clone()
                     .map(|redirect| -> Arc<dyn DnsRedirect> { redirect }),
                 refused_sockets,
+                sockets: SocketAccess::AllowAll,
             };
             let (outcome, tree) = match tracer.run(&run, &StdioEcho, cancel) {
                 Ok(result) => {

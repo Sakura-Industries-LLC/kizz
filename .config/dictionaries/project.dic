@@ -15,6 +15,7 @@ binfmt
 binprm
 bottommost
 bpaf
+busybox
 cacache
 cacheinfo
 cachyos
@@ -185,6 +186,7 @@ ETXTBSY
 EUCLEAN
 EUNATCH
 EUSERS
+euxc
 eventfd
 EWOULDBLOCK
 EXDEV
@@ -218,6 +220,8 @@ fpath
 fprog
 freeaddrinfo
 fremovexattr
+frobnicate
+frontmatter
 frsize
 fsconfig
 fsetxattr
@@ -263,6 +267,7 @@ gettid
 getxattr
 getxattrat
 globset
+gnupg
 gocache
 GOFLAGS
 goproxy
@@ -311,6 +316,7 @@ LOCALDOMAIN
 lockfiles
 lremovexattr
 lsetxattr
+MAGICLINKS
 MAXINSNS
 MAXIOV
 MAXSYMLINKS
@@ -326,6 +332,7 @@ mkdirat
 mkfifo
 mknod
 mknodat
+mksh
 mktree
 MLKEM
 mmap
@@ -359,6 +366,7 @@ nofile
 NOGLOB
 NONBLOCK
 nonblocking
+norc
 nosort
 NOSYSTEM
 NOTIF
@@ -415,6 +423,7 @@ QCMD
 quic
 quot
 quotactl
+rcfile
 rcgen
 rchunks
 rdata
@@ -486,6 +495,7 @@ SETSIGMASK
 setuid
 setxattr
 setxattrat
+shellcheck
 SHLVL
 SIGABRT
 sigaction
@@ -528,6 +538,7 @@ SIGXFSZ
 sjbox
 sockaddr
 socketcall
+socketpair
 socklen
 socktype
 sstables

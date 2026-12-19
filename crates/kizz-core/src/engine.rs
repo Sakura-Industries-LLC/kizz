@@ -13,8 +13,9 @@
 //! For each step it:
 //!
 //! 1. derives the step key, counting identical commands earlier in the run;
-//! 2. compiles the step's ignore and `track` patterns, and checks that a bare program
-//!    name has a `PATH` in the step's environment;
+//! 2. compiles the step's ignore and `track` patterns, checks that a bare program name
+//!    has a `PATH` in the step's environment, and checks that a `stdin` file is a regular
+//!    file that kizz can read;
 //! 3. returns the tracer failure that the build keeps for the step key, if any;
 //! 4. decides whether the step runs, with the cache check;
 //! 5. on a cache hit, returns the recorded exit status and raw output, with `cached` set,
@@ -95,9 +96,11 @@
 //! again, with that stated as the reason.
 //!
 //! A run's connections to IPv4 and IPv6 addresses and to Unix sockets, which the
-//! tracer reports, never keep its result out of the cache: the record lists them,
-//! and the engine keeps each run that made any for the build's warnings (see
-//! [`Engine::connections`]). A cache hit runs nothing, so it adds no warning.
+//! tracer reports, never keep its result out of the cache: the record lists them.
+//! Each traced command runs under the Unix socket policy of its step's `sockets`
+//! ([`SocketsPolicy::access`](crate::SocketsPolicy::access)), which the tracer
+//! enforces by refusing softly what it does not allow, so a connection gives no
+//! warning.
 //!
 //! Unchecked steps ("Exit codes and failure"): with [`Engine::with_fail_unchecked`],
 //! a task run that leaves a non-zero exit unchecked fails when its program ends.
@@ -114,10 +117,10 @@
 //! tracer to run its command: after the lookup and the query of the machine state.
 //! A `run()` that fails before that point has no decision, so it is neither a
 //! command that ran nor a cached one, and it does no work for its pass. A bare
-//! program name without `PATH` in the step's environment and a malformed pattern
-//! fail the task without a record; kizz checks both from the step's own values
-//! before the cache check, so every pass fails such a call the same way, and kizz
-//! never attempts it. The other failures before that point are failures of kizz's
+//! program name without `PATH` in the step's environment, a malformed pattern and a
+//! `stdin` file that is missing, no regular file or unreadable fail the task
+//! without a record; kizz checks them before the cache check, so kizz never
+//! attempts such a call. The other failures before that point are failures of kizz's
 //! own state: the store's reads of the cache check and of the explanation, and the
 //! locks of the build's shared state. They leave nothing in the build's memories,
 //! neither an `always` result nor a compared machine state, so a later pass
@@ -183,25 +186,24 @@ use kizz_store::{
     FetchExplanation, FileSystemRecord, KernelRecord, LastWriter, LimitRecord, LookupAddress,
     LookupRefusal, LookupsRecord, MAX_COUNTER, MAX_MILLIS, MachineChange, MachinePart,
     MachineStateRecord, MemoryRecord, NameLookup as StoredLookup, NotCachedReason, Observation,
-    PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RestorableOutput, RunReason, Stamp,
-    StepExit, StepKey, StepPosition, StepRecord, StepSpecRecord, Store, StoreError, TaskId,
-    TaskLabel, TaskRecord, Txn, Verdict, WrittenBy, machine_changes,
+    PathKey, PositionKey, ProgramPath, Reason, RecordedOutput, RefusedSocketsRecord,
+    RestorableOutput, RunReason, Stamp, StepExit, StepKey, StepPosition, StepRecord,
+    StepSpecRecord, Store, StoreError, TaskId, TaskLabel, TaskRecord, Txn, Verdict, WrittenBy,
+    machine_changes,
 };
 use kizz_threads::{LOCK_PATIENCE, LockError};
 use kizz_trace::{
     AbsolutePath, AccessKind, Accesses, Cancellation, CaptureMode, CapturedOutput, DnsRedirect,
     EchoSink, FirstReads, MachineState, NetworkAccess, NetworkDenial, Observations, ProcessTree,
-    RunRequest, RunResult, SoftRefusal, Termination, TraceError, Tracer,
+    RefusalKind, RunRequest, RunResult, SocketAccess, SoftRefusal, Stdin, Termination, TraceError,
+    Tracer,
 };
 use thiserror::Error;
 
 use crate::{
     cells,
     check::{Checked, check_with_ignores},
-    dns::{
-        CommandDecider, CommandRedirect, DnsServers, LookupOutcome, command_decider_redirect,
-        resolver_sockets,
-    },
+    dns::{CommandDecider, CommandRedirect, DnsServers, LookupOutcome, command_decider_redirect},
     execute::run_tree,
     explain::{
         Baseline, InputContext, RepeatedWarning, RewrittenInput, StepDecision, TaskIdentity,
@@ -221,7 +223,7 @@ use crate::{
     report::{CommandInput, CommandOutcome, Execution, denial_text, looked_up_hosts},
     runtime::ProgramHash,
     states::FileStates,
-    step::{StepError, StepExecutor, StepOutcome, StepSpec},
+    step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin},
 };
 
 /// Follows the steps of a task run as they start, end or come from the cache, for
@@ -338,19 +340,6 @@ pub struct UnknownCalls {
     pub cached: bool,
 }
 
-/// A run of a step that connected to IPv4 or IPv6 addresses or to Unix sockets, as
-/// the engine keeps it for the build's warnings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepConnections {
-    /// The step key.
-    pub key: StepKey,
-    /// Each connection, sorted and without repeats.
-    pub connections: Vec<Connection>,
-    /// Whether the result was cached: connections never keep it out of the cache,
-    /// but another reason may.
-    pub cached: bool,
-}
-
 /// A run of a step under `network=False` whose command looked names up, all of
 /// them refused, as the engine keeps it for the build's warnings ("DNS
 /// interception").
@@ -441,8 +430,6 @@ pub struct Engine<'a> {
     /// The runs of the build that made system calls that the tracer does not know,
     /// in the order they ended.
     unknown_calls: Mutex<Vec<UnknownCalls>>,
-    /// The runs of the build that made connections, in the order they ended.
-    connections: Mutex<Vec<StepConnections>>,
     /// The runs of the build under `network=False` that looked names up, in the
     /// order they ended.
     lookups_refused: Mutex<Vec<StepLookupsRefused>>,
@@ -497,10 +484,6 @@ pub struct Engine<'a> {
     /// of the extra DNS servers, which every command may ask: none unless
     /// [`Engine::with_dns_endpoints`] gives them, so that no DNS is intercepted.
     dns: Option<(&'a dyn EndpointFactory, Vec<IpAddr>)>,
-    /// The Unix sockets of resolver services to which the tracer refuses each
-    /// traced command's `connect` softly: those of [`resolver_sockets`] with
-    /// neither allowed, unless [`Engine::with_refused_sockets`] gives others.
-    refused_sockets: BTreeSet<AbsolutePath>,
 }
 
 /// The resolvers of an engine that was given none.
@@ -565,7 +548,6 @@ impl fmt::Debug for Engine<'_> {
                 &self.cache_unknown_system_calls,
             )
             .field("unknown_calls", &self.unknown_calls)
-            .field("connections", &self.connections)
             .field("denial", &self.denial)
             .field("fail_unchecked", &self.fail_unchecked)
             .field("command_name", &self.command_name)
@@ -594,8 +576,6 @@ const WARNINGS: &str = "the build's warnings for repeated reasons";
 /// What the engine's field `unknown_calls` holds, as a [`LockError`] names it.
 const UNKNOWN_CALLS: &str = "the build's runs that made unknown system calls";
 
-/// What the engine's field `connections` holds, as a [`LockError`] names it.
-const CONNECTIONS: &str = "the build's runs that made connections";
 /// What the engine's field `lookups_refused` holds, as a [`LockError`] names it.
 const LOOKUPS_REFUSED: &str = "the build's runs whose lookups were refused";
 
@@ -656,7 +636,6 @@ impl<'a> Engine<'a> {
             warnings: Mutex::new(Vec::new()),
             cache_unknown_system_calls: false,
             unknown_calls: Mutex::new(Vec::new()),
-            connections: Mutex::new(Vec::new()),
             lookups_refused: Mutex::new(Vec::new()),
             denial: OnceLock::new(),
             fail_unchecked: false,
@@ -672,7 +651,6 @@ impl<'a> Engine<'a> {
             system_nameservers: &NO_NAMESERVERS,
             nameservers: OnceLock::new(),
             dns: None,
-            refused_sockets: resolver_sockets(false, false),
         }
     }
 
@@ -732,19 +710,6 @@ impl<'a> Engine<'a> {
         extra_servers: Vec<IpAddr>,
     ) -> Self {
         self.dns = Some((endpoints, extra_servers));
-        self
-    }
-
-    /// The engine, whose traced commands have their `connect` to the Unix
-    /// sockets `sockets` refused softly, in every mode, instead of those of
-    /// [`resolver_sockets`] with neither allowed. The set is never stored or
-    /// hashed into a step key or the cache check.
-    #[must_use]
-    pub fn with_refused_sockets(
-        mut self,
-        sockets: BTreeSet<AbsolutePath>,
-    ) -> Self {
-        self.refused_sockets = sockets;
         self
     }
 
@@ -1025,17 +990,6 @@ impl<'a> Engine<'a> {
     /// A [`LockError`] when the runs stay locked.
     pub fn unknown_system_calls(&self) -> Result<Vec<UnknownCalls>, LockError> {
         Ok(lock(&self.unknown_calls, UNKNOWN_CALLS, self.lock_patience)?.clone())
-    }
-
-    /// The runs of the build that connected to IPv4 or IPv6 addresses or to Unix
-    /// sockets, in the order they ended, each with its connections and whether its
-    /// result was cached. A cache hit is no run, so it adds nothing.
-    ///
-    /// # Errors
-    ///
-    /// A [`LockError`] when the runs stay locked.
-    pub fn connections(&self) -> Result<Vec<StepConnections>, LockError> {
-        Ok(lock(&self.connections, CONNECTIONS, self.lock_patience)?.clone())
     }
 
     /// The runs of the build under `network=False` whose command looked names up,
@@ -1545,6 +1499,9 @@ struct Finished {
     /// The names that the command looked up through its intercepted DNS, or
     /// `None` when it looked nothing up or did not run.
     lookups: Option<LookupsRecord>,
+    /// The Unix sockets that the command was refused softly under its step's
+    /// `sockets` policy, or `None` when it was refused none or did not run.
+    refused_sockets: Option<RefusedSocketsRecord>,
     /// The machine state that the command started with, queried right before the
     /// lookup of its program.
     machine: MachineStateRecord,
@@ -1595,7 +1552,9 @@ fn machine_record(state: &MachineState) -> MachineStateRecord {
 
 /// The connection `connection` that the tracer reported, as a record keeps it:
 /// an IPv4 or IPv6 connection by its address and port, without the protocol,
-/// which is live data only and is never stored.
+/// which is live data only and is never stored; a Unix socket by its path as
+/// the command gave it, with the path that the tracer resolved it to when that
+/// differs.
 fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
     match connection {
         kizz_trace::Connection::Ip(SocketAddr::V4(address), _) => {
@@ -1611,9 +1570,12 @@ fn stored_connection(connection: &kizz_trace::Connection) -> Connection {
                 scope: address.scope_id(),
             }
         },
-        kizz_trace::Connection::UnixPath(path) => {
+        kizz_trace::Connection::UnixPath(path, resolved) => {
             Connection::UnixPath {
                 path: path.as_path().to_path_buf(),
+                resolved: resolved
+                    .as_ref()
+                    .map(|resolved| resolved.as_path().to_path_buf()),
             }
         },
         kizz_trace::Connection::UnixAbstract(name) => {
@@ -1632,6 +1594,19 @@ fn stored_connections(connections: &BTreeSet<kizz_trace::Connection>) -> Vec<Con
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The Unix sockets of the soft refusals `refusals` of kind
+/// [`RefusalKind::UnixSocket`], as a record keeps them: each as a connection is
+/// stored, sorted, without repeats and capped ([`RefusedSocketsRecord::of`]);
+/// `None` when there is none. The other kinds stay live data only.
+fn stored_refused_sockets(refusals: &BTreeSet<SoftRefusal>) -> Option<RefusedSocketsRecord> {
+    RefusedSocketsRecord::of(
+        refusals
+            .iter()
+            .filter(|refusal| refusal.kind == RefusalKind::UnixSocket)
+            .map(|refusal| stored_connection(&refusal.target)),
+    )
 }
 
 /// The names that `decider` recorded for its command, as a record keeps them:
@@ -1776,6 +1751,32 @@ fn kept_output(
     }
 }
 
+/// Check that the `stdin` file of `step`, if it has one, is a regular file that
+/// kizz can read, before the cache check and before its command starts. An
+/// interactive step, whose `stdin` the runtime refuses, is not checked.
+///
+/// # Errors
+///
+/// `stdin file <path>: <reason>` when the file is missing, is no regular file, or
+/// cannot be opened for reading.
+fn check_stdin_file(step: &StepSpec) -> Result<(), StepError> {
+    let StepStdin::File(path) = &step.stdin else {
+        return Ok(());
+    };
+    if step.interactive {
+        return Ok(());
+    }
+    let failed = |reason: &dyn std::fmt::Display| {
+        StepError::new(format_args!("stdin file {path}: {reason}"))
+    };
+    let metadata = std::fs::metadata(path.as_path()).map_err(|error| failed(&error))?;
+    if !metadata.is_file() {
+        return Err(failed(&"not a regular file"));
+    }
+    std::fs::File::open(path.as_path()).map_err(|error| failed(&error))?;
+    Ok(())
+}
+
 /// The request that runs `step` with the found program `program`: its exact
 /// arguments, environment, working directory, `stdin`, capture mode and echo,
 /// which `live_output` decides, with the process tree only when `tree` is set,
@@ -1784,7 +1785,9 @@ fn kept_output(
 /// network access `network`: [`NetworkAccess::Deny`] for a step without
 /// `network`, [`NetworkAccess::AllowAll`] for one with `network=True`, and the
 /// step's own [`NetworkAccess::Allow`] list for one with rules
-/// ([`Engine::network_access`]); a command run untraced is never checked.
+/// ([`Engine::network_access`]); a command run untraced is never checked. Its
+/// socket access is [`SocketAccess::AllowAll`] here; [`TaskSteps::run`] gives a
+/// traced command the access of its step's `sockets`.
 fn run_request(
     step: &StepSpec,
     program: AbsolutePath,
@@ -1802,9 +1805,14 @@ fn run_request(
             .collect(),
         cwd: step.cwd.clone(),
         stdin: if step.interactive {
-            None
+            Stdin::Null
         } else {
-            step.stdin.as_ref().map(|text| text.as_bytes().to_vec())
+            match &step.stdin {
+                StepStdin::None => Stdin::Null,
+                StepStdin::Text(text) => Stdin::Bytes(text.as_bytes().to_vec()),
+                StepStdin::Bytes(bytes) => Stdin::Bytes(bytes.clone()),
+                StepStdin::File(path) => Stdin::File(path.clone()),
+            }
         },
         capture: step.capture,
         echo: live_output.echoes() && !step.interactive,
@@ -1813,6 +1821,7 @@ fn run_request(
         network,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     }
 }
 
@@ -2669,6 +2678,7 @@ impl TaskSteps<'_> {
             denied: false,
             lookups: None,
             refusals: BTreeSet::new(),
+            inline_shell_reason: step.inline_shell_reason.clone(),
         };
         self.events.step_cached(&decision, result);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2736,6 +2746,7 @@ impl TaskSteps<'_> {
             denied: false,
             lookups: None,
             refusals: BTreeSet::new(),
+            inline_shell_reason: step.inline_shell_reason.clone(),
         };
         self.events.step_started(&decision);
         cells::update(&self.decisions, |decisions| decisions.push(decision));
@@ -2967,9 +2978,7 @@ impl TaskSteps<'_> {
             request.dns = redirect
                 .clone()
                 .map(|redirect| -> Arc<dyn DnsRedirect> { redirect });
-            request
-                .refused_sockets
-                .clone_from(&self.engine.refused_sockets);
+            request.sockets = step.sockets.access();
         }
         let started = Instant::now();
         let result = self.run_command(step, &request);
@@ -2980,6 +2989,7 @@ impl TaskSteps<'_> {
         let refusals = result
             .as_ref()
             .map_or_default(|result| result.refusals.clone());
+        let refused_sockets = stored_refused_sockets(&refusals);
         self.note_lookups(pending.position, lookups.clone(), refusals);
         self.note_duration(pending.position, duration);
         let lookup_checked = (!checked.is_empty()).then(|| checked_list(&checked));
@@ -3024,6 +3034,7 @@ impl TaskSteps<'_> {
                     unknown_system_calls: result.unknown_system_calls.into_iter().collect(),
                     connections: stored_connections(&result.connections),
                     lookups,
+                    refused_sockets,
                     machine,
                 };
                 self.finish_run(step, pending, finished, why, Ok(outcome.clone()))?;
@@ -3051,6 +3062,7 @@ impl TaskSteps<'_> {
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
                     lookups: None,
+                    refused_sockets: None,
                     machine,
                 })?;
                 Err(StepError::new(message))
@@ -3073,6 +3085,7 @@ impl TaskSteps<'_> {
                     unknown_system_calls: Vec::new(),
                     connections: Vec::new(),
                     lookups: None,
+                    refused_sockets: None,
                     machine,
                 };
                 let why = NotCachedReason::StartFailed { message };
@@ -3243,9 +3256,8 @@ impl TaskSteps<'_> {
     /// rewrote itself, and nothing else changed, keep the result cached: the record
     /// lists them in [`StepRecord::rewritten`], and one whose content changed makes
     /// the record no cache hit at its next check ([`TaskSteps::decide`]). A run that
-    /// made system calls that the tracer does not know, and a run that made
-    /// connections, is kept for the build's warnings, with whether its result was
-    /// cached.
+    /// made system calls that the tracer does not know is kept for the build's
+    /// warnings, with whether its result was cached.
     fn finish_run(
         &self,
         step: &StepSpec,
@@ -3281,31 +3293,6 @@ impl TaskSteps<'_> {
             .push(UnknownCalls {
                 key: pending.key,
                 numbers: record.unknown_system_calls.clone(),
-                cached: why.is_none(),
-            });
-        }
-        // Only Unix socket connections warn: an IPv4 or IPv6 connection of a step
-        // without `network=True` is denied, so it never reaches a record here.
-        let unix: Vec<Connection> = record
-            .connections
-            .iter()
-            .filter(|connection| {
-                !matches!(
-                    connection,
-                    Connection::Ipv4 { .. } | Connection::Ipv6 { .. }
-                )
-            })
-            .cloned()
-            .collect();
-        if !matches!(step.network, NetworkPolicy::AllowAll) && !unix.is_empty() {
-            step_lock(
-                &self.engine.connections,
-                CONNECTIONS,
-                self.engine.lock_patience,
-            )?
-            .push(StepConnections {
-                key: pending.key,
-                connections: unix,
                 cached: why.is_none(),
             });
         }
@@ -3379,7 +3366,10 @@ impl TaskSteps<'_> {
             cwd: step.cwd.as_path().to_path_buf(),
             argv: step.argv.clone(),
             env: step.env.clone(),
-            stdin: step.stdin.clone(),
+            stdin: match &step.stdin {
+                StepStdin::Text(text) => Some(text.clone()),
+                StepStdin::None | StepStdin::Bytes(_) | StepStdin::File(_) => None,
+            },
             capture: capture(step.capture),
             stream: step.stream,
             always: step.always,
@@ -3391,6 +3381,15 @@ impl TaskSteps<'_> {
             expect: step.expect.clone(),
             occurrence,
             machine: step.machine.clone(),
+            stdin_bytes: match &step.stdin {
+                StepStdin::Bytes(bytes) => Some(bytes.clone()),
+                StepStdin::None | StepStdin::Text(_) | StepStdin::File(_) => None,
+            },
+            stdin_file: match &step.stdin {
+                StepStdin::File(path) => Some(path.as_path().to_path_buf()),
+                StepStdin::None | StepStdin::Text(_) | StepStdin::Bytes(_) => None,
+            },
+            inline_shell_reason: step.inline_shell_reason.clone(),
         }
     }
 
@@ -3438,6 +3437,7 @@ impl TaskSteps<'_> {
             cumulative_run_time: 0,
             total_hits: 0,
             lookups: finished.lookups,
+            refused_sockets: finished.refused_sockets,
         }
     }
 
@@ -3568,6 +3568,7 @@ impl TaskSteps<'_> {
             unknown_system_calls: Vec::new(),
             connections: Vec::new(),
             lookups: None,
+            refused_sockets: None,
             machine,
         });
         Attempt::Ran(stored.and(Err(StepError::new(message))))
@@ -3618,6 +3619,7 @@ impl StepExecutor for TaskSteps<'_> {
             self.keep_no_path(key, step, &error);
             return Err(StepError::new(error));
         }
+        check_stdin_file(step)?;
         if let Some(failure) = self.engine.tracer_failure(key)? {
             return Err(failure);
         }

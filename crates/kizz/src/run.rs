@@ -30,9 +30,8 @@
 //! task's `print()` lines print at once on standard output, its failure at once on
 //! standard error, and each warning on standard error as it comes, the warnings
 //! about unchecked exits once the run ends. The summary is one line,
-//! `VERDICT: TASK; N commands ran, M cached`, and every warning except the
-//! network or socket connection ones, which print once, is then repeated in a
-//! summary on standard error. `--no-cache` runs every command, as
+//! `VERDICT: TASK; N commands ran, M cached`, and every warning is then repeated
+//! in a summary on standard error. `--no-cache` runs every command, as
 //! if each had `always = True`, and still records each result; nothing forces
 //! caching.
 //!
@@ -325,8 +324,7 @@ fn run_named(
     .with_echo_every_step(!options.quiet)
     .with_command_name("kizz run")
     .with_report(destination.is_some())
-    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()))
-    .with_refused_sockets(crate::environment::refused_sockets_from_environment());
+    .with_fetchers(fetchers::registry(&caller, &store.fetch_files().git_dir()));
     let engine = with_resolver_set(engine, &*options.build.engine.resolvers);
     let render = Render {
         base: cwd.to_path_buf(),
@@ -602,9 +600,9 @@ impl Live<'_> {
 }
 
 impl StepEvents for Live<'_> {
-    /// Print the step's line and, with `--explain`, its reasons; a command marked
-    /// interactive then has its signals, as `kizz execute` handles them, until it
-    /// ends.
+    /// Print the step's line, with `--verbose` its `inline_shell_reason` when it
+    /// gave one, and, with `--explain`, its reasons; a command marked interactive
+    /// then has its signals, as `kizz execute` handles them, until it ends.
     fn step_started(
         &self,
         decision: &StepDecision,
@@ -617,6 +615,11 @@ impl StepEvents for Live<'_> {
                 "{named}: {}",
                 self.render.one_line(&decision.verdict)
             ));
+        }
+        if self.render.verbose
+            && let Some(reason) = &decision.inline_shell_reason
+        {
+            ui::print_detail(&format!("inline shell reason: {reason}"));
         }
         self.details(decision);
         if decision.interactive {
@@ -772,6 +775,7 @@ mod tests {
             denied: false,
             lookups: None,
             refusals: std::collections::BTreeSet::new(),
+            inline_shell_reason: None,
         };
         assert_eq!(Live::named(&decision), "`tool a b` (step 3)");
     }

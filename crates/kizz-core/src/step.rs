@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, fmt};
 
 use kizz_trace::{AbsolutePath, CaptureMode, CapturedOutput, Termination};
 
-use crate::network::NetworkPolicy;
+use crate::{network::NetworkPolicy, sockets::SocketsPolicy};
 
 /// One step, as a `run()` call in a task program specifies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +26,8 @@ pub struct StepSpec {
     /// The argument vector: the program, then its arguments, each string exactly as
     /// written, after `run()` expanded the lists and tuples among its arguments.
     pub argv: Vec<String>,
-    /// The text for standard input, or `None` to connect `/dev/null`.
-    pub stdin: Option<String>,
+    /// The standard input: `/dev/null`, text, bytes, or a file.
+    pub stdin: StepStdin,
     /// The exact environment of the command: the task environment with the
     /// per-run `env` applied.
     pub env: BTreeMap<String, String>,
@@ -48,6 +48,10 @@ pub struct StepSpec {
     /// Which network calls the command may make: `network=False` (the default),
     /// `network=True`, or a list of rules. It is never part of the step key.
     pub network: NetworkPolicy,
+    /// Which Unix sockets the command may connect to: `sockets=False` (the
+    /// default), `sockets=True`, or a list of patterns. It is never part of the step
+    /// key; the tracer enforces it on a traced command.
+    pub sockets: SocketsPolicy,
     /// The user exceptions: patterns of paths not recorded as dependencies.
     pub ignore: Vec<String>,
     /// The `/proc` and `/sys` files whose content counts as an input.
@@ -64,6 +68,10 @@ pub struct StepSpec {
     /// The acceptable exit codes, or `None` when the exit status never fails the
     /// task.
     pub expect: Option<Vec<i32>>,
+    /// The reason that `run(inline_shell_reason=...)` gave for running a shell
+    /// with an inline script, trimmed, or `None`. It is stored with the step and
+    /// shown by `kizz why`, and it is never part of the step key.
+    pub inline_shell_reason: Option<String>,
 }
 
 impl StepSpec {
@@ -72,6 +80,22 @@ impl StepSpec {
     pub fn command(&self) -> String {
         self.argv.join(" ")
     }
+}
+
+/// The standard input of a step, as `run(stdin=...)` gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StepStdin {
+    /// No `stdin`: the command reads `/dev/null`.
+    #[default]
+    None,
+    /// A string, passed as its UTF-8 bytes.
+    Text(String),
+    /// Bytes, passed unchanged.
+    Bytes(Vec<u8>),
+    /// A `file`, resolved against the task directory, which kizz opens as the
+    /// command's standard input without reading it, and records as an input that
+    /// the command read.
+    File(AbsolutePath),
 }
 
 /// The outcome of one step.

@@ -29,7 +29,8 @@ It starts by observing *everything* a command and its entire process tree touch 
 * every `stat` / existence probe (including paths that did not exist),
 * every file written, and
 * every network or Unix socket connection
-  (traced commands are denied IPv4 and IPv6 access by default unless `run()` explicitly grants an allow-list or `network=True`).
+  (traced commands are denied IPv4 and IPv6 access by default unless `run()` explicitly grants an allow-list or `network=True`,
+  and their Unix socket connections are refused softly unless `run()` allows them with `sockets`).
 
 Instead of guessing what to include, you only **carve out exclusions** with `ignore=[...]` when a tool touches disposable state
 (like a compiler's own incremental cache).

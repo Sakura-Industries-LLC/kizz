@@ -101,7 +101,8 @@ fn run(
     let cache = TempDir::new()?;
     let markdown = format!(
         "# Tasks\n\n## Probe\n\n```starlark probe tags=[ci]\nenv.inherit(\"PATH\")\nrun(\"bash\", \
-         \"-c\", \"{script}; true\", network = {network})\n```\n"
+         \"-c\", \"{script}; true\", network = {network}, inline_shell_reason = \"nameservers test: the \
+         shell script is the step under test\")\n```\n"
     );
     fs::write(project.path().join("kizz.md"), markdown)?;
     let nameservers: Vec<IpAddr> = vec!["127.0.0.1".parse()?];

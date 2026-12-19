@@ -35,8 +35,8 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, ProgramHash, ProgramParts, StepExecutor as _, StepSpec, TaskIdentity,
-    TaskSteps, WorkerPool, plan_reset,
+    Engine, NetworkPolicy, ProgramHash, ProgramParts, SocketsPolicy, StepExecutor as _, StepSpec,
+    TaskIdentity, TaskSteps, WorkerPool, plan_reset,
 };
 use kizz_store::{
     EntryCounts, LearnedOrder, StepKey, StepPosition, StepRecord, Store, TaskId, TaskRecord,
@@ -242,7 +242,7 @@ impl Fixture {
     ) -> TestResult<StepSpec> {
         Ok(StepSpec {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
-            stdin: None,
+            stdin: kizz_core::StepStdin::None,
             env: [(
                 "PATH".to_owned(),
                 self.path("bin").to_string_lossy().into_owned(),
@@ -255,11 +255,13 @@ impl Fixture {
             untraced: false,
             interactive: false,
             network: NetworkPolicy::Deny,
+            sockets: SocketsPolicy::Deny,
             ignore: Vec::new(),
             track: Vec::new(),
             timestamps: false,
             machine: Vec::new(),
             expect: None,
+            inline_shell_reason: None,
         })
     }
 

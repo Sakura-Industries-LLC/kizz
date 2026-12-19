@@ -404,7 +404,8 @@ fn a_committed_file_orders_a_build_with_an_empty_cache() -> TestResult {
         ("test", "env.inherit(\"PATH\")\nrun(\"cat\", \"out.txt\")"),
         (
             "generate",
-            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"echo made > out.txt\")",
+            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \
+             \"preload test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ])?;
     let plain = project.run("", &["build", "--json", "ci"])?;
@@ -433,7 +434,8 @@ fn a_committed_file_orders_a_build_with_an_empty_cache() -> TestResult {
 const LEARNING: [(&str, &str); 2] = [
     (
         "generate",
-        "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"echo made > out.txt\")",
+        "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"echo made > out.txt\", inline_shell_reason = \
+         \"preload test: the shell script is the step under test or the simplest stand-in for one\")",
     ),
     ("test", "env.inherit(\"PATH\")\nrun(\"cat\", \"out.txt\")"),
 ];
@@ -528,7 +530,7 @@ fn cached_steps_keep_preload_edges_after_writer_cleanup() -> TestResult {
         ),
         (
             "test",
-            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"test ! -e out.txt\", expect=[0])",
+            "env.inherit(\"PATH\")\nrun(\"test\", \"!\", \"-e\", \"out.txt\", expect=[0])",
         ),
     ])?;
     project.write("out.txt", b"ready")?;
@@ -604,11 +606,15 @@ fn a_build_that_does_not_settle_writes_nothing() -> TestResult {
         &[
             (
                 "ping",
-                "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"cat b.txt; date +%s%N > a.txt\")",
+                "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"cat b.txt; date +%s%N > a.txt\", \
+                 inline_shell_reason = \"preload test: the shell script is the step under test or the \
+                 simplest stand-in for one\")",
             ),
             (
                 "pong",
-                "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"cat a.txt; date +%s%N > b.txt\")",
+                "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \"cat a.txt; date +%s%N > b.txt\", \
+                 inline_shell_reason = \"preload test: the shell script is the step under test or the \
+                 simplest stand-in for one\")",
             ),
         ],
         Some(1),
@@ -629,7 +635,8 @@ fn an_interrupted_build_writes_nothing() -> TestResult {
         test,
         (
             "wait",
-            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \": > started; sleep 30\")",
+            "env.inherit(\"PATH\")\nrun(\"sh\", \"-c\", \": > started; sleep 30\", inline_shell_reason = \
+             \"preload test: the shell script is the step under test or the simplest stand-in for one\")",
         ),
     ];
     let other: &[u8] = b"{\"$format\": 1, \"order\": {\"$format\": 1, \"edges\": [{\"after\": \

@@ -55,6 +55,57 @@ pub(crate) mod path_bytes {
     }
 }
 
+/// Encodes and decodes an optional path as a CBOR byte string of its bytes, or
+/// leaves it out: a missing field decodes as `None`, and `None` is not written
+/// when it is the last field, so a record without it keeps its encoding.
+#[allow(
+    clippy::ref_option,
+    clippy::option_option,
+    clippy::unnecessary_wraps,
+    reason = "the derive passes the field by reference and expects an optional nil"
+)]
+pub(crate) mod path_option {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _, path::PathBuf};
+
+    use minicbor::{
+        Decoder, Encoder, data::Type, decode::Error as DecodeError, encode::Error as EncodeError,
+    };
+
+    /// Encodes `path` as a byte string, or `null` for `None`.
+    pub fn encode<C, W: minicbor::encode::Write>(
+        path: &Option<PathBuf>,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match path {
+            Some(path) => e.bytes(path.as_os_str().as_bytes())?.ok(),
+            None => e.null()?.ok(),
+        }
+    }
+
+    /// Decodes a path from a byte string, or `None` from `null`.
+    pub fn decode<C>(
+        d: &mut Decoder<'_>,
+        _ctx: &mut C,
+    ) -> Result<Option<PathBuf>, DecodeError> {
+        if d.datatype()? == Type::Null {
+            d.null()?;
+            return Ok(None);
+        }
+        Ok(Some(PathBuf::from(OsStr::from_bytes(d.bytes()?))))
+    }
+
+    /// Whether `path` is `None`, which is left out.
+    pub const fn is_nil(path: &Option<PathBuf>) -> bool {
+        path.is_none()
+    }
+
+    /// The value of a missing field: `None`.
+    pub const fn nil() -> Option<Option<PathBuf>> {
+        Some(None)
+    }
+}
+
 /// Encodes and decodes a list of paths as a definite-length CBOR array of byte
 /// strings, one per path.
 pub(crate) mod path_list {
@@ -161,7 +212,7 @@ pub struct StepSpecRecord {
     /// The exact environment passed to the process, sorted by name.
     #[n(3)]
     pub env: BTreeMap<String, String>,
-    /// The text for standard input, or `None` for `/dev/null`.
+    /// The text for standard input, or `None` for `/dev/null`, bytes or a file.
     #[n(4)]
     pub stdin: Option<String>,
     /// How the output was captured.
@@ -202,6 +253,20 @@ pub struct StepSpecRecord {
     /// its output was captured, and it is never a cache hit.
     #[n(15)]
     pub interactive: bool,
+    /// The bytes for standard input, when `stdin` was bytes; `None` otherwise and
+    /// in a record written before the field existed.
+    #[cbor(n(16), with = "minicbor::bytes")]
+    pub stdin_bytes: Option<Vec<u8>>,
+    /// The absolute path of the file that was the standard input, when `stdin`
+    /// was a `file`; `None` otherwise and in a record written before the field
+    /// existed.
+    #[cbor(n(17), with = "path_option")]
+    pub stdin_file: Option<PathBuf>,
+    /// The reason that `run(inline_shell_reason=...)` gave for running a shell
+    /// with an inline script, trimmed; `None` when none was given and in a record
+    /// written before the field existed. It is never part of the step key.
+    #[n(18)]
+    pub inline_shell_reason: Option<String>,
 }
 
 /// The combined kinds of access a step made to one path, one bit per kind.
@@ -1158,8 +1223,8 @@ pub fn system_call_numbers(numbers: &[u32]) -> String {
 
 /// A connection that a command made to a service outside the trace: an IPv4 or
 /// IPv6 address and port, or a Unix socket by path or abstract name. What came back
-/// is an input that kizz cannot see, so it warns about the connection, and the
-/// result is still cached.
+/// is an input that kizz cannot see; the connection is a record of what the
+/// command did, shown by `kizz why`, and the result is still cached.
 ///
 /// Connections are ordered by their kind, then by address or path, as a record
 /// keeps them: sorted and without repeats.
@@ -1191,9 +1256,16 @@ pub enum Connection {
     /// A Unix socket by its absolute path.
     #[n(2)]
     UnixPath {
-        /// The absolute path.
+        /// The absolute path, as the command gave it.
         #[cbor(n(0), with = "path_bytes")]
         path: PathBuf,
+        /// The path that `path` reached, with its `..` components and symbolic
+        /// links resolved, when the tracer resolved it, under a `sockets`
+        /// pattern list, and the two differ; otherwise `None`, which is not
+        /// written, so a record written before this field decodes with `None`.
+        /// A record of what the command did: never compared by the cache check.
+        #[cbor(n(1), with = "path_option", has_nil)]
+        resolved: Option<PathBuf>,
     },
     /// A Unix socket in the abstract namespace, by its name without the zero byte
     /// that starts it.
@@ -1206,10 +1278,11 @@ pub enum Connection {
 }
 
 impl Connection {
-    /// The connection as text, with a Unix socket's path shown by `path`: an
+    /// The connection as text, with a Unix socket's paths shown by `path`: an
     /// address with its port, such as `127.0.0.1:80` or `[fe80::1%2]:80`;
-    /// `Unix socket PATH`; or `abstract Unix socket @NAME`, with each byte of the
-    /// name that is not printable ASCII escaped, such as `\x00`.
+    /// `Unix socket PATH`, followed by ` (resolved to PATH)` when it was
+    /// resolved to another path; or `abstract Unix socket @NAME`, with each
+    /// byte of the name that is not printable ASCII escaped, such as `\x00`.
     #[must_use]
     pub fn text(
         &self,
@@ -1224,7 +1297,20 @@ impl Connection {
                 port,
                 scope,
             } => std::net::SocketAddrV6::new((*address).into(), *port, 0, *scope).to_string(),
-            Self::UnixPath { path: socket } => format!("Unix socket {}", path(socket.as_path())),
+            Self::UnixPath {
+                path: socket,
+                resolved: None,
+            } => format!("Unix socket {}", path(socket.as_path())),
+            Self::UnixPath {
+                path: socket,
+                resolved: Some(resolved),
+            } => {
+                format!(
+                    "Unix socket {} (resolved to {})",
+                    path(socket.as_path()),
+                    path(resolved.as_path())
+                )
+            },
             Self::UnixAbstract { name } => {
                 format!("abstract Unix socket @{}", name.escape_ascii())
             },
@@ -1257,6 +1343,46 @@ pub fn connections_text(
         None => "no connection".to_owned(),
         Some((only, [])) => only.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The most distinct Unix sockets that a step record keeps of those that its
+/// command was refused ([`RefusedSocketsRecord`]); the record counts the rest.
+pub const MAX_REFUSED_SOCKETS: usize = 1024;
+
+/// The Unix sockets that a traced command was refused softly, because its
+/// step's `sockets` policy did not allow them, as its step record keeps them. A
+/// record of what the command did, like its connections: never part of the
+/// step key and never read by the cache check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
+pub struct RefusedSocketsRecord {
+    /// Each distinct socket, up to [`MAX_REFUSED_SOCKETS`], sorted as
+    /// connections sort: a socket path as the command gave it, with the path
+    /// that the tracer resolved it to when the two differ, or an abstract name.
+    #[n(0)]
+    pub sockets: Vec<Connection>,
+    /// The distinct sockets past [`MAX_REFUSED_SOCKETS`] that the record does
+    /// not keep; 0 for a command that stayed under the cap.
+    #[n(1)]
+    pub omitted: u64,
+}
+
+impl RefusedSocketsRecord {
+    /// The record of the refused sockets `sockets`: sorted and without repeats,
+    /// the first [`MAX_REFUSED_SOCKETS`] kept and the rest counted, or `None`
+    /// when there is none.
+    #[must_use]
+    pub fn of(sockets: impl IntoIterator<Item = Connection>) -> Option<Self> {
+        let distinct: BTreeSet<Connection> = sockets.into_iter().collect();
+        if distinct.is_empty() {
+            return None;
+        }
+        let omitted =
+            u64::try_from(distinct.len().saturating_sub(MAX_REFUSED_SOCKETS)).unwrap_or(u64::MAX);
+        Some(Self {
+            sockets: distinct.into_iter().take(MAX_REFUSED_SOCKETS).collect(),
+            omitted,
+        })
     }
 }
 
@@ -1666,6 +1792,12 @@ pub struct StepRecord {
     /// nothing up, ran untraced, or was recorded before the field existed.
     #[n(23)]
     pub lookups: Option<LookupsRecord>,
+    /// The Unix sockets that the command was refused softly under its step's
+    /// `sockets` policy, with the count of those past the cap, or `None` for a
+    /// command that was refused none, ran untraced, or was recorded before the
+    /// field existed. Never compared by the cache check.
+    #[n(24)]
+    pub refused_sockets: Option<RefusedSocketsRecord>,
 }
 
 /// The milliseconds that a run of `duration_nanos` counts: the duration rounded up
@@ -1856,33 +1988,41 @@ mod tests {
         }
     }
 
+    /// The specification of [`record`], with `stdin` text.
+    fn spec() -> StepSpecRecord {
+        StepSpecRecord {
+            program_hash: ContentHash([9; 32]),
+            cwd: PathBuf::from("/work"),
+            argv: vec!["cc".to_owned(), "-c".to_owned()],
+            env: [
+                ("B".to_owned(), "2".to_owned()),
+                ("A".to_owned(), "1".to_owned()),
+            ]
+            .into(),
+            stdin: Some("in".to_owned()),
+            capture: Capture::Merged,
+            stream: true,
+            always: false,
+            untraced: false,
+            interactive: false,
+            ignore: vec!["re:x".to_owned()],
+            track: vec!["/proc/cpuinfo".to_owned()],
+            timestamps: true,
+            expect: Some(vec![0, 1]),
+            occurrence: 2,
+            machine: vec!["kernel".to_owned(), "memory".to_owned()],
+            stdin_bytes: None,
+            stdin_file: None,
+            inline_shell_reason: None,
+        }
+    }
+
     /// A step record with one observation of each state, two of them with recorded
     /// extended attributes.
     fn record() -> StepRecord {
         let states = states();
         StepRecord {
-            spec: StepSpecRecord {
-                program_hash: ContentHash([9; 32]),
-                cwd: PathBuf::from("/work"),
-                argv: vec!["cc".to_owned(), "-c".to_owned()],
-                env: [
-                    ("B".to_owned(), "2".to_owned()),
-                    ("A".to_owned(), "1".to_owned()),
-                ]
-                .into(),
-                stdin: Some("in".to_owned()),
-                capture: Capture::Merged,
-                stream: true,
-                always: false,
-                untraced: false,
-                interactive: false,
-                ignore: vec!["re:x".to_owned()],
-                track: vec!["/proc/cpuinfo".to_owned()],
-                timestamps: true,
-                expect: Some(vec![0, 1]),
-                occurrence: 2,
-                machine: vec!["kernel".to_owned(), "memory".to_owned()],
-            },
+            spec: spec(),
             program: Some(ProgramPath(PathBuf::from("/usr/bin/cc"))),
             observations: states
                 .into_iter()
@@ -1956,6 +2096,7 @@ mod tests {
             cumulative_run_time: 14,
             total_hits: 15,
             lookups: Some(lookups()),
+            refused_sockets: None,
         }
     }
 
@@ -2077,8 +2218,281 @@ mod tests {
         let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
         assert_eq!(decoded, StepRecord {
             lookups: None,
+            refused_sockets: None,
             ..written
         });
+    }
+
+    /// A copy of the step record as kizz at `a88c468` wrote it, with the names
+    /// looked up and without the refused sockets, for the test that such a
+    /// record still decodes.
+    #[derive(Encode)]
+    struct StepRecordAtA88c468 {
+        #[n(0)]
+        spec: StepSpecRecord,
+        #[n(1)]
+        program: Option<ProgramPath>,
+        #[n(2)]
+        observations: Vec<Observation>,
+        #[n(3)]
+        ignored: u64,
+        #[n(4)]
+        exit: StepExit,
+        #[n(5)]
+        output: RecordedOutput,
+        #[n(6)]
+        duration_nanos: u64,
+        #[n(7)]
+        run_started: u64,
+        #[n(8)]
+        reason: RunReason,
+        #[n(9)]
+        recorded_at_nanos: u64,
+        #[n(10)]
+        failure: Option<String>,
+        #[n(11)]
+        not_cached: Option<NotCachedReason>,
+        #[n(12)]
+        owners: BTreeSet<TaskId>,
+        #[n(13)]
+        unknown_system_calls: Vec<u32>,
+        #[n(14)]
+        connections: Vec<Connection>,
+        #[n(15)]
+        machine: MachineStateRecord,
+        #[n(16)]
+        rewritten: Vec<ChangedRead>,
+        #[n(17)]
+        outputs: Option<Vec<RestorableOutput>>,
+        #[n(18)]
+        run_finished: Stamp,
+        #[n(19)]
+        last_hit: Option<Stamp>,
+        #[n(20)]
+        total_runs: u64,
+        #[n(21)]
+        cumulative_run_time: u64,
+        #[n(22)]
+        total_hits: u64,
+        #[n(23)]
+        lookups: Option<LookupsRecord>,
+    }
+
+    /// A record written before the refused sockets existed, as kizz at
+    /// `a88c468` wrote it, decodes, with `None` for them and every other field
+    /// as written; the schema version is still 31.
+    #[test]
+    fn a_record_without_the_refused_sockets_decodes() {
+        assert_eq!(crate::SCHEMA_VERSION, 31);
+        let written = record();
+        let earlier = StepRecordAtA88c468 {
+            spec: written.spec.clone(),
+            program: written.program.clone(),
+            observations: written.observations.clone(),
+            ignored: written.ignored,
+            exit: written.exit,
+            output: written.output.clone(),
+            duration_nanos: written.duration_nanos,
+            run_started: written.run_started,
+            reason: written.reason.clone(),
+            recorded_at_nanos: written.recorded_at_nanos,
+            failure: written.failure.clone(),
+            not_cached: written.not_cached.clone(),
+            owners: written.owners.clone(),
+            unknown_system_calls: written.unknown_system_calls.clone(),
+            connections: written.connections.clone(),
+            machine: written.machine.clone(),
+            rewritten: written.rewritten.clone(),
+            outputs: written.outputs.clone(),
+            run_finished: written.run_finished,
+            last_hit: written.last_hit,
+            total_runs: written.total_runs,
+            cumulative_run_time: written.cumulative_run_time,
+            total_hits: written.total_hits,
+            lookups: written.lookups.clone(),
+        };
+        let bytes = minicbor::to_vec(&earlier).unwrap();
+        let decoded = minicbor::decode::<StepRecord>(&bytes).unwrap();
+        assert_eq!(decoded, StepRecord {
+            refused_sockets: None,
+            ..written
+        });
+    }
+
+    /// A copy of the step specification as kizz at `a88c468` wrote it, without
+    /// the `stdin` bytes and file, for the test that such a record still decodes.
+    #[derive(Encode)]
+    #[allow(
+        clippy::struct_excessive_bools,
+        reason = "a copy of the record's fields"
+    )]
+    struct StepSpecRecordAtA88c468 {
+        #[n(0)]
+        program_hash: ContentHash,
+        #[cbor(n(1), with = "path_bytes")]
+        cwd: PathBuf,
+        #[n(2)]
+        argv: Vec<String>,
+        #[n(3)]
+        env: BTreeMap<String, String>,
+        #[n(4)]
+        stdin: Option<String>,
+        #[n(5)]
+        capture: Capture,
+        #[n(6)]
+        stream: bool,
+        #[n(7)]
+        always: bool,
+        #[n(8)]
+        ignore: Vec<String>,
+        #[n(9)]
+        track: Vec<String>,
+        #[n(10)]
+        expect: Option<Vec<i32>>,
+        #[n(11)]
+        occurrence: u32,
+        #[n(12)]
+        timestamps: bool,
+        #[n(13)]
+        machine: Vec<String>,
+        #[n(14)]
+        untraced: bool,
+        #[n(15)]
+        interactive: bool,
+    }
+
+    /// A specification written before the `stdin` bytes and file existed, as kizz
+    /// at `a88c468` wrote it, decodes with both `None` and every other field as
+    /// written, and encodes to the same bytes again.
+    #[test]
+    fn a_specification_without_the_stdin_kinds_decodes() {
+        let written = record().spec;
+        let earlier = StepSpecRecordAtA88c468 {
+            program_hash: written.program_hash,
+            cwd: written.cwd.clone(),
+            argv: written.argv.clone(),
+            env: written.env.clone(),
+            stdin: written.stdin.clone(),
+            capture: written.capture,
+            stream: written.stream,
+            always: written.always,
+            ignore: written.ignore.clone(),
+            track: written.track.clone(),
+            expect: written.expect.clone(),
+            occurrence: written.occurrence,
+            timestamps: written.timestamps,
+            machine: written.machine.clone(),
+            untraced: written.untraced,
+            interactive: written.interactive,
+        };
+        let bytes = minicbor::to_vec(&earlier).unwrap();
+        let decoded = minicbor::decode::<StepSpecRecord>(&bytes).unwrap();
+        assert_eq!(decoded.stdin_bytes, None);
+        assert_eq!(decoded.stdin_file, None);
+        assert_eq!(decoded.inline_shell_reason, None);
+        assert_eq!(decoded, written);
+        assert_eq!(minicbor::to_vec(&decoded).unwrap(), bytes);
+    }
+
+    /// A specification with each kind of `stdin` round-trips: none, text, bytes
+    /// that are not UTF-8, and a file.
+    #[test]
+    fn specifications_with_each_stdin_kind_round_trip() {
+        let base = StepSpecRecord {
+            stdin: None,
+            ..record().spec
+        };
+        for spec in [
+            base.clone(),
+            StepSpecRecord {
+                stdin: Some("text".to_owned()),
+                ..base.clone()
+            },
+            StepSpecRecord {
+                stdin_bytes: Some(vec![0, 0xFF, b'a']),
+                ..base.clone()
+            },
+            StepSpecRecord {
+                stdin_file: Some(PathBuf::from("/w/in\u{e9}.txt")),
+                ..base.clone()
+            },
+            StepSpecRecord {
+                inline_shell_reason: Some("a reason of at least twenty".to_owned()),
+                ..base.clone()
+            },
+        ] {
+            let bytes = minicbor::to_vec(&spec).unwrap();
+            assert_eq!(minicbor::decode::<StepSpecRecord>(&bytes).unwrap(), spec);
+        }
+    }
+
+    /// The refused sockets of a command: a path as given, a path with the path
+    /// that it was resolved to, and an abstract name with a zero byte.
+    fn refused_sockets(omitted: u64) -> RefusedSocketsRecord {
+        RefusedSocketsRecord {
+            sockets: vec![
+                Connection::UnixPath {
+                    path: PathBuf::from("/run/docker.sock"),
+                    resolved: None,
+                },
+                Connection::UnixPath {
+                    path: PathBuf::from("/tmp/link.sock"),
+                    resolved: Some(PathBuf::from("/run/other.sock")),
+                },
+                Connection::UnixAbstract {
+                    name: b"bus\0x".to_vec(),
+                },
+            ],
+            omitted,
+        }
+    }
+
+    /// The refused sockets round-trip, with the resolved path and the overflow
+    /// counter, and so does a record without them.
+    #[test]
+    fn the_refused_sockets_round_trip_with_the_overflow_counter() {
+        for omitted in [0, 3, u64::MAX] {
+            let mut record = record();
+            record.refused_sockets = Some(refused_sockets(omitted));
+            let bytes = minicbor::to_vec(&record).unwrap();
+            assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), record);
+        }
+        let without = record();
+        assert_eq!(without.refused_sockets, None);
+        let bytes = minicbor::to_vec(&without).unwrap();
+        assert_eq!(minicbor::decode::<StepRecord>(&bytes).unwrap(), without);
+    }
+
+    /// The record of refused sockets is sorted and without repeats, `None` for
+    /// none, and past [`MAX_REFUSED_SOCKETS`] distinct sockets keeps the first
+    /// of them and counts the rest.
+    #[test]
+    fn the_refused_sockets_are_sorted_and_capped() {
+        let socket = |index: usize| {
+            Connection::UnixPath {
+                path: PathBuf::from(format!("/s/{index:05}.sock")),
+                resolved: None,
+            }
+        };
+        assert_eq!(RefusedSocketsRecord::of([]), None);
+        assert_eq!(
+            RefusedSocketsRecord::of([socket(2), socket(1), socket(2)]),
+            Some(RefusedSocketsRecord {
+                sockets: vec![socket(1), socket(2)],
+                omitted: 0,
+            })
+        );
+        let exactly = RefusedSocketsRecord::of((0..MAX_REFUSED_SOCKETS).map(socket)).unwrap();
+        assert_eq!(exactly.sockets.len(), MAX_REFUSED_SOCKETS);
+        assert_eq!(exactly.omitted, 0);
+        let past = MAX_REFUSED_SOCKETS.saturating_add(5);
+        let capped =
+            RefusedSocketsRecord::of((0..past).rev().map(socket).chain([socket(0)])).unwrap();
+        assert_eq!(
+            capped.sockets,
+            (0..MAX_REFUSED_SOCKETS).map(socket).collect::<Vec<_>>()
+        );
+        assert_eq!(capped.omitted, 5);
     }
 
     /// The names looked up round-trip, with the overflow counter, whether the
@@ -3165,6 +3579,7 @@ mod tests {
             },
             Connection::UnixPath {
                 path: PathBuf::from("/run/s"),
+                resolved: None,
             },
             Connection::UnixAbstract {
                 name: b"k\0x".to_vec(),
@@ -3274,6 +3689,46 @@ mod tests {
         assert_eq!(
             connections_text(&connections(), relative),
             "127.0.0.1:80, [fe80::1%2]:443, Unix socket s and abstract Unix socket @k\\x00x"
+        );
+    }
+
+    /// A Unix socket path that the tracer resolved to another path keeps both:
+    /// the resolved path is the variant's second field, a byte string, and
+    /// round-trips; without it the encoding is the one that a record written
+    /// before the field has, which decodes with `None`. Text shows both paths.
+    #[test]
+    fn a_resolved_unix_socket_path_encodes_as_an_appended_field() {
+        let resolved = Connection::UnixPath {
+            path: PathBuf::from("/run/s"),
+            resolved: Some(PathBuf::from("/run/t")),
+        };
+        let bytes = minicbor::to_vec(&resolved).unwrap();
+        assert_eq!(bytes, [
+            0x82, 0x02, 0x82, 0x46, b'/', b'r', b'u', b'n', b'/', b's', 0x46, b'/', b'r', b'u',
+            b'n', b'/', b't',
+        ]);
+        assert_eq!(minicbor::decode::<Connection>(&bytes).unwrap(), resolved);
+        let old = [0x82, 0x02, 0x81, 0x46, b'/', b'r', b'u', b'n', b'/', b's'];
+        assert_eq!(
+            minicbor::decode::<Connection>(&old).unwrap(),
+            Connection::UnixPath {
+                path: PathBuf::from("/run/s"),
+                resolved: None,
+            }
+        );
+        assert_eq!(
+            resolved.to_string(),
+            "Unix socket /run/s (resolved to /run/t)"
+        );
+        let relative = |path: &Path| {
+            path.strip_prefix("/run")
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        assert_eq!(
+            connections_text(&[resolved], relative),
+            "Unix socket s (resolved to t)"
         );
     }
 

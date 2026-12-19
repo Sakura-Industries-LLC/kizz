@@ -29,6 +29,10 @@
 //! * [`patterns`]: the path patterns of `ignore` and `track`.
 //! * [`network`]: the network policy of a step, `run()`'s `network` argument, with the
 //!   rule type and its parser.
+//! * [`sockets`]: the Unix socket policy of a step, `run()`'s `sockets` argument, with
+//!   the pattern type and its parser.
+//! * [`shell`]: the detection of a shell that `run()` gives an inline script, a
+//!   best-effort check of the `run()` call alone.
 //! * [`names`]: the shared name cache of one invocation, which looks up the host names of
 //!   the steps' `network` lists once each, through every resolver, with one lookup in
 //!   flight for each name.
@@ -112,6 +116,8 @@ pub mod render;
 pub mod report;
 pub mod run;
 pub mod runtime;
+pub mod shell;
+pub mod sockets;
 pub mod states;
 pub mod step;
 pub mod targets;
@@ -133,13 +139,13 @@ pub use cleanup::{
 pub use discovery::{Discovery, KIZZ_FILE_NAME, KizzFile, default_order, discover};
 pub use dns::{
     CommandDecider, CommandRedirect, DECIDE_PATIENCE, DnsServers, LookedUp, LookupOutcome,
-    MAX_LOOKED_UP_NAMES, NSCD_SOCKETS, NSS_RESOLVE_SOCKETS, command_decider_redirect,
-    command_redirect, resolver_sockets,
+    MAX_LOOKED_UP_NAMES, RESOLVER_SOCKETS, command_decider_redirect, command_redirect,
+    resolver_sockets,
 };
 pub use dotenv::DotenvError;
 pub use engine::{
-    Engine, NoStepEvents, NoTerminal, StandardInput, StepConnections, StepDenial, StepEvents,
-    StepLookupsRefused, TaskSteps, TerminalCheck, UnknownCalls,
+    Engine, NoStepEvents, NoTerminal, StandardInput, StepDenial, StepEvents, StepLookupsRefused,
+    TaskSteps, TerminalCheck, UnknownCalls,
 };
 pub use execute::{
     ExecuteRequest, Executed, STATUS_FAILED, STATUS_NOT_EXECUTABLE, STATUS_NOT_FOUND, execute,
@@ -195,8 +201,9 @@ pub use runtime::{
     PrintSink, ProgramHash, ProgramLoad, ProgramParts, RemoteLoads, TaskFailure, TaskInfo,
     TaskProgram, TaskRun, UncheckedExit, UnexpectedExit,
 };
+pub use sockets::{SocketPattern, SocketPatternError, SocketPatternProblem, SocketsPolicy};
 pub use states::FileStates;
-pub use step::{StepError, StepExecutor, StepOutcome, StepSpec};
+pub use step::{StepError, StepExecutor, StepOutcome, StepSpec, StepStdin};
 pub use targets::{
     Selected, TARGET_NAME_RULE, TargetExpr, TargetExprError, canonical_name, is_valid_target,
     names_equal,

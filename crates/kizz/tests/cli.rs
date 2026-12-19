@@ -85,6 +85,7 @@ fn help_lists_every_subcommand() {
         "cache",
         "execute",
         "completions",
+        "skill",
     ] {
         assert!(
             run.stdout
@@ -252,6 +253,7 @@ fn command_line_errors_exit_with_status_2() {
         &["cache", "optimize", "extra"][..],
         &["cache", "optimize", "--all"][..],
         &["graph", "extra"][..],
+        &["skill", "extra"][..],
     ] {
         let run = kizz(args).unwrap();
         assert_eq!(run.status, Some(2), "{args:?}: {run:?}");
@@ -332,6 +334,53 @@ fn help_lists_the_dns_server_option() {
             "{command}: {run:?}"
         );
     }
+}
+
+/// `kizz why --help` documents `--inline-shell-reasons`, and the completion of
+/// `kizz why --inline` offers it.
+#[test]
+fn why_help_and_completion_know_the_inline_shell_reasons_option() {
+    let help = kizz(&["why", "--help"]).unwrap();
+    assert_eq!(help.status, Some(0), "{help:?}");
+    assert!(help.stdout.contains("--inline-shell-reasons"), "{help:?}");
+    assert!(help.stdout.contains("inline_shell_reason"), "{help:?}");
+    let completion = kizz(&["--bpaf-complete-rev=1", "why", "--inline"]).unwrap();
+    assert!(
+        completion.stdout.contains("--inline-shell-reasons"),
+        "{completion:?}"
+    );
+}
+
+/// `kizz skill --help` shows the summary of `kizz skill` and exits with 0, and the
+/// completion of `kizz sk` offers `skill`.
+#[test]
+fn skill_help_and_completion() {
+    let help = kizz(&["skill", "--help"]).unwrap();
+    assert_eq!(help.status, Some(0), "{help:?}");
+    assert!(
+        help.stdout.contains("Print the agent skill for kizz"),
+        "{help:?}"
+    );
+    let completion = kizz(&["--bpaf-complete-rev=1", "sk"]).unwrap();
+    assert!(
+        completion
+            .stdout
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("skill")),
+        "{completion:?}"
+    );
+}
+
+/// `kizz skill --help` shows `--install` and `--force`, and the completion of
+/// `kizz skill --in` offers `--install`.
+#[test]
+fn skill_help_and_completion_know_the_install_options() {
+    let help = kizz(&["skill", "--help"]).unwrap();
+    assert_eq!(help.status, Some(0), "{help:?}");
+    assert!(help.stdout.contains("--install"), "{help:?}");
+    assert!(help.stdout.contains("--force"), "{help:?}");
+    let completion = kizz(&["--bpaf-complete-rev=1", "skill", "--in"]).unwrap();
+    assert!(completion.stdout.contains("--install"), "{completion:?}");
 }
 
 /// `kizz cache optimize` parses with no argument and runs: on an empty cache it says

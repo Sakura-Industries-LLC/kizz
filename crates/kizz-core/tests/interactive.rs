@@ -39,7 +39,7 @@ use std::{
 };
 
 use kizz_core::{
-    Engine, NetworkPolicy, NoEvents, NoTerminal, PrintSink, ProgramHash, RunReport,
+    Engine, NetworkPolicy, NoEvents, NoTerminal, PrintSink, ProgramHash, RunReport, SocketsPolicy,
     StepExecutor as _, StepSpec, TaskFailure, TaskInfo, TerminalCheck, WorkerPool, build, load,
     run, select_by_name,
 };
@@ -561,12 +561,12 @@ fn every_command_of_an_interactive_task_is_untraced_and_runs_every_time() -> Tes
             return Err(format!("unexpected requests {seen:?}").into());
         };
         assert!(!before.request.terminal);
-        assert_eq!(before.request.stdin.as_deref(), Some(b"text".as_slice()));
+        assert_eq!(before.request.stdin.bytes(), Some(b"text".as_slice()));
         assert!(typed.request.terminal);
-        assert_eq!(typed.request.stdin, None);
+        assert_eq!(typed.request.stdin, kizz_trace::Stdin::Null);
         assert!(!typed.request.echo);
         assert!(!after.request.terminal);
-        assert_eq!(after.request.stdin, None);
+        assert_eq!(after.request.stdin, kizz_trace::Stdin::Null);
         assert!(after.request.echo);
     }
     let mut records: Vec<StepRecord> = fixture
@@ -789,7 +789,7 @@ fn the_engine_refuses_an_interactive_step_outside_an_interactive_task() -> TestR
     let steps = engine.task(ProgramHash::from_bytes([7; 32]), dir.clone());
     let step = StepSpec {
         argv: vec!["tool".to_owned()],
-        stdin: None,
+        stdin: kizz_core::StepStdin::None,
         env: fixture.caller(),
         cwd: dir,
         capture: CaptureMode::Split,
@@ -798,11 +798,13 @@ fn the_engine_refuses_an_interactive_step_outside_an_interactive_task() -> TestR
         untraced: true,
         interactive: true,
         network: NetworkPolicy::Deny,
+        sockets: SocketsPolicy::Deny,
         ignore: Vec::new(),
         track: Vec::new(),
         timestamps: false,
         machine: Vec::new(),
         expect: None,
+        inline_shell_reason: None,
     };
     let error = steps
         .execute(&step)

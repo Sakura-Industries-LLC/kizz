@@ -17,15 +17,16 @@
 //! Output is plain text; the command line adds styling. Paths under the base
 //! directory are shown relative to it, paths under the home directory start with
 //! `~/`, and other paths are absolute. Environment values, which can be secrets,
-//! are shown only when the output is verbose, and so is `stdin` text.
+//! are shown only when the output is verbose, and so is `stdin` text; the length
+//! of `stdin` bytes and the path of a `stdin` file are always shown.
 
 use std::path::{Path, PathBuf};
 
 use kizz_store::{
     AccessBits, Capture, Change, ChangedInput, EnvChange, Explanation, FetchDecision,
     FetchExplanation, FetchKind, ModuleChange, ModuleChangeKind, ModuleName, NotCachedReason,
-    Reason, SelfInflicted, TaskLabel, Verdict, Writer, changed_reads_head, permission_bits,
-    time_text, unknown_calls_head,
+    Reason, SelfInflicted, StdinSource, TaskLabel, Verdict, Writer, changed_reads_head,
+    permission_bits, time_text, unknown_calls_head,
 };
 
 use crate::{
@@ -1046,20 +1047,44 @@ impl Render {
             .collect()
     }
 
-    /// The short form of `stdin` changing.
+    /// The short form of `stdin` changing, from the text `old` or the bytes or file
+    /// `old_source` to the text `new` or the bytes or file `new_source`. Text is
+    /// shown only when the output is verbose: without it, a change between texts
+    /// and `/dev/null` names no side, and a change that involves bytes or a file
+    /// shows text as `text`.
     fn stdin(
         &self,
-        old: Option<&str>,
-        new: Option<&str>,
+        (old, old_source): (Option<&str>, Option<&StdinSource>),
+        (new, new_source): (Option<&str>, Option<&StdinSource>),
     ) -> String {
-        if self.verbose {
+        if self.verbose || old_source.is_some() || new_source.is_some() {
             format!(
                 "`stdin` changed from {} to {}",
-                stdin_text(old),
-                stdin_text(new)
+                self.stdin_side(old, old_source),
+                self.stdin_side(new, new_source)
             )
         } else {
             "`stdin` changed".to_owned()
+        }
+    }
+
+    /// One side of a `stdin` change: the file's path, the count of the bytes, the
+    /// text when the output is verbose and `text` otherwise, or `/dev/null`.
+    fn stdin_side(
+        &self,
+        text: Option<&str>,
+        source: Option<&StdinSource>,
+    ) -> String {
+        match (source, text) {
+            (Some(StdinSource::File { path }), _) => format!("the file {}", self.quoted_path(path)),
+            (Some(StdinSource::Bytes { len }), _) => {
+                format!(
+                    "<{}>",
+                    count(usize::try_from(*len).unwrap_or(usize::MAX), "byte")
+                )
+            },
+            (None, Some(_)) if !self.verbose => "text".to_owned(),
+            (None, text) => stdin_text(text),
         }
     }
 
@@ -1184,7 +1209,17 @@ impl Render {
                     self.quoted_path(new)
                 )
             },
-            Reason::StdinChanged { old, new } => self.stdin(old.as_deref(), new.as_deref()),
+            Reason::StdinChanged {
+                old,
+                new,
+                old_source,
+                new_source,
+            } => {
+                self.stdin(
+                    (old.as_deref(), old_source.as_ref()),
+                    (new.as_deref(), new_source.as_ref()),
+                )
+            },
             Reason::CaptureChanged { old, new } => {
                 format!(
                     "the capture mode changed from {} to {}",

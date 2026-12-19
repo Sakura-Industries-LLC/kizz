@@ -25,7 +25,7 @@ use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, Cancellation, CaptureMode, CapturedOutput,
     Connection, Disk, EchoSink, ExtendedAttributes, FileSystem, FirstReads, Kernel, MachineState,
     Memory, NetworkAccess, OutputStream, ProcessTree, ResourceLimit, RunRequest, RunResult,
-    Termination, TraceError, Tracer,
+    SocketAccess, Stdin, Termination, TraceError, Tracer,
 };
 
 /// The signal number the fake reports for a cancelled request.
@@ -260,7 +260,7 @@ fn tool_script() -> Result<Script, kizz_trace::NotAbsoluteError> {
         termination: Termination::Exited(3),
         unknown_system_calls: BTreeSet::from([1_000_000, 400]),
         connections: BTreeSet::from([
-            Connection::UnixPath(path("/run/tool.sock")?),
+            Connection::UnixPath(path("/run/tool.sock")?, None),
             Connection::Ip(SocketAddr::from(([127, 0, 0, 1], 8080)), None),
         ]),
     })
@@ -277,7 +277,7 @@ fn request(
         args: vec![OsString::from("tool"), OsString::from("--flag")],
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from("/bin"))]),
         cwd: path("/work")?,
-        stdin: Some(b"input".to_vec()),
+        stdin: Stdin::Bytes(b"input".to_vec()),
         capture,
         echo,
         tree: false,
@@ -285,6 +285,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

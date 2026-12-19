@@ -38,7 +38,7 @@ use std::{
 
 use kizz_trace::{
     AbsolutePath, Cancellation, CaptureMode, CapturedOutput, NetworkAccess, RunRequest, RunResult,
-    Signal, StdioEcho, Termination, TraceError, Tracer,
+    Signal, SocketAccess, Stdin, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 use libc::c_int;
@@ -73,7 +73,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
         cwd: AbsolutePath::new("/")?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: false,
@@ -81,6 +81,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 
@@ -465,9 +466,9 @@ fn a_command_that_keeps_the_terminal_shares_the_group_session_and_streams() {
 fn a_command_of_a_build_has_a_process_group_of_its_own_and_pipes() {
     let (own_group, own_session) = own_group_and_session();
     for (content, capture) in [
-        (None, CaptureMode::Split),
-        (Some(b"input".to_vec()), CaptureMode::Split),
-        (None, CaptureMode::Merged),
+        (Stdin::Null, CaptureMode::Split),
+        (Stdin::Bytes(b"input".to_vec()), CaptureMode::Split),
+        (Stdin::Null, CaptureMode::Merged),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let dir_path = dir.path().canonicalize().unwrap();
@@ -485,10 +486,10 @@ fn a_command_of_a_build_has_a_process_group_of_its_own_and_pipes() {
         let lines: Vec<&str> = streams.lines().collect();
         assert_eq!(lines.len(), 3, "{streams}");
         let (stdin, stdout, stderr) = (lines[0], lines[1], lines[2]);
-        if content.is_some() {
-            assert!(stdin.starts_with("pipe:["), "{streams}");
-        } else {
+        if content == Stdin::Null {
             assert_eq!(stdin, "/dev/null", "{streams}");
+        } else {
+            assert!(stdin.starts_with("pipe:["), "{streams}");
         }
         assert!(stdout.starts_with("pipe:["), "{streams}");
         assert!(stderr.starts_with("pipe:["), "{streams}");

@@ -14,6 +14,9 @@
 //! names only the loopback nameserver `127.0.0.1` at a port where nothing listens
 //! ([`UNUSED_PORT`]), so no list of rules reads the machine's resolver
 //! configuration.
+//!
+//! One test loads the repository's `build/common.star` the same way, to check
+//! the lookup of a tool on `PATH` that kizz's own build uses.
 
 #![allow(
     clippy::disallowed_macros,
@@ -462,7 +465,8 @@ fn a_step_connects_through_the_helpers_block_rules() -> TestResult {
             &format!(
                 "meta = github_meta(\"build/meta.json\", url = \"{}\")\nrun(\"bash\", \"-c\", \
                  \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = github_rules(meta, \
-                 [\"{key}\"], port = {port}), expect = [0])",
+                 [\"{key}\"], port = {port}), expect = [0], inline_shell_reason = \"stdlib test: the \
+                 shell script is the step under test or the simplest stand-in for one\")",
                 server.url()
             ),
         )])?;
@@ -624,7 +628,8 @@ fn changed_ranges_rerun_no_cached_command() -> TestResult {
         &format!(
             "meta = github_meta(\"build/meta.json\", url = \"{}\", ttl = 0)\nrun(\"sh\", \"-c\", \
              \"echo ran >> {runs_text}\", network = github_rules(meta, [\"git\"], port = 22), \
-             expect = [0])",
+             expect = [0], inline_shell_reason = \"stdlib test: the shell script is the step under \
+             test or the simplest stand-in for one\")",
             server.url()
         ),
     )])?;
@@ -640,5 +645,89 @@ fn changed_ranges_rerun_no_cached_command() -> TestResult {
         "{second:?}"
     );
     assert_eq!(fs::read_to_string(&runs)?, "ran\n", "{second:?}");
+    Ok(())
+}
+
+/// Write an executable script `name` with `body` after a `#!/bin/sh` line to
+/// `dir`.
+fn script(
+    dir: &std::path::Path,
+    name: &str,
+    body: &str,
+) -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// The repository's `build/common.star`: `which()` walks the task's `PATH` and
+/// gives the first directory's executable regular file of the tool's name, or
+/// `None`, skipping, as `command -v` does, a file without an execute bit and a
+/// directory of that name in earlier directories; `mise_tool()` uses that file
+/// when its version is new enough, and otherwise, as when no executable of the
+/// tool is on `PATH`, the pinned mise install, without the task failing. A fake
+/// `mise` in the fixture's `bin` stands for mise.
+#[test]
+fn which_finds_the_tool_on_path_and_mise_tool_falls_back_to_mise() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let project = Project::new()?;
+    let empty = project.root.join("empty");
+    let plain = project.root.join("plain");
+    let shadow = project.root.join("shadow");
+    let tools = project.root.join("tools");
+    let bin = project.root.join("bin");
+    for dir in [&empty, &plain, &shadow, &tools, &bin] {
+        fs::create_dir(dir)?;
+    }
+    fs::write(plain.join("fixture-tool"), "#!/bin/sh\necho plain 9.9.9\n")?;
+    fs::set_permissions(
+        plain.join("fixture-tool"),
+        fs::Permissions::from_mode(0o644),
+    )?;
+    fs::create_dir(shadow.join("fixture-tool"))?;
+    script(&tools, "fixture-tool", "echo fixture-tool 1.2.3")?;
+    script(
+        &bin,
+        "mise",
+        "if [ \"$1\" = config ]; then echo 1.2.3; else echo /mise/fixture-tool; fi",
+    )?;
+    let module = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../build/common.star")
+        .canonicalize()?;
+    let module = module.to_str().ok_or("the module's path is not UTF-8")?;
+    let root = project.root.to_str().ok_or("the root is not UTF-8")?;
+    let task = |heading: &str, path: &str| {
+        format!(
+            "# {heading}\n\n```starlark {heading} tags=[ci]\nload(\"{module}\", \"mise_tool\", \
+             \"which\")\n\nenv.set(\"PATH\", \"{path}\")\nprint(\"{MARK}\" + \
+             json.encode([which(\"fixture-tool\"), mise_tool(\"fixture-tool\")]))\n```\n"
+        )
+    };
+    let found = format!("{root}/bin:{root}/empty:{root}/plain:{root}/shadow::{root}/tools:{PATH}");
+    let absent = format!("{root}/bin:{root}/empty:{root}/plain:{root}/shadow:{PATH}");
+    fs::write(
+        project.root.join("kizz.md"),
+        task("Found", &found) + "\n" + &task("Absent", &absent),
+    )?;
+    let run = project.build(&["--verbose"])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let printed: Vec<Vec<Option<String>>> = run
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_once(MARK))
+        .map(|(_, json)| serde_json::from_str(json))
+        .collect::<Result<_, _>>()?;
+    let on_path = format!("{root}/tools/fixture-tool");
+    assert!(
+        printed.contains(&vec![Some(on_path.clone()), Some(on_path)]),
+        "{run:?}"
+    );
+    assert!(
+        printed.contains(&vec![None, Some("/mise/fixture-tool".to_owned())]),
+        "{run:?}"
+    );
     Ok(())
 }

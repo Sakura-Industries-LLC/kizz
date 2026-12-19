@@ -85,7 +85,7 @@ use std::{
 use kizz_trace::{
     AbsolutePath, AccessKind, AccessKinds, Accesses, BeforeWrite, Cancellation, CaptureMode,
     CapturedOutput, FileMetadata, FirstReads, IncompleteReason, NetworkAccess, RunRequest,
-    RunResult, StdioEcho, Termination, TraceError, Tracer,
+    RunResult, SocketAccess, Stdin, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::{LinuxTracer, TRACKED_SYSTEM_CALLS, UNTRACEABLE_SYSTEM_CALLS};
 use libc::{c_int, c_long};
@@ -190,7 +190,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
         cwd: AbsolutePath::new(cwd)?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: false,
@@ -198,6 +198,7 @@ fn request(
         network: NetworkAccess::AllowAll,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 

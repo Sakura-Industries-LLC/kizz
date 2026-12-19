@@ -64,12 +64,21 @@
 //! and destination. The check fails closed: such a call whose destination cannot
 //! be read in full, and a tracked or non-native call whose registers cannot be
 //! read, are denied too, with the reason that the destination could not be read.
-//! A Unix socket is otherwise only recorded, in every mode. With a DNS redirect
+//! A Unix socket is not governed by it. With a DNS redirect
 //! ([`kizz_trace::RunRequest::dns`]), in every mode, a call to port 53 is
 //! redirected to the command's DNS endpoint instead of being checked, and a call
 //! to port 853 and a `connect` to a refused Unix socket are refused softly with
-//! `ECONNREFUSED`, as the module `follow` describes. The untraced runner checks
-//! nothing.
+//! `ECONNREFUSED`, as the module `follow` describes.
+//!
+//! The request's [`kizz_trace::SocketAccess`] governs the Unix socket calls, in
+//! every network mode: a `connect`, `sendto`, `sendmsg` or `sendmmsg` to a Unix
+//! socket, by path or abstract name, that it does not allow, and that is not one
+//! that a process of the tree bound itself (as the kernel confirms at the exit
+//! of the `bind`, and for an abstract name in the same network namespace), is
+//! refused softly with `ECONNREFUSED`, with no denial and no kill, unless the
+//! refusal cannot be applied, which denies the call and kills the tree. With
+//! `AllowAll` the tracer only records them. The module `follow` states the
+//! limits. The untraced runner checks nothing.
 //!
 //! At the exit of a successful call that opens a regular file for reading or runs
 //! one, the tracer also notes the file's metadata as its first read, unless the
@@ -145,7 +154,7 @@
 //!
 //! Each run starts its threads through `kizz_threads`, which waits and retries while
 //! the system cannot start a thread for the moment, and never panics: the thread
-//! that feeds `stdin`, `kizz-feeder`, and a thread that captures each output
+//! that feeds `stdin` bytes, `kizz-feeder`, and a thread that captures each output
 //! stream, `kizz-stdout` and `kizz-stderr`, or `kizz-output` for merged output,
 //! which start first, before anything of the request runs; then the tracing
 //! thread, `kizz-tracer`; and the watchdog of cancellation, `kizz-watchdog`. When
@@ -194,8 +203,8 @@ pub use filter::{
 };
 use kizz_threads::ScopedJoinHandle;
 use kizz_trace::{
-    Accesses, Cancellation, EchoSink, ExtendedAttributes, FirstReads, MachineState, OutputStream,
-    RunRequest, RunResult, Signal, TraceError, Tracer,
+    AbsolutePath, Accesses, Cancellation, EchoSink, ExtendedAttributes, FileMetadata, FirstReads,
+    MachineState, OutputStream, RunRequest, RunResult, Signal, TraceError, Tracer,
 };
 use libc::{c_int, pid_t, sock_filter};
 
@@ -397,6 +406,9 @@ struct Launch<'a> {
     /// has them, or when the program never starts; `None` for a command that keeps
     /// the terminal.
     stdio: Option<ChildStdio>,
+    /// The path of the request's `stdin` file and its metadata at the open, which
+    /// the run lists as read before the program starts.
+    stdin_file: Option<(AbsolutePath, FileMetadata)>,
     /// The write end of the failure pipe.
     report: OwnedFd,
 }
@@ -478,15 +490,7 @@ fn trace(
             move || watch(live, cancel, escalation, &done, patience),
         )
         .map_err(|error| not_started(&error))?;
-        let followed = follow::follow(
-            pid,
-            live,
-            escalation,
-            request.tree.then_some(request),
-            &request.network,
-            request.dns.clone(),
-            request.refused_sockets.clone(),
-        );
+        let followed = follow::follow(pid, live, escalation, request, launch.stdin_file);
         drop(done_sender);
         // The watchdog only signals processes and wakes this thread; a live set
         // that it could not lock is the run's error.
@@ -531,7 +535,7 @@ fn supervise(
         let feeder = tracer_stdio
             .stdin
             .map(|stdin| {
-                let content = request.stdin.as_deref().unwrap_or_default();
+                let content = request.stdin.bytes().unwrap_or_default();
                 kizz_threads::spawn_scoped(
                     scope,
                     "kizz-feeder",
@@ -612,7 +616,11 @@ impl Tracer for LinuxTracer {
                 io::Error::new(io::ErrorKind::InvalidData, error),
             )
         })?;
-        let (child_stdio, tracer_stdio) = capture::pipes(request)
+        let stdin_file = capture::open_stdin(request)?;
+        let (stdin_fd, stdin_read) = stdin_file.map_or((None, None), |opened| {
+            (Some(opened.file), Some((opened.path, opened.metadata)))
+        });
+        let (child_stdio, tracer_stdio) = capture::pipes(request, stdin_fd)
             .map_err(|error| tracer_error("could not create the standard streams", error))?;
         let (report_read, report_write) = sys::pipe()
             .map_err(|error| tracer_error("could not create the failure pipe", error))?;
@@ -622,6 +630,7 @@ impl Tracer for LinuxTracer {
             program: &program,
             filter: &filter,
             stdio: child_stdio,
+            stdin_file: stdin_read,
             report: report_write,
         };
         let supervised = supervise(

@@ -636,7 +636,7 @@ mod tests {
         ffi::OsString,
     };
 
-    use kizz_trace::{AbsolutePath, AccessKind, CaptureMode, NetworkAccess};
+    use kizz_trace::{AbsolutePath, AccessKind, CaptureMode, NetworkAccess, SocketAccess, Stdin};
 
     use super::*;
 
@@ -647,7 +647,7 @@ mod tests {
             args: vec![OsString::from(program)],
             env: BTreeMap::new(),
             cwd: AbsolutePath::new("/").unwrap(),
-            stdin: None,
+            stdin: Stdin::Null,
             capture: CaptureMode::Split,
             echo: false,
             tree: false,
@@ -655,6 +655,7 @@ mod tests {
             network: NetworkAccess::AllowAll,
             dns: None,
             refused_sockets: BTreeSet::new(),
+            sockets: SocketAccess::AllowAll,
         }
     }
 

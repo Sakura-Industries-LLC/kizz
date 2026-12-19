@@ -148,6 +148,7 @@ run(
     \"echo ran >> runs.log; cat in.txt > out.sh; chmod 751 out.sh\",
     ignore=[\"runs.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -221,6 +222,7 @@ run(
     \"echo ran >> runs.log; cat in.txt > out.txt; chmod 644 out.txt\",
     ignore=[\"runs.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -272,6 +274,7 @@ run(
     \"echo ran >> runs.log; mkdir -p gen && cat in.txt > gen/data.txt && ln -s data.txt gen/latest\",
     ignore=[\"runs.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -315,6 +318,7 @@ run(
     \"echo ran >> runs.log; cat in.txt > out.txt\",
     ignore=[\"runs.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -354,6 +358,7 @@ run(
     \"echo ran >> runs.log; cat in.txt > out.txt\",
     ignore=[\"runs.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -409,6 +414,7 @@ run(
     \"echo ran >> runs.log; tr a-z A-Z < doc.txt > doc.tmp && mv doc.tmp doc.txt\",
     ignore=[\"runs.log\", \"doc.tmp\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -443,6 +449,7 @@ run(
     \"echo a >> runs_a.log; cat in.txt > mid.txt\",
     ignore=[\"runs_a.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 
@@ -453,6 +460,7 @@ run(
     \"echo b >> runs_b.log; cat mid.txt > final.txt\",
     ignore=[\"runs_b.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",
@@ -493,6 +501,7 @@ run(
     \"echo ran >> runs.log; cat in.txt > out.txt\",
     ignore=[\"runs.log\"],
     expect=[0],
+    inline_shell_reason=\"restore test: a shell script stands in for a build tool\",
 )
 ```
 ",

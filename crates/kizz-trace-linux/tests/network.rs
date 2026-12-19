@@ -15,6 +15,9 @@
 //! connected only as such a probe sends nothing; with `AllowAll`, the
 //! same calls run and are recorded; Unix sockets,
 //! `bind` and `listen` are never denied; and the untraced runner checks nothing.
+//! The request's socket access governs Unix sockets instead: a `connect` or send
+//! to one that it does not allow, and that the command's own tree did not bind,
+//! is refused softly with `ECONNREFUSED`, in every network mode.
 //!
 //! Each test opens a listener or a receiver on a loopback address in the test
 //! process, which no tracer follows, and runs this test executable again in a
@@ -53,7 +56,7 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::{
         fd::{AsRawFd as _, OwnedFd},
-        unix::net::{UnixListener, UnixStream},
+        unix::net::{UnixDatagram, UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     ptr,
@@ -67,8 +70,8 @@ use std::{
 use kizz_trace::{
     AbsolutePath, AllowEntry, AllowList, AllowedProtocol, Cancellation, CaptureMode,
     CapturedOutput, Connection, DenialReason, DnsRedirect, LiveAllowList, NetworkAccess,
-    NetworkDenial, Protocol, RefusalKind, RunRequest, RunResult, SoftRefusal, StdioEcho,
-    Termination, TraceError, Tracer,
+    NetworkDenial, Protocol, RefusalKind, RunRequest, RunResult, SocketAccess, SocketPolicy,
+    SoftRefusal, Stdin, StdioEcho, Termination, TraceError, Tracer,
 };
 use kizz_trace_linux::LinuxTracer;
 
@@ -81,6 +84,10 @@ const TARGET_VARIABLE: &str = "KIZZ_TRACE_TEST_TARGET";
 const SECOND_TARGET_VARIABLE: &str = "KIZZ_TRACE_TEST_SECOND_TARGET";
 /// The variable that names the file to which a helper writes its process ID.
 const PID_FILE_VARIABLE: &str = "KIZZ_TRACE_TEST_PID_FILE";
+/// The variable that gives a refused-send helper the datagram it sends in place
+/// of `kizz`: a payload unique to that run, so that a receiver on a port that
+/// the host shares can tell the helper's datagram from those of other senders.
+const PAYLOAD_VARIABLE: &str = "KIZZ_TRACE_TEST_PAYLOAD";
 /// The search path of the shell commands in these tests.
 const SEARCH_PATH: &str = "/usr/bin:/bin";
 /// The variable that, set to `1` in the environment of the test process, makes
@@ -91,6 +98,10 @@ const SEARCH_PATH: &str = "/usr/bin:/bin";
 const SKIP_VARIABLE: &str = "KIZZ_TEST_SKIP_BLOCKED_SYSCALLS";
 /// How long a test waits for a datagram or a connection that must not arrive.
 const QUIET: Duration = Duration::from_millis(200);
+
+/// The longest that [`received_nothing_carrying`] drains a receiver.
+const DRAIN_LIMIT: Duration = Duration::from_millis(800);
+
 /// The x32 bit of a system call number.
 const X32_SYSCALL_BIT: libc::c_long = 0x4000_0000;
 
@@ -145,7 +156,7 @@ fn request(
         args: args.iter().map(OsString::from).collect(),
         env: BTreeMap::from([(OsString::from("PATH"), OsString::from(SEARCH_PATH))]),
         cwd: AbsolutePath::new(cwd)?,
-        stdin: None,
+        stdin: Stdin::Null,
         capture: CaptureMode::Split,
         echo: false,
         tree: false,
@@ -153,6 +164,7 @@ fn request(
         network,
         dns: None,
         refused_sockets: BTreeSet::new(),
+        sockets: SocketAccess::AllowAll,
     })
 }
 
@@ -250,6 +262,68 @@ fn receiver() -> Outcome<UdpSocket> {
     Ok(receiver)
 }
 
+/// Checks that `receiver` got no datagram that carries `payload` before it was
+/// quiet for [`QUIET`], or before [`DRAIN_LIMIT`] passed since the call
+/// started, whichever comes first. Every datagram that arrives is drained, and
+/// only one equal to `payload`, unique to one helper run, counts: other
+/// processes of the host may send to a receiver on a well-known port of the
+/// loopback, and the overall bound keeps a steady stranger from holding the
+/// check open. A leaked datagram is caught all the same, because the loopback
+/// queues it before the helper's call returns. A `recv` interrupted by a signal
+/// (`EINTR`) goes on draining under the same deadline: with a read timeout set,
+/// Linux never restarts `recv` after a signal handler runs, whatever
+/// `SA_RESTART` says, and the test process has such handlers. The receiver's
+/// read timeout is [`QUIET`] again after.
+///
+/// # Errors
+///
+/// A description of what the receiver saw instead: a datagram equal to
+/// `payload`, with its length, or the error of `set_read_timeout` or `recv`,
+/// with its kind and raw OS error.
+fn received_nothing_carrying(
+    receiver: &UdpSocket,
+    payload: &[u8],
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    // One byte more than `payload`, so a longer datagram cannot match by truncation.
+    let mut datagram = vec![0_u8; payload.len().saturating_add(1)];
+    let described = |call: &str, error: &io::Error| {
+        format!(
+            "{call} failed: {error} (kind {:?}, OS error {:?})",
+            error.kind(),
+            error.raw_os_error()
+        )
+    };
+    let seen = loop {
+        let left = DRAIN_LIMIT.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break Ok(());
+        }
+        if let Err(error) = receiver.set_read_timeout(Some(left.min(QUIET))) {
+            break Err(described("set_read_timeout", &error));
+        }
+        match receiver.recv(&mut datagram) {
+            Ok(length) if datagram.get(..length) == Some(payload) => {
+                break Err(format!(
+                    "received a datagram of {length} bytes equal to the payload"
+                ));
+            },
+            Ok(_) => {},
+            Err(error) => {
+                match error.kind() {
+                    io::ErrorKind::Interrupted => {},
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => break Ok(()),
+                    _ => break Err(described("recv", &error)),
+                }
+            },
+        }
+    };
+    let restored = receiver
+        .set_read_timeout(Some(QUIET))
+        .map_err(|error| described("restoring the read timeout", &error));
+    seen.and(restored)
+}
+
 /// Whether `receiver` got no datagram within [`QUIET`].
 fn received_nothing(receiver: &UdpSocket) -> bool {
     let mut datagram = [0_u8; 16];
@@ -257,6 +331,13 @@ fn received_nothing(receiver: &UdpSocket) -> bool {
         receiver.recv(&mut datagram),
         Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
     )
+}
+
+/// The datagram that a refused-send helper sends: the payload of
+/// [`PAYLOAD_VARIABLE`] when it is set, or else `kizz`.
+fn refused_payload() -> Vec<u8> {
+    std::env::var_os(PAYLOAD_VARIABLE)
+        .map_or_else(|| b"kizz".to_vec(), OsString::into_encoded_bytes)
 }
 
 /// Whether `listener` has no connection waiting to be accepted.
@@ -295,6 +376,8 @@ fn helper_process() {
         "udp_sendmmsg" => helper_udp_sendmmsg().unwrap(),
         "unix_stream" => helper_unix_stream().unwrap(),
         "unix_refused" => helper_unix_refused().unwrap(),
+        "unix_script" => helper_unix_script().unwrap(),
+        "abstract_other_namespace" => helper_abstract_other_namespace().unwrap(),
         "bind_listen" => helper_bind_listen().unwrap(),
         "x32_connect" => helper_x32_connect().unwrap(),
         "unread_connect" => helper_unread_connect().unwrap(),
@@ -730,13 +813,13 @@ fn helper_udp_sendto() -> Outcome<()> {
     Ok(())
 }
 
-/// Send the datagram `kizz` with `sendto` from a UDP socket on the loopback
-/// address of the target's family to the target, which must fail with
-/// `ECONNREFUSED`, and go on.
+/// Send the datagram of [`refused_payload`] with `sendto` from a UDP socket on
+/// the loopback address of the target's family to the target, which must fail
+/// with `ECONNREFUSED`, and go on.
 fn helper_udp_sendto_refused() -> Outcome<()> {
     let target = target()?;
     let socket = UdpSocket::bind(loopback_like(target))?;
-    match socket.send_to(b"kizz", target) {
+    match socket.send_to(&refused_payload(), target) {
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
             println!("went on after the refusal");
             Ok(())
@@ -982,6 +1065,280 @@ fn helper_unix_refused() -> Outcome<()> {
         other => return Err(format!("the connect was not refused: {other:?}").into()),
     }
     fs::read("data.txt")?;
+    Ok(())
+}
+
+/// The Unix socket address that `text` names in a script of
+/// [`helper_unix_script`]: an abstract name after `@`, and otherwise a path,
+/// absolute or relative.
+fn unix_address(text: &str) -> Outcome<std::os::unix::net::SocketAddr> {
+    use std::os::linux::net::SocketAddrExt as _;
+    Ok(match text.strip_prefix('@') {
+        Some(name) => std::os::unix::net::SocketAddr::from_abstract_name(name)?,
+        None => std::os::unix::net::SocketAddr::from_pathname(text)?,
+    })
+}
+
+/// The `struct sockaddr_un` of `text`, as [`unix_address`] reads it, and its
+/// length: a path with its NUL byte, or a zero byte and an abstract name.
+fn sockaddr_un(text: &str) -> Outcome<(libc::sockaddr_un, libc::socklen_t)> {
+    // SAFETY: `sockaddr_un` is plain data, for which all zero bytes are valid.
+    let mut name: libc::sockaddr_un = unsafe { mem::zeroed() };
+    name.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX)?;
+    // The bytes of `sun_path`: a zero byte and the name, or the path and its
+    // NUL byte.
+    let raw: Vec<u8> = match text.strip_prefix('@') {
+        Some(abstract_name) => [&[0], abstract_name.as_bytes()].concat(),
+        None => [text.as_bytes(), &[0]].concat(),
+    };
+    if raw.len() > name.sun_path.len() {
+        return Err("the socket address is too long".into());
+    }
+    for (slot, byte) in name.sun_path.iter_mut().zip(&raw) {
+        *slot = libc::c_char::from_ne_bytes([*byte]);
+    }
+    let length = mem::offset_of!(libc::sockaddr_un, sun_path)
+        .checked_add(raw.len())
+        .ok_or("the socket address is too long")?;
+    Ok((name, libc::socklen_t::try_from(length)?))
+}
+
+/// Check that `result`, of a call that the script expects to be `ok` or
+/// `refused` (with `ECONNREFUSED`), is that.
+fn expected<T: std::fmt::Debug>(
+    expect: &str,
+    step: &str,
+    result: &io::Result<T>,
+) -> Outcome<()> {
+    match (expect, result) {
+        ("ok", Ok(_)) => Ok(()),
+        ("refused", Err(error)) if error.raw_os_error() == Some(libc::ECONNREFUSED) => Ok(()),
+        _ => Err(format!("{step}: expected {expect}, got {result:?}").into()),
+    }
+}
+
+/// Run the script in [`TARGET_VARIABLE`]: steps separated by `;`, each of
+/// which must succeed, on Unix socket addresses that [`unix_address`] reads.
+///
+/// * `listen:<address>` binds a stream listener, and `dgram:<address>` a datagram socket,
+///   kept until the end.
+/// * `connect:<ok|refused>:<address>` connects a stream socket, and
+///   `sendto:<ok|refused>:<address>` and `sendmsg:<ok|refused>:<address>` send `kizz`
+///   from an unbound datagram socket, with the given outcome.
+/// * `accept:<address>` accepts a pending connection, and `recv:<address>` receives a
+///   pending datagram, on a socket of the script, without waiting.
+/// * `remove:<path>` removes a file, `signal:<path>` creates one, and `wait:<path>` waits
+///   up to ten seconds for one to exist.
+/// * `pair` makes a connected pair with `socketpair` and sends through it.
+/// * `child:<step>` runs this executable again with the one step `<step>` and waits for
+///   it to exit 0.
+fn helper_unix_script() -> Outcome<()> {
+    let script = std::env::var(TARGET_VARIABLE)?;
+    let mut listeners = BTreeMap::new();
+    let mut datagrams = BTreeMap::new();
+    for step in script.split(';') {
+        let (action, rest) = step.split_once(':').unwrap_or((step, ""));
+        match action {
+            "listen" => {
+                listeners.insert(rest, UnixListener::bind_addr(&unix_address(rest)?)?);
+            },
+            "dgram" => {
+                datagrams.insert(rest, UnixDatagram::bind_addr(&unix_address(rest)?)?);
+            },
+            "connect" | "sendto" | "sendmsg" => {
+                let (expect, address) = rest.split_once(':').ok_or("no outcome")?;
+                let result = match action {
+                    "connect" => UnixStream::connect_addr(&unix_address(address)?).map(drop),
+                    "sendto" => {
+                        UnixDatagram::unbound()?
+                            .send_to_addr(b"kizz", &unix_address(address)?)
+                            .map(drop)
+                    },
+                    _ => send_message(address),
+                };
+                expected(expect, step, &result)?;
+            },
+            "accept" => {
+                let listener = listeners.get(rest).ok_or("no such listener")?;
+                listener.set_nonblocking(true)?;
+                listener.accept()?;
+            },
+            "recv" => {
+                let socket = datagrams.get(rest).ok_or("no such socket")?;
+                socket.set_nonblocking(true)?;
+                let mut buffer = [0_u8; 8];
+                let received = socket.recv(&mut buffer)?;
+                if buffer.get(..received) != Some(b"kizz".as_slice()) {
+                    return Err("received another datagram".into());
+                }
+            },
+            "remove" => fs::remove_file(rest)?,
+            "signal" => fs::write(rest, b"")?,
+            "wait" => {
+                for _ in 0..1000 {
+                    if Path::new(rest).exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !Path::new(rest).exists() {
+                    return Err(format!("{rest} never appeared").into());
+                }
+            },
+            "pair" => {
+                let (mut left, mut right) = UnixStream::pair()?;
+                left.write_all(b"kizz")?;
+                let mut buffer = [0_u8; 4];
+                right.read_exact(&mut buffer)?;
+            },
+            "child" => {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(HELPER_ARGS)
+                    .env_clear()
+                    .env(HELPER_VARIABLE, "unix_script")
+                    .env(TARGET_VARIABLE, rest)
+                    .status()?;
+                if !status.success() {
+                    return Err(format!("{step}: the child ended with {status}").into());
+                }
+            },
+            other => return Err(format!("unknown step {other}").into()),
+        }
+    }
+    Ok(())
+}
+
+/// Send `kizz` with `sendmsg` from an unbound Unix datagram socket to the
+/// address that `text` names, in the message's `msg_name`.
+fn send_message(text: &str) -> io::Result<()> {
+    let (mut name, length) =
+        sockaddr_un(text).map_err(|error| io::Error::other(error.to_string()))?;
+    let socket = UnixDatagram::unbound()?;
+    let mut bytes = *b"kizz";
+    let mut part = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: `msghdr` is plain data, for which all zero bytes are valid.
+    let mut header: libc::msghdr = unsafe { mem::zeroed() };
+    header.msg_name = (&raw mut name).cast();
+    header.msg_namelen = length;
+    header.msg_iov = &raw mut part;
+    header.msg_iovlen = 1;
+    // SAFETY: the header, its name and its buffer are valid until the call
+    // returns.
+    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &raw const header, 0) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The line that [`helper_abstract_other_namespace`] prints when it could make no
+/// network namespace.
+const NO_NET_NAMESPACE: &str = "no network namespace";
+
+/// A pipe, as its reading and its writing end, both closed on `exec`.
+fn pipe() -> Outcome<(fs::File, fs::File)> {
+    let mut ends = [0; 2];
+    // SAFETY: `ends` is writable and holds two descriptors.
+    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let [read, write] = ends;
+    // SAFETY: `pipe2` returned two new descriptors that nothing else owns.
+    Ok(unsafe {
+        (
+            fs::File::from(<OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(read)),
+            fs::File::from(<OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(write)),
+        )
+    })
+}
+
+/// Bind the abstract name of [`TARGET_VARIABLE`] in another network namespace
+/// and connect to it there, then connect to the same name from the test's
+/// namespace, which must get `ECONNREFUSED`.
+///
+/// A child process, which has a single thread, as `unshare` needs, enters a new
+/// network namespace, in a new user namespace when it may not make one
+/// otherwise; binds and listens at the name, connects to it and accepts; tells
+/// the helper through a pipe; and keeps its socket open until the helper closes
+/// the other pipe. When it could make no namespace, the helper prints
+/// [`NO_NET_NAMESPACE`] and exits 0.
+fn helper_abstract_other_namespace() -> Outcome<()> {
+    let name = std::env::var(TARGET_VARIABLE)?;
+    let address = unix_address(&format!("@{name}"))?;
+    let (mut ready_read, mut ready_write) = pipe()?;
+    let (mut release_read, release_write) = pipe()?;
+    io::stdout().flush()?;
+    // SAFETY: the child only makes system calls and plain library calls before
+    // it ends with `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if pid == 0 {
+        drop(ready_read);
+        drop(release_write);
+        // SAFETY: `unshare` takes plain flags and touches no memory.
+        let unshared = unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0
+            // SAFETY: as above.
+            || unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } == 0;
+        let status = if unshared {
+            let own = UnixListener::bind_addr(&address).and_then(|listener| {
+                let stream = UnixStream::connect_addr(&address)?;
+                let accepted = listener.accept()?;
+                Ok((listener, stream, accepted))
+            });
+            match own {
+                Ok(sockets) => {
+                    let mut rest = Vec::new();
+                    let told = ready_write.write_all(b"y").is_ok();
+                    // The helper reads until the end of the pipe.
+                    drop(ready_write);
+                    let released = release_read.read_to_end(&mut rest).is_ok();
+                    drop(sockets);
+                    i32::from(!(told && released))
+                },
+                Err(error) => {
+                    eprintln!("abstract_other_namespace child: {error}");
+                    1
+                },
+            }
+        } else {
+            i32::from(ready_write.write_all(b"n").is_err())
+        };
+        // SAFETY: `_exit` ends the child at once, without running the parent's
+        // exit handlers.
+        unsafe { libc::_exit(status) };
+    }
+    drop(ready_write);
+    drop(release_read);
+    let mut answer = Vec::new();
+    ready_read.read_to_end(&mut answer)?;
+    let outcome: Outcome<()> = match answer.as_slice() {
+        b"y" => {
+            match UnixStream::connect_addr(&address) {
+                Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => Ok(()),
+                other => Err(format!("the outer connect ended with {other:?}").into()),
+            }
+        },
+        b"n" => {
+            println!("{NO_NET_NAMESPACE}");
+            Ok(())
+        },
+        _ => Err("the child told nothing".into()),
+    };
+    drop(release_write);
+    let mut status = 0;
+    // SAFETY: `status` is writable.
+    if unsafe { libc::waitpid(pid, &raw mut status, 0) } != pid {
+        return Err(io::Error::last_os_error().into());
+    }
+    outcome?;
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        return Err(format!("the child ended with status {status:#x}").into());
+    }
     Ok(())
 }
 
@@ -1909,12 +2266,13 @@ fn a_unix_socket_connect_is_recorded_and_not_denied() {
     accepted.read_to_end(&mut nothing).unwrap();
 }
 
-/// A `connect` to a Unix socket whose path is in the request's refused sockets
-/// gets `ECONNREFUSED` under `False`, a list and `True`, and the command goes
-/// on and exits normally: the listener accepts nothing, and the result has the
-/// soft refusal, no connection and no denial.
+/// A `connect` to a Unix socket whose path is in the request's refused sockets,
+/// which only the request of `kizz execute` fills, gets `ECONNREFUSED` under
+/// `False`, a list and `True`, and the command goes on and exits normally: the
+/// listener accepts nothing, and the result has the soft refusal of the kind
+/// `ResolverSocket`, no connection and no denial.
 #[test]
-fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
+fn a_connect_to_a_refused_socket_of_the_request_is_refused_softly() {
     for (mode, network) in every_mode() {
         let workspace = Workspace::new().unwrap();
         fs::write(workspace.path("data.txt"), b"data").unwrap();
@@ -1935,7 +2293,7 @@ fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
             result.refusals,
             BTreeSet::from([SoftRefusal {
                 kind: RefusalKind::ResolverSocket,
-                target: Connection::UnixPath(path),
+                target: Connection::UnixPath(path, None),
             }]),
             "{mode}"
         );
@@ -1952,9 +2310,10 @@ fn a_connect_to_a_refused_socket_is_refused_softly_in_every_mode() {
 
 /// The same `connect` to a Unix socket whose path is not in the request's
 /// refused sockets reaches the listener and is recorded, in every mode, with
-/// no soft refusal and no denial.
+/// no soft refusal and no denial, as `kizz execute` allows and records every
+/// socket but the resolver sockets.
 #[test]
-fn a_connect_to_another_socket_is_not_refused_in_any_mode() {
+fn a_connect_to_a_socket_that_the_request_does_not_refuse_connects() {
     for (mode, network) in every_mode() {
         let workspace = Workspace::new().unwrap();
         fs::write(workspace.path("data.txt"), b"data").unwrap();
@@ -1979,6 +2338,640 @@ fn a_connect_to_another_socket_is_not_refused_in_any_mode() {
         let mut nothing = Vec::new();
         let (mut accepted, _) = listener.accept().unwrap();
         accepted.read_to_end(&mut nothing).unwrap();
+    }
+}
+
+/// A socket policy that allows exactly the sockets it holds.
+#[derive(Debug)]
+struct Listed(Vec<Connection>);
+
+impl SocketPolicy for Listed {
+    fn allows(
+        &self,
+        socket: &Connection,
+    ) -> bool {
+        self.0.contains(socket)
+    }
+}
+
+/// The socket access that allows exactly `sockets`.
+fn listed(sockets: Vec<Connection>) -> SocketAccess {
+    SocketAccess::Allow(Arc::new(Listed(sockets)))
+}
+
+/// The Unix socket at `path`, as a connection names it.
+fn unix_path(path: &Path) -> Outcome<Connection> {
+    Ok(Connection::UnixPath(AbsolutePath::new(path)?, None))
+}
+
+/// A name for an abstract Unix socket of `workspace`, which no other test
+/// uses: the name of its temporary directory.
+fn abstract_name(workspace: &Workspace) -> Outcome<String> {
+    let directory = workspace
+        .root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or("the workspace has no name")?;
+    Ok(format!("kizz-test-{directory}"))
+}
+
+/// Run the script `script` of [`helper_unix_script`] in `workspace` under
+/// `network` and `sockets`.
+fn run_script(
+    workspace: &Workspace,
+    script: &str,
+    network: NetworkAccess,
+    sockets: SocketAccess,
+) -> Outcome<RunResult> {
+    let mut request = helper("unix_script", &workspace.root, script, network)?;
+    request.sockets = sockets;
+    Ok(run(&request)?)
+}
+
+/// Check that the script of `result`, under the network access named `mode`,
+/// ran to its end and exited 0, so that each of its calls had the outcome that
+/// it expected; that nothing was denied; that the soft refusals are exactly
+/// those of the Unix sockets `refused`; and that the connections are exactly
+/// `connected`.
+fn assert_script(
+    mode: &str,
+    result: &RunResult,
+    refused: &[Connection],
+    connected: &[Connection],
+) {
+    assert_eq!(
+        result.termination,
+        Termination::Exited(0),
+        "{mode}: {result:?}"
+    );
+    assert_eq!(result.denial, None, "{mode}");
+    let refusals: BTreeSet<SoftRefusal> = refused
+        .iter()
+        .map(|target| {
+            SoftRefusal {
+                kind: RefusalKind::UnixSocket,
+                target: target.clone(),
+            }
+        })
+        .collect();
+    assert_eq!(result.refusals, refusals, "{mode}");
+    let connections: BTreeSet<Connection> = connected.iter().cloned().collect();
+    assert_eq!(result.connections, connections, "{mode}");
+}
+
+/// Whether `listener` has no pending connection.
+fn unix_accepted_nothing(listener: &UnixListener) -> Outcome<bool> {
+    listener.set_nonblocking(true)?;
+    Ok(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+    ))
+}
+
+/// Whether `socket` has no pending datagram.
+fn unix_received_nothing(socket: &UnixDatagram) -> Outcome<bool> {
+    socket.set_nonblocking(true)?;
+    let mut buffer = [0_u8; 8];
+    Ok(matches!(
+        socket.recv(&mut buffer),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+    ))
+}
+
+/// Under `SocketAccess::Deny`, in every network mode, a stream `connect` to a
+/// listener of the test by absolute path, by relative path and by abstract
+/// name gets `ECONNREFUSED`, and the helper goes on and exits 0: the listeners
+/// accept nothing, and the result has one soft refusal for each socket, with
+/// the relative path resolved, no connection and no denial.
+#[test]
+fn a_unix_connect_that_the_access_denies_is_refused_softly() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let socket = workspace.path("server.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let name = abstract_name(&workspace).unwrap();
+        let named = UnixListener::bind_addr(&unix_address(&format!("@{name}")).unwrap()).unwrap();
+        let script = format!(
+            "connect:refused:{};connect:refused:server.sock;connect:refused:@{name}",
+            socket.display()
+        );
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        let refused = [
+            unix_path(&socket).unwrap(),
+            Connection::UnixAbstract(name.into_bytes()),
+        ];
+        assert_script(mode, &result, &refused, &[]);
+        assert!(unix_accepted_nothing(&listener).unwrap(), "{mode}");
+        assert!(unix_accepted_nothing(&named).unwrap(), "{mode}");
+    }
+}
+
+/// Under `SocketAccess::Deny`, in every network mode, a datagram `sendto` to a
+/// socket that the test bound, and a `sendmsg` that names it in `msg_name`,
+/// are refused the same way and deliver nothing.
+#[test]
+fn a_unix_send_that_the_access_denies_is_refused_softly() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let path = workspace.path("datagram.sock");
+        let socket = UnixDatagram::bind(&path).unwrap();
+        let script = format!("sendto:refused:{0};sendmsg:refused:{0}", path.display());
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        assert_script(mode, &result, &[unix_path(&path).unwrap()], &[]);
+        assert!(unix_received_nothing(&socket).unwrap(), "{mode}");
+    }
+}
+
+/// Under `SocketAccess::Allow`, in every network mode, a `connect` to a socket
+/// that the policy allows succeeds and is recorded, and one to a socket that
+/// it does not allow is refused softly in the same run.
+#[test]
+fn a_unix_socket_that_the_policy_allows_connects() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let allowed = workspace.path("allowed.sock");
+        let other = workspace.path("other.sock");
+        let allowed_listener = UnixListener::bind(&allowed).unwrap();
+        let other_listener = UnixListener::bind(&other).unwrap();
+        let script = format!(
+            "connect:ok:{};connect:refused:{}",
+            allowed.display(),
+            other.display()
+        );
+        let allowed_socket = unix_path(&allowed).unwrap();
+        let access = listed(vec![allowed_socket.clone()]);
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(mode, &result, &[unix_path(&other).unwrap()], &[
+            allowed_socket,
+        ]);
+        assert!(!unix_accepted_nothing(&allowed_listener).unwrap(), "{mode}");
+        assert!(unix_accepted_nothing(&other_listener).unwrap(), "{mode}");
+    }
+}
+
+/// Under `SocketAccess::AllowAll`, in every network mode, a `connect` and a
+/// datagram `sendto` run as before: both are recorded, and nothing is
+/// refused.
+#[test]
+fn every_unix_socket_connects_under_allow_all() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let stream = workspace.path("server.sock");
+        let datagram = workspace.path("datagram.sock");
+        let listener = UnixListener::bind(&stream).unwrap();
+        let socket = UnixDatagram::bind(&datagram).unwrap();
+        let script = format!(
+            "connect:ok:{};sendto:ok:{}",
+            stream.display(),
+            datagram.display()
+        );
+        let result = run_script(&workspace, &script, network, SocketAccess::AllowAll).unwrap();
+        assert_script(mode, &result, &[], &[
+            unix_path(&stream).unwrap(),
+            unix_path(&datagram).unwrap(),
+        ]);
+        assert!(!unix_accepted_nothing(&listener).unwrap(), "{mode}");
+        assert!(!unix_received_nothing(&socket).unwrap(), "{mode}");
+    }
+}
+
+/// Under `SocketAccess::Deny`, in every network mode, a `connect` to a path
+/// where nothing exists is refused softly too, with `ECONNREFUSED` instead of
+/// the kernel's `ENOENT`: the tracer decides before the call runs.
+#[test]
+fn a_unix_connect_to_a_missing_path_is_refused_softly() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let missing = workspace.path("missing.sock");
+        let script = format!("connect:refused:{}", missing.display());
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        assert_script(mode, &result, &[unix_path(&missing).unwrap()], &[]);
+    }
+}
+
+/// Under `SocketAccess::Deny`, in every network mode, `socketpair`, and a
+/// `bind`, `listen`, `connect` and `accept` in one process on its own socket,
+/// are not refused.
+#[test]
+fn socketpair_and_an_own_listener_are_not_refused() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let own = workspace.path("own.sock");
+        let script = format!("pair;listen:{0};connect:ok:{0};accept:{0}", own.display());
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        assert_script(mode, &result, &[], &[unix_path(&own).unwrap()]);
+    }
+}
+
+/// A socket policy that allows every Unix socket path under the directory it
+/// holds, by whole components, as the pattern `<dir>/**` does, and no abstract
+/// name. It reads only the path that the tracer gives it, so a path that the
+/// tracer did not resolve would pass it by its `..` components.
+#[derive(Debug)]
+struct Under(PathBuf);
+
+impl SocketPolicy for Under {
+    fn allows(
+        &self,
+        socket: &Connection,
+    ) -> bool {
+        matches!(socket, Connection::UnixPath(path, _) if path.as_path().starts_with(&self.0))
+    }
+}
+
+/// The socket access that allows every Unix socket path under `directory`.
+fn under(directory: &Path) -> SocketAccess {
+    SocketAccess::Allow(Arc::new(Under(directory.to_path_buf())))
+}
+
+/// The Unix socket that the command named at `given`, a path that it gave,
+/// which the tracer resolved to `resolved`, as a connection names it.
+fn resolved_path(
+    given: &Path,
+    resolved: &Path,
+) -> Outcome<Connection> {
+    Ok(Connection::UnixPath(
+        AbsolutePath::new(given)?,
+        Some(AbsolutePath::new(resolved)?),
+    ))
+}
+
+/// A workspace with the directories `allowed`, `other` and `elsewhere`, a
+/// stream listener at `allowed/s.sock` and one at `other/s.sock`, in that
+/// order.
+fn linked_workspace() -> Outcome<(Workspace, UnixListener, UnixListener)> {
+    let workspace = Workspace::new()?;
+    for directory in ["allowed", "other", "elsewhere"] {
+        fs::create_dir(workspace.path(directory))?;
+    }
+    let allowed = UnixListener::bind(workspace.path("allowed/s.sock"))?;
+    let other = UnixListener::bind(workspace.path("other/s.sock"))?;
+    Ok((workspace, allowed, other))
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// `connect` to `<dir>/allowed/../other/s.sock`, which names a listener of the
+/// test outside the allowed directory, is refused softly: the tracer resolves
+/// the `..` before the policy sees the path. The listener accepts nothing, and
+/// the refusal names the path as given and the one that it reached. The same
+/// holds for the relative path `allowed/../other/s.sock`, resolved from the
+/// thread's working directory.
+#[test]
+fn a_dot_dot_escape_from_an_allowed_directory_is_refused() {
+    for (mode, network) in every_mode() {
+        let (workspace, _allowed, other) = linked_workspace().unwrap();
+        let given = workspace.path("allowed/../other/s.sock");
+        let script = format!(
+            "connect:refused:{};connect:refused:allowed/../other/s.sock",
+            given.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        let refused = resolved_path(&given, &workspace.path("other/s.sock")).unwrap();
+        assert_script(mode, &result, &[refused], &[]);
+        assert!(unix_accepted_nothing(&other).unwrap(), "{mode}");
+    }
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// symbolic link in the allowed directory to a socket outside it is refused
+/// softly, whether the link is the final component, `allowed/link.sock`, or a
+/// directory component, `allowed/d/s.sock` with `allowed/d` a link to `other`:
+/// the listener accepts nothing, and each refusal names both paths.
+#[test]
+fn a_link_to_a_socket_that_is_not_allowed_is_refused() {
+    for (mode, network) in every_mode() {
+        let (workspace, _allowed, other) = linked_workspace().unwrap();
+        let target = workspace.path("other/s.sock");
+        let link = workspace.path("allowed/link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let directory = workspace.path("allowed/d");
+        std::os::unix::fs::symlink(workspace.path("other"), &directory).unwrap();
+        let through = workspace.path("allowed/d/s.sock");
+        let script = format!(
+            "connect:refused:{};connect:refused:{}",
+            link.display(),
+            through.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(
+            mode,
+            &result,
+            &[
+                resolved_path(&link, &target).unwrap(),
+                resolved_path(&through, &target).unwrap(),
+            ],
+            &[],
+        );
+        assert!(unix_accepted_nothing(&other).unwrap(), "{mode}");
+    }
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// symbolic link outside the allowed directory to an allowed socket connects,
+/// by an absolute and by a relative path, although neither path matches the
+/// policy: the connection names the path as given and the one that it
+/// reached, and the listener accepts both. A datagram `sendto` through such a
+/// link, with a link of a relative target, is delivered the same way.
+#[test]
+fn a_link_to_an_allowed_socket_is_allowed() {
+    for (mode, network) in every_mode() {
+        let (workspace, allowed, _other) = linked_workspace().unwrap();
+        let target = workspace.path("allowed/s.sock");
+        let link = workspace.path("elsewhere/link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let datagram_path = workspace.path("allowed/d.sock");
+        let datagram = UnixDatagram::bind(&datagram_path).unwrap();
+        let datagram_link = workspace.path("elsewhere/d.sock");
+        std::os::unix::fs::symlink("../allowed/d.sock", &datagram_link).unwrap();
+        let script = format!(
+            "connect:ok:{};connect:ok:elsewhere/link.sock;sendto:ok:{}",
+            link.display(),
+            datagram_link.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(mode, &result, &[], &[
+            resolved_path(&link, &target).unwrap(),
+            resolved_path(&datagram_link, &datagram_path).unwrap(),
+        ]);
+        allowed.set_nonblocking(true).unwrap();
+        for _ in 0..2 {
+            allowed.accept().unwrap();
+        }
+        assert!(!unix_received_nothing(&datagram).unwrap(), "{mode}");
+    }
+}
+
+/// Under a policy that allows `<dir>/allowed/**`, in every network mode, a
+/// path that the policy would match as given but that cannot be resolved is
+/// refused softly, with `ECONNREFUSED` instead of the kernel's `ENOENT` or
+/// `ELOOP`, and never matched as given: a missing socket, a missing directory
+/// component, and a link that points to itself. Each refusal names only the
+/// path as given.
+#[test]
+fn a_socket_path_that_cannot_be_resolved_is_refused() {
+    for (mode, network) in every_mode() {
+        let (workspace, ..) = linked_workspace().unwrap();
+        let missing = workspace.path("allowed/missing.sock");
+        let missing_directory = workspace.path("allowed/none/s.sock");
+        let looped = workspace.path("allowed/loop.sock");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let script = format!(
+            "connect:refused:{};connect:refused:{};connect:refused:{}",
+            missing.display(),
+            missing_directory.display(),
+            looped.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(
+            mode,
+            &result,
+            &[
+                unix_path(&missing).unwrap(),
+                unix_path(&missing_directory).unwrap(),
+                unix_path(&looped).unwrap(),
+            ],
+            &[],
+        );
+    }
+}
+
+/// Nothing is resolved under `SocketAccess::Deny` or `SocketAccess::AllowAll`,
+/// in every network mode: a link to a socket of the test is refused under
+/// `Deny`, and connects under `AllowAll`, each named only by the path as
+/// given. Under a policy that allows `<dir>/allowed/**`, the tree's own socket
+/// outside it, reached through a link, is not the tree's own, while the path
+/// that it bound is, and an abstract name is judged by its name, unresolved.
+#[test]
+fn no_path_is_resolved_without_a_pattern_list() {
+    for (mode, network) in every_mode() {
+        let (workspace, _allowed, _other) = linked_workspace().unwrap();
+        let link = workspace.path("elsewhere/link.sock");
+        std::os::unix::fs::symlink(workspace.path("other/s.sock"), &link).unwrap();
+        let script = format!("connect:refused:{}", link.display());
+        let result = run_script(&workspace, &script, network.clone(), SocketAccess::Deny).unwrap();
+        assert_script(
+            &format!("{mode}, Deny"),
+            &result,
+            &[unix_path(&link).unwrap()],
+            &[],
+        );
+        let script = format!("connect:ok:{}", link.display());
+        let result =
+            run_script(&workspace, &script, network.clone(), SocketAccess::AllowAll).unwrap();
+        assert_script(&format!("{mode}, AllowAll"), &result, &[], &[unix_path(
+            &link,
+        )
+        .unwrap()]);
+
+        let own = workspace.path("own.sock");
+        let own_link = workspace.path("elsewhere/own.sock");
+        std::os::unix::fs::symlink(&own, &own_link).unwrap();
+        let name = abstract_name(&workspace).unwrap();
+        let named = UnixListener::bind_addr(&unix_address(&format!("@{name}")).unwrap()).unwrap();
+        let script = format!(
+            "listen:{0};connect:ok:{0};accept:{0};connect:refused:{1};connect:refused:@{name}",
+            own.display(),
+            own_link.display()
+        );
+        let access = under(&workspace.path("allowed"));
+        let result = run_script(&workspace, &script, network, access).unwrap();
+        assert_script(
+            &format!("{mode}, own"),
+            &result,
+            &[
+                resolved_path(&own_link, &own).unwrap(),
+                Connection::UnixAbstract(name.into_bytes()),
+            ],
+            &[unix_path(&own).unwrap()],
+        );
+        assert!(unix_accepted_nothing(&named).unwrap(), "{mode}");
+    }
+}
+
+/// A command that is both server and client: the helper binds a stream
+/// listener and a datagram socket at paths in the workspace, and child
+/// processes of it connect and send to them. Under `SocketAccess::Deny`, and
+/// under a policy that allows nothing, in every network mode, both calls
+/// succeed, the helper accepts and receives, both connections are recorded,
+/// and nothing is refused.
+#[test]
+fn the_tree_own_sockets_are_allowed() {
+    for (mode, network) in every_mode() {
+        for (access_name, access) in [
+            ("Deny", SocketAccess::Deny),
+            ("nothing allowed", listed(Vec::new())),
+        ] {
+            let workspace = Workspace::new().unwrap();
+            let stream = workspace.path("server.sock");
+            let datagram = workspace.path("datagram.sock");
+            let script = format!(
+                "listen:{0};dgram:{1};child:connect:ok:{0};child:sendto:ok:{1};accept:{0};recv:{1}",
+                stream.display(),
+                datagram.display()
+            );
+            let result = run_script(&workspace, &script, network.clone(), access).unwrap();
+            assert_script(&format!("{mode}, {access_name}"), &result, &[], &[
+                unix_path(&stream).unwrap(),
+                unix_path(&datagram).unwrap(),
+            ]);
+        }
+    }
+}
+
+/// An abstract socket that the helper bound is allowed by name to a child of
+/// it under `SocketAccess::Deny`, in every network mode.
+#[test]
+fn the_tree_own_abstract_socket_is_allowed() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let name = abstract_name(&workspace).unwrap();
+        let script = format!("listen:@{name};child:connect:ok:@{name};accept:@{name}");
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        assert_script(mode, &result, &[], &[Connection::UnixAbstract(
+            name.into_bytes(),
+        )]);
+    }
+}
+
+/// An abstract name that the tree bound in another network namespace is its
+/// own only there: the test listens at a name in its own namespace; a child of
+/// the helper enters a new network namespace, binds the same name there and
+/// connects to it, which is allowed; the helper, still in the test's
+/// namespace, then connects to the name and is refused softly. Under
+/// `SocketAccess::Deny` and a policy that allows nothing, in every network
+/// mode, the result has the one refusal and the one connection, no denial,
+/// and the test's listener accepts nothing. Skipped with a notice where no
+/// network namespace can be made.
+#[test]
+fn an_abstract_name_bound_in_another_network_namespace_is_not_own() {
+    let test = "an_abstract_name_bound_in_another_network_namespace_is_not_own";
+    for (mode, network) in every_mode() {
+        for (access_name, access) in [
+            ("Deny", SocketAccess::Deny),
+            ("nothing allowed", listed(Vec::new())),
+        ] {
+            let workspace = Workspace::new().unwrap();
+            let name = abstract_name(&workspace).unwrap();
+            let listener =
+                UnixListener::bind_addr(&unix_address(&format!("@{name}")).unwrap()).unwrap();
+            let mut request = helper(
+                "abstract_other_namespace",
+                &workspace.root,
+                &name,
+                network.clone(),
+            )
+            .unwrap();
+            request.sockets = access;
+            let result = run(&request).unwrap();
+            let stdout = match &result.output {
+                CapturedOutput::Split { stdout, .. } => {
+                    String::from_utf8_lossy(stdout).into_owned()
+                },
+                CapturedOutput::Merged { output } => String::from_utf8_lossy(output).into_owned(),
+            };
+            if stdout
+                .lines()
+                .any(|line| line.starts_with(NO_NET_NAMESPACE))
+            {
+                write_notice(&format!("NOTICE: {test}: {NO_NET_NAMESPACE}, skipped")).unwrap();
+                return;
+            }
+            let socket = [Connection::UnixAbstract(name.into_bytes())];
+            assert_script(&format!("{mode}, {access_name}"), &result, &socket, &socket);
+            assert!(
+                unix_accepted_nothing(&listener).unwrap(),
+                "{mode}, {access_name}"
+            );
+        }
+    }
+}
+
+/// Wait up to ten seconds for a file at `path` to exist.
+fn wait_for(path: &Path) {
+    for _ in 0..1000 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(path.exists(), "{} never appeared", path.display());
+}
+
+/// A path that the helper bound, and that a process outside the traced tree
+/// then bound again, is no longer the tree's own: the helper binds a listener
+/// and keeps it open; the test binds a listener at another name and renames
+/// it over the helper's path, so that the file has another inode; the
+/// helper's `connect` to the path is then refused softly under
+/// `SocketAccess::Deny`, in every network mode, and the outside listener
+/// accepts nothing.
+#[test]
+fn a_path_bound_again_outside_the_tree_is_not_its_own() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let socket = workspace.path("server.sock");
+        let bound = workspace.path("bound");
+        let go = workspace.path("go");
+        let outside = workspace.path("outside.sock");
+        let script = format!(
+            "listen:{0};signal:{1};wait:{2};connect:refused:{0}",
+            socket.display(),
+            bound.display(),
+            go.display()
+        );
+        let (result, listener) = std::thread::scope(|scope| {
+            let workspace = &workspace;
+            let script = &script;
+            let traced = scope
+                .spawn(move || run_script(workspace, script, network, SocketAccess::Deny).unwrap());
+            wait_for(&bound);
+            let listener = UnixListener::bind(&outside).unwrap();
+            fs::rename(&outside, &socket).unwrap();
+            fs::write(&go, b"").unwrap();
+            (traced.join().unwrap(), listener)
+        });
+        assert_script(mode, &result, &[unix_path(&socket).unwrap()], &[]);
+        assert!(unix_accepted_nothing(&listener).unwrap(), "{mode}");
+    }
+}
+
+/// A path that the helper bound and then removed, with nothing in its place,
+/// is refused softly under `SocketAccess::Deny`, in every network mode, like
+/// a path that does not exist.
+#[test]
+fn a_removed_own_path_is_refused_softly() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let socket = workspace.path("server.sock");
+        let script = format!(
+            "listen:{0};remove:{0};connect:refused:{0}",
+            socket.display()
+        );
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        assert_script(mode, &result, &[unix_path(&socket).unwrap()], &[]);
+    }
+}
+
+/// A socket that only the test bound stays refused under `SocketAccess::Deny`,
+/// in every network mode, in a run in which the helper bound another socket.
+#[test]
+fn binding_one_socket_allows_no_other() {
+    for (mode, network) in every_mode() {
+        let workspace = Workspace::new().unwrap();
+        let server = workspace.path("server.sock");
+        let listener = UnixListener::bind(&server).unwrap();
+        let own = workspace.path("own.sock");
+        let script = format!(
+            "listen:{};connect:refused:{}",
+            own.display(),
+            server.display()
+        );
+        let result = run_script(&workspace, &script, network, SocketAccess::Deny).unwrap();
+        assert_script(mode, &result, &[unix_path(&server).unwrap()], &[]);
+        assert!(unix_accepted_nothing(&listener).unwrap(), "{mode}");
     }
 }
 
@@ -3364,9 +4357,16 @@ fn every_mode_allowing(destination: SocketAddr) -> [(&'static str, NetworkAccess
 /// TCP listener and a UDP receiver of the test on 127.0.0.1, or of
 /// `192.0.2.1` when the test cannot bind that port, fail with `ECONNREFUSED`
 /// under `network=False`, under a list that allows that address and port, and
-/// under `network=True`: the helper goes on and ends normally, the listener and
-/// the receiver get nothing, nothing is denied, no connection is recorded, and
+/// under `network=True`: the helper goes on and ends normally, the receiver gets
+/// nothing from the helper, nothing is denied, no connection is recorded, and
 /// the result holds the soft refusal of encrypted DNS.
+///
+/// Port 853 of the loopback is shared by every process of the host, so the
+/// checks count only what the helper sent. Each UDP helper run sends a payload
+/// unique to it, and the receiver fails only on that payload. A TCP `connect`
+/// that reached the listener would succeed, and the helper exits non-zero when
+/// its `connect` is not refused with `ECONNREFUSED`; the listener, which cannot
+/// tell the helper's connection from those of other processes, is not checked.
 #[test]
 fn a_call_to_port_853_is_refused_softly_in_every_mode() {
     let test = "a_call_to_port_853_is_refused_softly_in_every_mode";
@@ -3396,6 +4396,7 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
             ("udp_sendmmsg_refused", Protocol::Udp),
         ] {
             let case = format!("{mode} under {name}");
+            let payload = format!("kizz-{}-{mode}-{name}", std::process::id());
             let mut request = helper(
                 mode,
                 &workspace.root,
@@ -3403,6 +4404,9 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
                 network.clone(),
             )
             .unwrap();
+            request
+                .env
+                .insert(OsString::from(PAYLOAD_VARIABLE), OsString::from(&payload));
             request.dns = Some(Arc::new(TestRedirect {
                 tcp: SocketAddr::from(([127, 0, 0, 1], 9)),
                 udp: SocketAddr::from(([127, 0, 0, 1], 9)),
@@ -3423,9 +4427,12 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
                 }]),
                 "{case}"
             );
-            if let Some((listener, receiver)) = &local {
-                assert!(accepted_nothing(listener).unwrap(), "{case}");
-                assert!(received_nothing(receiver), "{case}");
+            if let Some((_listener, receiver)) = &local {
+                assert_eq!(
+                    received_nothing_carrying(receiver, payload.as_bytes()),
+                    Ok(()),
+                    "{case}"
+                );
             }
         }
     }
@@ -3436,6 +4443,10 @@ fn a_call_to_port_853_is_refused_softly_in_every_mode() {
 /// can bind that port, allowed and recorded under a list that allows it and
 /// under `network=True`, with no soft refusal. When it cannot, the `connect` to
 /// `192.0.2.1:854` is denied under an empty list too.
+///
+/// Port 854 of the loopback is shared by every process of the host, so the
+/// listener is not checked for connections, which it cannot attribute to the
+/// helper: the recorded denial shows that the denied `connect` did not run.
 #[test]
 fn a_connect_to_port_854_is_treated_as_before() {
     let test = "a_connect_to_port_854_is_treated_as_before";
@@ -3482,8 +4493,6 @@ fn a_connect_to_port_854_is_treated_as_before() {
     let result = run(&request).unwrap();
     assert_denied(&result, "connect", Protocol::Tcp, destination).unwrap();
     assert!(result.refusals.is_empty(), "{result:?}");
-    assert!(accepted_nothing(&listener).unwrap());
-    listener.set_nonblocking(false).unwrap();
     for network in [
         allow(AllowedProtocol::Tcp, destination),
         NetworkAccess::AllowAll,
@@ -3539,7 +4548,25 @@ unsafe fn send_kizz(
     name: *const u8,
     length: libc::socklen_t,
 ) -> Outcome<()> {
-    let mut bytes = *b"kizz";
+    // SAFETY: the caller promises the address.
+    unsafe { send_payload(socket, call, b"kizz", name, length) }
+}
+
+/// Send the datagram `bytes` on `socket` with `call` to the socket address of
+/// `length` bytes at `name`.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes, which live until the call
+/// returns.
+unsafe fn send_payload(
+    socket: &UdpSocket,
+    call: SendCall,
+    bytes: &[u8],
+    name: *const u8,
+    length: libc::socklen_t,
+) -> Outcome<()> {
+    let mut bytes = bytes.to_vec();
     let mut payload = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: bytes.len(),
@@ -3615,15 +4642,24 @@ fn helper_dns_send(call: SendCall) -> Outcome<()> {
     receive_ok(&socket)
 }
 
-/// Send the datagram `kizz` with `call` from an unconnected UDP socket on the
-/// loopback address of the target's family to the target, which must fail with
-/// `ECONNREFUSED`, and go on.
+/// Send the datagram of [`refused_payload`] with `call` from an unconnected UDP
+/// socket on the loopback address of the target's family to the target, which
+/// must fail with `ECONNREFUSED`, and go on.
 fn helper_udp_send_refused(call: SendCall) -> Outcome<()> {
     let target = target()?;
     let socket = UdpSocket::bind(loopback_like(target))?;
     let (name, length) = sockaddr_of(target)?;
+    let payload = refused_payload();
     // SAFETY: `name` holds `length` bytes and lives until the call returns.
-    let sent = unsafe { send_kizz(&socket, call, (&raw const name).cast::<u8>(), length) };
+    let sent = unsafe {
+        send_payload(
+            &socket,
+            call,
+            &payload,
+            (&raw const name).cast::<u8>(),
+            length,
+        )
+    };
     match sent {
         Err(error)
             if error

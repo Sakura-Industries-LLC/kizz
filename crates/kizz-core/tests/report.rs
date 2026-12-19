@@ -195,17 +195,29 @@ fn compiler(reversed: bool) -> TestResult<Program> {
     compiler.connections = ordered(
         vec![
             Connection::Ip("127.0.0.1:80".parse()?, Some(Protocol::Tcp)),
-            Connection::UnixPath(absolute(b"/run/cc.sock")?),
+            Connection::UnixPath(
+                absolute(b"/run/cc.sock")?,
+                Some(absolute(b"/run/cc/real.sock")?),
+            ),
         ],
         reversed,
     )
     .into_iter()
     .collect();
     compiler.unknown_system_calls = BTreeSet::from([335]);
-    compiler.refusals = BTreeSet::from([SoftRefusal {
-        kind: RefusalKind::EncryptedDns,
-        target: Connection::Ip("192.0.2.1:853".parse()?, Some(Protocol::Tcp)),
-    }]);
+    compiler.refusals = BTreeSet::from([
+        SoftRefusal {
+            kind: RefusalKind::EncryptedDns,
+            target: Connection::Ip("192.0.2.1:853".parse()?, Some(Protocol::Tcp)),
+        },
+        SoftRefusal {
+            kind: RefusalKind::UnixSocket,
+            target: Connection::UnixPath(
+                absolute(b"/run/link.sock")?,
+                Some(absolute(b"/run/other.sock")?),
+            ),
+        },
+    ]);
     Ok(compiler)
 }
 
@@ -551,7 +563,7 @@ fn escapes_fixture() -> TestResult<(Vec<CommandInput>, Option<TaskProgramInput>)
         false,
     )?;
     tool.connections = BTreeSet::from([
-        Connection::UnixPath(absolute(b"/run/s\nock")?),
+        Connection::UnixPath(absolute(b"/run/s\nock")?, None),
         Connection::UnixAbstract(b"ab\x1b-name".to_vec()),
     ]);
     tool.incomplete = vec![IncompleteReason::Other {
@@ -770,6 +782,7 @@ command 1: sh build.sh 'two words' '' 'caf�'
     evil.example: refused, unlisted
     +3 more lookups of names past the first 1024
   refused softly:
+    unix /run/link.sock (resolved to /run/other.sock): Unix socket not allowed
     ip TCP 192.0.2.1:853: encrypted DNS
   process 1, pid 100, signaled with 15
     program /bin/sh: sh build.sh 'two words' '' 'caf�'
@@ -798,7 +811,7 @@ command 1: sh build.sh 'two words' '' 'caf�'
           /work/main.c: ENODATA
         connections:
           ip TCP 127.0.0.1:80 (cc.example)
-          unix /run/cc.sock
+          unix /run/cc.sock (resolved to /run/cc/real.sock)
       program /usr/bin/ld: ld -o 'hello world'
         read:
           /lib/ld.so: ok
@@ -889,6 +902,7 @@ command 1: sh build.sh 'two words' '' 'caf�'
     evil.example: refused, unlisted
     +3 more lookups of names past the first 1024
   refused softly:
+    unix /run/link.sock (resolved to /run/other.sock): Unix socket not allowed
     ip TCP 192.0.2.1:853: encrypted DNS
 
 command 2: cc --version
@@ -953,7 +967,7 @@ xattr:
   /work/main.c: ENODATA
 connections:
   ip TCP 127.0.0.1:80 (cc.example)
-  unix /run/cc.sock
+  unix /run/cc.sock (resolved to /run/cc/real.sock)
   abstract cc-lock
 ";
 
@@ -1086,6 +1100,11 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
       ],
       "lookups_omitted": 3,
       "refusals": [
+        {
+          "kind": "unix_socket",
+          "target": "/run/link.sock",
+          "resolved": "/run/other.sock"
+        },
         {
           "kind": "encrypted_dns",
           "target": "192.0.2.1:853"
@@ -1241,7 +1260,8 @@ const FULL_HIERARCHICAL_JSON: &str = r#"{
                 },
                 {
                   "kind": "unix",
-                  "path": "/run/cc.sock"
+                  "path": "/run/cc.sock",
+                  "resolved": "/run/cc/real.sock"
                 }
               ]
             },
@@ -1656,6 +1676,11 @@ const FULL_COMPACT_JSON: &str = r#"{
       "lookups_omitted": 3,
       "refusals": [
         {
+          "kind": "unix_socket",
+          "target": "/run/link.sock",
+          "resolved": "/run/other.sock"
+        },
+        {
           "kind": "encrypted_dns",
           "target": "192.0.2.1:853"
         }
@@ -1930,7 +1955,8 @@ const FULL_COMPACT_JSON: &str = r#"{
     },
     {
       "kind": "unix",
-      "path": "/run/cc.sock"
+      "path": "/run/cc.sock",
+      "resolved": "/run/cc/real.sock"
     },
     {
       "kind": "abstract",
@@ -3011,8 +3037,9 @@ fn add_observations(
 /// A JSON connection as text shows it: its kind, then the protocol of an IP
 /// connection when it is known, as text names it (`TCP` for `tcp`, `UDP` for
 /// `udp`), then its address, path or name, escaped as [`escaped`] escapes it,
-/// then the `hosts` of an IP connection in parentheses, separated by `, `, when
-/// it has any.
+/// then the `resolved` path of a Unix socket as `(resolved to PATH)`, or the
+/// `hosts` of an IP connection in parentheses, separated by `, `, when it has
+/// any.
 fn connection_line(connection: &Value) -> TestResult<String> {
     let kind = string(member(connection, "kind")?)?;
     let target = ["address", "path", "name"]
@@ -3038,7 +3065,10 @@ fn connection_line(connection: &Value) -> TestResult<String> {
                 .collect::<TestResult<_>>()?
         },
     };
-    let line = format!("{kind} {protocol}{}", escaped(string(target)?));
+    let mut line = format!("{kind} {protocol}{}", escaped(string(target)?));
+    if let Some(resolved) = connection.get("resolved") {
+        line = format!("{line} (resolved to {})", escaped(string(resolved)?));
+    }
     Ok(if hosts.is_empty() {
         line
     } else {
@@ -3248,9 +3278,13 @@ fn split_field(path: &str) -> (&str, &str) {
 }
 
 /// Whether the object at `path` holds only the members that its kind needs: an
-/// outcome, a process's exit, a connection, or an observation's access.
+/// outcome, a process's exit, a connection, a soft refusal, which names a
+/// resolved path only for a Unix socket path that the tracer resolved to
+/// another, or an observation's access.
 fn is_variant_object(path: &str) -> bool {
-    matches!(split_field(path).1, "outcome" | "exit" | "access") || path.ends_with("connections[]")
+    matches!(split_field(path).1, "outcome" | "exit" | "access")
+        || path.ends_with("connections[]")
+        || path.ends_with("refusals[]")
 }
 
 /// Check that each object of the JSON report `json` in `mode` holds only the
@@ -4185,13 +4219,20 @@ fn text_and_json_carry_the_same_lookups_and_refusals() -> TestResult {
                     .map(|refusal| {
                         let kind = match string(member(refusal, "kind")?)? {
                             "resolver_socket" => "resolver socket",
+                            "unix_socket" => "Unix socket not allowed",
                             "encrypted_dns" => "encrypted DNS",
                             "no_endpoint" => "no DNS endpoint",
                             "memory_not_written" => "memory not written",
                             other => return Err(format!("unknown kind {other}").into()),
                         };
+                        let resolved = match refusal.get("resolved") {
+                            Some(resolved) => {
+                                format!(" (resolved to {})", escaped(string(resolved)?))
+                            },
+                            None => String::new(),
+                        };
                         Ok(format!(
-                            "{}: {kind}",
+                            "{}{resolved}: {kind}",
                             escaped(string(member(refusal, "target")?)?)
                         ))
                     })

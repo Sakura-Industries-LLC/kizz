@@ -211,9 +211,15 @@ fn a_udp_datagram_with_network_unset_stops_the_build() -> TestResult {
     project.kizz_md(&[
         (
             "Send",
-            &format!("run(\"bash\", \"-c\", \"echo datagram > /dev/udp/127.0.0.1/{port}\")"),
+            &format!(
+                "run(\"bash\", \"-c\", \"echo datagram > /dev/udp/127.0.0.1/{port}\", \
+                 inline_shell_reason = \"network test: the shell script is the step under test or the \
+                 simplest stand-in for one\")"
+            ),
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \
+                    \"network test: the shell script is the step under test or the simplest stand-in for \
+                    one\")"),
     ])?;
 
     let run = project.build()?;
@@ -253,7 +259,8 @@ fn an_untraced_command_with_network_unset_connects() -> TestResult {
         "Connect",
         &format!(
             "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", untraced = True, \
-             expect = [0])"
+             expect = [0], inline_shell_reason = \"network test: the shell script is the step under \
+             test or the simplest stand-in for one\")"
         ),
     )])?;
 
@@ -279,7 +286,8 @@ fn a_cache_hit_of_a_step_is_not_checked_or_denied() -> TestResult {
         "Connect",
         &format!(
             "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = \
-             fs.exists(\"allow.txt\"), expect = [0])"
+             fs.exists(\"allow.txt\"), expect = [0], inline_shell_reason = \"network test: the shell \
+             script is the step under test or the simplest stand-in for one\")"
         ),
     )])?;
     let first = project.build()?;
@@ -332,7 +340,8 @@ fn a_block_rule_allows_only_the_addresses_in_it() -> TestResult {
             "Connect",
             &format!(
                 "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = \
-                 [\"{rule}\"], expect = [0])"
+                 [\"{rule}\"], expect = [0], inline_shell_reason = \"network test: the shell script is \
+                 the step under test or the simplest stand-in for one\")"
             ),
         )])?;
         project.build()
@@ -372,7 +381,8 @@ fn a_block_rule_allows_only_the_addresses_in_it() -> TestResult {
         "Connect",
         &format!(
             "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/::1/{port}\", network = \
-             [\"TCP:[::1/128]:{port}\"], expect = [0])"
+             [\"TCP:[::1/128]:{port}\"], expect = [0], inline_shell_reason = \"network test: the shell \
+             script is the step under test or the simplest stand-in for one\")"
         ),
     )])?;
     let run = project.build()?;
@@ -392,7 +402,8 @@ fn connect_step(
 ) -> String {
     format!(
         "run(\"bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/{port}\", network = {network}, \
-         expect = [0])"
+         expect = [0], inline_shell_reason = \"network test: the shell script is the step under test or \
+         the simplest stand-in for one\")"
     )
 }
 
@@ -433,7 +444,9 @@ fn an_allowed_step_and_a_later_denied_step_in_one_build() -> TestResult {
                 connect_step(refused_port, &rules)
             ),
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \
+                    \"network test: the shell script is the step under test or the simplest stand-in for \
+                    one\")"),
     ])?;
 
     let run = project.build()?;
@@ -604,7 +617,8 @@ fn a_send_to_port_53_goes_to_the_endpoint_for_any_server() -> TestResult {
             "Send",
             &format!(
                 "run(\"bash\", \"-c\", \"echo query > /dev/udp/{address}/53\", network = [], \
-                 expect = [0])"
+                 expect = [0], inline_shell_reason = \"network test: the shell script is the step under \
+                 test or the simplest stand-in for one\")"
             ),
         )])?;
         project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])
@@ -1102,7 +1116,9 @@ fn a_lookup_under_network_false_fails_without_stopping_the_build() -> TestResult
                 &format!("[{LOOKUP_FAILED}]"),
             )?,
         ),
-        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\")"),
+        ("Marker", "run(\"sh\", \"-c\", \"echo made > marker.txt\", inline_shell_reason = \
+                    \"network test: the shell script is the step under test or the simplest stand-in for \
+                    one\")"),
     ])?;
     let run = project.build_with(&[("KIZZ_TEST_RESOLV_CONF", &resolv_conf)])?;
     if skipped_uninspectable(&run)? || skipped_no_namespace(&project)? {
@@ -1916,7 +1932,8 @@ fn live_output_shows_the_lookups_past_the_cap() -> TestResult {
 #[test]
 fn a_soft_refusal_shows_under_verbose_only() -> TestResult {
     let body = "run(\"bash\", \"-c\", \"(exec 3<>/dev/tcp/127.0.0.1/853) 2>/dev/null; true\", \
-                network = False)";
+                network = False, inline_shell_reason = \"network test: the shell script is the step under \
+                test or the simplest stand-in for one\")";
     let quiet = Project::new()?;
     quiet.kizz_md(&[("Encrypted", body)])?;
     let run = quiet.build()?;
