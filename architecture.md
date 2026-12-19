@@ -259,6 +259,24 @@ Each row that it contradicts is amended in place with that date.
 | Storage | No schema change: `SCHEMA_VERSION` stays 31 and the step key's context version stays 6. The step specification record gains optional appended fields for the `stdin` bytes, the `stdin` file and the inline-shell reason, and the step record one for the refused sockets; a record of kizz 0.1.0 still decodes. The step key keeps the encoding of a text `stdin` and of none, so every existing key stays; bytes are encoded as a CBOR byte string, and a file as a two-element array of its kind and path bytes, which no text or bytes value encodes to. |
 | Crate boundaries | `kizz-trace` holds the socket access of a request, `SocketAccess` with `Deny`, `AllowAll` and `Allow` of a `SocketPolicy` trait, compared by identity, with no new dependency; `kizz-trace-linux` holds the soft refusal and the own-socket rule; `kizz-core` holds the patterns, with `globset`, and the parsing of `run(sockets=...)`. |
 
+The agent skill was decided on 2026-12-19.
+The user agreed the design "kizz: `kizz skill`" with the orchestrator, and the defaults of its implementation questions apply.
+Phase 34 of the [implementation plan](#implementation-plan) builds it.
+It ships in the unreleased kizz 0.1.1: no crate version changes, and there is no schema change and no step-key change.
+No decision of an earlier date changes.
+
+| Topic | Decision |
+| --- | --- |
+| `kizz skill` | `kizz skill` prints the full agent skill for kizz to standard output: its front matter, a concise body, and the version of the running kizz. The source holds the placeholder `{{kizz_version}}` exactly once, in a body line directly under the front matter and the copyright comment, and the output is the source with the placeholder replaced by the crate version, byte for byte otherwise. A user who wants a frozen or customized copy runs `kizz skill > path/SKILL.md` and edits it. It needs no `kizz.md`, reads and writes no cache, and never prints the banner, like `kizz completions`. Exit status 0 on success, also when the installed file is already the stub; 2, with `error: ...` on standard error, for `--force` without `--install`, for an existing file that differs without `--force`, and for a directory or file that cannot be created, read or written. The messages, on standard output, are `wrote <path>` after a write and `<path> is already the kizz skill stub` when nothing was written; the refusal names the path and `--force`; nothing else is printed. Errors are in the style of the other commands, and `kizz skill --help` and completion work. |
+| The stub and `--install` | `kizz skill --install <dir>` takes a skills directory and writes the stub to `<dir>/kizz/SKILL.md`. `<dir>` and `<dir>/kizz/` are created when missing, parents included, and a relative `<dir>` is relative to the current directory. The stub has the same `name`, `description` and `license` as the full skill and a body of a few lines that tells the agent to run `kizz skill` first and to treat its output as the authoritative, current guide; it states no rule of kizz, names no version and has no placeholder, so it never goes stale. An existing file is refused unless `--force` is given; a file whose bytes equal the stub is left alone, with status 0, with or without `--force`. An existing `SKILL.md` is compared through a symbolic link; a path that is not a regular file after following links counts as different and is never read. Writing follows the rule of `--output`, through the same `replace()`: an existing path is written in place, through a link, keeping its inode, mode and links, and a missing path is created through a temporary file and a rename. |
+| Front matter | The front matter is the first bytes of each text, `---` and a newline, holds exactly `name`, `description` and `license`, each a plain scalar on one line, with no quotes, no colon followed by a space and no space followed by `#` inside a value, and ends with `---`. `name` is `kizz`; `description` says when to use the skill: working with `kizz.md`, `run()`, kizz builds and caching, or kizz errors, in at most 1024 characters. Tests parse these lines by hand, and no YAML dependency is added. |
+| Content of the skill | It is loaded into an agent's context, so it is short: at most 120 lines and 8000 bytes, with `##` headings and no level-1 heading. It gives the mental model (traced commands, caching for each step, `kizz.md` with fenced `starlark` blocks, the step key and the cache check); the rules (one `run()` for each command, `fetch()` for downloads, steps chained through files under `tmp/` or `stdin=` and no pipes, Starlark for logic, `expect=`, the `network` and `sockets` lists, and `inline_shell_reason` only as a last resort); the workflow (`kizz build fix ci` as the gate, `kizz run`, `kizz why`, `-v` and `--explain`, and `kizz execute` to probe an unknown command); the common errors and their meaning (a denied network call, a refused socket, the inline-shell error, an unchecked exit); and links to the documentation site. Every statement is taken from the reference and the guide, and none invents an option, a command or a behavior. |
+| Source and embedding | The full skill is `crates/kizz/skill/SKILL.md` and the stub `crates/kizz/skill/stub.md`, both tracked and embedded with `include_str!`; `kizz skill` prints the rendered full skill and `--install` writes the stub unchanged. Only the `kizz` crate changes, and no dependency is added. The texts are checked by the gate's Markdown and spelling tasks like any tracked Markdown file; if a task rewrites or rejects one of them, or the stub of kizz's own repository, the source text is corrected until a gate run leaves it unchanged, and no exclusion is added, so the embedded bytes are the bytes that a clean gate leaves. |
+| License of the skill | Both texts are Apache-2.0, like the standard library: the front matter field `license: Apache-2.0`, and directly after the closing `---` the comment `<!-- Copyright (c) 2026 Sakura Industries LLC. SPDX-License-Identifier: Apache-2.0 -->`, so the front matter stays first. `crates/kizz/skill/LICENSE` is a byte copy of `stdlib/LICENSE`, and `AGENTS.md` gains a rule for the files under `crates/kizz/skill/` and for `.agents/skills/kizz/SKILL.md` beside the rule for `stdlib/`; they have no AGPL header. The crate's `license` field stays, and kizz itself stays AGPL-3.0-only. |
+| The page of the site | `build/gen_skill_docs.py`, with the AGPL header, the Python standard library only and `--out` like `build/gen_stdlib_docs.py`, generates `docs/content/skill/_index.md` from `crates/kizz/skill/SKILL.md` and the version in `crates/kizz/Cargo.toml`, not by running `kizz skill`, because the gate runs the installed kizz, which can be older. The page is a section of its own, titled "Agent skill" with weight 6 at the URL `/skill/`: Zola front matter, a "Generated from ... Do not edit by hand" comment, a short fixed introduction that names `kizz skill` and `kizz skill --install`, and the body of the skill verbatim, without its front matter and with the placeholder replaced. The task `skill-docs` of `kizz.md`, tagged `docs` and `ci`, runs it. Like `docs/content/stdlib/`, the directory is ignored in `.gitignore` and excluded in `.rumdl.toml`, `cspell.json` and `ruff.toml`, and tracked pages link to it with `@/skill/_index.md`. The command-line reference documents `kizz skill`, the section "Working with AI agents" of the recommended usage points to it, and `README.md` gains a short section on installing the skill. |
+| Kizz's own repository | `.agents/skills/kizz/SKILL.md` is the stub that `kizz skill --install .agents/skills` writes, committed and never edited by hand; no skill that a user wrote is overwritten. `AGENTS.md` gains one short paragraph: an agent that works on `kizz.md`, the build or a kizz error runs `kizz skill` first, and after a change of the stub the command is run again with `--force`. |
+| Tests of the skill | The front matter parses and is first; the standard output of `kizz skill` equals the embedded text, rendered; the version stamp equals the crate version; `--install` creates `<dir>/kizz/SKILL.md`, refuses a different file without `--force`, overwrites it in place with `--force`, and succeeds without writing when the file is identical; the generated page, built with `python3 -I build/gen_skill_docs.py --out` into a temporary directory, ends with exactly the body that `kizz skill` prints; the committed stub equals what `--install` writes. A mention check reads every inline code span and every line of a fenced `sh` or `text` block that starts with `kizz`, in the full skill and the stub: each command must be one that the help of `kizz` or of its parent lists, each flag must be in the help of that command or the global help, and a bare flag must be in the help of at least one command; every link to the documentation site must name an existing page under `docs/content/` and, with a fragment, an existing heading, and a link to the generated `/skill/` page is not allowed. Bpaf's dynamic completion offers `skill`, `--install` and `--force` with no new script, and the value of `--install` completes paths. The spelling and Markdown checks pass. |
+
 Cache clones were decided on 2026-12-14, in the agreed design "Kizz: per-run cache clones with merge-back",
 and [Cache clones](#cache-clones) describes them.
 
@@ -406,6 +424,12 @@ Version 1 implements these commands:
   It has neither `--no-preload` nor `--no-save-preload`: it neither reads nor writes `.kizz.json`.
   It has no `--max-passes`, because it runs its task once.
   See [Running one task with kizz run](#running-one-task-with-kizz-run).
+* `kizz skill [--install <dir> [--force]]` prints the agent skill for kizz, with the version of the running kizz.
+  `--install` writes instead a stub that defers to `kizz skill` to `<dir>/kizz/SKILL.md`,
+  and `--force` overwrites a different file there; a file that is already the stub is left alone.
+  It needs no `kizz.md` and no cache, and never prints the banner, as the decision of 2026-12-19 says.
+  It exits with 0 on success, and with 2 for `--force` without `--install`, for a different file without `--force`,
+  and for a file or directory that cannot be created, read or written.
 
 Parsed but stubbed, in the same style as the cbork CLI stubs: `kizz graph` and `kizz image` (container images).
 
@@ -3630,6 +3654,7 @@ and phase 27 the allow-lists and kizz's own DNS lookups.
 Phase 29 builds [DNS interception](#dns-interception), decided on 2026-12-16, and phase 30 the recorded demo.
 Phases 31, 32 and 33 build the decision of 2026-12-18: the Unix socket policy, the kinds of `stdin` with `fs.file()`,
 and the inline-shell check.
+Phase 34 builds the agent skill of the decision of 2026-12-19, `kizz skill`.
 
 ### Phase 0: workspace scaffold
 
@@ -4461,6 +4486,36 @@ Acceptance:
 
 * An inline shell without a reason of at least 20 characters fails at task evaluation with a link to the section.
 * `kizz build fix+ci` passes with no inline shell in kizz's own build.
+
+### Phase 34: the agent skill
+
+Depends on phase 33.
+
+This phase builds the agent skill of the decision of 2026-12-19.
+It ships in the unreleased kizz 0.1.1 and changes no crate version, no schema and no step key; `SCHEMA_VERSION` stays 31,
+and only the `kizz` crate changes, with no new dependency.
+
+In this order:
+
+1. The full skill, `crates/kizz/skill/SKILL.md`, with its Apache-2.0 notice and `crates/kizz/skill/LICENSE`,
+   embedded and printed by `kizz skill` with the version of the running kizz; the license rule in `AGENTS.md`.
+2. `kizz skill --install <dir>` and `--force`, with the stub `crates/kizz/skill/stub.md`,
+   written through the `replace()` of `--output`.
+3. The page of the site, `docs/content/skill/_index.md`, generated by `build/gen_skill_docs.py` in the task `skill-docs`,
+   and ignored and excluded like the standard library pages.
+4. The reference entry of `kizz skill` in the command-line reference, the pointer in "Working with AI agents",
+   and the section on installing the skill in `README.md`.
+5. Kizz's own `.agents/skills/kizz/SKILL.md`, written by `kizz skill --install .agents/skills`, the paragraph of `AGENTS.md`,
+   and the test that the committed file equals the stub.
+6. The test of what the skill and the stub mention: commands, flags and links to the documentation site.
+
+Acceptance:
+
+* The standard output of `kizz skill` equals the embedded text with the version, and its front matter parses.
+* `--install` creates, refuses, overwrites in place with `--force`, and leaves an identical file alone.
+* The page of the site ends with exactly the body that `kizz skill` prints.
+* Every command, flag and link that the skill mentions exists.
+* `kizz build fix+ci` passes, and leaves the skill, the stub and `.agents/skills/kizz/SKILL.md` unchanged.
 
 ## Testing
 
