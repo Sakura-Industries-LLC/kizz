@@ -38,6 +38,10 @@ If a seccomp filter refuses calls before kizz's tracer sees them, `KIZZ_TEST_SKI
 * Every file under `crates/kizz/skill/` is licensed under Apache-2.0, not AGPL-3.0-only, and has no AGPL header:
   a skill there carries `license: Apache-2.0` in its frontmatter,
   then `<!-- Copyright (c) 2026 Sakura Industries LLC. SPDX-License-Identifier: Apache-2.0 -->` after the frontmatter.
+* `.agents/skills/kizz/SKILL.md` is also Apache-2.0: it is the stub that `kizz skill --install .agents/skills` writes,
+  and it is never edited by hand.
+  After a change of `crates/kizz/skill/stub.md`, run that command again with `--force`.
+  An agent that works on a `kizz.md`, the build or a kizz error runs `kizz skill` first.
 * Add spelling words only by appending lines to `.config/dictionaries/project.dic`, one canonical form per line.
   Never sort or rewrite the file by hand; the build task sorts it and removes duplicates.
 * Tests never use the real cache: every test that runs the engine

@@ -465,3 +465,21 @@ fn the_generated_page_ends_with_the_printed_skill_body() {
     );
     assert!(!page.contains(VERSION_PLACEHOLDER), "{page}");
 }
+
+/// The repository's own `.agents/skills/kizz/SKILL.md` is, byte for byte, what
+/// `kizz skill --install` writes into a temporary directory.
+#[test]
+fn the_repository_skill_is_the_installed_stub() {
+    let work = tempfile::tempdir().unwrap();
+    let run = kizz_in(work.path(), &["skill", "--install", "skills"]);
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let installed = fs::read(work.path().join("skills/kizz/SKILL.md")).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agents/skills/kizz/SKILL.md");
+    let committed = fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert!(
+        installed == committed,
+        "{} differs from the stub that `kizz skill --install` writes; \
+         run `kizz skill --install .agents/skills --force` at the repository root",
+        path.display()
+    );
+}
