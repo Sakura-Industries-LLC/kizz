@@ -1295,12 +1295,25 @@ fn kizz_execute_refuses_both_resolver_sockets() -> TestResult {
 /// `sockets = ["/var/run/nscd/socket"]`, as `resolver_sockets()` allows it, the
 /// stand-in is reached, so a real `nscd` would answer outside kizz's
 /// interception; the stand-in answers nothing, and glibc again falls back to DNS.
+///
+/// A glibc built without the `nscd` client (as on Arch Linux) never connects to
+/// the socket: nothing is refused, and the lookup goes straight to DNS. The test
+/// runs the allowed case first and finds out from it, by
+/// [`glibc_contacts_nscd`], whether glibc reached the stand-in. Where it did not,
+/// the test prints a `NOTICE` and skips the two assertions specific to `nscd`:
+/// the stand-in reached in the allowed case, and `kizz why` listing the refused
+/// socket with `sockets` unset. In both cases it still asserts status 0,
+/// `found: 127.0.0.1`, the connection to its listener, the stand-in not reached
+/// with `sockets` unset, and `svc.kizz.test` answered in the names looked up of
+/// `kizz why`. A refusal of the allowed socket always fails the test.
 #[test]
 fn glibc_falls_back_to_dns_when_the_nscd_socket_is_refused() -> TestResult {
+    let test = "glibc_falls_back_to_dns_when_the_nscd_socket_is_refused";
     let (port, _) = upstream()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let target = listener.local_addr()?.port().to_string();
-    for (sockets, allowed) in [("False", false), ("[\"/var/run/nscd/socket\"]", true)] {
+    let mut uses_nscd = false;
+    for (sockets, allowed) in [("[\"/var/run/nscd/socket\"]", true), ("False", false)] {
         let cache = tempfile::tempdir()?;
         let project = Project::new(port, cache.path())?;
         let var = project.root.join("var");
@@ -1334,21 +1347,78 @@ fn glibc_falls_back_to_dns_when_the_nscd_socket_is_refused() -> TestResult {
         assert_eq!(run.status, Some(0), "{sockets}: {run:?}");
         assert_eq!(project.found()?, ["found: 127.0.0.1"], "{sockets}: {run:?}");
         assert!(accepted(&listener)?, "{sockets}: no connection: {run:?}");
-        assert_eq!(
-            reached.load(Ordering::SeqCst) > 0,
-            allowed,
-            "{sockets}: {run:?}"
-        );
         let why = project.kizz(&["why", "kizz.md:3"], &[])?;
         assert_eq!(why.status, Some(0), "{sockets}: {why:?}");
-        assert_eq!(
-            why.stdout.contains("sockets refused")
-                && why.stdout.contains(&format!("Unix socket `{NSCD_SOCKET}`")),
-            !allowed,
-            "{sockets}: {why:?}"
+        assert!(
+            answered_svc(&why.stdout),
+            "{sockets}: svc.kizz.test was not answered: {why:?}"
         );
+        let refused = why.stdout.contains("sockets refused")
+            && why.stdout.contains(&format!("Unix socket `{NSCD_SOCKET}`"));
+        let stand_in_reached = reached.load(Ordering::SeqCst) > 0;
+        if allowed {
+            uses_nscd = glibc_contacts_nscd(stand_in_reached, refused)
+                .map_err(|error| format!("{sockets}: {error}: {why:?}"))?;
+            if uses_nscd {
+                assert!(stand_in_reached, "{sockets}: {run:?}");
+                assert!(!refused, "{sockets}: {why:?}");
+            } else {
+                writeln!(
+                    io::stderr(),
+                    "NOTICE: {test}: this glibc does not contact the nscd socket (it is built \
+                     without the nscd client), so the test skipped the stand-in being reached \
+                     with the socket allowed and `kizz why` listing the refused socket with \
+                     `sockets` unset"
+                )?;
+            }
+        } else {
+            assert!(!stand_in_reached, "{sockets}: {run:?}");
+            if uses_nscd {
+                assert!(refused, "{sockets}: {why:?}");
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether `text`, the output of `kizz why` for a step, lists `svc.kizz.test`
+/// answered with `127.0.0.1` under `names looked up:`.
+fn answered_svc(text: &str) -> bool {
+    text.split_once("names looked up:")
+        .is_some_and(|(_, names)| {
+            names
+                .lines()
+                .any(|line| line.trim_start().starts_with("svc.kizz.test: 127.0.0.1"))
+        })
+}
+
+/// The decision of `glibc_falls_back_to_dns_when_the_nscd_socket_is_refused`,
+/// from the observations of its allowed case: whether the stand-in was reached,
+/// and whether `kizz why` listed the `nscd` socket as refused. A refusal of the
+/// allowed socket is a defect of kizz and an error, never a reason to skip.
+/// Otherwise the `nscd` assertions apply exactly when glibc reached the stand-in.
+fn glibc_contacts_nscd(
+    reached: bool,
+    refused: bool,
+) -> Result<bool, String> {
+    if refused {
+        return Err(format!(
+            "kizz refused `{NSCD_SOCKET}` although `sockets` allows it"
+        ));
+    }
+    Ok(reached)
+}
+
+/// The decision of the `nscd` test: with this container's glibc, which reached
+/// the stand-in, the `nscd` assertions apply; with a glibc without the `nscd`
+/// client, which never connects, they are skipped; and a refusal of the allowed
+/// socket is an error with or without the client.
+#[test]
+fn the_nscd_decision_skips_only_for_a_glibc_that_never_connects() {
+    assert_eq!(glibc_contacts_nscd(true, false), Ok(true));
+    assert_eq!(glibc_contacts_nscd(false, false), Ok(false));
+    assert!(glibc_contacts_nscd(false, true).is_err());
+    assert!(glibc_contacts_nscd(true, true).is_err());
 }
 
 /// D2 for an IPv6 nameserver when `::1` is not available: the helper's query to
