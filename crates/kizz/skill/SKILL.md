@@ -62,8 +62,8 @@ This is the guide of kizz `{{kizz_version}}`; `kizz skill` prints the guide of t
 * Put a `kizz.md` in each directory or component that it builds, not one master file.
   Kizz finds every `kizz.md` in the current directory and below, and a build started in a directory builds only that tree.
   Paths are relative to the task's directory, but a module's `load()` is relative to the module.
-* Use the standard library where it covers the job: `stdlib/language/rust.star`, `stdlib/language/python.star`,
-  `stdlib/service/github.star` and `stdlib/os/linux.star`.
+* Use the standard library where it covers the job: `stdlib/language/` (Rust, Python, Typst), `stdlib/service/`
+  (GitHub), `stdlib/os/` (Linux) and `stdlib/tool/` (mise, containers, kizz).
   It is not built into kizz: `load()` it by path or as a remote module pinned with `?ref=`.
 * Put the logic that several tasks share in Starlark functions in a module that they `load()`, such as `build/common.star`.
 

@@ -20,6 +20,8 @@ For the full list of modules, constants, and function signatures
 * `stdlib/language/` — helpers for languages and toolchains,
   such as [Rust](@/stdlib/language-rust.md) and [Python](@/stdlib/language-python.md).
 * `stdlib/os/` — helpers for operating systems, such as [Linux](@/stdlib/os-linux.md).
+* `stdlib/tool/` — helpers for general-purpose tools, such as [mise](@/stdlib/tool-mise.md), [containers](@/stdlib/tool-container.md),
+  and [kizz itself](@/stdlib/tool-kizz.md).
 
 ## Loading a script
 
@@ -109,7 +111,27 @@ cargo_clippy("--workspace", "--all-targets", lints=["-D", "warnings"], network=C
 ```
 
 [`stdlib/language/python.star`](@/stdlib/language-python.md) provides `PYTHON_IGNORES` for `__pycache__` noise,
-`uv_run()` for isolated script execution, and `pyproject_version()` for reading `[project].version`.
+`python_run()` for scripts on the installed interpreter, `uv_run()` for isolated script execution,
+and `pyproject_version()` for reading `[project].version`.
+[`stdlib/language/typst.star`](@/stdlib/language-typst.md) compiles Typst documents with `typst_compile()`,
+leaving Typst's package cache out of the step's record.
+
+### Tool pins, containers and nested builds
+
+[`stdlib/tool/mise.star`](@/stdlib/tool-mise.md) checks, or with `fix=True` updates, the `[tools]` pins of `mise.toml`
+against a reference file, such as the one a development image ships:
+
+```starlark
+load("github://Sakura-Industries-LLC/kizz//stdlib/tool/mise.star?ref=<tag>", "mise_pins")
+
+env.inherit("PATH")
+if fs.exists("/toolchain/mise.toml"):
+    mise_pins("/toolchain/mise.toml", fix="fix" in task.selected)
+```
+
+[`stdlib/tool/kizz.star`](@/stdlib/tool-kizz.md) runs a nested kizz with its own cache (`nested_kizz()`),
+or runs kizz in a container on the mounted project (`container_kizz()`),
+built on `container_run()` from [`stdlib/tool/container.star`](@/stdlib/tool-container.md).
 
 ### Unix socket patterns
 

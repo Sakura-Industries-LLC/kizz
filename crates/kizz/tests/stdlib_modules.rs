@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! End-to-end tests of the repository's `stdlib/language/rust.star`,
-//! `stdlib/language/python.star`, the release helpers of
-//! `stdlib/service/github.star` and the socket patterns of
-//! `stdlib/os/linux.star`: the built `kizz` loads each by its absolute path in
-//! a temporary project.
+//! `stdlib/language/python.star`, `stdlib/language/typst.star`, the release
+//! helpers of `stdlib/service/github.star`, the socket patterns of
+//! `stdlib/os/linux.star`, and the modules of `stdlib/tool/`: the built `kizz`
+//! loads each by its absolute path in a temporary project.
 //!
 //! Every run of `kizz` gets a cache and a home in temporary directories and an
 //! explicit environment. No test reaches the network: every run names a
@@ -16,7 +16,8 @@
 //! `CARGO_HOME`, and the release helpers push to a bare repository in a
 //! temporary directory, by path. Git, in the tests and in the tasks, reads no
 //! system or global configuration. Stand-in programs in a temporary directory
-//! print the commands that the Cargo and uv helpers build, and a `git` wrapper
+//! print the commands that the Cargo, uv, Python, Typst, container and kizz
+//! helpers build, and a `git` wrapper
 //! stands in for an SSH remote's use of an agent. The socket tests connect
 //! only to Unix sockets in the project's temporary directory.
 
@@ -549,6 +550,135 @@ fn pyproject_version_and_uv_run() -> TestResult {
     assert_ne!(run.status, Some(0), "{run:?}");
     assert!(
         run.says("\"sub/pyproject.toml\" has no string [project].version"),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// `python_run` runs a script on the named interpreter, which a stand-in
+/// `python3` prints.
+#[test]
+fn python_run_builds_the_command() -> TestResult {
+    let project = Project::new()?;
+    project.stand_in("python3")?;
+    project.kizz_md(
+        &[("language/python.star", &["python_run"])],
+        &format!(
+            "print(\"{MARK}\" + json.encode([python_run(\"tool.py\", \"x\").stdout.strip()]))"
+        ),
+    )?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        run.value()?,
+        serde_json::json!(["ARGS tool.py x"]),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// `mise_pins` reports a mismatched pin and a tool that the reference lacks,
+/// fixes only the version literals, and then fails only for the missing tool.
+#[test]
+fn mise_pins_checks_and_fixes_versions() -> TestResult {
+    let project = Project::new()?;
+    let config = "[tools]\nnode = \"1.0\"\n\"aqua:a/b\" = { version = \"2.0\", os = [\"linux\"] \
+                  }\n";
+    project.write("mise.toml", config)?;
+    project.write(
+        "ref.toml",
+        "[tools]\nnode = \"1.1\"\n\"aqua:a/b\" = { version = \"2.1\", other = 1 }\n",
+    )?;
+    project.kizz_md(
+        &[("tool/mise.star", &["mise_pins"])],
+        &format!("print(\"{MARK}\" + json.encode([mise_pins(\"ref.toml\", expect = [0, 1]).rc]))"),
+    )?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(run.value()?, serde_json::json!([1]), "{run:?}");
+    assert!(
+        run.says("node: mise.toml pins 1.0; ref.toml pins 1.1"),
+        "{run:?}"
+    );
+    assert_eq!(fs::read_to_string(project.root.join("mise.toml"))?, config);
+
+    project.kizz_md(
+        &[("tool/mise.star", &["mise_pins"])],
+        "mise_pins(\"ref.toml\", fix = True)\nmise_pins(\"ref.toml\")",
+    )?;
+    let run = project.build()?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        fs::read_to_string(project.root.join("mise.toml"))?,
+        "[tools]\nnode = \"1.1\"\n\"aqua:a/b\" = { version = \"2.1\", os = [\"linux\"] }\n"
+    );
+
+    project.write("mise.toml", "[tools]\nnode = \"1.1\"\nzig = \"0.1\"\n")?;
+    project.kizz_md(
+        &[("tool/mise.star", &["mise_pins"])],
+        "mise_pins(\"ref.toml\", fix = True)",
+    )?;
+    let run = project.build()?;
+    assert_ne!(run.status, Some(0), "{run:?}");
+    assert!(
+        run.says("zig: the reference ref.toml does not pin this tool"),
+        "{run:?}"
+    );
+    Ok(())
+}
+
+/// `typst_compile`, `container_run`, `container_kizz` and `nested_kizz` build
+/// their commands, which stand-in programs print, and `typst_ignores`,
+/// `cargo_registry_ignores` and `kizz_cache_dir` follow the task's and the
+/// caller's environment.
+#[test]
+fn the_tool_helpers_build_the_expected_commands() -> TestResult {
+    let project = Project::new()?;
+    project.stand_in("typst")?;
+    project.stand_in("podman")?;
+    project.stand_in("kizz")?;
+    project.kizz_md(
+        &[
+            ("language/typst.star", &["typst_compile", "typst_ignores"]),
+            ("language/rust.star", &["cargo_registry_ignores"]),
+            ("tool/container.star", &["container_run", "ssh_agent_args"]),
+            ("tool/kizz.star", &[
+                "container_kizz",
+                "kizz_cache_dir",
+                "nested_kizz",
+            ]),
+        ],
+        &format!(
+            "out = [\n\
+             typst_compile(\"main.typ\", \"out/main.pdf\", root = \".\", inputs = {{\"b\": \"2\", \
+             \"a\": \"1\"}}),\n\
+             container_run(\"img\", \"ls\", \"-l\", hostname = \"h\", workdir = \"/w\", volumes = \
+             [\"/x:/y\"], environment = {{\"B\": None, \"A\": \"1\"}}, extra = [\"--init\"]),\n\
+             container_kizz(\"img\", \"build\", \"ci\", project = \"/p\", hostname = \"h\"),\n\
+             nested_kizz(\"why\", cache = \"/c\"),\n\
+             ]\n\
+             print(\"{MARK}\" + json.encode([r.stdout.strip() for r in out] + typst_ignores() + \
+             cargo_registry_ignores(cargo_home = \"/c\") + [kizz_cache_dir()] + ssh_agent_args()))"
+        ),
+    )?;
+    let home = project.home.path().to_str().ok_or("not UTF-8")?.to_owned();
+    let run = project.build_with(&[("XDG_CACHE_HOME", "relative")])?;
+    assert_eq!(run.status, Some(0), "{run:?}");
+    let cache = project.cache.path().to_str().ok_or("not UTF-8")?;
+    assert_eq!(
+        run.value()?,
+        serde_json::json!([
+            "ARGS compile --root . --input a=1 --input b=2 main.typ out/main.pdf",
+            "ARGS run --rm --hostname h -v /x:/y -w /w -e A=1 -e B --init img ls -l",
+            "ARGS run --rm --hostname h -v /p:/repo:rw -w /repo -e \
+             KIZZ_CACHE_DIR=/repo/.cache/kizz/container img kizz build ci",
+            "ARGS why",
+            format!("{home}/.cache/typst"),
+            format!("{home}/.cache/typst/**"),
+            "/c/registry",
+            "/c/registry/**",
+            cache,
+        ]),
         "{run:?}"
     );
     Ok(())
