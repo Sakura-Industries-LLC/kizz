@@ -4,9 +4,9 @@
 
 """Helpers for Python projects and scripts.
 
-Provides ignore patterns for Python bytecode caches, a `uv run` wrapper for
-isolated script execution, and a helper for reading `[project].version` from
-`pyproject.toml`.
+Provides ignore patterns for Python bytecode caches, a runner for scripts on
+the installed interpreter, a `uv run` wrapper for isolated script execution,
+and a helper for reading `[project].version` from `pyproject.toml`.
 
 Callers remain in control of the task environment (`env.inherit()` / `env.set()`),
 `network` rules, and all other `run()` keyword options. Command helpers default
@@ -43,6 +43,32 @@ if not isinstance(version, str):
     sys.exit(3)
 print(version)
 """
+
+
+def python_run(script, *args, python="python3", ignore=[], expect=[0], stream=True, **options):
+    """Run a Python script with the installed interpreter.
+
+    Executes `<python> <script> <args>` with `PYTHON_IGNORES` merged into
+    `ignore`, so the interpreter's bytecode caches never become inputs or
+    outputs of the step. Unlike `uv_run()`, it needs nothing but Python, and
+    the script's own directory stays on `sys.path`, so a script can import the
+    modules beside it.
+
+    Args:
+        script: Path to the Python script to execute.
+        *args: Positional arguments forwarded to `script`.
+        python: Python executable name or path (resolved via `PATH` if bare).
+            Defaults to `"python3"`.
+        ignore: Additional ignore patterns appended to `PYTHON_IGNORES`.
+            Defaults to `[]`.
+        expect: Accepted exit codes passed to `run()`. Defaults to `[0]`.
+        stream: Whether to stream command output live. Defaults to `True`.
+        **options: Additional keyword arguments forwarded directly to `run()`.
+
+    Returns:
+        The `run_result` returned by `run()`.
+    """
+    return run(python, script, args, ignore=PYTHON_IGNORES + ignore, expect=expect, stream=stream, **options)
 
 
 def uv_run(script, *args, ignore=[], expect=[0], stream=True, **options):

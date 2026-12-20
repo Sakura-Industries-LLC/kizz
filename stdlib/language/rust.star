@@ -34,8 +34,9 @@ def cargo_ignores(target_dir=None, cargo_home=None):
     Covers Cargo's compiler probe files, lock markers, `deps/`, `.fingerprint/`,
     `incremental/`, build-script bookkeeping and `out/` directories, and
     `*.rlib`/`*.rmeta`/`*.d` intermediates across all profiles and target
-    triples under `target_dir`, plus Cargo's `.global-cache` SQLite files under
-    `cargo_home`.
+    triples under `target_dir`, also when a command's `--target-dir` is a
+    subdirectory of it, plus Cargo's `.global-cache` SQLite files and its
+    `.package-cache` lock files under `cargo_home`.
 
     Final binaries in profile directories (such as `target/release/<name>`) do
     not match any ignore pattern and remain tracked as dependencies and outputs.
@@ -57,6 +58,7 @@ def cargo_ignores(target_dir=None, cargo_home=None):
         for suffix in [
             "/.rustc_info.json",
             "/.rustdoc_fingerprint.json",
+            "/**/{.rustc_info.json,.rustdoc_fingerprint.json}",
             "/**/{.cargo-lock,.cargo-artifact-lock,.cargo-build-lock}",
             "/**/{.fingerprint,incremental,deps}",
             "/**/{.fingerprint,incremental,deps}/**",
@@ -70,13 +72,49 @@ def cargo_ignores(target_dir=None, cargo_home=None):
             "/**/*.{rlib,rmeta,d}",
         ]
     ]
-    if cargo_home == None:
-        cargo_home = env.get("CARGO_HOME")
-        if not cargo_home and env.get("HOME"):
-            cargo_home = env.get("HOME") + "/.cargo"
+    cargo_home = _cargo_home(cargo_home)
     if cargo_home:
+        patterns.extend([cargo_home + "/.package-cache" + suffix for suffix in ["", "-mutate"]])
         patterns.extend([cargo_home + "/.global-cache" + suffix for suffix in ["", "-journal", "-shm", "-wal"]])
     return patterns
+
+
+def cargo_registry_ignores(cargo_home=None):
+    """Return `ignore` patterns for Cargo's registry cache under `cargo_home`.
+
+    The registry cache holds the index, the downloaded `.crate` files, and the
+    sources that Cargo unpacks from them. Cargo checks each download against
+    the checksum in `Cargo.lock`, and unpacks a source again when it is missing,
+    so for a build with `--locked` the cache is disposable: `Cargo.lock` is the
+    tracked input that names every package. Without `--locked`, leave the
+    registry tracked, since then the index can change what Cargo resolves.
+
+    Not part of `cargo_ignores()`; add it to `ignore` explicitly:
+    `cargo("build", "--locked", ignore=cargo_registry_ignores())`.
+
+    Args:
+        cargo_home: Path to Cargo's home directory. Defaults to the task's
+            `CARGO_HOME` environment variable, or `"$HOME/.cargo"` when `HOME`
+            is set.
+
+    Returns:
+        A list of glob patterns to pass to `run(..., ignore=...)`, empty when
+        neither `cargo_home`, `CARGO_HOME` nor `HOME` is set.
+    """
+    cargo_home = _cargo_home(cargo_home)
+    if not cargo_home:
+        return []
+    return [cargo_home + "/registry", cargo_home + "/registry/**"]
+
+
+def _cargo_home(cargo_home):
+    if cargo_home != None:
+        return cargo_home
+    if env.get("CARGO_HOME"):
+        return env.get("CARGO_HOME")
+    if env.get("HOME"):
+        return env.get("HOME") + "/.cargo"
+    return None
 
 
 def cargo(*args, program="cargo", ignore=[], expect=[0], stream=True, **options):
